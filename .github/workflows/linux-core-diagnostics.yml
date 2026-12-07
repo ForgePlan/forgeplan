@@ -1,0 +1,112 @@
+name: Linux core regression diagnostics
+
+on:
+  push:
+    branches: ['verify/v0391-linux-core-diagnostics-e9b8405']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  RUSTFLAGS: '-Dwarnings'
+  RUST_BACKTRACE: '1'
+  HF_HUB_OFFLINE: '1'
+
+jobs:
+  test:
+    name: 17 Linux core regressions (diagnostic only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: '1.100.1'
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          save-if: 'false'
+      - name: Record requested revision and compiler
+        id: revision
+        run: |
+          umask 077
+          mkdir ci-linux-core-diagnostics
+          git rev-parse HEAD | tee ci-linux-core-diagnostics/revision.txt
+          git rev-parse HEAD^ | tee ci-linux-core-diagnostics/source-parent.txt
+          test "$(cat ci-linux-core-diagnostics/revision.txt)" = "$GITHUB_SHA"
+          test "$(cat ci-linux-core-diagnostics/source-parent.txt)" = 'e9b84050adab04f51d5d55eec554751b61828cba'
+          rustc --version --verbose | tee ci-linux-core-diagnostics/rustc.txt
+      - name: Test the 16 previously failing private state cases
+        run: |
+          # These two fixture paths must be private independent of a typical runner umask.
+          umask 022
+          readarray -t cases <<'CASES'
+          db::migrate::tests::automatic_reconcile_removes_noncanonical_relation_rows
+          db::migrate::tests::delete_intent_recovers_file_first_gap_without_deleting_evidence
+          db::migrate::tests::every_fixed_name_swap_window_recovers_a_file_first_create
+          db::migrate::tests::nested_source_swap_window_recovers_with_the_old_writer
+          db::migrate::tests::over_budget_nested_source_refuses_without_touching_the_pending_stage
+          db::migrate::tests::refused_source_reconcile_preflight_leaves_no_delete_intent
+          db::migrate::tests::repeated_source_and_index_edges_do_not_block_file_first_recovery
+          db::migrate::tests::source_changed_before_pending_publication_removes_only_new_intents
+          db::migrate::tests::stale_intent_bearing_rebuild_restoration_preserves_prior_intents
+          db::migrate::tests::trim_only_source_reconcile_updates_index_without_logical_change
+          db::store::tests::reconciliation_result_excludes_writer_after_owner_release
+          projection::tests::delete_artifact_after_soft_delete_only_drops_db_row
+          projection::tests::interrupted_delete_intent_recovers_exact_remaining_documents_and_edges
+          projection::tests::interrupted_force_replace_recovers_new_document_without_losing_other_rows
+          projection::tests::missing_source_requires_a_real_prior_delete_intent_before_row_removal
+          identity_source_reconcile_tracks_keys_and_preserves_historical_receipts
+          CASES
+          printf '%s\n' "${cases[@]}" > ci-linux-core-diagnostics/private-state-cases.txt
+          log=ci-linux-core-diagnostics/private-state-tests.log
+          cargo test --locked -p forgeplan-core --features test-helpers --lib \
+            --test constellation_history_compat --no-fail-fast -- --exact "${cases[@]}" 2>&1 | tee "$log"
+          grep -q '^test result: ok\. 15 passed; 0 failed;' "$log"
+          grep -q '^test result: ok\. 1 passed; 0 failed;' "$log"
+      - name: Locate the failing embedding test boundary with a backtrace
+        if: ${{ !cancelled() && steps.revision.outcome == 'success' }}
+        run: |
+          umask 022
+          logs="$GITHUB_WORKSPACE/ci-linux-core-diagnostics"
+          if ! command -v gdb > /dev/null; then
+            sudo apt-get -qq update
+            sudo apt-get -qq install --no-install-recommends gdb
+          fi
+          metadata="$RUNNER_TEMP/embedding-compilation.jsonl"
+          if ! cargo test --locked -p forgeplan-core --features test-helpers \
+              --test constellation_embedding_preservation --no-run --message-format=json \
+              > "$metadata" 2> "$logs/embedding-build.log"; then
+            jq -r 'select(.reason=="compiler-message") | .message.rendered // empty' "$metadata" >> "$logs/embedding-build.log"
+            cat "$logs/embedding-build.log"
+            exit 1
+          fi
+          bin=$(jq -ers '[.[] | select(.reason=="compiler-artifact" and .target.name=="constellation_embedding_preservation" and .profile.test and .executable!=null)|.executable] | unique | if length==1 then .[0] else error("expected one embedding test executable") end' "$metadata")
+          test -x "$bin"
+          sha256sum "$bin" > "$logs/embedding-binary-sha256.txt"
+          cd crates/forgeplan-core
+          gdb -nx --batch --return-child-result \
+            -ex 'set pagination off' -ex 'set auto-load off' \
+            -ex 'set debuginfod enabled off' -ex 'set disable-randomization off' \
+            -ex 'set print thread-events off' -ex run -ex 'bt 32' \
+            --args "$bin" --exact admission_bounds_pending_writes_and_later_batches_finish_the_corpus \
+            2>&1 | tee "$logs/embedding-stack.log"
+          grep -q '^test result: ok\. 1 passed; 0 failed;' "$logs/embedding-stack.log"
+      - name: Preserve diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: linux-core-regressions-${{ github.sha }}
+          path: ci-linux-core-diagnostics/
+          if-no-files-found: error
+          retention-days: 7
