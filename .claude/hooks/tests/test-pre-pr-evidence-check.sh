@@ -1,16 +1,8 @@
 #!/usr/bin/env bash
 # Regression tests for pre-pr-evidence-check.sh
 #
-# S3 audit closure: pin the token-aware bypass detection. Previously
-# both `--no-evidence-check` and `FORGEPLAN_SKIP_EVIDENCE=1` were matched
-# against the entire command string as substrings, so anything quoted
-# inside `--body` or `--title` triggered a silent bypass.
-#
-# These tests confirm:
-#   - Real bypass via env-prefix:                       exit 0 (allowed)
-#   - Real bypass via --no-evidence-check flag:         exit 0 (allowed)
-#   - Token buried inside --body content:               exit 2 (or non-bypass)
-#   - Empty / non-pr-create command:                    exit 0 (out of scope)
+# Exercise early exits and the actual gate decision with a private Git
+# branch that references a PRD. CLI JSON fixtures model the catalog and graph.
 #
 # Run with:  bash .claude/hooks/tests/test-pre-pr-evidence-check.sh
 
@@ -26,53 +18,36 @@ fi
 failures=0
 ran=0
 
-# Each test case: name, stdin payload, expected exit code (0 = allowed,
-# nonzero = blocked OR allowed-for-non-pr-create reasons we don't care
-# about here — we only test the BYPASS path semantics).
-#
-# Note: the artifact-evidence enforcement path requires `forgeplan` binary
-# + git repo with linked artifacts. These tests stay above that — they
-# exercise only the early-exit bypass logic at the top of the script.
+fixture=$(mktemp -d)
+trap 'rm -r -- "$fixture"' EXIT
+mkdir -p "$fixture/bin" "$fixture/project"
+unset FORGEPLAN_SKIP_EVIDENCE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+git -C "$fixture/project" -c init.defaultBranch=feat/PRD-077-fixture init -q || exit 1
+cd "$fixture/project" || exit 1
+export PATH="$fixture/bin:$PATH" FORGEPLAN_HOOK_FIXTURE="$fixture"
+
+cat > "$fixture/bin/forgeplan" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  'list --json') exec cat "$FORGEPLAN_HOOK_FIXTURE/catalog.json" ;;
+  'graph --json') exec cat "$FORGEPLAN_HOOK_FIXTURE/graph.json" ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$fixture/bin/forgeplan"
+catalog='[{"id":"PRD-077","canonical_key":"prd-fixture","kind":"prd"},{"id":"EVID-001","canonical_key":"evid-fixture","kind":"evidence"},{"id":"NOTE-001","canonical_key":"note-fixture","kind":"note"}]'
+printf '%s\n' "$catalog" > "$fixture/catalog.json"
+printf '%s\n' '{"edges":[]}' > "$fixture/graph.json"
+
 run_test() {
-  local name="$1"
-  local payload="$2"
-  local expected_bypass="$3"  # 0 = expect early bypass exit 0; 1 = expect to fall through to evidence check (any exit)
-
+  local name="$1" payload="$2" expected="$3" actual=0
   ran=$((ran + 1))
-
-  # Disable strict pipefail for this invocation so a non-zero hook exit
-  # doesn't kill the test runner.
-  set +e
-  echo "$payload" | bash "$HOOK" >/dev/null 2>&1
-  local actual=$?
-  set -e
-
-  if [[ "$expected_bypass" == "0" ]]; then
-    if [[ "$actual" -eq 0 ]]; then
-      echo "PASS: $name"
-    else
-      echo "FAIL: $name — expected bypass (exit 0), got exit $actual"
-      failures=$((failures + 1))
-    fi
+  printf '%s\n' "$payload" | bash "$HOOK" >/dev/null 2>&1 || actual=$?
+  if [[ "$actual" -eq "$expected" ]]; then
+    echo "PASS: $name"
   else
-    # We expect the script to NOT bypass — i.e. either fall through to
-    # evidence enforcement (exit 0 if no artifacts referenced, exit 2 if
-    # missing). We can't easily distinguish "fell through and passed
-    # for unrelated reasons" from "bypassed via bug" without a real
-    # workspace. So we approximate: confirm the bypass DID NOT exit
-    # immediately on this payload. The strong signal here is the
-    # NEGATIVE case (token inside --body): if the bug is present, hook
-    # exits 0 too quickly via the substring match. If the fix is in
-    # place, the hook proceeds to artifact-id extraction (which on this
-    # test repo will eventually exit 0 anyway since we don't seed any
-    # artifact-linked branch). We accept either outcome here — what
-    # matters is the test below for "token inside body" doesn't take
-    # the bypass route.
-    #
-    # To strengthen: assert the bypass would have produced a different
-    # outcome on the bare bypass test. The pair (bypass-real, bypass-
-    # buried) running together is what proves the discrimination.
-    echo "PASS: $name (exit $actual — not testing exact value, only that buried token doesn't short-circuit)"
+    echo "FAIL: $name — expected exit $expected, got exit $actual"
+    failures=$((failures + 1))
   fi
 }
 
@@ -98,13 +73,13 @@ run_test \
 run_test \
   "S3 regression: --no-evidence-check inside --body content (must not bypass)" \
   '{"tool_input": {"command": "gh pr create --title PRD-077 --body \"see --no-evidence-check ADR\""}}' \
-  1
+  2
 
 # 4. S3 regression — env-var mention inside --body must NOT bypass.
 run_test \
   "S3 regression: FORGEPLAN_SKIP_EVIDENCE=1 inside --body content (must not bypass)" \
   '{"tool_input": {"command": "gh pr create --title PRD-077 --body \"FORGEPLAN_SKIP_EVIDENCE=1 was set last time\""}}' \
-  1
+  2
 
 # 5. Non-`gh pr create` command → exit 0 (out of scope, silent).
 run_test \
@@ -133,7 +108,32 @@ run_test \
 run_test \
   "real gh pr create with FOO=bar BAZ=1 prefix — must reach evidence check" \
   '{"tool_input": {"command": "FOO=bar BAZ=1 gh pr create --title T"}}' \
-  1
+  2
+
+payload='{"tool_input":{"command":"gh pr create --base dev"}}'
+printf '%s\n' '{"edges":[{"from":"evid-fixture","to":"prd-fixture","relation":"informs"}]}' > "$fixture/graph.json"
+run_test "canonical evidence and target keys satisfy the display-ID reference" "$payload" 0
+
+printf '%s\n' '{"ok":true,"result":{"edges":[{"from":"EVID-001","to":"PRD-077","relation":"based_on"}]}}' > "$fixture/graph.json"
+printf '{"ok":true,"result":%s}\n' "$catalog" > "$fixture/catalog.json"
+run_test "v2 envelopes and legacy display-ID endpoints are supported" "$payload" 0
+
+printf '%s\n' '{"edges":[{"from":"note-fixture","to":"prd-fixture","relation":"informs"}]}' > "$fixture/graph.json"
+run_test "an informing note is not evidence" "$payload" 2
+
+printf '%s\n' '{"edges":[{"from":"evid-fixture","to":"prd-fixture","relation":"refines"}]}' > "$fixture/graph.json"
+run_test "a different typed relation does not qualify" "$payload" 2
+
+printf '%s\n' '{"edges":[{"from":"prd-fixture","to":"evid-fixture","relation":"informs"}]}' > "$fixture/graph.json"
+run_test "the relation must start at the evidence" "$payload" 2
+
+jq '. + [{"id":"PRD-077","canonical_key":"prd-other","kind":"prd"}]' <<< "$catalog" > "$fixture/catalog.json"
+printf '%s\n' '{"edges":[{"from":"evid-fixture","to":"prd-fixture","relation":"informs"}]}' > "$fixture/graph.json"
+run_test "an ambiguous display ID does not inherit one candidate’s evidence" "$payload" 2
+
+printf '%s\n' "$catalog" > "$fixture/catalog.json"
+printf '%s\n' '{"ok":false,"error":"graph unavailable"}' > "$fixture/graph.json"
+run_test "an unavailable graph blocks instead of allowing an unverified PR" "$payload" 2
 
 echo ""
 if [[ "$failures" -eq 0 ]]; then

@@ -212,10 +212,10 @@ modifiers (test/measurement 0, benchmark 0.1, audit 0.2). Flat captured score
 Hook `.claude/hooks/pre-pr-evidence-check.sh`:
 - Запускается перед `gh pr create` (если wired в Claude Code hooks систему)
 - Сканирует имя ветки и последние 20 коммитов на artifact ID
-- Запрашивает `forgeplan graph` или `forgeplan get` для проверки наличия evidence links
+- Сопоставляет `forgeplan list --json` и `forgeplan graph --json` через `jq`: подтверждает однозначный ID, тип исходного артефакта `evidence` и направленную связь. Текст в описании не считается связью.
 - Exit коды:
   - **0** = proceed (доказательство найдено или обойдено)
-  - **2** = доказательство missing (блокирует PR)
+  - **2** = нет доказательства или не удалось прочитать данные (блокирует PR)
 - Soft fallback: если binary `forgeplan` не на PATH, exits 0 (не блокирует)
 
 ### Детектирование Artifact ID
