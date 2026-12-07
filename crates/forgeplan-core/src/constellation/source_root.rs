@@ -1753,13 +1753,19 @@ mod platform {
         let metadata = file.metadata();
         gate()?;
         let metadata = metadata?;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || if directory {
-                !metadata.is_dir()
-            } else {
-                !metadata.is_file()
-            }
-        {
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "wrong file type or reparse point",
+            ));
+        }
+        if directory && !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "directory entry is not a directory",
+            ));
+        }
+        if !directory && !metadata.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "wrong file type or reparse point",
@@ -2649,6 +2655,31 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn opening_regular_file_as_directory_reports_not_a_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".forgeplan");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("record.md"), b"record").unwrap();
+        let root = OpenedSourceRoot::open_registered(&path, &mut CaptureBudget::default()).unwrap();
+
+        let error = match root.dir().open_dir(std::ffi::OsStr::new("record.md")) {
+            Err(error) => error,
+            Ok(_) => panic!("a regular file must not open as a directory"),
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+
+        let file = root
+            .dir()
+            .open_file(std::ffi::OsStr::new("record.md"))
+            .unwrap()
+            .unwrap();
+        let mut bytes = [0; 6];
+        assert_eq!(file.read_at(0, &mut bytes).unwrap(), bytes.len());
+        assert_eq!(&bytes, b"record");
+    }
 
     #[cfg(unix)]
     #[test]

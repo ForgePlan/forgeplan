@@ -22,9 +22,12 @@
 //! side of the branch rather than merely declared so.
 
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::time::Duration;
 
+#[cfg(not(windows))]
 use forgeplan_core::constellation::capture::CaptureLimits;
+#[cfg(not(windows))]
 use forgeplan_core::constellation::facade::MaintainCapability;
 use serde_json::json;
 use tempfile::TempDir;
@@ -37,6 +40,7 @@ use common::McpFixture;
 /// Named exactly as `LanceStore::init` names them, so the check is "did the
 /// read create a table the protocol does not own" rather than "did some file
 /// appear under `lance/`".
+#[cfg(not(windows))]
 fn legacy_tables(ws: &Path) -> Vec<String> {
     let lance = ws.join("lance");
     ["artifacts.lance", "relations.lance", "change_log.lance"]
@@ -45,6 +49,7 @@ fn legacy_tables(ws: &Path) -> Vec<String> {
         .map(str::to_string)
         .collect()
 }
+#[cfg(not(windows))]
 fn opened_maintenance_capability(
     workspace: &Path,
     deadline: std::time::Instant,
@@ -80,6 +85,7 @@ fn workspace_snapshot(workspace: &Path) -> std::collections::BTreeMap<PathBuf, O
     files
 }
 
+#[cfg(not(windows))]
 fn assert_incomplete_capture(
     result: &common::CallToolEnvelope,
     workspace: &Path,
@@ -111,6 +117,7 @@ fn write_artifact(ws: &Path, dir: &str, name: &str, contents: &str) {
 /// `title_token` is a per-workspace string that appears in one artifact's body
 /// and nowhere else, so a cross-workspace read is detectable from the response
 /// rather than from a path assertion.
+#[cfg(not(windows))]
 async fn publish_workspace(root: &Path, title_token: &str) -> PathBuf {
     let ws =
         forgeplan_core::workspace::init_workspace(root, "migrated-read").expect("init workspace");
@@ -153,6 +160,7 @@ async fn server_at(root: &Path) -> McpFixture {
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn migrated_get_returns_the_capture_and_creates_no_legacy_tables() {
     let tmp = TempDir::new().expect("tempdir");
     let ws = publish_workspace(tmp.path(), "auth-rewrite-marker").await;
@@ -182,6 +190,7 @@ async fn migrated_get_returns_the_capture_and_creates_no_legacy_tables() {
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn full_mcp_get_and_list_publish_stale_managed_sources_before_answering() {
     use forgeplan_core::constellation::{facade, storage};
 
@@ -251,6 +260,7 @@ async fn full_mcp_get_and_list_publish_stale_managed_sources_before_answering() 
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn migrated_list_and_search_answer_and_create_no_legacy_tables() {
     let tmp = TempDir::new().expect("tempdir");
     let ws = publish_workspace(tmp.path(), "auth-rewrite-marker").await;
@@ -285,6 +295,7 @@ async fn migrated_list_and_search_answer_and_create_no_legacy_tables() {
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn migrated_graph_and_validate_answer_and_create_no_legacy_tables() {
     let tmp = TempDir::new().expect("tempdir");
     let ws = publish_workspace(tmp.path(), "auth-rewrite-marker").await;
@@ -320,10 +331,36 @@ async fn an_explicit_workspace_param_reads_that_workspace_not_the_default() {
     let default_tmp = TempDir::new().expect("tempdir for default");
     let target_tmp = TempDir::new().expect("tempdir for target");
 
-    // X is the server's own default; Y is what the query names. Different
-    // corpora, so answering from the default is visible in the body.
-    let _x = publish_workspace(default_tmp.path(), "default-workspace-only-marker").await;
-    let y = publish_workspace(target_tmp.path(), "target-workspace-only-marker").await;
+    #[cfg(not(windows))]
+    let (x, y) = {
+        let x = publish_workspace(default_tmp.path(), "default-workspace-only-marker").await;
+        let y = publish_workspace(target_tmp.path(), "target-workspace-only-marker").await;
+        (x, y)
+    };
+    #[cfg(windows)]
+    let (x, y) = {
+        let x = forgeplan_core::workspace::init_workspace(default_tmp.path(), "raw-default")
+            .expect("initialize default canonical workspace");
+        let y = forgeplan_core::workspace::init_workspace(target_tmp.path(), "raw-target")
+            .expect("initialize target canonical workspace");
+        write_artifact(
+            &x,
+            "prds",
+            "default.md",
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Default\n---\n\ndefault-workspace-only-marker\n",
+        );
+        write_artifact(
+            &y,
+            "prds",
+            "target.md",
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Target\n---\n\ntarget-workspace-only-marker\n",
+        );
+        (x, y)
+    };
+    #[cfg(windows)]
+    let before_x = workspace_snapshot(&x);
+    #[cfg(windows)]
+    let before_y = workspace_snapshot(&y);
 
     let server = server_at(default_tmp.path()).await;
     let got = server
@@ -335,6 +372,7 @@ async fn an_explicit_workspace_param_reads_that_workspace_not_the_default() {
     let payload = got.assert_ok();
 
     assert_eq!(payload["id"], "PRD-001");
+    assert_eq!(payload["canonical_key"], "PRD-001");
     let body = payload["body"].as_str().unwrap_or_default();
     assert!(
         body.contains("target-workspace-only-marker"),
@@ -345,14 +383,26 @@ async fn an_explicit_workspace_param_reads_that_workspace_not_the_default() {
         "the read must not come from the server's default workspace X, got {body:?}"
     );
 
-    assert!(
-        legacy_tables(&y).is_empty(),
-        "reading Y through an explicit param must not create legacy tables in Y"
-    );
-    assert!(
-        legacy_tables(&default_tmp.path().join(".forgeplan")).is_empty(),
-        "reading Y must not touch the default workspace X's tables either"
-    );
+    #[cfg(not(windows))]
+    {
+        assert!(
+            legacy_tables(&y).is_empty(),
+            "reading Y through an explicit param must not create legacy tables in Y"
+        );
+        assert!(
+            legacy_tables(&x).is_empty(),
+            "reading Y must not touch the default workspace X's tables either"
+        );
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(workspace_snapshot(&x), before_x);
+        assert_eq!(workspace_snapshot(&y), before_y);
+        assert!(!x.join("lance").exists());
+        assert!(!y.join("lance").exists());
+        assert!(!x.join("lance/CURRENT.json").exists());
+        assert!(!y.join("lance/CURRENT.json").exists());
+    }
 }
 
 #[tokio::test]
@@ -360,10 +410,36 @@ async fn an_explicit_workspace_param_searches_that_workspace_not_the_default() {
     let default_tmp = TempDir::new().expect("tempdir for default");
     let target_tmp = TempDir::new().expect("tempdir for target");
 
-    // Distinct tokens: a shared hyphen suffix would legitimately match BM25.
-    let _x = publish_workspace(default_tmp.path(), "originworkspacesentinel").await;
-    let y = publish_workspace(target_tmp.path(), "targetworkspacesentinel").await;
-
+    #[cfg(not(windows))]
+    let (x, y) = {
+        let x = publish_workspace(default_tmp.path(), "originworkspacesentinel").await;
+        let y = publish_workspace(target_tmp.path(), "targetworkspacesentinel").await;
+        (x, y)
+    };
+    #[cfg(windows)]
+    let (x, y) = {
+        let x = forgeplan_core::workspace::init_workspace(default_tmp.path(), "raw-default")
+            .expect("initialize default canonical workspace");
+        let y = forgeplan_core::workspace::init_workspace(target_tmp.path(), "raw-target")
+            .expect("initialize target canonical workspace");
+        write_artifact(
+            &x,
+            "prds",
+            "default.md",
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Default\n---\n\noriginworkspacesentinel\n",
+        );
+        write_artifact(
+            &y,
+            "prds",
+            "target.md",
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Target\n---\n\ntargetworkspacesentinel\n",
+        );
+        (x, y)
+    };
+    #[cfg(windows)]
+    let before_x = workspace_snapshot(&x);
+    #[cfg(windows)]
+    let before_y = workspace_snapshot(&y);
     let server = server_at(default_tmp.path()).await;
     let scoped = server
         .call_tool_json(
@@ -371,10 +447,14 @@ async fn an_explicit_workspace_param_searches_that_workspace_not_the_default() {
             json!({ "query": "targetworkspacesentinel", "workspace": y.to_string_lossy() }),
         )
         .await;
+    let scoped_payload = scoped.assert_ok();
+    assert!(scoped_payload["total"].as_u64().expect("numeric total") >= 1);
     assert!(
-        scoped.assert_ok()["total"].as_u64().expect("numeric total") >= 1,
-        "a Y-scoped search must see Y's artifact, got {}",
-        scoped.raw_text
+        scoped_payload["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["canonical_key"] == "PRD-001")
     );
 
     // The same query against X must not see Y's token — the branch reads the
@@ -390,9 +470,22 @@ async fn an_explicit_workspace_param_searches_that_workspace_not_the_default() {
         0,
         "a default-scoped search must not see the other workspace's artifact"
     );
+    #[cfg(not(windows))]
+    {
+        assert!(legacy_tables(&x).is_empty());
+        assert!(legacy_tables(&y).is_empty());
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(workspace_snapshot(&x), before_x);
+        assert_eq!(workspace_snapshot(&y), before_y);
+        assert!(!x.join("lance").exists());
+        assert!(!y.join("lance").exists());
+    }
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn a_non_migrated_workspace_still_answers_from_the_legacy_store() {
     let tmp = TempDir::new().expect("tempdir");
     let ws = forgeplan_core::workspace::init_workspace(tmp.path(), "legacy-read")
@@ -470,6 +563,7 @@ async fn a_non_migrated_workspace_still_answers_from_the_legacy_store() {
 /// The dependency is what separates a real recursive report from a scalar
 /// recomputed from the artifact's own packs: ADR-001 is the weakest link,
 /// and it is weaker than PRD-001's own evidence.
+#[cfg(not(windows))]
 async fn publish_scored_workspace(root: &Path, superseded_pack: bool) -> PathBuf {
     let ws =
         forgeplan_core::workspace::init_workspace(root, "migrated-score").expect("init workspace");
@@ -536,6 +630,7 @@ async fn publish_scored_workspace(root: &Path, superseded_pack: bool) -> PathBuf
     ws
 }
 
+#[cfg(not(windows))]
 fn close(actual: f64, expected: f64) -> bool {
     (actual - expected).abs() < 1e-9
 }
@@ -549,6 +644,7 @@ fn close(actual: f64, expected: f64) -> bool {
 /// workspace has the same graph in its canonical Markdown, so the same
 /// engine runs over the same capture.
 #[tokio::test]
+#[cfg(not(windows))]
 async fn migrated_score_returns_the_full_assurance_report() {
     let tmp = TempDir::new().expect("tempdir");
     let ws = publish_scored_workspace(tmp.path(), false).await;
@@ -641,6 +737,7 @@ async fn migrated_score_returns_the_full_assurance_report() {
 /// weakest-link min, stays listed with `excluded: true`, and is named in the
 /// factors — the same displacement the legacy path reports.
 #[tokio::test]
+#[cfg(not(windows))]
 async fn a_superseded_pack_leaves_the_min_on_a_migrated_workspace() {
     let tmp = TempDir::new().expect("tempdir");
     let ws = publish_scored_workspace(tmp.path(), true).await;
@@ -729,6 +826,7 @@ async fn a_superseded_pack_leaves_the_min_on_a_migrated_workspace() {
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn migrated_get_uses_collision_inventory_but_list_and_search_refuse_it() {
     let tmp = TempDir::new().unwrap();
     let ws = publish_workspace(tmp.path(), "unique payload marker").await;
@@ -806,6 +904,7 @@ async fn migrated_get_uses_collision_inventory_but_list_and_search_refuse_it() {
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn selector_get_checks_managed_index_integrity_before_success_or_absence() {
     use forgeplan_core::constellation::{manifest::TABLE_ARTIFACTS_V1, storage};
     for collision in [false, true] {
@@ -870,6 +969,7 @@ async fn selector_get_checks_managed_index_integrity_before_success_or_absence()
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn phase_and_targeted_validate_use_selector_capture_without_partial_writes() {
     let tmp = TempDir::new().unwrap();
     let ws = publish_workspace(tmp.path(), "unique").await;
@@ -972,6 +1072,7 @@ async fn phase_and_targeted_validate_use_selector_capture_without_partial_writes
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn phase_resolves_legacy_alias_sidecar_without_moving_it() {
     let tmp = TempDir::new().unwrap();
     let ws = publish_workspace(tmp.path(), "unique").await;
@@ -998,6 +1099,7 @@ async fn phase_resolves_legacy_alias_sidecar_without_moving_it() {
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn phase_and_validate_refuse_damaged_managed_indexes() {
     use forgeplan_core::constellation::{manifest::TABLE_ARTIFACTS_V1, storage};
     for (collision, damage) in [false, true].into_iter().flat_map(|collision| {

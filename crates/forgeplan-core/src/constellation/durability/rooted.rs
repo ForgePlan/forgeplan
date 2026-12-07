@@ -901,6 +901,18 @@ impl RootedWriteBackend {
 
 #[cfg(test)]
 mod tests {
+    fn assert_windows_namespace_refusal(error: ConstellationError) {
+        match error {
+            ConstellationError::UnsupportedIndexFilesystem { detail } => {
+                assert!(
+                    detail.contains("Windows namespace operations are unavailable"),
+                    "{detail}"
+                );
+            }
+            other => panic!("expected rooted namespace refusal, got {other:?}"),
+        }
+    }
+
     use super::*;
     use crate::constellation::capture::CaptureBudget;
 
@@ -919,6 +931,14 @@ mod tests {
         .unwrap();
         assert!(RootedWriteBackend::open(&root, &workspace).is_err());
         assert!(!workspace.join("lance").exists());
+        if cfg!(windows) {
+            let error = RootedWriteBackend::open_or_create(&root, &workspace)
+                .err()
+                .expect("Windows must refuse rooted namespace creation");
+            assert_windows_namespace_refusal(error);
+            assert!(!workspace.join("lance").exists());
+            return;
+        }
         let writer = RootedWriteBackend::open_or_create(&root, &workspace).unwrap();
         assert!(workspace.join("lance").is_dir());
         assert!(
@@ -936,6 +956,22 @@ mod tests {
         std::fs::create_dir_all(workspace.join("lance")).unwrap();
         let root =
             OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        if cfg!(windows) {
+            let before = std::fs::read_dir(workspace.join("lance"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>();
+            let error = RootedWriteBackend::open_legacy(&root, &workspace)
+                .err()
+                .expect("Windows must refuse legacy rooted namespace operations");
+            assert_windows_namespace_refusal(error);
+            let after = std::fs::read_dir(workspace.join("lance"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(after, before);
+            return;
+        }
         let backend = RootedWriteBackend::open_legacy(&root, &workspace).unwrap();
         let store: Arc<dyn ObjectStore> = backend.clone();
         let provider = RootedProvider { backend, store };
@@ -1013,6 +1049,20 @@ mod tests {
             )
             .is_err()
         );
+        if cfg!(windows) {
+            let error = RootedWriteBackend::open_legacy_repair_tree(
+                &root, &workspace, &identity, &held, &plan, &child,
+            )
+            .err()
+            .expect("Windows must refuse rooted legacy repair operations");
+            assert!(
+                matches!(error, ConstellationError::IndexGenerationUnavailable { .. }),
+                "{error:?}"
+            );
+            assert!(tree.is_dir());
+            assert_eq!(std::fs::read_dir(&tree).unwrap().count(), 0);
+            return;
+        }
         let backend = RootedWriteBackend::open_legacy_repair_tree(
             &root, &workspace, &identity, &held, &plan, &child,
         )
@@ -1109,6 +1159,25 @@ mod tests {
             )
             .is_err()
         );
+        if cfg!(windows) {
+            let error = RootedWriteBackend::open_legacy_tree(
+                &root,
+                &workspace,
+                &owner_index,
+                &stage,
+                txn,
+                LegacyRebuildTree::UnpublishedStage,
+            )
+            .err()
+            .expect("Windows must refuse rooted legacy operations");
+            assert!(
+                matches!(error, ConstellationError::IndexGenerationUnavailable { .. }),
+                "{error:?}"
+            );
+            assert!(stage_path.is_dir());
+            assert_eq!(std::fs::read_dir(&stage_path).unwrap().count(), 0);
+            return;
+        }
         let backend = RootedWriteBackend::open_legacy_tree(
             &root,
             &workspace,
@@ -1191,6 +1260,22 @@ mod tests {
             std::time::Duration::from_secs(1),
         )
         .unwrap();
+        if cfg!(windows) {
+            let before = std::fs::read_dir(workspace.join("lance"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>();
+            let error = RootedWriteBackend::open_legacy(&root, &workspace)
+                .err()
+                .expect("Windows must refuse legacy rooted namespace operations");
+            assert_windows_namespace_refusal(error);
+            let after = std::fs::read_dir(workspace.join("lance"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(after, before);
+            return;
+        }
         let store = RootedWriteBackend::open_legacy(&root, &workspace).unwrap();
         let allowed = ObjectPath::from_absolute_path(
             workspace.join("lance/artifacts_identity_v5.lance/data/one"),
@@ -1233,6 +1318,22 @@ mod tests {
         std::fs::create_dir_all(workspace.join("lance")).unwrap();
         let root =
             OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        if cfg!(windows) {
+            let before = std::fs::read_dir(workspace.join("lance"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>();
+            let error = RootedWriteBackend::open(&root, &workspace)
+                .err()
+                .expect("Windows must refuse rooted namespace creation");
+            assert_windows_namespace_refusal(error);
+            let after = std::fs::read_dir(workspace.join("lance"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(after, before);
+            return;
+        }
         let store = RootedWriteBackend::open(&root, &workspace).unwrap();
         let object = ObjectPath::from_absolute_path(
             workspace.join("lance/constellation_artifacts_v1.lance/data/one"),

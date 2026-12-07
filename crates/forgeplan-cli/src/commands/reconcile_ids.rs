@@ -123,9 +123,9 @@ pub struct ReconcileIdsArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Write a version-1 identity-repair plan to this file. Planning is
-    /// read-only: the workspace is not changed, and only the plan file is
-    /// written.
+    /// Write a version-1 identity-repair plan to this file. Planning does
+    /// not change the workspace. Publication is refused on non-Unix
+    /// platforms until its durable, pinned destination can be verified.
     #[arg(long, value_name = "FILE")]
     pub plan_out: Option<PathBuf>,
 
@@ -1393,6 +1393,10 @@ pub fn run(args: ReconcileIdsArgs) -> Result<i32> {
 /// review has attributed stays unresolved, and the command says so
 /// instead of guessing.
 fn run_plan_out(args: &ReconcileIdsArgs) -> Result<i32> {
+    let plan_path = args
+        .plan_out
+        .as_deref()
+        .expect("plan-out dispatch requires a plan path");
     let forgeplan_dir = match resolve_forgeplan_dir(args.workspace.as_deref()) {
         Ok(path) => path,
         Err(error) => {
@@ -1421,25 +1425,28 @@ fn run_plan_out(args: &ReconcileIdsArgs) -> Result<i32> {
             return Ok(2);
         }
     };
-    let plan_path = args.plan_out.as_ref().expect("plan_out is set");
     if let Err(error) = write_plan_json(&plan, plan_path) {
         if args.json
             && crate::json_envelope::selected_version()
                 == Some(crate::json_envelope::JsonVersion::V2)
         {
+            #[cfg(unix)]
             let message = "repair plan publication was not confirmed";
+            #[cfg(not(unix))]
+            let message = format!("{error:#}");
+            let publication_state = if cfg!(unix) { "unknown" } else { "not_started" };
             let legacy = serde_json::json!({"ok": false, "error": message});
             let serde_json::Value::Object(details) = serde_json::json!({
                 "plan_path": plan_path.display().to_string(),
                 "plan_digest": plan.digest,
-                "publication_state": "unknown",
+                "publication_state": publication_state,
             }) else {
                 unreachable!()
             };
             crate::json_envelope::emit_failure(
                 &legacy,
                 "reconcile_plan_failed",
-                message,
+                &message,
                 &details,
             )?;
             eprintln!("Error: {message}");

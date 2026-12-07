@@ -7275,6 +7275,34 @@ mod tests {
         .unwrap();
         let root =
             OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        if cfg!(windows) {
+            let error = RootedIndexPublisher::acquire(&root, &workspace, Duration::from_secs(1))
+                .err()
+                .expect("Windows must refuse rooted index publication");
+            match error {
+                crate::constellation::ConstellationError::UnsupportedIndexFilesystem { detail } => {
+                    assert!(
+                        detail.contains(
+                            "durable handle-relative Windows namespace operations are unavailable"
+                        ),
+                        "{detail}"
+                    );
+                }
+                other => panic!("expected a rooted namespace refusal, got {other:?}"),
+            }
+            for table in &manifest.tables {
+                let filename = format!("{}.lance", table.name);
+                assert_eq!(
+                    std::fs::read(lance.join(&filename).join("part")).unwrap(),
+                    b"before"
+                );
+                assert_eq!(
+                    std::fs::read(journal.join("staged").join(filename).join("part")).unwrap(),
+                    b"after"
+                );
+            }
+            return;
+        }
         let owner =
             RootedIndexPublisher::acquire(&root, &workspace, Duration::from_secs(1)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -9386,6 +9414,27 @@ mod tests {
         ws
     }
 
+    async fn assert_windows_identity_write_refused(
+        workspace: &Path,
+        lock: &crate::workspace::lock::WorkspaceLock,
+    ) {
+        let error = crate::db::store::LanceStore::open_for_write(workspace, lock)
+            .await
+            .err()
+            .expect("Windows must refuse legacy identity writes");
+        assert!(
+            error
+                .to_string()
+                .contains("legacy identity writes are unavailable on Windows"),
+            "{error}"
+        );
+        assert!(
+            read_identity_v5_marker(&workspace.join("lance"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
     fn legacy_history_fixture() -> RecordBatch {
         let modern = super::super::schema::change_log_schema();
         let v4 = Arc::new(Schema::new(
@@ -9430,6 +9479,19 @@ mod tests {
         assert_eq!(historical[0].canonical_key, None);
         drop(legacy);
 
+        if cfg!(windows) {
+            assert_windows_identity_write_refused(&ws, &lock).await;
+            let after = table_rows(&db, "change_log").await.unwrap().remove(0);
+            assert_eq!(original.schema(), after.schema());
+            assert!(
+                original
+                    .columns()
+                    .iter()
+                    .zip(after.columns())
+                    .all(|(before, after)| before.to_data() == after.to_data())
+            );
+            return;
+        }
         let store = crate::db::store::LanceStore::open_for_write(&ws, &lock)
             .await
             .unwrap();
@@ -9611,6 +9673,16 @@ mod tests {
         let lock = crate::workspace::lock::acquire_workspace_lock(&ws)
             .await
             .unwrap();
+        if cfg!(windows) {
+            assert_windows_identity_write_refused(&ws, &lock).await;
+            assert!(!old.identity_generation_changed(&lock).unwrap());
+            assert!(
+                read_identity_v5_marker(&ws.join("lance"))
+                    .unwrap()
+                    .is_none()
+            );
+            return;
+        }
         let fresh = crate::db::store::LanceStore::open_for_write(&ws, &lock)
             .await
             .unwrap();
@@ -9661,6 +9733,21 @@ mod tests {
         let lock = crate::workspace::lock::acquire_workspace_lock(&ws)
             .await
             .unwrap();
+        if cfg!(windows) {
+            assert_windows_identity_write_refused(&ws, &lock).await;
+            assert_eq!(
+                crate::db::store::LanceStore::open(&ws)
+                    .await
+                    .unwrap()
+                    .get_record(&lock, "prd-auth-system")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                "PRD-001"
+            );
+            return;
+        }
         let store = crate::db::store::LanceStore::open_for_write(&ws, &lock)
             .await
             .unwrap();
@@ -9790,6 +9877,20 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        if cfg!(windows) {
+            assert_windows_identity_write_refused(&ws, &lock).await;
+            let after =
+                plan_scan_import(tmp.path(), &ws, &lock, &allocation, Some(&legacy), &options)
+                    .await
+                    .unwrap();
+            assert_eq!(before, after);
+            assert!(
+                read_identity_v5_marker(&ws.join("lance"))
+                    .unwrap()
+                    .is_none()
+            );
+            return;
+        }
         drop(legacy);
         let store = crate::db::store::LanceStore::open_for_write(&ws, &lock)
             .await
@@ -9897,6 +9998,33 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        if cfg!(windows) {
+            let error = driver
+                .update_r_eff_score(&lock, "prd-auth-system", 0.75)
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("legacy identity writes are unavailable on Windows"),
+                "{error}"
+            );
+            assert_eq!(
+                driver
+                    .get_record(&lock, "prd-auth-system")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .r_eff_score,
+                0.0
+            );
+            assert!(
+                read_identity_v5_marker(&ws.join("lance"))
+                    .unwrap()
+                    .is_none()
+            );
+            return;
+        }
         driver
             .update_r_eff_score(&lock, "prd-auth-system", 0.75)
             .await
@@ -10032,6 +10160,23 @@ mod tests {
         let guard = crate::workspace::lock::acquire_workspace_lock(&ws)
             .await
             .unwrap();
+        if cfg!(windows) {
+            assert_windows_identity_write_refused(&ws, &guard).await;
+            assert_eq!(
+                crate::db::store::LanceStore::open(&ws)
+                    .await
+                    .unwrap()
+                    .get_record(&guard, "prd-auth-system")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .embedding
+                    .unwrap()[0],
+                0.25
+            );
+            drop(backend_guard);
+            return;
+        }
         let store = crate::db::store::LanceStore::open_for_write(&ws, &guard)
             .await
             .unwrap();
@@ -10125,6 +10270,24 @@ mod tests {
         let lock = crate::workspace::lock::acquire_workspace_lock(&ws)
             .await
             .unwrap();
+        if cfg!(windows) {
+            assert_windows_identity_write_refused(&ws, &lock).await;
+            let after = table_rows(&db, "artifacts").await.unwrap();
+            assert_eq!(before.len(), after.len());
+            assert!(before.iter().zip(&after).all(|(left, right)| {
+                left.columns()
+                    .iter()
+                    .zip(right.columns())
+                    .all(|(a, b)| a.to_data() == b.to_data())
+            }));
+            assert!(
+                read_identity_v5_marker(&ws.join("lance"))
+                    .unwrap()
+                    .is_none()
+            );
+            drop(backend_guard);
+            return;
+        }
         let store = crate::db::store::LanceStore::open_for_write(&ws, &lock)
             .await
             .unwrap();
@@ -10260,6 +10423,31 @@ mod tests {
                 crate::db::store::verify_row_local_semantic_provenance(row, 0, &record, &profile)
                     .is_err()
             );
+        }
+        if cfg!(windows) {
+            let before = store
+                .get_record(&lock, "prd-auth-system")
+                .await
+                .unwrap()
+                .unwrap();
+            let error = store
+                .update_artifact(&lock, "prd-auth-system", None, Some("New title"))
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("legacy identity writes are unavailable on Windows"),
+                "{error}"
+            );
+            let after = store
+                .get_record(&lock, "prd-auth-system")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.title, before.title);
+            assert_eq!(after.embedding, before.embedding);
+            return;
         }
         store
             .update_artifact(&lock, "prd-auth-system", None, Some("New title"))
@@ -10504,6 +10692,35 @@ mod tests {
         assert!(error.to_string().contains("unsupported embedding model"));
         #[cfg(not(feature = "tract-engine"))]
         assert!(error.to_string().contains("embedding backend"));
+        if cfg!(windows) {
+            let refusal = crate::db::store::LanceStore::open_for_write(&ws, &lock)
+                .await
+                .err()
+                .expect("Windows must refuse legacy identity writes");
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("legacy identity writes are unavailable on Windows"),
+                "{refusal}"
+            );
+            assert!(
+                read_identity_v5_marker(&ws.join("lance"))
+                    .unwrap()
+                    .is_none()
+            );
+            let store = crate::db::store::LanceStore::open(&ws).await.unwrap();
+            assert_eq!(
+                store
+                    .get_record(&lock, "prd-auth-system")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .embedding
+                    .unwrap(),
+                vec![0.25; EMBEDDING_DIM as usize]
+            );
+            return;
+        }
         let refusal = crate::db::store::LanceStore::open_for_write(&ws, &lock)
             .await
             .err()

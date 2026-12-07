@@ -2070,12 +2070,24 @@ fn normalized_display_alias(value: &str) -> Option<(String, u32)> {
 /// Write a repair plan as JSON.
 ///
 /// The plan is written atomically: a temporary file in the same directory,
-/// fsynced, then renamed over the target. A plan file a reader finds
-/// half-written would be a plan nobody can trust.
+/// flushed, then replaced at the target. On non-Unix platforms this is
+/// refused until publication can verify a pinned, no-reparse destination and
+/// durably publish its namespace entry.
 pub fn write_plan_json(plan: &RepairPlan, path: &Path) -> Result<()> {
-    let mut bytes = serde_json::to_vec_pretty(plan)?;
-    bytes.push(b'\n');
-    write_file_atomically(path, &bytes)
+    #[cfg(not(unix))]
+    {
+        let _ = (plan, path);
+        bail!(
+            "repair plan writing is unavailable on non-Unix platforms until publication can use pinned, no-reparse handles with a durable namespace barrier"
+        )
+    }
+
+    #[cfg(unix)]
+    {
+        let mut bytes = serde_json::to_vec_pretty(plan)?;
+        bytes.push(b'\n');
+        write_file_atomically(path, &bytes)
+    }
 }
 
 /// Read a repair plan from JSON.
@@ -6158,6 +6170,41 @@ mod tests {
         );
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_plan_writer_refuses_without_changing_absent_or_existing_targets() {
+        let directory = tempfile::tempdir().unwrap();
+        let plan = RepairPlan {
+            version: REPAIR_PLAN_VERSION,
+            workspace_path: directory.path().join(".forgeplan").display().to_string(),
+            git: None,
+            inventory_digest: "v2:".to_string(),
+            sources: Vec::new(),
+            references: Vec::new(),
+            sidecar_moves: Vec::new(),
+            sidecar_conflicts: Vec::new(),
+            digest: "digest".to_string(),
+        };
+        let absent = directory.path().join("absent.json");
+        let existing = directory.path().join("existing.json");
+        let existing_bytes = b"existing operator data";
+        fs::write(&existing, existing_bytes).unwrap();
+
+        for path in [&absent, &existing] {
+            let error = write_plan_json(&plan, path).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("pinned, no-reparse handles with a durable namespace barrier"),
+                "unexpected refusal: {error:#}"
+            );
+        }
+
+        assert!(!absent.exists());
+        assert_eq!(fs::read(existing).unwrap(), existing_bytes);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
     const TWO_BLOCKS: &str = "---\nid: PRD-001\nkind: prd\ntitle: First\n---\n---\nid: PRD-001\nkind: prd\nslug: prd-first\nassigned_number: 1\n---\n\n# Body\n\nText with PRD-001 inside.\n";
 
     #[test]
@@ -6391,6 +6438,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn rooted_repair_admission_blocks_other_writers_and_rejects_damaged_images() {
         use crate::constellation::{capture::CaptureBudget, source_root::OpenedSourceRoot};
         let temp = tempfile::tempdir().unwrap();
@@ -6683,6 +6731,7 @@ mod tests {
     /// transaction the journal could not describe. The refusal belongs at
     /// the point where the path is resolved, before anything is written.
     #[test]
+    #[cfg(unix)]
     fn a_plan_path_with_an_illegal_component_is_refused_before_anything_is_written() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -6806,13 +6855,17 @@ mod tests {
         plan.inventory_digest = "a".repeat(64);
         plan.digest = compute_plan_digest(&plan);
         let path = workspace.path().join("old-plan.json");
+        #[cfg(unix)]
         write_plan_json(&plan, &path).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&path, serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
         assert!(
             read_plan_json(&path)
                 .unwrap_err()
                 .to_string()
                 .contains("unsupported repair inventory digest version")
         );
+        #[cfg(unix)]
         assert!(
             apply_repair_plan(&forgeplan, &plan)
                 .unwrap_err()
@@ -6824,6 +6877,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn legacy_journal_receipt_with_unversioned_inventory_fails_closed() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -6998,6 +7052,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn ambiguous_sidecar_blocks_repair_before_any_document_changes() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -7021,6 +7076,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn sidecar_change_invalidates_a_previously_reviewed_plan() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -7124,6 +7180,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn reviewed_reference_can_select_unchanged_candidate_with_shared_alias() {
         let first =
             set_frontmatter_slug(&document("PRD-001", "prd", "First"), "prd-shared").unwrap();
@@ -7180,6 +7237,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn reviewed_noop_reference_that_remains_ambiguous_is_refused_without_changes() {
         let first =
             set_frontmatter_slug(&document("PRD-001", "prd", "First"), "prd-shared").unwrap();
@@ -7234,7 +7292,10 @@ mod tests {
             build_repair_plan(&forgeplan, &census, &decision_for_second_prd()).expect("plan");
 
         let path = workspace.path().join("plan.json");
+        #[cfg(unix)]
         write_plan_json(&plan, &path).expect("write plan");
+        #[cfg(not(unix))]
+        fs::write(&path, serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
         let read = read_plan_json(&path).expect("read plan");
         assert_eq!(read, plan);
 
@@ -7375,6 +7436,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn apply_refuses_duplicate_proposed_keys_even_with_a_matching_digest() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -7386,6 +7448,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn apply_refuses_a_key_already_claimed_by_an_unchanged_document() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -7400,6 +7463,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn apply_refuses_malformed_or_wrong_kind_proposed_keys() {
         for key in [
             "prd-invalid-k123",
@@ -7423,6 +7487,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn apply_refuses_stale_source_paths_and_false_reference_mappings() {
         for change in 0..3 {
             let workspace = colliding_workspace();
@@ -7477,6 +7542,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_apply_rewrites_the_key_and_the_reference_and_leaves_a_journal() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -7552,6 +7618,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_apply_refuses_a_plan_the_workspace_has_outgrown() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -7573,6 +7640,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_apply_refuses_a_plan_the_head_moved_past() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -7640,6 +7708,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_apply_refuses_a_reference_that_changed() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -7662,6 +7731,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_apply_refuses_an_unresolved_reference_onto_a_changed_key() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -7677,6 +7747,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_apply_refuses_a_destination_that_is_already_occupied() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -7697,6 +7768,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_apply_refuses_a_document_path_that_leaves_the_workspace() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -7713,6 +7785,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_rollback_restores_every_preimage() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -7753,6 +7826,7 @@ mod tests {
     /// the two could disagree, a later rollback would restore against a
     /// plan that never described what was written.
     #[test]
+    #[cfg(unix)]
     fn the_published_bytes_are_the_planned_post_image_and_the_journal_records_it() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -7795,6 +7869,7 @@ mod tests {
     ///
     /// This is the shape a crash between two restores leaves behind.
     #[test]
+    #[cfg(unix)]
     fn an_interrupted_rollback_resumes_and_restores_the_remaining_files() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -8337,6 +8412,7 @@ mod tests {
     /// An unresolved structural reference onto a remapped key must block
     /// the apply, and it must block it before any file is touched.
     #[test]
+    #[cfg(unix)]
     fn an_unresolved_reference_blocks_the_apply_without_touching_the_workspace() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -8377,6 +8453,7 @@ mod tests {
     /// A stale plan — one whose source document changed after the plan was
     /// built — must be refused, and the workspace must be untouched.
     #[test]
+    #[cfg(unix)]
     fn a_stale_plan_is_refused_without_touching_the_workspace() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -8408,6 +8485,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn rollback_refuses_a_corrupted_preimage() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -8452,6 +8530,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_rollback_refuses_to_overwrite_an_unrelated_edit() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -8491,6 +8570,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_repair_publishes_with_plain_file_operations_and_never_stages() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -8541,6 +8621,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn failed_apply_after_rename_restores_files_and_requires_index_reconcile() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -8584,6 +8665,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn repair_admission_binds_owner_journal_and_current_bytes() {
         use crate::constellation::publisher::IndexPublisher;
         use crate::workspace::lock::{
@@ -8638,6 +8720,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn scoped_pending_status_distinguishes_rollback_and_revalidates_bytes() {
         use crate::constellation::publisher::IndexPublisher;
         use crate::workspace::lock::{acquire_repair_workspace_lock, begin_repair_index_admission};
@@ -8665,6 +8748,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn legacy_capability_binds_guard_journal_and_full_census() {
         use crate::db::migrate::{
             IDENTITY_V5_ARTIFACTS_TABLE, IDENTITY_V5_EVIDENCE_TABLE, IDENTITY_V5_RELATIONS_TABLE,
@@ -8828,6 +8912,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn public_legacy_reconcile_preserves_v4_collision_documents() {
         let (workspace, outcome) = real_v4_collision(false).await;
         let forgeplan = workspace.path().join(".forgeplan").canonicalize().unwrap();
@@ -8862,6 +8947,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn public_legacy_reconcile_refuses_ambiguous_evidence_and_preserves_v4() {
         let (workspace, outcome) = real_v4_collision(true).await;
         let forgeplan = workspace.path().join(".forgeplan").canonicalize().unwrap();
@@ -8893,6 +8979,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn pending_index_and_conflicts_block_writers_until_rollback() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -8923,6 +9010,7 @@ mod tests {
         );
     }
     #[tokio::test]
+    #[cfg(unix)]
     async fn rollback_of_committed_journal_blocks_writers_on_conflict() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -8957,6 +9045,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn duplicated_hash_map_keys_are_rejected_even_with_matching_digest() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -8980,6 +9069,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn rollback_recovers_rename_even_if_journal_says_pending_or_rolled_back() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9005,6 +9095,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn rollback_refuses_a_consistently_hashed_but_incomplete_journal() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9024,6 +9115,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn rollback_rejects_untrusted_transaction_id_and_paths() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9066,6 +9158,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn unborn_head_refuses_plan_and_apply_instead_of_becoming_non_git() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9238,6 +9331,7 @@ mod tests {
         );
     }
     #[test]
+    #[cfg(unix)]
     fn nested_collision_reference_apply_and_rollback_preserve_exact_preimages() {
         let workspace =
             temp_workspace(&[("prds", "first.md", &document("PRD-001", "prd", "First"))]);
@@ -9314,6 +9408,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn sidecar_move_is_planned_and_rollback_restores_exact_bytes() {
         let workspace = sidecar_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9356,6 +9451,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn occupied_sidecar_destination_after_planning_is_never_overwritten() {
         let workspace = sidecar_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9378,6 +9474,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn rollback_keeps_destination_if_source_was_replaced() {
         let workspace = sidecar_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9395,6 +9492,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn restart_recovers_create_before_remove_despite_pending_checkpoint() {
         let workspace = sidecar_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9417,6 +9515,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn admission_checks_absent_and_present_sidecar_images() {
         let workspace = sidecar_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9442,6 +9541,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn legacy_manifest_can_be_rolled_back() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9462,6 +9562,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn legacy_upgrade_is_durable_before_rollback_and_detects_corruption() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9515,6 +9616,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn legacy_partial_apply_and_rollback_remain_recoverable_without_forging_postimages() {
         for state in [OperationState::Pending, OperationState::RolledBack] {
             let workspace = colliding_workspace();
@@ -9544,6 +9646,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn upgraded_legacy_rollback_retains_identity_mappings() {
         use crate::db::migrate::{
             IDENTITY_V5_ARTIFACTS_TABLE, IDENTITY_V5_EVIDENCE_TABLE, IDENTITY_V5_RELATIONS_TABLE,
@@ -9630,6 +9733,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn rollback_does_not_delete_identical_but_foreign_destination() {
         let workspace = sidecar_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9648,6 +9752,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn destination_race_with_identical_bytes_preserves_foreign_file() {
         let workspace = sidecar_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9671,6 +9776,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn source_edit_during_apply_preserves_both_sidecar_images() {
         let workspace = sidecar_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9696,6 +9802,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn pending_admission_refuses_another_unfinished_journal() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9777,6 +9884,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn blocked_successor_requires_exact_pair_for_explicit_rollback() {
         let (workspace, old_id) = blocked_legacy_workspace().await;
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9805,6 +9913,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn diagnostic_successor_keeps_gate_and_can_chain_another_repair() {
         let (workspace, old_id) = blocked_legacy_workspace().await;
         let forgeplan = workspace.path().join(".forgeplan").canonicalize().unwrap();
@@ -9863,6 +9972,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn old_terminal_before_successor_terminal_never_opens_the_gate() {
         let (workspace, old_id) = blocked_legacy_workspace().await;
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9891,6 +10001,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn corrupted_blocked_snapshot_refuses_successor_before_mutation() {
         let (workspace, old_id) = blocked_legacy_workspace().await;
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9915,6 +10026,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn unbound_successor_recovers_only_if_every_path_is_still_preimage() {
         let (workspace, old_id) = blocked_legacy_workspace().await;
         let forgeplan = workspace.path().join(".forgeplan");
@@ -9995,6 +10107,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn every_preparation_checkpoint_preserves_canonical_bytes_and_supports_safe_retry() {
         for point in [
             "journal_root",
@@ -10067,6 +10180,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn prepared_journal_crash_boundaries_are_fail_closed_and_retryable() {
         let workspace = colliding_workspace();
         let forgeplan = workspace.path().join(".forgeplan").canonicalize().unwrap();
@@ -10182,6 +10296,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn prepared_linked_successor_is_published_then_rolled_back_without_opening_gate() {
         let (workspace, old_id) = blocked_legacy_workspace().await;
         let forgeplan = workspace.path().join(".forgeplan").canonicalize().unwrap();

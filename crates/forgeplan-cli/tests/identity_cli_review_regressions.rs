@@ -18,13 +18,52 @@ fn workspace() -> TempDir {
     tmp
 }
 
+fn bare_workspace() -> TempDir {
+    TempDir::new().unwrap()
+}
+
 fn document(root: &Path, path: &str, frontmatter: &str) {
     let path = root.join(".forgeplan").join(path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, format!("---\n{frontmatter}\n---\n\nBody\n")).unwrap();
 }
+fn image(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    fn visit(root: &Path, directory: &Path, files: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                files.push((relative, b"<directory>".to_vec()));
+                visit(root, &path, files);
+            } else if kind.is_file() {
+                files.push((relative, std::fs::read(path).unwrap()));
+            } else if kind.is_symlink() {
+                files.push((
+                    relative,
+                    std::fs::read_link(path)
+                        .unwrap()
+                        .to_string_lossy()
+                        .as_bytes()
+                        .to_vec(),
+                ));
+            }
+        }
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+    }
+
+    let mut files = Vec::new();
+    visit(root, root, &mut files);
+    files
+}
 
 #[test]
+#[cfg(unix)]
 fn v5_reindex_updates_external_body_without_rewriting_canonical_markdown() {
     let tmp = workspace();
     cli()
@@ -118,7 +157,7 @@ fn v5_reindex_updates_external_body_without_rewriting_canonical_markdown() {
 
 #[test]
 fn validate_explicit_selectors_keep_typed_errors_and_canonical_identity() {
-    let tmp = workspace();
+    let tmp = bare_workspace();
     for (selector, code) in [("PRD-123", 3), ("bad/selector", 1)] {
         let output = cli()
             .args(["validate", selector, "--json"])
@@ -166,7 +205,7 @@ fn validate_explicit_selectors_keep_typed_errors_and_canonical_identity() {
 
 #[test]
 fn tree_resolves_normalized_parent_and_rejects_ambiguous_parent() {
-    let tmp = workspace();
+    let tmp = bare_workspace();
     document(
         tmp.path(),
         "epics/EPIC-001-main.md",
@@ -220,7 +259,7 @@ fn tree_resolves_normalized_parent_and_rejects_ambiguous_parent() {
 
 #[test]
 fn tree_preserves_valid_unresolved_structural_parent() {
-    let tmp = workspace();
+    let tmp = bare_workspace();
     document(
         tmp.path(),
         "rfcs/RFC-001-child.md",
@@ -265,7 +304,7 @@ fn tree_preserves_valid_unresolved_structural_parent() {
 
 #[test]
 fn keyword_search_applies_composite_filters_before_limit() {
-    let tmp = workspace();
+    let tmp = bare_workspace();
     document(
         tmp.path(),
         "prds/PRD-001-draft.md",
@@ -369,7 +408,7 @@ fn keyword_search_applies_composite_filters_before_limit() {
 #[cfg(not(feature = "semantic-search"))]
 #[test]
 fn semantic_search_never_returns_lexical_hits_when_backend_is_unavailable() {
-    let tmp = workspace();
+    let tmp = bare_workspace();
     document(
         tmp.path(),
         "prds/PRD-001-alpha.md",
@@ -391,7 +430,7 @@ fn semantic_search_never_returns_lexical_hits_when_backend_is_unavailable() {
 
 #[test]
 fn dispatch_uses_captured_frontmatter_and_resolves_epic_aliases() {
-    let tmp = workspace();
+    let tmp = bare_workspace();
     document(
         tmp.path(),
         "epics/epic-work.md",
@@ -508,6 +547,7 @@ fn make_legacy_dispatch_claim(root: &Path) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn dispatch_keeps_a_legacy_claim_out_of_every_queue_without_migrating_it() {
     for blocked in [false, true] {
         let tmp = legacy_dispatch_workspace(blocked).await;
@@ -568,6 +608,7 @@ async fn dispatch_keeps_a_legacy_claim_out_of_every_queue_without_migrating_it()
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn dispatch_refuses_ambiguous_legacy_claims_without_reassigning_them() {
     let tmp = legacy_dispatch_workspace(false).await;
     let claim_path = make_legacy_dispatch_claim(tmp.path());
@@ -597,6 +638,7 @@ async fn dispatch_refuses_ambiguous_legacy_claims_without_reassigning_them() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn dispatch_refuses_a_legacy_source_key_collision_without_picking_metadata() {
     let tmp = legacy_dispatch_workspace(false).await;
     document(
@@ -627,6 +669,7 @@ async fn dispatch_refuses_a_legacy_source_key_collision_without_picking_metadata
 }
 
 #[test]
+#[cfg(unix)]
 fn legacy_export_import_can_delete_and_restore_one_document_without_changing_the_other() {
     let source = workspace();
     let target = workspace();
@@ -708,6 +751,7 @@ fn legacy_export_import_can_delete_and_restore_one_document_without_changing_the
 }
 
 #[test]
+#[cfg(unix)]
 fn full_source_import_normalizes_author_without_changing_source_or_blocking_delete_restore() {
     let target = workspace();
     for (id, key, author, expected_author) in [
@@ -837,6 +881,7 @@ async fn reviewed_v4_workspace(
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn legacy_repair_refuses_to_guess_the_owner_of_an_ambiguous_indexed_relation() {
     let root = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
@@ -913,6 +958,7 @@ async fn legacy_repair_refuses_to_guess_the_owner_of_an_ambiguous_indexed_relati
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn approved_reviewed_repair_preserves_documents_and_reports_index_readiness() {
     fn physical_image(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
         fn visit(root: &Path, dir: &Path, image: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
@@ -1248,37 +1294,8 @@ async fn approved_reviewed_repair_preserves_documents_and_reports_index_readines
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn stale_identity_plan_refuses_without_workspace_image_changes() {
-    fn image(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-        fn visit(root: &Path, directory: &Path, files: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
-            for entry in std::fs::read_dir(directory).unwrap() {
-                let entry = entry.unwrap();
-                let path = entry.path();
-                let relative = path.strip_prefix(root).unwrap().to_path_buf();
-                let kind = entry.file_type().unwrap();
-                if kind.is_dir() {
-                    files.push((relative, b"<directory>".to_vec()));
-                    visit(root, &path, files);
-                } else if kind.is_file() {
-                    files.push((relative, std::fs::read(path).unwrap()));
-                } else if kind.is_symlink() {
-                    files.push((
-                        relative,
-                        std::fs::read_link(path)
-                            .unwrap()
-                            .to_string_lossy()
-                            .as_bytes()
-                            .to_vec(),
-                    ));
-                }
-            }
-        }
-        let mut files = Vec::new();
-        visit(root, root, &mut files);
-        files.sort_by(|left, right| left.0.cmp(&right.0));
-        files
-    }
-
     let root = workspace();
     let home = TempDir::new().unwrap();
     let ws = root.path().join(".forgeplan");
@@ -1330,41 +1347,8 @@ async fn stale_identity_plan_refuses_without_workspace_image_changes() {
     );
 }
 #[tokio::test]
+#[cfg(unix)]
 async fn unresolved_reference_plan_refuses_without_workspace_image_changes() {
-    fn image(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-        fn visit(root: &Path, directory: &Path, files: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
-            let mut entries: Vec<_> = std::fs::read_dir(directory)
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
-            entries.sort_by_key(|entry| entry.file_name());
-            for entry in entries {
-                let path = entry.path();
-                let relative = path.strip_prefix(root).unwrap().to_path_buf();
-                let kind = entry.file_type().unwrap();
-                if kind.is_dir() {
-                    files.push((relative, b"<directory>".to_vec()));
-                    visit(root, &path, files);
-                } else if kind.is_file() {
-                    files.push((relative, std::fs::read(path).unwrap()));
-                } else if kind.is_symlink() {
-                    files.push((
-                        relative,
-                        std::fs::read_link(path)
-                            .unwrap()
-                            .to_string_lossy()
-                            .as_bytes()
-                            .to_vec(),
-                    ));
-                }
-            }
-        }
-        let mut files = Vec::new();
-        visit(root, root, &mut files);
-        files.sort_by(|left, right| left.0.cmp(&right.0));
-        files
-    }
-
     let root = workspace();
     let home = TempDir::new().unwrap();
     let ws = root.path().join(".forgeplan");
@@ -1411,6 +1395,7 @@ async fn unresolved_reference_plan_refuses_without_workspace_image_changes() {
     );
 }
 #[test]
+#[cfg(unix)]
 fn managed_update_commits_while_another_index_owner_holds_publication() {
     use forgeplan_core::constellation::manifest::CurrentDescriptor;
 
@@ -1485,4 +1470,72 @@ fn managed_update_commits_while_another_index_owner_holds_publication() {
     assert_eq!(fetched["generation_id"], republished.generation_id);
     assert_eq!(fetched["canonical_key"], key);
     assert!(fetched["body"].as_str().unwrap().contains(updated_body));
+}
+
+#[cfg(windows)]
+#[test]
+fn plan_out_refuses_before_mutating_external_output_or_workspace() {
+    let root = TempDir::new().unwrap();
+    let forgeplan = root.path().join(".forgeplan");
+    let prds = forgeplan.join("prds");
+    std::fs::create_dir_all(&prds).unwrap();
+    std::fs::write(
+        prds.join("PRD-001-first.md"),
+        "---\nid: PRD-001\nkind: prd\ntitle: First\n---\n\nFirst body.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        prds.join("PRD-001-second.md"),
+        "---\nid: PRD-001\nkind: prd\ntitle: Second\n---\n\nSecond body.\n",
+    )
+    .unwrap();
+    let workspace_before = image(&forgeplan);
+    let absent_plan = root.path().join("absent-plan.json");
+    let existing_plan = root.path().join("existing-plan.json");
+    let existing_bytes = b"operator-owned plan bytes\n";
+    std::fs::write(&existing_plan, existing_bytes).unwrap();
+
+    for (path, should_exist) in [(&absent_plan, false), (&existing_plan, true)] {
+        let mut command = cli();
+        command
+            .args([
+                "reconcile-ids",
+                "--workspace",
+                root.path().to_str().unwrap(),
+                "--plan-out",
+                path.to_str().unwrap(),
+            ])
+            .current_dir(root.path());
+        if should_exist {
+            command.args(["--json", "--json-version=2"]);
+        }
+        let result = command.output().unwrap();
+
+        assert_eq!(
+            result.status.code(),
+            Some(2),
+            "non-Unix plan publication must be refused: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("pinned, no-reparse handles with a durable namespace barrier"),
+            "the refusal must explain the missing durability guarantee"
+        );
+        assert_eq!(path.exists(), should_exist);
+        if should_exist {
+            assert_eq!(std::fs::read(path).unwrap(), existing_bytes);
+            let response: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(response["ok"], false);
+            assert_eq!(response["meta"]["v"], 2);
+            assert_eq!(response["error"]["code"], "reconcile_plan_failed");
+            assert_eq!(
+                response["error"]["details"]["publication_state"],
+                "not_started"
+            );
+        }
+        assert_eq!(image(&forgeplan), workspace_before);
+        assert!(!forgeplan.join("identity-repair").exists());
+        assert!(!forgeplan.join("identity-repair-staging").exists());
+    }
 }

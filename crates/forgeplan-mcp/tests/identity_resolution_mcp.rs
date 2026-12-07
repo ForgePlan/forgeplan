@@ -255,6 +255,7 @@ async fn seed_normalized_phase_aliases(
     }
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn phase_by_key_refuses_normalized_ambiguous_legacy_state() {
     let fixture = McpFixture::new_with_seed(seed_normalized_phase_aliases).await;
@@ -308,6 +309,7 @@ async fn phase_by_key_refuses_normalized_ambiguous_legacy_state() {
 /// The body of neither document may reach the agent, and no absolute path
 /// may either.
 #[tokio::test]
+#[cfg(not(windows))]
 async fn an_ambiguous_reference_is_a_tool_error_that_names_every_candidate() {
     let fixture = McpFixture::new_with_seed(seed_two_prds_sharing_one_display_id).await;
 
@@ -456,6 +458,7 @@ fn private_home(test: &str) -> Option<PathBuf> {
 /// The qualified read returns that source's exact body — and only that
 /// source's body: no other source's data reaches the output.
 #[tokio::test]
+#[cfg(not(windows))]
 async fn a_qualified_get_names_one_source_and_an_unqualified_get_reports_the_ambiguity() {
     let Some(home) = private_home(
         "a_qualified_get_names_one_source_and_an_unqualified_get_reports_the_ambiguity",
@@ -539,6 +542,7 @@ async fn a_qualified_get_names_one_source_and_an_unqualified_get_reports_the_amb
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+#[cfg(not(windows))]
 async fn cached_v4_read_then_import_refreshes_same_server_after_migration() {
     let temp = tempfile::TempDir::new().unwrap();
     let workspace = workspace::init_workspace(temp.path(), "legacy-mcp-import").unwrap();
@@ -611,6 +615,7 @@ async fn cached_v4_read_then_import_refreshes_same_server_after_migration() {
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn validate_and_fpf_refuse_ambiguous_alias_and_validate_key() {
     let fixture = McpFixture::new_with_seed(seed_two_prds_sharing_one_display_id).await;
     for tool in ["forgeplan_validate", "forgeplan_fpf_check"] {
@@ -659,6 +664,7 @@ async fn validate_and_fpf_refuse_ambiguous_alias_and_validate_key() {
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn update_refuses_key_change_before_metadata_and_returns_both_identities() {
     let fixture = McpFixture::new_with_seed(seed_two_prds_sharing_one_display_id).await;
     let before = fixture
@@ -695,6 +701,7 @@ async fn update_refuses_key_change_before_metadata_and_returns_both_identities()
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn get_surfaces_keyed_claim_and_phase_for_shared_alias() {
     let fixture = McpFixture::new_with_seed(seed_two_prds_sharing_one_display_id).await;
     let claims = forgeplan_core::claim::ClaimStore::new(&fixture.workspace_path);
@@ -720,6 +727,7 @@ async fn get_surfaces_keyed_claim_and_phase_for_shared_alias() {
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn search_rejects_bad_parameters_before_index_preparation() {
     let fixture = McpFixture::new_with_seed(seed_two_prds_sharing_one_display_id).await;
     let lance = fixture.workspace_path.join("lance");
@@ -741,6 +749,7 @@ async fn search_rejects_bad_parameters_before_index_preparation() {
 /// index. The v4 marker and table generation must remain untouched.
 #[cfg(debug_assertions)]
 #[tokio::test]
+#[cfg(not(windows))]
 async fn smart_search_does_not_migrate_a_legacy_workspace() {
     let temp = TempDir::new().unwrap();
     let workspace = workspace::init_workspace(temp.path(), "legacy-mcp-search").unwrap();
@@ -794,6 +803,7 @@ async fn smart_search_does_not_migrate_a_legacy_workspace() {
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn import_refuses_ambiguous_relation_before_writing_artifacts() {
     let fixture = McpFixture::new_with_seed(seed_two_prds_sharing_one_display_id).await;
     let before: Vec<_> =
@@ -855,6 +865,7 @@ async fn import_refuses_ambiguous_relation_before_writing_artifacts() {
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn ambiguous_update_and_link_leave_both_canonical_documents_unchanged() {
     let fixture = McpFixture::new_with_seed(seed_two_prds_sharing_one_display_id).await;
 
@@ -901,7 +912,7 @@ async fn ambiguous_update_and_link_leave_both_canonical_documents_unchanged() {
     );
 }
 #[tokio::test]
-
+#[cfg(not(windows))]
 async fn analysis_handlers_refuse_ambiguous_selectors_before_model_dispatch() {
     if private_home("analysis_handlers_refuse_ambiguous_selectors_before_model_dispatch").is_none()
     {
@@ -1074,6 +1085,7 @@ async fn analysis_handlers_refuse_ambiguous_selectors_before_model_dispatch() {
     provider.join().expect("controlled provider thread");
 }
 #[tokio::test]
+#[cfg(not(windows))]
 async fn legacy_coverage_business_uses_the_full_canonical_resolver() {
     let fixture = McpFixture::new_with_seed(|store, guard| async move {
         for (key, title, composition) in [
@@ -1153,6 +1165,7 @@ async fn legacy_coverage_business_uses_the_full_canonical_resolver() {
 }
 
 #[tokio::test]
+#[cfg(not(windows))]
 async fn semantic_mode_never_reports_lexical_results_as_semantic() {
     let fixture = McpFixture::new_with_seed(seed_two_prds_sharing_one_display_id).await;
     let result = fixture
@@ -1177,6 +1190,7 @@ async fn semantic_mode_never_reports_lexical_results_as_semantic() {
 }
 
 #[cfg(all(feature = "semantic-search", debug_assertions))]
+#[cfg(not(windows))]
 #[tokio::test]
 async fn semantic_search_filters_before_limit_and_returns_more_than_fifty() {
     let Some(home) =
@@ -1380,6 +1394,7 @@ fn legacy_dispatch_claim(workspace: &Path) -> PathBuf {
     path
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn dispatch_excludes_a_legacy_claim_from_buckets_and_serial_queue_without_moving_it() {
     for blocked in [false, true] {
@@ -1469,6 +1484,7 @@ async fn dispatch_excludes_a_legacy_claim_from_buckets_and_serial_queue_without_
     }
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn dispatch_refuses_an_ambiguous_legacy_claim_without_reassigning_it() {
     let fixture = McpFixture::new_with_seed(seed_two_prds_sharing_one_display_id).await;
@@ -1498,6 +1514,7 @@ async fn dispatch_refuses_an_ambiguous_legacy_claim_without_reassigning_it() {
     }
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn dispatch_refuses_colliding_legacy_canonical_sources_instead_of_hydrating_the_first() {
     use forgeplan_core::constellation::{
@@ -1591,4 +1608,139 @@ async fn dispatch_refuses_colliding_legacy_canonical_sources_instead_of_hydratin
             std::fs::remove_file(&conflict).unwrap();
         }
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn native_windows_refuses_legacy_mcp_storage_initialization_without_mutation() {
+    let temp = TempDir::new().unwrap();
+    let ws = workspace::init_workspace(temp.path(), "windows-legacy-refusal")
+        .expect("initialize canonical workspace");
+    let guard = workspace::acquire_workspace_lock(&ws)
+        .await
+        .expect("acquire workspace lock");
+    let before = std::fs::read_dir(&ws)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<std::collections::BTreeSet<_>>();
+    let error = match LanceStore::init_new(&ws, &guard).await {
+        Ok(_) => panic!("native Windows must refuse legacy identity initialization"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("legacy identity initialization is unavailable on Windows"),
+        "{error:#}"
+    );
+    drop(guard);
+    let after = std::fs::read_dir(&ws)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(after, before);
+    assert!(!ws.join("lance").exists());
+}
+#[cfg(windows)]
+#[tokio::test]
+async fn native_windows_raw_capture_reads_and_refuses_ambiguous_alias_without_mutation() {
+    let temp = TempDir::new().expect("private fixture directory");
+    let ws = workspace::init_workspace(temp.path(), "windows-raw-capture")
+        .expect("initialize canonical workspace");
+    let alpha = ws.join("prds/alpha.md");
+    let beta = ws.join("prds/beta.md");
+    std::fs::create_dir_all(alpha.parent().unwrap()).unwrap();
+    let alpha_bytes = b"---\nid: PRD-001\nslug: prd-alpha\nkind: prd\nstatus: draft\ntitle: Alpha\n---\n\nAlpha captured body.\n";
+    let beta_bytes = b"---\nid: PRD-001\nslug: prd-beta\nkind: prd\nstatus: draft\ntitle: Beta\n---\n\nBeta captured body.\n";
+    std::fs::write(&alpha, alpha_bytes).unwrap();
+    std::fs::write(&beta, beta_bytes).unwrap();
+    let server = McpFixture::new_rooted(temp.path().to_path_buf()).await;
+
+    let claims = forgeplan_core::claim::ClaimStore::new(&ws);
+    claims
+        .claim_for(
+            "prd-alpha",
+            "PRD-001",
+            "windows-fixture-agent",
+            chrono::Duration::minutes(10),
+            None,
+        )
+        .await
+        .expect("write fixture advisory claim");
+    forgeplan_core::phase::store::initialize_phase(&ws, "prd-alpha", None)
+        .await
+        .expect("write fixture phase sidecar");
+
+    let alpha_response = server
+        .call_tool_json("forgeplan_get", serde_json::json!({"id": "prd-alpha"}))
+        .await;
+    assert!(alpha_response.raw_text.contains("windows-fixture-agent"));
+    assert!(alpha_response.raw_text.contains("Phase:"));
+    let alpha_read = alpha_response.assert_ok();
+    assert_eq!(alpha_read["canonical_key"], "prd-alpha");
+    assert_eq!(alpha_read["title"], "Alpha");
+    assert_eq!(
+        alpha_read["body"].as_str().unwrap().trim(),
+        "Alpha captured body."
+    );
+    let alias_get = server
+        .call_tool_json("forgeplan_get", serde_json::json!({"id": "PRD-001"}))
+        .await;
+    assert!(alias_get.is_error, "{}", alias_get.raw_text);
+    let alias_error = alias_get.json.as_ref().expect("typed alias refusal");
+    assert_eq!(alias_error["code"], "ambiguous");
+    let alias_candidates: Vec<_> = alias_error["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate["canonical_key"].as_str().unwrap())
+        .collect();
+    assert_eq!(alias_candidates, ["prd-alpha", "prd-beta"]);
+
+    let listed = server
+        .call_tool_json("forgeplan_list", serde_json::json!({}))
+        .await;
+    let keys: Vec<_> = listed.assert_ok()["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|artifact| artifact["canonical_key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["prd-alpha", "prd-beta"]);
+
+    let search = server
+        .call_tool_json(
+            "forgeplan_search",
+            serde_json::json!({"query": "Alpha captured body", "mode": "keyword"}),
+        )
+        .await;
+    let results = search.assert_ok()["results"].as_array().unwrap().clone();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["canonical_key"], "prd-alpha");
+
+    let validated = server
+        .call_tool_json("forgeplan_validate", serde_json::json!({"id": "prd-alpha"}))
+        .await
+        .assert_ok()
+        .clone();
+    assert_eq!(validated["total_artifacts"], 1);
+    assert_eq!(validated["results"][0]["canonical_key"], "prd-alpha");
+
+    let invalid = server
+        .call_tool_json("forgeplan_validate", serde_json::json!({"id": "PRD-001"}))
+        .await;
+    assert!(invalid.is_error, "{}", invalid.raw_text);
+    assert_eq!(invalid.json.as_ref().unwrap()["code"], "ambiguous");
+
+    let phase = server
+        .call_tool_json("forgeplan_phase", serde_json::json!({"id": "prd-alpha"}))
+        .await;
+    let phase = phase.assert_ok();
+    assert_eq!(phase["current_phase"], "shape");
+    assert_eq!(phase["kind"], "prd");
+
+    assert_eq!(std::fs::read(&alpha).unwrap(), alpha_bytes);
+    assert_eq!(std::fs::read(&beta).unwrap(), beta_bytes);
+    assert!(!ws.join("lance").exists());
+    assert!(!ws.join("CURRENT.json").exists());
 }
