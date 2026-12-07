@@ -7010,6 +7010,39 @@ pub async fn search_semantic_in_view(
     .await
 }
 
+fn ready_bound_semantic_predicate(ready: &str, bindings: &[String]) -> String {
+    const OR: &str = " OR ";
+    const AND_OPEN: &str = ") AND (";
+
+    // Keep every exact binding, but keep the SQL planner's recursion
+    // logarithmic instead of handing it a left-deep chain of ORs.
+    fn append_disjunction(output: &mut String, bindings: &[String]) {
+        if let [binding] = bindings {
+            output.push_str(binding);
+            return;
+        }
+        let (left, right) = bindings.split_at(bindings.len() / 2);
+        output.push('(');
+        append_disjunction(output, left);
+        output.push_str(OR);
+        append_disjunction(output, right);
+        output.push(')');
+    }
+
+    if bindings.is_empty() {
+        return "false".to_string();
+    }
+    let bytes = ready.len() + bindings.iter().map(String::len).sum::<usize>();
+    let syntax_bytes = AND_OPEN.len() + 2 + (bindings.len() - 1) * (OR.len() + 2);
+    let mut predicate = String::with_capacity(bytes + syntax_bytes);
+    predicate.push('(');
+    predicate.push_str(ready);
+    predicate.push_str(AND_OPEN);
+    append_disjunction(&mut predicate, bindings);
+    predicate.push(')');
+    predicate
+}
+
 fn captured_semantic_predicates(
     captured: &CapturedSourceView,
     manifest: &GenerationManifest,
@@ -7057,14 +7090,10 @@ fn captured_semantic_predicates(
             previous.incarnation, previous.row_revision,
         ))
     }).collect();
-    let combine = |bindings: Vec<String>| {
-        if bindings.is_empty() {
-            "false".to_string()
-        } else {
-            format!("({ready}) AND ({})", bindings.join(" OR "))
-        }
-    };
-    (combine(artifacts), combine(sections))
+    (
+        ready_bound_semantic_predicate(ready, &artifacts),
+        ready_bound_semantic_predicate(ready, &sections),
+    )
 }
 fn published_semantic_predicates(manifest: &GenerationManifest, ready: &str) -> (String, String) {
     use super::publisher::escape_predicate_literal as quoted;
@@ -7084,14 +7113,10 @@ fn published_semantic_predicates(manifest: &GenerationManifest, ready: &str) -> 
             entry.row_revision,
         ));
     }
-    let combine = |bindings: Vec<String>| {
-        if bindings.is_empty() {
-            "false".to_string()
-        } else {
-            format!("({ready}) AND ({})", bindings.join(" OR "))
-        }
-    };
-    (combine(artifacts), combine(sections))
+    (
+        ready_bound_semantic_predicate(ready, &artifacts),
+        ready_bound_semantic_predicate(ready, &sections),
+    )
 }
 
 /// How many rows under `profile_id` are ready at the versions this view pins.
@@ -7351,14 +7376,10 @@ fn rooted_semantic_predicates(
         "semantic_state = 'ready' AND profile_id = {}",
         quoted(profile)
     );
-    let combine = |bindings: Vec<String>| {
-        if bindings.is_empty() {
-            "false".to_string()
-        } else {
-            format!("({ready}) AND ({})", bindings.join(" OR "))
-        }
-    };
-    Ok((combine(artifacts), combine(sections)))
+    Ok((
+        ready_bound_semantic_predicate(&ready, &artifacts),
+        ready_bound_semantic_predicate(&ready, &sections),
+    ))
 }
 
 /// Count exact input-bound vectors on this basis's already-open confined tables.
