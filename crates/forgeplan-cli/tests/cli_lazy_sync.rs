@@ -57,6 +57,11 @@ impl Workspace {
         workspace
     }
 
+    fn current_manifest(&self) -> forgeplan_core::constellation::manifest::GenerationManifest {
+        let descriptor = storage::read_current(&self.lance()).unwrap().unwrap();
+        storage::read_manifest(&self.lance(), &descriptor).unwrap()
+    }
+
     fn workspace(&self) -> PathBuf {
         self.root.join(".forgeplan")
     }
@@ -120,37 +125,88 @@ impl Workspace {
 }
 
 /// Edited `.md` is visible to `get` without an operator `index` run, and the
-/// reconcile reports exactly the one moved file (SPEC-013 lazy-sync s1).
+/// active generation and source entry are updated by the ordinary read
+/// (SPEC-013 lazy-sync s1).
 #[test]
 fn edited_markdown_is_visible_to_get() {
     let workspace = Workspace::migrated();
+    let mut before = workspace.current_manifest();
+    let descriptor = || storage::read_current(&workspace.lance()).unwrap().unwrap();
+    let source_digest = |manifest: &forgeplan_core::constellation::manifest::GenerationManifest| {
+        manifest
+            .source_entries
+            .iter()
+            .find(|entry| entry.canonical_key == "prd-lazy-sync")
+            .unwrap()
+            .source_digest
+            .clone()
+    };
+    let read_result = |output: &Output, v2| {
+        let mut doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if v2 {
+            assert_eq!(doc["ok"], true);
+            assert_eq!(doc["meta"]["v"], 2);
+            doc["result"].take()
+        } else {
+            doc
+        }
+    };
 
-    workspace.write_prd(EDITED_BODY);
-    let output = workspace.run_ok(&["get", "PRD-001"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    for (flag, body, v2) in [
+        ("--json-version=1", EDITED_BODY, false),
+        ("--json-version=2", "lazy_sync_next_edit_sentinel", true),
+    ] {
+        workspace.write_prd(body);
+        let args = ["get", "PRD-001", flag];
+        let output = workspace.run_ok(&args);
+        let result = read_result(&output, v2);
+        let after = workspace.current_manifest();
+        let current = descriptor();
+        assert_ne!(before.generation_id, current.generation_id);
+        assert_ne!(before.source_set_digest, current.source_set_digest);
+        assert_ne!(source_digest(&before), source_digest(&after));
+        assert_eq!(result["body"], format!("## Summary\n\n{body}\n"));
+        assert_eq!(result["index"], "constellation");
+        assert_eq!(result["generation_id"], current.generation_id);
+        // Wire provenance identifies the raw census; CURRENT uses managed digests.
+        let census_digest = result["source_set_digest"].as_str().unwrap();
+        assert_eq!(census_digest.len(), 64);
+        assert!(census_digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(result["snapshot_id"], result["source_set_digest"]);
+        assert_eq!(result["persisted"], true);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| line.starts_with("reconciled:"))
+                .collect::<Vec<_>>(),
+            ["reconciled: 1 file(s)"],
+            "{stderr}"
+        );
 
-    assert!(
-        stdout.contains(EDITED_BODY),
-        "get served the stale body\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-        !stdout.contains(INITIAL_BODY),
-        "get served both bodies\nstdout:\n{stdout}"
-    );
-    assert!(
-        stderr.contains("reconciled: 1 file(s)"),
-        "expected one-file reconcile report\nstderr:\n{stderr}"
-    );
+        let unchanged = workspace.run_ok(&args);
+        assert_eq!(read_result(&unchanged, v2), result);
+        assert_eq!(descriptor(), current);
+        assert!(!String::from_utf8_lossy(&unchanged.stderr).contains("reconciled:"));
+        before = after;
+    }
 }
 
-/// New `.md` is visible to `list` without an operator `index` run (s2).
+/// New `.md` is visible and enters the active generation without an operator
+/// `index` run (s2).
 #[test]
 fn new_markdown_is_visible_to_list() {
     let workspace = Workspace::migrated();
     // Remove the note the fixture indexed so the created file is the delta.
     fs::remove_file(workspace.workspace().join(NOTE_PATH)).unwrap();
     workspace.run_ok(&["index"]);
+    let before = workspace.current_manifest();
+    assert!(
+        !before
+            .source_entries
+            .iter()
+            .any(|entry| entry.canonical_key == "note-lazy-sync")
+    );
 
     workspace.write_note("fresh note sentinel");
     let output = workspace.run_ok(&["list", "--type", "note"]);
@@ -161,12 +217,32 @@ fn new_markdown_is_visible_to_list() {
         stdout.contains("NOTE-001"),
         "list missed the new note\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    let after = workspace.current_manifest();
+    let added = after
+        .source_entries
+        .iter()
+        .find(|entry| entry.canonical_key == "note-lazy-sync")
+        .unwrap();
+    assert_ne!(before.generation_id, after.generation_id);
+    assert_ne!(before.source_set_digest, after.source_set_digest);
+    assert_eq!(added.relative_path, NOTE_PATH);
+    assert!(
+        stderr.contains("reconciled: 1 file(s)"),
+        "a changed publication must report its reconciled source count: {stderr}"
+    );
 }
 
-/// Deleted `.md` disappears from `list` (s3).
+/// Deleted `.md` disappears from `list` and the active generation (s3).
 #[test]
 fn deleted_markdown_is_absent_from_list() {
     let workspace = Workspace::migrated();
+    let before = workspace.current_manifest();
+    assert!(
+        before
+            .source_entries
+            .iter()
+            .any(|entry| entry.canonical_key == "note-lazy-sync")
+    );
 
     fs::remove_file(workspace.workspace().join(NOTE_PATH)).unwrap();
     let output = workspace.run_ok(&["list", "--type", "note"]);
@@ -177,12 +253,35 @@ fn deleted_markdown_is_absent_from_list() {
         !stdout.contains("NOTE-001"),
         "list still shows the deleted note\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    let after = workspace.current_manifest();
+    assert_ne!(before.generation_id, after.generation_id);
+    assert_ne!(before.source_set_digest, after.source_set_digest);
+    assert!(
+        !after
+            .source_entries
+            .iter()
+            .any(|entry| entry.canonical_key == "note-lazy-sync")
+    );
+    assert!(
+        after
+            .tombstones
+            .iter()
+            .any(|entry| entry.canonical_key == "note-lazy-sync")
+    );
+    assert!(
+        stderr.contains("reconciled: 1 file(s)"),
+        "a changed publication must report its reconciled source count: {stderr}"
+    );
 }
 
 /// Unchanged tree is a no-op: no reconcile line, no new generation (s4).
 #[test]
 fn unchanged_tree_is_a_noop() {
     let workspace = Workspace::migrated();
+    let workspace_lock = workspace.workspace().join(".lock");
+    if workspace_lock.exists() {
+        fs::remove_file(&workspace_lock).unwrap();
+    }
     let generation_before = storage::read_current(&workspace.lance())
         .unwrap()
         .unwrap()
@@ -208,12 +307,14 @@ fn unchanged_tree_is_a_noop() {
         generation_before, generation_after,
         "unchanged read published a new generation"
     );
+    assert!(
+        !workspace_lock.exists(),
+        "an unchanged read must not leave a workspace lock behind"
+    );
 }
 
-/// Bounded scan: many files, few edits, one reconcile report (s5).
-/// The spec's p95 bound is 50 ms for the lazy-sync decision; the test
-/// measures the reconcile decision itself (capture + plan) rather than the
-/// whole process spawn, which is dominated by binary startup.
+/// Bounded whole-command scan: many files and a small set of edits (s5).
+/// This does not measure the specified 50 ms p95 decision-time target.
 #[test]
 fn many_files_bounded_cost() {
     let workspace = Workspace::migrated();
@@ -243,24 +344,46 @@ fn many_files_bounded_cost() {
         fs::write(path, source).unwrap();
     }
 
+    let before = workspace.current_manifest();
+    let old_digests: Vec<_> = (0..3)
+        .map(|i| {
+            before
+                .source_entries
+                .iter()
+                .find(|entry| entry.canonical_key == format!("note-bulk-{i}"))
+                .unwrap()
+                .source_digest
+                .clone()
+        })
+        .collect();
     let start = Instant::now();
     let output = workspace.run_ok(&["list", "--type", "note"]);
     let elapsed = start.elapsed();
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(
         stdout.contains("edited body") || stdout.contains("NOTE-000"),
         "list missed the corpus\nstdout:\n{stdout}"
     );
+    let after = workspace.current_manifest();
+    assert_ne!(before.generation_id, after.generation_id);
+    assert_ne!(before.source_set_digest, after.source_set_digest);
+    for (i, old_digest) in old_digests.iter().enumerate() {
+        let entry = after
+            .source_entries
+            .iter()
+            .find(|entry| entry.canonical_key == format!("note-bulk-{i}"))
+            .unwrap();
+        assert_ne!(old_digest, &entry.source_digest);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("reconciled: 3 file(s)"),
-        "expected a three-file reconcile report\nstderr:\n{stderr}"
+        "the three-file publication must report its exact reconciled count: {stderr}"
     );
     assert!(
         elapsed < Duration::from_secs(60),
-        "lazy sync on ~125 files took {elapsed:?} — the decision is a scan, \
-         not an unbounded walk"
+        "lazy sync on ~125 files took {elapsed:?} — whole-command time must remain bounded"
     );
 }
 

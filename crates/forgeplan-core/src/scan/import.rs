@@ -1262,6 +1262,25 @@ mod tests {
             .await
             .unwrap()
     }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_legacy_initialization_refuses_without_workspace_changes() {
+        let (_tmp, ws) = workspace().await;
+        let lock = guard(&ws).await;
+        let before = inventory(&ws);
+        let error = LanceStore::init_new(&ws, &lock)
+            .await
+            .err()
+            .expect("Windows must refuse legacy identity initialization");
+        assert!(
+            error
+                .to_string()
+                .contains("legacy identity initialization is unavailable on Windows"),
+            "{error}"
+        );
+        assert_eq!(inventory(&ws), before);
+        assert!(!ws.join("lance").exists());
+    }
 
     fn source(tmp: &Path, rel: &str, body: &str) -> PathBuf {
         let path = tmp.join(rel);
@@ -1672,6 +1691,7 @@ mod tests {
         assert!(!ws.join("prds/PRD-003-new.md").exists());
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn invalid_whitespace_slug_uses_identical_key_in_markdown_and_index() {
         let (tmp, ws) = workspace().await;
@@ -1830,6 +1850,9 @@ mod tests {
             for prepared in [false, true] {
                 let (tmp, ws) = workspace().await;
                 let lock = guard(&ws).await;
+                if cfg!(windows) && legacy_enabled {
+                    continue;
+                }
                 let store = if legacy_enabled {
                     Some(LanceStore::init_new(&ws, &lock).await.unwrap())
                 } else {
@@ -1915,6 +1938,7 @@ mod tests {
     /// too, together with the document's own `depth` and `valid_until` — a
     /// row that loses the parent or the metadata misreports the document it
     /// indexes.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn apply_keeps_unresolved_parents_and_metadata_in_the_legacy_row() {
         let (tmp, ws) = workspace().await;
@@ -1992,6 +2016,7 @@ mod tests {
     /// leave the shared alias an explicit ambiguity — never a silent winner
     /// (SPEC-009 "One resolution algorithm", rule 3). The derived index
     /// refuses the shared alias for the same reason.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn imported_documents_sharing_a_display_id_stay_separate_by_key() {
         let (tmp, ws) = workspace().await;
@@ -2051,6 +2076,9 @@ mod tests {
         for legacy_enabled in [false, true] {
             let (tmp, ws) = workspace().await;
             let lock = guard(&ws).await;
+            if cfg!(windows) && legacy_enabled {
+                continue;
+            }
             let store = if legacy_enabled {
                 Some(LanceStore::init_new(&ws, &lock).await.unwrap())
             } else {
@@ -2176,6 +2204,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn a_dry_run_on_a_legacy_workspace_creates_no_row() {
         let (tmp, ws) = workspace().await;
@@ -2215,6 +2244,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn legacy_preview_requires_and_reuses_shared_read_permit() {
         let (tmp, ws) = workspace().await;
@@ -2790,6 +2820,7 @@ mod tests {
 
     /// On a legacy workspace the same call still takes the derived row, and
     /// the row agrees with the file the import just wrote.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn a_legacy_workspace_still_receives_the_derived_row() {
         let (tmp, ws) = workspace().await;
@@ -2828,6 +2859,7 @@ mod tests {
     }
 
     /// An orphaned row cannot be safely attributed to an imported document.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn an_orphaned_legacy_row_is_refused_without_mutation() {
         let (tmp, ws) = workspace().await;

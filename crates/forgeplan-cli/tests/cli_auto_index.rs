@@ -1,8 +1,7 @@
 //! Auto-indexing surface on the DEFAULT (identity-v5, non-migrated) layout:
 //!
 //! - `forgeplan watch` — a real file write under `.forgeplan/` must trigger a
-//!   live `SYNC <id>` of the LanceDB index (proven by `forgeplan get` seeing
-//!   the new body).
+//!   live `SYNC <id>` of the LanceDB index.
 //! - `forgeplan git-sync --since <ref>` — a change that arrived via a Git
 //!   operation (simulated by rewriting the file behind the binary's back)
 //!   must be picked up by the `--since` diff path.
@@ -129,10 +128,14 @@ impl WatchProc {
             match self.rx.recv_timeout(left.min(Duration::from_millis(200))) {
                 Ok(b) => self.captured.push(b as char),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => panic!(
-                    "watch stdout closed before {needles:?}; captured:\n{}",
-                    self.captured
-                ),
+                Err(_) => {
+                    self.drain();
+                    let status = self.child.try_wait().unwrap();
+                    panic!(
+                        "watch stdout closed before {needles:?}; status: {status:?}; captured:\n{}\nstderr:\n{}",
+                        self.captured, self.captured_err
+                    )
+                }
             }
         }
     }
@@ -195,12 +198,12 @@ fn watch_default_layout_acknowledges_change_without_legacy_sync() {
 }
 
 /// `watch --constellation` on the default layout takes the maintenance-host
-/// path: a file change produces an INDEX/SCAN pass line (not legacy SYNC).
-#[test]
-fn watch_constellation_pass_indexes_the_change() {
+/// path: a file change is visible in a newly published pinned generation.
+#[tokio::test]
+async fn watch_constellation_pass_indexes_the_change() {
     let tmp = TempDir::new().unwrap();
     init_workspace(&tmp);
-    new_artifact(&tmp, "prd", "Watched PRD 2");
+    let id = new_artifact(&tmp, "prd", "Watched PRD 2");
 
     let mut watcher = WatchProc::start_args(&tmp, &["watch", "--constellation"]);
     let banner = watcher.wait_for("(Ctrl+C to stop)", 15);
@@ -208,6 +211,12 @@ fn watch_constellation_pass_indexes_the_change() {
         banner.contains("constellation index on"),
         "banner: {banner}"
     );
+
+    let lance = tmp.path().join(".forgeplan/lance");
+    let before = forgeplan_core::constellation::facade::get_pinned_artifact(&lance, &id)
+        .await
+        .unwrap();
+    let before_generation = before.generation_id;
 
     let path = tmp
         .path()
@@ -220,13 +229,199 @@ fn watch_constellation_pass_indexes_the_change() {
     let body = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, format!("{body}\nconstellation-watched-sentinel\n")).unwrap();
 
-    // Maintenance host reports INDEX <gen> or SCAN <gen> per pass.
-    let out = watcher.wait_for_any(&["INDEX ", "SCAN "], 60);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let pinned = forgeplan_core::constellation::facade::get_pinned_artifact(&lance, &id)
+            .await
+            .unwrap();
+        let published_body = pinned.result.unwrap().unwrap().body;
+        if pinned.generation_id != before_generation
+            && published_body
+                .as_deref()
+                .is_some_and(|body| body.contains("constellation-watched-sentinel"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watch did not publish the changed body in a new generation"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     drop(watcher);
+}
+
+#[tokio::test]
+async fn list_profiling_reports_only_completed_managed_reads() {
+    let tmp = TempDir::new().unwrap();
+    init_workspace(&tmp);
+    let id = new_artifact(&tmp, "prd", "Timing original");
+    let second_id = new_artifact(&tmp, "prd", "Timing second");
+    let third_id = new_artifact(&tmp, "prd", "Timing third");
+    forgeplan()
+        .arg("index")
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+
+    let path = tmp
+        .path()
+        .join(".forgeplan/prds")
+        .read_dir()
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .find(|path| {
+            path.extension().is_some_and(|ext| ext == "md")
+                && std::fs::read_to_string(path).is_ok_and(|body| body.contains("Timing original"))
+        })
+        .expect("canonical PRD");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let changed = original.replace("Timing original", "Timing updated");
+    assert_ne!(changed, original);
+    std::fs::write(&path, changed).unwrap();
+    let output = forgeplan()
+        .args(["list", "--json"])
+        .env_remove("FORGEPLAN_RECONCILE_TIMING")
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
     assert!(
-        out.contains("INDEX") || out.contains("SCAN"),
-        "maintenance pass must report; got:\n{out}"
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("reconciled: 1 file(s)"), "{stderr}");
+    assert!(
+        !stderr.contains("forgeplan_reconcile_profile_v1"),
+        "{stderr}"
+    );
+    let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == id && row["title"] == "Timing updated")
+    );
+    let lance = tmp.path().join(".forgeplan/lance");
+    let pinned = forgeplan_core::constellation::facade::get_pinned_artifact(&lance, &id)
+        .await
+        .unwrap();
+    assert_eq!(pinned.result.unwrap().unwrap().title, "Timing updated");
+    let current_path = lance.join("CURRENT.json");
+    let current = std::fs::read(&current_path).unwrap();
+
+    let started = Instant::now();
+    let output = forgeplan()
+        .args(["list", "--json"])
+        .env("FORGEPLAN_RECONCILE_TIMING", "1")
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    let whole = started.elapsed().as_nanos();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("reconciled:"), "{stderr}");
+    let lines: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("forgeplan_reconcile_profile_v1 elapsed_ns="))
+        .collect();
+    assert_eq!(lines.len(), 1, "{stderr}");
+    let elapsed: u128 = lines[0].parse().unwrap();
+    assert!(
+        elapsed <= whole,
+        "phase {elapsed} exceeds whole command {whole}"
+    );
+    assert_eq!(std::fs::read(&current_path).unwrap(), current);
+    let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == id && row["title"] == "Timing updated")
+    );
+
+    let expected = [
+        (&id, "Timing updated", "Timing batch one", "phase-batch-one"),
+        (
+            &second_id,
+            "Timing second",
+            "Timing batch two",
+            "phase-batch-two",
+        ),
+        (
+            &third_id,
+            "Timing third",
+            "Timing batch three",
+            "phase-batch-three",
+        ),
+    ];
+    for (_, old, title, sentinel) in &expected {
+        let path = tmp
+            .path()
+            .join(".forgeplan/prds")
+            .read_dir()
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .find(|path| std::fs::read_to_string(path).is_ok_and(|body| body.contains(*old)))
+            .expect("batch artifact");
+        let body = std::fs::read_to_string(&path).unwrap();
+        let changed = body.replace(*old, title);
+        assert_ne!(changed, body);
+        std::fs::write(path, format!("{changed}\n{sentinel}\n")).unwrap();
+    }
+    let started = Instant::now();
+    let output = forgeplan()
+        .args(["list", "--json"])
+        .env("FORGEPLAN_RECONCILE_TIMING", "1")
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    let whole = started.elapsed().as_nanos();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| *line == "reconciled: 3 file(s)")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    let lines: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("forgeplan_reconcile_profile_v1 elapsed_ns="))
+        .collect();
+    assert_eq!(lines.len(), 1, "{stderr}");
+    assert!(lines[0].parse::<u128>().unwrap() <= whole);
+    assert_ne!(std::fs::read(&current_path).unwrap(), current);
+    let list: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    for (id, _, title, sentinel) in expected {
+        assert!(
+            list.as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == id.as_str() && row["title"] == title)
+        );
+        let pinned = forgeplan_core::constellation::facade::get_pinned_artifact(&lance, id)
+            .await
+            .unwrap();
+        let row = pinned.result.unwrap().unwrap();
+        assert_eq!(row.title, title);
+        assert!(
+            row.body
+                .as_deref()
+                .is_some_and(|body| body.contains(sentinel))
+        );
+    }
 }
 
 /// `--constellation` additionally runs the constellation maintenance pass on

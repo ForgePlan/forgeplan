@@ -5,6 +5,18 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "tract-engine")]
 pub mod tract_engine;
 
+#[cfg(feature = "tract-engine")]
+mod worker;
+#[cfg(feature = "semantic-search")]
+pub(crate) use worker::identity_snapshot_digest_controlled;
+#[cfg(feature = "semantic-search")]
+pub use worker::resolve_profile_controlled;
+#[cfg(feature = "tract-engine")]
+pub use worker::{
+    ModelWorkerControl, obtain_model_until, obtain_model_until_controlled,
+    run_internal_model_worker_if_requested,
+};
+
 /// Metadata-only tokenizer loading and the immutable section layout.
 ///
 /// Unconditional, unlike [`tract_engine`]: section windows are measured in
@@ -277,8 +289,13 @@ mod inner {
     /// `&self`: relaxing it would be a silent API widening, and callers hold
     /// `let mut embedder` today.
     pub struct Embedder {
-        engine: TractEmbedder,
+        engine: Engine,
         model_name: String,
+    }
+
+    enum Engine {
+        Local(Box<TractEmbedder>),
+        Isolated(super::worker::ModelWorker),
     }
 
     impl Embedder {
@@ -305,7 +322,36 @@ mod inner {
             let engine =
                 TractEmbedder::from_snapshot(snapshot, model_name, embedding_dim(model_name))?;
             Ok(Self {
-                engine,
+                engine: Engine::Local(Box::new(engine)),
+                model_name: model_name.to_string(),
+            })
+        }
+
+        /// Open a cached snapshot in an owned worker, without downloading.
+        pub fn isolated_from_snapshot(
+            snapshot: &Path,
+            model_name: &str,
+            deadline: std::time::Instant,
+        ) -> anyhow::Result<Self> {
+            let engine = super::worker::ModelWorker::open(snapshot, model_name, deadline)?;
+            Ok(Self {
+                engine: Engine::Isolated(engine),
+                model_name: model_name.to_string(),
+            })
+        }
+
+        /// Open an isolated snapshot with a control created before the opening thread starts.
+        pub fn isolated_from_snapshot_controlled(
+            snapshot: &Path,
+            model_name: &str,
+            deadline: std::time::Instant,
+            control: &super::ModelWorkerControl,
+        ) -> anyhow::Result<Self> {
+            let engine = super::worker::ModelWorker::open_controlled(
+                snapshot, model_name, deadline, control,
+            )?;
+            Ok(Self {
+                engine: Engine::Isolated(engine),
                 model_name: model_name.to_string(),
             })
         }
@@ -354,7 +400,7 @@ mod inner {
             })?;
 
             Ok(Self {
-                engine,
+                engine: Engine::Local(Box::new(engine)),
                 model_name: model_name.to_string(),
             })
         }
@@ -366,17 +412,52 @@ mod inner {
 
         /// Embedding dimension for current model.
         pub fn dim(&self) -> usize {
-            self.engine.dim()
+            match &self.engine {
+                Engine::Local(engine) => engine.dim(),
+                Engine::Isolated(engine) => engine.dim(),
+            }
+        }
+
+        /// The verified snapshot and original deadline of an isolated worker.
+        /// Local engines have no process-bound deadline and return `None`.
+        pub fn isolated_binding(&self) -> Option<(&Path, std::time::Instant)> {
+            match &self.engine {
+                Engine::Local(_) => None,
+                Engine::Isolated(worker) => Some(worker.binding()),
+            }
         }
 
         /// Embed a single text.
         pub fn embed(&mut self, text: &str) -> anyhow::Result<Vec<f32>> {
-            self.engine.embed(text)
+            match &mut self.engine {
+                Engine::Local(engine) => engine.embed(text),
+                Engine::Isolated(engine) => Ok(engine.embed_batch(&[text])?.remove(0)),
+            }
+        }
+
+        /// Embed in an isolated worker, stopping and reaping it if `give_up`
+        /// requests cancellation. Local engines cannot provide this guarantee.
+        pub fn embed_controlled(
+            &mut self,
+            text: &str,
+            give_up: &dyn Fn() -> bool,
+        ) -> anyhow::Result<Vec<f32>> {
+            match &mut self.engine {
+                Engine::Local(_) => Err(anyhow::anyhow!(
+                    "controlled embedding requires an isolated worker"
+                )),
+                Engine::Isolated(engine) => Ok(engine
+                    .embed_batch_controlled(&[text], Some(give_up))?
+                    .remove(0)),
+            }
         }
 
         /// Embed multiple texts in batch.
         pub fn embed_batch(&mut self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
-            self.engine.embed_batch(texts)
+            match &mut self.engine {
+                Engine::Local(engine) => engine.embed_batch(texts),
+                Engine::Isolated(engine) => engine.embed_batch(texts),
+            }
         }
     }
 
@@ -460,6 +541,73 @@ mod inner {
                     .unwrap_or_default(),
                 snapshot_root: snapshot,
             })
+        }
+    }
+
+    #[cfg(test)]
+    mod isolated_tests {
+        use super::*;
+
+        #[test]
+        fn controlled_embed_cancels_inflight_child_and_rejects_later_requests() {
+            let (_cache, snapshot) = super::super::worker::tests::snapshot();
+            let worker = super::super::worker::tests::open("blocked", &snapshot).unwrap();
+            let mut embedder = Embedder {
+                engine: Engine::Isolated(worker),
+                model_name: "bge-m3".to_owned(),
+            };
+            let error = embedder
+                .embed_controlled("first", &|| snapshot.join("admitted").is_file())
+                .unwrap_err();
+            assert!(snapshot.join("admitted").is_file());
+            assert!(error.to_string().contains("cancelled"));
+            assert!(embedder.embed("later").is_err());
+        }
+
+        #[test]
+        fn isolated_binding_preserves_verified_snapshot_and_worker_deadline() {
+            let (_cache, snapshot) = super::super::worker::tests::snapshot();
+            let (worker, deadline) = super::super::worker::tests::open_with_deadline(&snapshot);
+            let mut embedder = Embedder {
+                engine: Engine::Isolated(worker),
+                model_name: "bge-m3".to_owned(),
+            };
+            assert_eq!(
+                embedder.isolated_binding(),
+                Some((snapshot.as_path(), deadline))
+            );
+            assert_ne!(
+                embedder.isolated_binding(),
+                Some((snapshot.with_file_name("other").as_path(), deadline))
+            );
+            assert_ne!(
+                embedder.isolated_binding(),
+                Some((
+                    snapshot.as_path(),
+                    deadline + std::time::Duration::from_secs(1)
+                ))
+            );
+            assert_eq!(embedder.embed("first").unwrap(), vec![15.0; 1024]);
+            assert_eq!(
+                embedder.isolated_binding(),
+                Some((snapshot.as_path(), deadline))
+            );
+        }
+        #[test]
+        fn embedder_routes_single_and_batched_inputs_through_same_worker() {
+            let (_cache, snapshot) = super::super::worker::tests::snapshot();
+            let worker = super::super::worker::tests::open("normal", &snapshot).unwrap();
+            let mut embedder = Embedder {
+                engine: Engine::Isolated(worker),
+                model_name: "bge-m3".to_owned(),
+            };
+            assert_eq!(embedder.model_name(), "bge-m3");
+            assert_eq!(embedder.dim(), 1024);
+            assert_eq!(embedder.embed("first").unwrap(), vec![15.0; 1024]);
+            assert_eq!(
+                embedder.embed_batch(&["one", "second"]).unwrap(),
+                vec![vec![23.0; 1024], vec![26.0; 1024]]
+            );
         }
     }
 }

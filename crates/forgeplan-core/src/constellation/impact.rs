@@ -29,7 +29,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -38,9 +37,7 @@ use crate::artifact::canonical_key::{
 };
 
 use super::ConstellationError;
-use super::capture::{
-    CaptureLimits, CaptureRequest, capture_canonical_census, parse_artifact_file,
-};
+use super::capture::parse_read_captured_artifact;
 use super::federation::{
     QueryMode, SourceChannel, SourceFailure, SourceRef, SourceSpec, failure_is_fatal,
     source_id_for, source_unavailable,
@@ -124,7 +121,7 @@ pub struct UnresolvedEdge {
 }
 
 /// The full report.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ImpactReport {
     pub changed: String,
     pub bounds: ImpactBoundsSerde,
@@ -139,10 +136,25 @@ pub struct ImpactReport {
     pub sources: Vec<SourceRef>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ImpactBoundsSerde {
     pub max_depth: usize,
     pub max_nodes: usize,
+}
+
+/// Presentation copy; internal paths remain available for bound operations.
+pub fn public_impact(report: &ImpactReport) -> ImpactReport {
+    let mut public = report.clone();
+    for source in &mut public.sources {
+        *source = super::federation::public_source(source);
+    }
+    for node in &mut public.impacted {
+        node.source = super::federation::public_source(&node.source);
+    }
+    for failure in &mut public.failures {
+        *failure = super::federation::public_failure(failure);
+    }
+    public
 }
 
 /// One node in a source's graph.
@@ -167,6 +179,7 @@ pub(crate) struct SourceGraph {
     pub(crate) by_display: HashMap<String, Vec<String>>,
     /// (from canonical_key, target-as-written, relation)
     pub(crate) edges: Vec<(String, String, String)>,
+    conflicts: Vec<ArtifactCandidate>,
 }
 
 impl SourceGraph {
@@ -190,7 +203,11 @@ impl SourceGraph {
             .map(|key| &self.nodes[key].candidate);
         resolve_borrowed(
             target,
-            exact.into_iter().map(|node| &node.candidate).chain(aliases),
+            exact
+                .into_iter()
+                .map(|node| &node.candidate)
+                .chain(aliases)
+                .chain(self.conflicts.iter()),
             structural,
         )
     }
@@ -198,9 +215,26 @@ impl SourceGraph {
 
 fn build_graph(source: SourceRef, artifacts: Vec<GraphArtifact>) -> SourceGraph {
     let mut nodes = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut duplicate_keys = HashSet::new();
+    for artifact in &artifacts {
+        if !seen.insert(artifact.canonical_key.clone()) {
+            duplicate_keys.insert(artifact.canonical_key.clone());
+        }
+    }
+    let mut conflicts = Vec::new();
     let mut by_display = HashMap::new();
     let mut edges = Vec::new();
     for a in artifacts {
+        if duplicate_keys.contains(&a.canonical_key) {
+            conflicts.push(ArtifactCandidate {
+                canonical_key: a.canonical_key,
+                display_id: a.display_id.unwrap_or_default(),
+                title: a.title,
+                relative_path: a.relative_path.unwrap_or_default().into(),
+            });
+            continue;
+        }
         if let Some(d) = &a.display_id {
             let alias = normalize_display_id(d).unwrap_or_else(|| d.clone());
             by_display
@@ -236,6 +270,7 @@ fn build_graph(source: SourceRef, artifacts: Vec<GraphArtifact>) -> SourceGraph 
         nodes,
         by_display,
         edges,
+        conflicts,
     }
 }
 
@@ -249,124 +284,127 @@ struct GraphArtifact {
     edges: Vec<(String, String)>,
 }
 
-/// Build one live source's graph on whichever channel it honestly
-/// offers — the pinned relations table when a generation is published,
-/// parsed frontmatter links otherwise. `pub(crate)` for
-/// [`super::graph`], which emits the raw set instead of walking it.
-pub(crate) async fn source_graph_live(spec: &SourceSpec) -> Result<SourceGraph, SourceFailure> {
-    let canonical = super::federation::resolve_source(spec)?;
-    let source = SourceRef {
-        source_id: source_id_for(&canonical),
-        path: canonical.display().to_string(),
-        channel: SourceChannel::Markdown,
-        version_key: String::new(),
-        source_set_digest: None,
-    };
-    // A published source answers from its pinned graph — the same rule
-    // federation reads obey: a broken index is a failure, not a downgrade.
-    let index_root = canonical.join("lance");
-    let published = index_root.join(super::storage::CURRENT_FILE_NAME).is_file();
-    if published {
-        let graph = super::facade::list_pinned_graph(&index_root)
-            .await
-            .map_err(|e| SourceFailure {
-                path: spec.path.display().to_string(),
-                reason: format!("{e}"),
-            })?;
-        let mut s = source;
-        s.channel = SourceChannel::Pinned;
-        s.version_key = graph.generation_id;
-        s.source_set_digest = Some(graph.source_set_digest);
-        let artifacts = graph
-            .nodes
-            .into_iter()
-            .map(|(k, d, t, kind)| GraphArtifact {
-                canonical_key: k,
-                display_id: d,
-                title: t,
-                kind,
-                relative_path: None,
-                edges: Vec::new(),
-            })
-            .collect::<Vec<_>>();
-        let mut g = build_graph(s, artifacts);
-        g.edges = graph.edges;
-        return Ok(g);
-    }
-    let captured =
-        capture_canonical_census(&CaptureRequest::new(&canonical), CaptureLimits::default())
-            .await
-            .map_err(|e| SourceFailure {
-                path: spec.path.display().to_string(),
-                reason: format!("{e}"),
-            })?;
-    if !captured.is_complete() {
+pub(crate) async fn source_graph_registered(
+    binding: &super::federation::RegisteredSourceBinding,
+    budget: &mut super::capture::CaptureBudget,
+) -> Result<SourceGraph, SourceFailure> {
+    let basis = super::federation::select_registered_source(binding, budget).await?;
+    let capture = basis.census();
+    if !super::federation::lexical_complete(capture) {
         return Err(SourceFailure {
-            path: spec.path.display().to_string(),
-            reason: format!(
-                "canonical source capture is incomplete: {:?}",
-                captured.diagnostics
-            ),
+            path: binding.spec.path.display().to_string(),
+            reason: "canonical source graph has unreadable content".into(),
         });
     }
-    let mut s = source;
-    s.version_key = captured.source_set_digest.clone();
-    s.source_set_digest = Some(captured.source_set_digest.clone());
-    let artifacts = captured
-        .artifacts
+    let source = super::federation::registered_source_ref(binding, &basis);
+    let mut artifacts = Vec::new();
+    for a in capture
+        .artifacts()
         .iter()
-        .map(|a| GraphArtifact {
+        .chain(capture.conflict_artifacts())
+    {
+        let relative_path =
+            super::federation::checked_relative_path(&a.relative_path).map_err(|_| {
+                SourceFailure {
+                    path: binding.spec.path.display().to_string(),
+                    reason: "unsafe artifact path".into(),
+                }
+            })?;
+        artifacts.push(GraphArtifact {
             canonical_key: a.canonical_key.clone(),
             display_id: Some(a.display_id.clone()),
             title: a.title.clone(),
             kind: a.kind.clone(),
-            relative_path: Some(a.relative_path.clone()),
+            relative_path: Some(relative_path),
             edges: a
                 .outgoing
                 .iter()
                 .map(|e| (e.target.clone(), e.relation.clone()))
                 .collect(),
-        })
-        .collect();
-    Ok(build_graph(s, artifacts))
+        });
+    }
+    for a in capture.lexical_invalid_links() {
+        let relative_path =
+            super::federation::checked_relative_path(&a.relative_path).map_err(|_| {
+                SourceFailure {
+                    path: binding.spec.path.display().to_string(),
+                    reason: "unsafe artifact path".into(),
+                }
+            })?;
+        artifacts.push(GraphArtifact {
+            canonical_key: a.canonical_key.clone(),
+            display_id: Some(a.display_id.clone()),
+            title: a.title.clone(),
+            kind: a.kind.clone(),
+            relative_path: Some(relative_path),
+            edges: Vec::new(),
+        });
+    }
+    Ok(build_graph(source, artifacts))
 }
 
 /// The same graph for one snapshot source, parsed out of pinned Git
 /// objects. `pub(crate)` for [`super::graph`].
-pub(crate) fn source_graph_snapshot(entry: &SnapshotSourceEntry) -> Result<SourceGraph, String> {
-    let repo = PathBuf::from(&entry.checkout_root);
-    let names =
-        super::snapshot::list_files_at(&repo, &entry.git_oid).map_err(|e| format!("{e}"))?;
+pub(crate) fn source_graph_snapshot(
+    entry: &SnapshotSourceEntry,
+    operation: &mut super::capture::CaptureBudget,
+) -> Result<SourceGraph, String> {
+    let root =
+        super::snapshot::open_snapshot_source(entry, operation).map_err(|e| format!("{e}"))?;
+    let mut budget = operation.snapshot_source();
+    let names = super::snapshot::list_files_at(&root, &mut budget, &entry.git_oid)
+        .map_err(|e| format!("{e}"))?;
     let mut artifacts = Vec::new();
-    let mut canonical_keys = HashSet::new();
+    let mut digest = super::snapshot::SnapshotDigest::new();
     for rel in &names {
-        let bytes = super::snapshot::read_file_at(&repo, &entry.git_oid, rel)
+        super::federation::checked_relative_path(rel)
+            .map_err(|_| "unsafe artifact path".to_string())?;
+        let bytes = super::snapshot::read_file_at(&root, &mut budget, &entry.git_oid, rel)
             .map_err(|e| format!("{e}"))?;
-        let p = parse_artifact_file(
-            rel,
-            Arc::from(&bytes[..]),
-            super::jobs::DEFAULT_BODY_PREFIX_CHARS,
-        )
-        .map_err(|error| format!("artifact {rel} could not be parsed: {error}"))?;
-        if !canonical_keys.insert(p.canonical_key.clone()) {
-            return Err(format!(
-                "snapshot contains conflicting canonical key `{}`",
-                p.canonical_key
-            ));
+        digest.observe(rel, &bytes);
+        let parsed = parse_read_captured_artifact(rel, bytes)
+            .map_err(|error| format!("artifact {rel} could not be parsed: {error}"))?;
+        let (artifact, diagnostics) = match parsed {
+            super::capture::CanonicalReadArtifact::Complete(p) => {
+                let edges = p
+                    .outgoing
+                    .iter()
+                    .map(|e| (e.target.clone(), e.relation.clone()))
+                    .collect();
+                (
+                    GraphArtifact {
+                        canonical_key: p.canonical_key,
+                        display_id: Some(p.display_id),
+                        title: p.title,
+                        kind: p.kind,
+                        relative_path: Some(p.relative_path),
+                        edges,
+                    },
+                    p.diagnostics,
+                )
+            }
+            super::capture::CanonicalReadArtifact::InvalidLinks(p) => (
+                GraphArtifact {
+                    canonical_key: p.canonical_key,
+                    display_id: Some(p.display_id),
+                    title: p.title,
+                    kind: p.kind,
+                    relative_path: Some(p.relative_path),
+                    edges: Vec::new(),
+                },
+                p.diagnostics,
+            ),
+        };
+        if diagnostics
+            .iter()
+            .any(|d| d.code != super::DiagnosticCode::InvalidLinks)
+        {
+            return Err(format!("artifact {rel} has unreadable content"));
         }
-        artifacts.push(GraphArtifact {
-            canonical_key: p.canonical_key.clone(),
-            display_id: Some(p.display_id.clone()),
-            title: p.title.clone(),
-            kind: p.kind.clone(),
-            relative_path: Some(p.relative_path.clone()),
-            edges: p
-                .outgoing
-                .iter()
-                .map(|e| (e.target.clone(), e.relation.clone()))
-                .collect(),
-        });
+        artifacts.push(artifact);
     }
+    digest.verify(entry).map_err(|e| format!("{e}"))?;
+    budget.finish().map_err(|e| format!("{e}"))?;
     let source = SourceRef {
         source_id: format!(
             "src:{}",
@@ -634,18 +672,29 @@ pub async fn impact_live(
     bounds: ImpactBounds,
     mode: QueryMode,
 ) -> Result<ImpactReport, ConstellationError> {
+    let mut budget = super::capture::CaptureBudget::default();
+    let selected = super::federation::bind_ad_hoc_sources(specs, &mut budget);
+    impact_registered(&selected, changed, bounds, mode, &mut budget).await
+}
+
+/// Impact over roots already bound by registry selection.
+pub async fn impact_registered(
+    sources: &super::federation::RegisteredSources,
+    changed: &str,
+    bounds: ImpactBounds,
+    mode: QueryMode,
+    budget: &mut super::capture::CaptureBudget,
+) -> Result<ImpactReport, ConstellationError> {
     let (bare, qualifier) = super::federation::parse_qualified_ref(changed);
-    if let Some(q) = qualifier
-        && super::federation::specs_matching(specs, q).is_empty()
-    {
+    if qualifier.is_some_and(|q| sources.matching(q).is_empty()) {
         return Err(ConstellationError::SourceUnavailable {
-            detail: format!("qualifier @{q} matches no source in this scope"),
+            detail: "qualifier matches no source in this scope".into(),
         });
     }
     let mut graphs = Vec::new();
     let mut selected = Vec::new();
     let mut report = ImpactReport {
-        changed: changed.to_string(),
+        changed: changed.to_owned(),
         bounds: ImpactBoundsSerde {
             max_depth: bounds.max_depth,
             max_nodes: bounds.max_nodes,
@@ -657,20 +706,21 @@ pub async fn impact_live(
         failures: Vec::new(),
         sources: Vec::new(),
     };
-    for spec in specs {
-        match source_graph_live(spec).await {
+    for binding in &sources.bindings {
+        match source_graph_registered(binding, budget).await {
             Ok(graph) => {
                 selected.push(qualifier.is_none_or(|q| {
-                    !super::federation::specs_matching(std::slice::from_ref(spec), q).is_empty()
+                    binding.spec.path.display().to_string().contains(q)
+                        || graph.source.source_id.starts_with(q)
                 }));
                 report.sources.push(graph.source.clone());
                 graphs.push(graph);
             }
-            Err(f) => {
-                if failure_is_fatal(spec, mode) {
-                    return Err(source_unavailable(&f));
+            Err(failure) => {
+                if failure_is_fatal(&binding.spec, mode) {
+                    return Err(source_unavailable(&failure));
                 }
-                report.failures.push(f);
+                report.failures.push(failure);
             }
         }
     }
@@ -718,8 +768,9 @@ pub fn impact_snapshot(
             .collect(),
         sources: Vec::new(),
     };
+    let mut operation = super::capture::CaptureBudget::default();
     for entry in &snapshot.sources {
-        match source_graph_snapshot(entry) {
+        match source_graph_snapshot(entry, &mut operation) {
             Ok(graph) => {
                 selected.push(
                     qualifier.is_none_or(|q| super::snapshot::entry_matches_qualifier(entry, q)),
@@ -1170,7 +1221,6 @@ mod tests {
         .unwrap();
         assert_eq!(partial.failures.len(), 1);
         assert_eq!(partial.failures[0].path, bad_root.display().to_string());
-        assert!(partial.failures[0].reason.contains("adrs/BROKEN.md"));
         assert_eq!(partial.sources.len(), 1);
         assert!(
             partial
@@ -1188,7 +1238,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canonical_key_collision_is_a_source_failure() {
+    async fn canonical_key_collision_is_not_resolved_as_a_unique_seed() {
         let good = ws();
         let bad = TempDir::new().unwrap();
         let bad_root = bad.path().join(".forgeplan");
@@ -1200,38 +1250,37 @@ mod tests {
             SourceSpec::new(good.path().join(".forgeplan")),
             SourceSpec::new(&bad_root),
         ];
-
-        let strict = impact_live(
+        let report = impact_live(
             &specs,
             "ADR-001",
             ImpactBounds::default(),
             QueryMode::Strict,
         )
         .await
-        .expect_err("duplicate canonical keys must refuse a strict impact report");
-        assert!(matches!(
-            strict,
-            ConstellationError::SourceUnavailable { .. }
-        ));
-
-        let partial = impact_live(
-            &specs,
-            "ADR-001",
-            ImpactBounds::default(),
-            QueryMode::AllowPartial,
-        )
-        .await
         .unwrap();
-        assert_eq!(partial.failures.len(), 1);
-        assert_eq!(partial.failures[0].path, bad_root.display().to_string());
-        assert!(partial.failures[0].reason.contains("IdentityCollision"));
-        assert_eq!(partial.sources.len(), 1);
+        assert!(report.failures.is_empty());
+        assert_eq!(report.sources.len(), 2);
         assert!(
-            partial
+            report
                 .impacted
                 .iter()
                 .all(|node| node.display_id.as_deref() != Some("ADR-777"))
         );
+        let error = impact_live(
+            &specs,
+            "ADR-777",
+            ImpactBounds::default(),
+            QueryMode::Strict,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ConstellationError::ResolveRead {
+                error: ResolveError::ConflictingCanonicalKey { .. },
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1265,7 +1314,6 @@ mod tests {
             std::fs::canonicalize(&report.failures[0].path).unwrap(),
             fp.canonicalize().unwrap()
         );
-        assert!(report.failures[0].reason.contains("adrs/BROKEN.md"));
         assert!(report.sources.is_empty());
         assert!(report.impacted.is_empty());
     }

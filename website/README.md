@@ -4,7 +4,7 @@ Forgeplan's Astro site: landing, Starlight user documentation, blog and embedded
 
 ## Stack
 
-- **Astro 6** — SSG, partial hydration (React islands)
+- **Astro 7** — SSG, partial hydration (React islands)
 - **Starlight** — docs portal (sidebar, Pagefind search)
 - **React 19** — interactive components (Hero animation)
 - **GSAP** — ScrollTrigger for Hero pin + crystallization animation
@@ -12,9 +12,11 @@ Forgeplan's Astro site: landing, Starlight user documentation, blog and embedded
 
 ## Development
 
+Use Node.js 22.23.4 or newer. CI uses Node.js 22.23.5.
+
 ```bash
 cd website
-npm install
+npm ci
 npm run dev      # http://localhost:4321
 npm run build    # static output in dist/
 ```

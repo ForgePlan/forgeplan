@@ -104,17 +104,35 @@ const BOUNDARY_RESERVE_TOKENS: usize = 8;
 pub const REQUIRED_METADATA_FILES: [&str; 3] =
     ["tokenizer.json", "tokenizer_config.json", "config.json"];
 
-/// SHA-256 of one metadata file's bytes, lowercase hex.
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push(char::from_digit((byte >> 4) as u32, 16).expect("nibble is a hex digit"));
-        out.push(char::from_digit((byte & 0x0f) as u32, 16).expect("nibble is a hex digit"));
+/// One observation of the three metadata files in `REQUIRED_METADATA_FILES` order.
+struct MetadataFiles {
+    bytes: [Vec<u8>; 3],
+    checksums: [[u8; 32]; 3],
+}
+
+impl MetadataFiles {
+    fn read(snapshot: &Path) -> Result<Self> {
+        let read = |relative: &str| {
+            let path = snapshot.join(relative);
+            std::fs::read(&path)
+                .with_context(|| format!("cannot read tokenizer metadata {}", path.display()))
+        };
+        let [tokenizer, tokenizer_config, config] = REQUIRED_METADATA_FILES;
+        let bytes = [read(tokenizer)?, read(tokenizer_config)?, read(config)?];
+        let checksums = bytes.each_ref().map(|bytes| Sha256::digest(bytes).into());
+        Ok(Self { bytes, checksums })
     }
-    out
+
+    fn matches(&self, layout: &SectionLayout) -> bool {
+        self.checksums
+            .iter()
+            .zip([
+                &layout.tokenizer_checksum,
+                &layout.tokenizer_config_checksum,
+                &layout.config_checksum,
+            ])
+            .all(|(digest, checksum)| hex_digits(digest).eq(checksum.bytes()))
+    }
 }
 
 /// The immutable token layout a capture was built under.
@@ -315,23 +333,16 @@ impl MetadataTokenizer {
     /// No weights, no graph, no network. Every failure names the file that
     /// failed rather than collapsing into "model unavailable".
     pub fn load(snapshot: &Path) -> Result<Self> {
-        let mut checksums: Vec<(String, String)> = Vec::with_capacity(3);
-        for relative in REQUIRED_METADATA_FILES {
-            let path = snapshot.join(relative);
-            let bytes = std::fs::read(&path)
-                .with_context(|| format!("cannot read tokenizer metadata {}", path.display()))?;
-            checksums.push((relative.to_string(), sha256_hex(&bytes)));
-        }
-        let checksum_of = |name: &str| {
-            checksums
-                .iter()
-                .find(|(file, _)| file == name)
-                .map(|(_, sum)| sum.clone())
-                .unwrap_or_default()
-        };
+        Self::from_metadata_files(snapshot, MetadataFiles::read(snapshot)?)
+    }
 
-        let tokenizer_config = read_json(&snapshot.join("tokenizer_config.json"))?;
-        let config = read_json(&snapshot.join("config.json"))?;
+    fn from_metadata_files(snapshot: &Path, files: MetadataFiles) -> Result<Self> {
+        let [tokenizer_bytes, tokenizer_config, config] = files.bytes;
+        let [_, tokenizer_config_file, config_file] = REQUIRED_METADATA_FILES;
+        let tokenizer_config =
+            parse_metadata_json(&tokenizer_config, snapshot, tokenizer_config_file)?;
+        // The inference loader alone applies padding. This loader still requires valid config.
+        parse_metadata_json(&config, snapshot, config_file)?;
 
         // Read the special-token budget straight off the post-processor, because
         // it is part of the layout's identity: the tokens the processor adds
@@ -349,7 +360,9 @@ impl MetadataTokenizer {
         //
         // A tokenizer with no post-processor adds nothing, and `map_or` gives
         // that the same honest `0` the old probe gave a degenerate tokenizer.
-        let tokenizer = tokenizers::Tokenizer::from_file(snapshot.join("tokenizer.json"))
+        let tokenizer_bytes = metadata_utf8(&tokenizer_bytes)
+            .map_err(|e| anyhow::anyhow!("cannot load tokenizer.json: {e}"))?;
+        let tokenizer = tokenizers::Tokenizer::from_bytes(tokenizer_bytes.as_bytes())
             .map_err(|e| anyhow::anyhow!("cannot load tokenizer.json: {e}"))?;
         let special_tokens = tokenizer
             .get_post_processor()
@@ -361,19 +374,18 @@ impl MetadataTokenizer {
             .filter(|value| value.is_finite() && *value > 0.0)
             .map(|value| value as usize);
 
+        let [
+            tokenizer_checksum,
+            tokenizer_config_checksum,
+            config_checksum,
+        ] = files.checksums.map(|digest| hex(&digest));
         let layout = SectionLayout::from_metadata(
-            checksum_of("tokenizer.json"),
-            checksum_of("tokenizer_config.json"),
-            checksum_of("config.json"),
+            tokenizer_checksum,
+            tokenizer_config_checksum,
+            config_checksum,
             model_max_length,
             special_tokens,
         );
-
-        // Pad configuration is not applied here: this tokenizer is only ever
-        // used to measure offsets and count tokens, never to produce a batch.
-        // The engine's own loader applies padding and truncation for the one
-        // place that actually runs inference.
-        let _ = config;
 
         Ok(Self {
             tokenizer,
@@ -650,18 +662,33 @@ pub fn has_all_metadata(dir: &Path) -> bool {
         .all(|relative| dir.join(relative).is_file())
 }
 
-fn read_json(path: &Path) -> Result<serde_json::Value> {
-    let raw =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    serde_json::from_str(&raw).with_context(|| format!("cannot parse {}", path.display()))
+fn parse_metadata_json(bytes: &[u8], snapshot: &Path, relative: &str) -> Result<serde_json::Value> {
+    let text = metadata_utf8(bytes)
+        .with_context(|| format!("cannot read {}", snapshot.join(relative).display()))?;
+    serde_json::from_slice(text.as_bytes())
+        .with_context(|| format!("cannot parse {}", snapshot.join(relative).display()))
+}
+
+fn metadata_utf8(bytes: &[u8]) -> std::io::Result<&str> {
+    // Keep the former read_to_string error: unavailable layout fingerprints include it.
+    std::str::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
+}
+
+fn hex_digits(bytes: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    bytes
+        .iter()
+        .flat_map(|&byte| [DIGITS[(byte >> 4) as usize], DIGITS[(byte & 0x0f) as usize]])
 }
 
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(char::from_digit((byte >> 4) as u32, 16).expect("nibble is a hex digit"));
-        out.push(char::from_digit((byte & 0x0f) as u32, 16).expect("nibble is a hex digit"));
-    }
+    out.extend(hex_digits(bytes).map(char::from));
     out
 }
 
@@ -710,14 +737,31 @@ impl LayoutResolution {
 /// fingerprint, which is what a no-semantic build and a semantic build with no
 /// cached model both legitimately report.
 pub fn resolve_layout_in(cache_dir: &Path, repo: &str) -> LayoutResolution {
+    resolve_layout_in_reusing(cache_dir, repo, None)
+}
+
+fn resolve_layout_in_reusing(
+    cache_dir: &Path,
+    repo: &str,
+    prepared: Option<&Arc<MetadataTokenizer>>,
+) -> LayoutResolution {
     let Some(snapshot) = find_metadata_snapshot(cache_dir, repo) else {
         return LayoutResolution::Unavailable(SectionLayout::unavailable(&format!(
             "no snapshot under {} holds all of {REQUIRED_METADATA_FILES:?}",
             cache_dir.display()
         )));
     };
-    match MetadataTokenizer::load(&snapshot) {
-        Ok(tokenizer) => LayoutResolution::Available(Arc::new(tokenizer)),
+    let resolved = MetadataFiles::read(&snapshot).and_then(|files| {
+        if let Some(tokenizer) = prepared
+            && tokenizer.snapshot_root() == snapshot.as_path()
+            && files.matches(tokenizer.layout())
+        {
+            return Ok(Arc::clone(tokenizer));
+        }
+        MetadataTokenizer::from_metadata_files(&snapshot, files).map(Arc::new)
+    });
+    match resolved {
+        Ok(tokenizer) => LayoutResolution::Available(tokenizer),
         Err(error) => LayoutResolution::Unavailable(SectionLayout::unavailable(&format!(
             "{snapshot:?}: {error:#}"
         ))),
@@ -726,6 +770,15 @@ pub fn resolve_layout_in(cache_dir: &Path, repo: &str) -> LayoutResolution {
 
 /// Resolve the layout from the process-wide model cache.
 pub fn resolve_layout(repo: &str) -> LayoutResolution {
+    resolve_layout_reusing(repo, None)
+}
+
+/// Re-observe the model cache, reusing a capture's tokenizer only if the
+/// selected snapshot and all three metadata checksums still match.
+pub(crate) fn resolve_layout_reusing(
+    repo: &str,
+    prepared: Option<&Arc<MetadataTokenizer>>,
+) -> LayoutResolution {
     // A test that must observe a *specific* layout sets one explicitly rather
     // than depending on whatever this machine happens to have downloaded.
     // Without this, a capture test that needs sections panics on a clean
@@ -733,10 +786,10 @@ pub fn resolve_layout(repo: &str) -> LayoutResolution {
     // ambient-state dependency this seam exists to remove.
     #[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
     if let Some(override_dir) = test_layout_cache::get() {
-        return resolve_layout_in(&override_dir, repo);
+        return resolve_layout_in_reusing(&override_dir, repo, prepared);
     }
 
-    resolve_layout_in(&crate::embed::resolve_cache_dir(), repo)
+    resolve_layout_in_reusing(&crate::embed::resolve_cache_dir(), repo, prepared)
 }
 
 /// A test-supplied model cache directory, consulted only by [`resolve_layout`].
@@ -1416,6 +1469,49 @@ mod tests {
         let layout = resolution.layout();
         assert!(!layout.is_available());
         assert_eq!(layout.fingerprint().len(), 64);
+    }
+
+    #[test]
+    fn a_prepared_tokenizer_does_not_hide_snapshot_or_metadata_changes() {
+        const REPO: &str = crate::constellation::jobs::DEFAULT_MODEL_REPO;
+        let cache = tempfile::TempDir::new().unwrap();
+        let repo = cache
+            .path()
+            .join(format!("models--{}", REPO.replace('/', "--")));
+        let first = repo.join("snapshots/first");
+        let second = repo.join("snapshots/second");
+        let main = repo.join("refs/main");
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        testing::write_snapshot(&first, 128).unwrap();
+        for file in REQUIRED_METADATA_FILES {
+            std::fs::copy(first.join(file), second.join(file)).unwrap();
+        }
+        std::fs::write(&main, "first\n").unwrap();
+        let original = resolve_layout_in(cache.path(), REPO);
+        assert_eq!(
+            original.tokenizer().unwrap().snapshot_root(),
+            first.as_path()
+        );
+
+        std::fs::write(&main, "second\n").unwrap();
+        let reselected = resolve_layout_in_reusing(cache.path(), REPO, original.tokenizer());
+        assert_eq!(
+            reselected.tokenizer().unwrap().snapshot_root(),
+            second.as_path()
+        );
+        assert_eq!(reselected.fingerprint(), original.fingerprint());
+
+        let changed = br#"{"model_max_length":256,"pad_token":"[SEP]"}"#;
+        std::fs::write(second.join("tokenizer_config.json"), changed).unwrap();
+        let refreshed = resolve_layout_in_reusing(cache.path(), REPO, reselected.tokenizer());
+        let layout = refreshed.tokenizer().unwrap().layout();
+        assert_eq!(layout.max_tokens, 256);
+        assert_eq!(
+            layout.tokenizer_config_checksum,
+            hex(&Sha256::digest(changed))
+        );
+        assert_ne!(refreshed.fingerprint(), reselected.fingerprint());
     }
 
     // -----------------------------------------------------------------------

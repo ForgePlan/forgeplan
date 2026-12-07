@@ -1,8 +1,5 @@
-use std::borrow::Cow;
-
 use anyhow::Result;
 
-use forgeplan_core::db::store::ArtifactRecord;
 use forgeplan_core::estimate::types::{EstimateConfig, Grade, ItemSource};
 use forgeplan_core::estimate::{
     calculator, confidence, display, domain, extractor, overrides, scorer,
@@ -19,25 +16,26 @@ pub async fn run(
     complexity_overrides: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    let (ws, source, _read_guard) = common::open_read_source().await?;
+    let (ws, source, _read_guard) = common::open_read_source(&[id]).await?;
 
     // PROB-060 / SPEC-005 Phase 2.6 (CD-6) — accept slug or display id.
     let (canonical, _) = common::resolve_required_identity(&source, &ws, id).await?;
     let id = canonical.as_str();
 
-    let record: Cow<'_, ArtifactRecord> = match &source {
-        common::ReadSource::Legacy(store) => {
-            store.get_record(&_read_guard, id).await?.map(Cow::Owned)
-        }
-        common::ReadSource::Captured(read) => read.get_record(id).map(Cow::Borrowed),
-    }
-    .ok_or_else(|| anyhow::anyhow!("Artifact '{}' not found\nFix: forgeplan list", id))?;
+    let common::ReadSource::Captured(read) = &source;
+    let record = read
+        .get_record(id)
+        .ok_or_else(|| anyhow::anyhow!("Artifact '{}' not found\nFix: forgeplan list", id))?;
 
     // PROB-060 / SPEC-005 / ADR-012 (W1.B, CD-5) — slug pre-merge / display
     // id post-merge so every hint emitted from this command stays canonical
     // for commit `Refs:` propagation.
-    let ref_form =
-        forgeplan_core::artifact::frontmatter::refs_form_from_body(&record.body, &record.id);
+    let fm = read
+        .captured_frontmatter(&record.canonical_key)
+        .ok_or_else(|| {
+            anyhow::anyhow!("captured frontmatter missing for {}", record.canonical_key)
+        })?;
+    let ref_form = forgeplan_core::artifact::frontmatter::refs_form(fm, &record.id);
 
     // Extract work items from artifact body
     let work_items = extractor::extract_work_items(&record.body);
@@ -71,7 +69,7 @@ pub async fn run(
                 "_next_action": hints::primary_action(&next_hints),
                 "hints": next_hints,
             });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            crate::json_envelope::emit_result(&payload)?;
         } else {
             println!("  No estimable items found in {}.", id);
             for hint in &hints {
@@ -126,20 +124,10 @@ pub async fn run(
     // Check linked Spec and Evidence for confidence boost
     // Read both directions from this report's source; a read failure is not
     // evidence that no Spec or Evidence is linked.
-    let (outgoing, incoming) = match &source {
-        common::ReadSource::Legacy(store) => (
-            store
-                .get_relations(&_read_guard, &record.canonical_key)
-                .await?,
-            store
-                .get_incoming_relations(&_read_guard, &record.canonical_key)
-                .await?,
-        ),
-        common::ReadSource::Captured(read) => (
-            read.get_relations(&record.canonical_key),
-            read.get_incoming_relations(&record.canonical_key),
-        ),
-    };
+    let (outgoing, incoming) = (
+        read.get_relations(&record.canonical_key),
+        read.get_incoming_relations(&record.canonical_key),
+    );
 
     let has_spec = outgoing
         .iter()
@@ -217,7 +205,7 @@ pub async fn run(
             "_next_action": hints::primary_action(&next_hints),
             "hints": next_hints,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
     } else {
         print!("{}", display::format_table(&result, highlight_grade));
         print!("{}", hints::render_next_action_line(&next_hints));

@@ -17,10 +17,10 @@ use anyhow::Result;
 
 use forgeplan_core::constellation::capture::CaptureLimits;
 use forgeplan_core::constellation::facade::{self, MaintainCapability};
-use forgeplan_core::constellation::runtime::{MaintenanceHost, MaintenanceRunner, ReportSink};
-use forgeplan_core::hints::{self, Hint};
+use forgeplan_core::constellation::runtime::MaintenanceRunner;
 use forgeplan_core::workspace;
 
+#[cfg(not(feature = "semantic-search"))]
 use crate::ui;
 
 /// Display one page from the published projection without running maintenance.
@@ -139,40 +139,46 @@ pub async fn gc(keep: usize) -> Result<()> {
     Ok(())
 }
 
+/// Explicit vector repair quarantines first and never downloads a model.
+pub async fn repair_vectors(deadline_secs: u64) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let workspace = workspace::find_workspace(&cwd)
+        .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?
+        .canonicalize()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(deadline_secs);
+    repair_vectors_for_workspace(&workspace, deadline).await
+}
+
+async fn repair_vectors_for_workspace(
+    workspace: &std::path::Path,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        workspace,
+        &mut forgeplan_core::constellation::capture::CaptureBudget::until(deadline),
+    )?;
+    let capability = MaintainCapability::from_opened_root(workspace, root)?;
+    let report =
+        forgeplan_core::constellation::runtime::repair_vectors(&capability, deadline).await?;
+    println!(
+        "Repair {}: {} member(s), {} completed in this invocation.",
+        report.repair_id, report.members, report.completed_in_this_run
+    );
+    Ok(())
+}
+
 /// One maintenance pass plus an optional queue drain.
 pub async fn run(embed_profile: Option<String>, deadline_secs: u64) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let ws = workspace::find_workspace(&cwd)
         .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?;
-    // Fail closed on a config.yaml that exists but cannot be read or parsed
-    // (SPEC-013 "Corrupt config fails the index pass", GitHub #569): the
-    // config drives the embedding profile, and silent defaulting would index
-    // under wrong assumptions. Existence is probed with `symlink_metadata`
-    // rather than `is_file`: a broken symlink or a directory still exists on
-    // disk and must reach `load_config` — whose own error then fails the
-    // pass — instead of being misread as "no config" (TOCTOU: the previous
-    // `is_file` check let any non-regular entry slip the gate). A *missing*
-    // config.yaml stays legal — a workspace restored from markdown alone
-    // must still index.
-    let config_path = ws.join("config.yaml");
-    match std::fs::symlink_metadata(&config_path) {
-        Ok(_) => {
-            workspace::load_config(&ws).map_err(|e| {
-                anyhow::anyhow!("cannot load config {}: {e}", config_path.display())
-            })?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(anyhow::anyhow!(
-                "cannot load config {}: {e}",
-                config_path.display()
-            ));
-        }
-    }
-
-    let canonical = ws.canonicalize().unwrap_or_else(|_| ws.clone());
-    let capability = MaintainCapability::for_strict_maintenance(canonical);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(deadline_secs);
+    let canonical = ws.canonicalize()?;
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut forgeplan_core::constellation::capture::CaptureBudget::until(deadline),
+    )?;
+    let capability = MaintainCapability::from_opened_root_for_legacy_handoff(&canonical, root)?;
 
     let (view, outcome) = facade::maintain_index(&capability, CaptureLimits::default(), deadline)
         .await
@@ -219,11 +225,22 @@ pub async fn run(embed_profile: Option<String>, deadline_secs: u64) -> Result<()
     if let Some(profile_id) = embed_profile {
         drain(&capability, &profile_id, deadline).await?;
     } else {
-        let hint_list = vec![
-            Hint::info("Drain the embedding queue for a profile")
-                .with_action("forgeplan index --embed-profile <profile-id>".to_string()),
-        ];
-        print!("{}", hints::render_next_action_line(&hint_list));
+        #[cfg(feature = "semantic-search")]
+        {
+            use forgeplan_core::constellation::{authority::Operation, runtime};
+            let home = runtime::semantic_user_home()?;
+            if let Some(authorization) = runtime::load_optional_semantic_authority_for(
+                capability.clone(),
+                &home,
+                Operation::CachedMaintenance,
+                deadline,
+            )
+            .await?
+            {
+                runtime::settle_semantics(&authorization, deadline).await?;
+                println!("  semantic:    verified ready");
+            }
+        }
     }
 
     Ok(())
@@ -235,121 +252,27 @@ async fn drain(
     profile_id: &str,
     deadline: std::time::Instant,
 ) -> Result<()> {
-    // `ShutdownOutcome` is named below; `InferenceWorker::shutdown` returns
-    // it, so both come from the same feature-gated module.
-    #[cfg(feature = "semantic-search")]
-    use forgeplan_core::constellation::runtime::{InferenceWorker, ShutdownOutcome};
-    use forgeplan_core::constellation::{jobs, storage};
-
-    // The `--embed-profile` argument is checked against the profile the
-    // **cached snapshot** actually resolves to, not used as a label. Labelling
-    // vectors with an arbitrary string is what made `--embed-profile` able to
-    // stamp BGE-M3 vectors into a space that was never BGE-M3's.
-    let expected = profile_id.to_string();
-    let cache_dir = forgeplan_core::embed::resolve_cache_dir();
-    let body_prefix_chars = forgeplan_core::workspace::load_config(capability.workspace())
-        .ok()
-        .and_then(|config| config.embedding.map(|embedding| embedding.chunk_size))
-        .unwrap_or(jobs::DEFAULT_BODY_PREFIX_CHARS);
-    // Model bootstrap (SPEC-013, RFC-021 Phase 2.2): `index --embed-profile`
-    // is a permitted obtainer — warm the model on a cold cache before the
-    // profile resolve, so first use downloads instead of pointing at
-    // `setup --warm-model`.
-    let resolved = match jobs::ResolvedProfile::open(
-        &cache_dir,
-        jobs::DEFAULT_MODEL_REPO,
-        facade::ENGINE_VERSION,
-        body_prefix_chars,
-    ) {
-        Ok(resolved) => resolved,
-        Err(forgeplan_core::constellation::ConstellationError::ModelUnavailable { .. }) => {
-            if let Some(notice) = forgeplan_core::embed::first_run_notice() {
-                ui::info(&notice);
-            }
-            ui::info("Obtaining the embedding model (first use)...");
-            forgeplan_core::embed::Embedder::new()
-                .map_err(|e| anyhow::anyhow!("model bootstrap failed: {e}"))?;
-            jobs::ResolvedProfile::open(
-                &cache_dir,
-                jobs::DEFAULT_MODEL_REPO,
-                facade::ENGINE_VERSION,
-                body_prefix_chars,
-            )
-            .map_err(|e| anyhow::anyhow!("model obtained but profile still unresolvable: {e}"))?
-        }
-        Err(other) => return Err(other.into()),
-    };
-    if resolved.profile.profile_id() != expected {
-        anyhow::bail!(
-            "--embed-profile {expected} does not match the profile the cached snapshot resolves \
-             to ({}). Re-run with that id, or point FORGEPLAN_MODEL_CACHE at the snapshot you \
-             mean.",
-            resolved.profile.profile_id()
-        );
-    }
-    let profile = resolved.profile.clone();
-
-    // No published generation means nothing to drain onto; a maintain pass is
-    // what creates the rows, and `forgeplan index` has just run one.
-    if storage::read_current(capability.index_root())?.is_none() {
-        ui::warning("no published generation — nothing to drain");
-        return Ok(());
-    }
-
-    ui::info(&format!("Draining embedding queue (profile {profile_id})…"));
-    // This command is the migration. Admission only ever works in the space
-    // `CURRENT` already serves, so pointing the index at the verified profile
-    // is what makes a model change take effect — and it is done here, by the
-    // one caller that resolved the profile from the cache on purpose. A
-    // background drain has no such authority and will be refused if the
-    // cached profile and the served profile disagree.
-    match facade::adopt_embedding_profile(capability, &profile, deadline).await {
-        Ok(true) => ui::info(&format!("Index now serves embedding space {profile_id}.")),
-        Ok(false) => {}
-        Err(e) => anyhow::bail!("could not point the index at profile {profile_id}: {e}"),
-    }
-
-    // One inference worker for this drain, opened from the **same snapshot the
-    // profile was resolved from**. `ResolvedProfile::open` already refused to
-    // continue without a cached snapshot, so `spawn()` here could only ever
-    // reload the same 2 GB a second time — and if `refs/main` moved between
-    // the two, the profile would be advertised against weights that were
-    // never embedded. The core holds the worker only between admission and
-    // completion — never across the model call.
-    let mut worker = InferenceWorker::spawn_resolved(jobs::DEFAULT_MODEL_NAME, &resolved)?;
-    let outcome = facade::drain_embedding_queue(
-        capability,
-        &profile,
-        &mut worker,
+    use forgeplan_core::constellation::{authority::Operation, runtime};
+    let home = runtime::semantic_user_home()?;
+    let authorization = runtime::load_optional_semantic_authority_for(
+        capability.clone(),
+        &home,
+        Operation::CachedMaintenance,
         deadline,
-        // `forgeplan index` is a one-shot command with no host loop, so no
-        // stop or control scan can interrupt it early; `deadline` is the bound.
-        &forgeplan_core::constellation::runtime::DrainControl::never(),
     )
-    .await;
-    // Stop admission without waiting indefinitely for a native model call.
-    let shutdown = worker.shutdown();
-    if matches!(&shutdown, Ok(ShutdownOutcome::Detached)) {
-        eprintln!("WARN: in-flight inference thread detached; native call has not finished");
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("semantic setup required; run `forgeplan setup --semantic`"))?;
+    let resolved = runtime::resolve_authorized_profile_controlled(
+        &authorization,
+        deadline,
+        &runtime::DrainControl::never(),
+    )
+    .await?;
+    if resolved.profile.profile_id() != profile_id {
+        anyhow::bail!("--embed-profile does not match the configured verified profile");
     }
-    let outcome = outcome.map_err(|e| anyhow::anyhow!("embedding queue drain failed: {e}"))?;
-    shutdown.map_err(|e| anyhow::anyhow!("inference worker shutdown failed: {e}"))?;
-
-    let before_eligible = outcome.before.eligible_keys().len();
-    let after_eligible = outcome.after.eligible_keys().len();
-    let cannot_judge = outcome.after.cannot_judge().len();
-
-    println!(
-        "  queue:       {} eligible before, {} embedded, {} stale completions, {} recorded failed",
-        before_eligible, outcome.embedded, outcome.stale_completions, outcome.failed
-    );
-    println!(
-        "  coverage:    {} still eligible after, {} cannot-judge",
-        after_eligible, cannot_judge
-    );
-    if after_eligible > 0 {
-        println!("  note:        run again — the queue is not empty");
-    }
+    runtime::settle_semantics(&authorization, deadline).await?;
+    println!("  semantic:    verified ready");
     Ok(())
 }
 
@@ -381,21 +304,9 @@ async fn drain(
 ///
 /// # Authority
 ///
-/// A host is a publisher. It is started only for a workspace that is *supposed*
-/// to be maintained:
-///
-/// * an explicit `--auto-index` — the operator asked for it by name; or
-/// * a workspace that is already migrated to the constellation protocol, whose
-///   index therefore has no legacy writer to keep it current.
-///
-/// A workspace that is neither gets no host at all. That is not politeness: a
-/// legacy workspace still has `LanceStore` as its writer, and a constellation
-/// host racing it is precisely the split-brain the migration exists to end.
-/// A read-only or uninitialised `workspace=` target is likewise skipped rather
-/// than bootstrapped.
-///
-/// Returns `Ok(None)` when no workspace qualifies, which is a skip and not an
-/// error — stated rather than implied by a printed line.
+/// Only a workspace with a valid local semantic grant may start a host.
+/// Existing v5 layouts are settled in place and never migrated by this host.
+/// An implicit missing grant returns `None`; an explicit request reports it.
 pub async fn spawn_background(
     cwd: PathBuf,
     explicit: Option<&std::path::Path>,
@@ -408,20 +319,66 @@ pub async fn spawn_background(
         );
         return Ok(None);
     };
-    if explicit.is_none() && !forgeplan_core::constellation::facade::workspace_is_migrated(&ws) {
-        eprintln!(
-            "auto-index: {} is not migrated and no explicit --auto-index scope was given — skipped",
-            ws.display()
-        );
-        return Ok(None);
+    #[cfg(not(feature = "semantic-search"))]
+    {
+        let _ = (ws, explicit);
+        Ok(None)
     }
-    let canonical = ws.canonicalize().unwrap_or(ws);
-    let host = MaintenanceHost::start(
-        MaintainCapability::for_strict_maintenance(canonical),
-        ReportSink::Background {
-            label: "auto-index",
-        },
-    )
-    .await?;
-    Ok(Some(host.drive()))
+    #[cfg(feature = "semantic-search")]
+    {
+        use forgeplan_core::constellation::{authority::Operation, runtime};
+        let canonical = ws.canonicalize()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+            &canonical,
+            &mut forgeplan_core::constellation::capture::CaptureBudget::until(deadline),
+        )?;
+        let capability = MaintainCapability::from_opened_root(&canonical, root)?;
+        let home = runtime::semantic_user_home()?;
+        let Some(authorization) = runtime::load_optional_semantic_authority_for(
+            capability,
+            &home,
+            Operation::CachedMaintenance,
+            deadline,
+        )
+        .await?
+        else {
+            if explicit.is_some() {
+                anyhow::bail!("semantic setup required; run `forgeplan setup --semantic`");
+            }
+            return Ok(None);
+        };
+        match runtime::settle_semantics(&authorization, deadline).await? {
+            runtime::SemanticSettle::LegacyV5(_) => Ok(None),
+            runtime::SemanticSettle::Managed(_) => {
+                let host = runtime::MaintenanceHost::start(
+                    authorization.maintenance_capability().clone(),
+                    runtime::ReportSink::Background {
+                        label: "auto-index",
+                    },
+                )
+                .await?;
+                let mut runner = host.drive();
+                runner.wait_ready().await?;
+                Ok(Some(runner))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn explicit_repair_refuses_missing_generation_without_bootstrap() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir(&workspace).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(
+            super::repair_vectors_for_workspace(&workspace, deadline)
+                .await
+                .is_err()
+        );
+        assert!(!workspace.join("lance/CURRENT.json").exists());
+    }
 }

@@ -186,6 +186,7 @@ pub async fn render_projection(
         None,
         None,
         false,
+        None,
     )
     .await
 }
@@ -233,6 +234,7 @@ async fn render_projection_record_inner(
     links: &[(String, String)],
     force_body: bool,
 ) -> anyhow::Result<PathBuf> {
+    crate::constellation::facade::ensure_workspace_config_valid(workspace)?;
     let artifact_kind = record
         .kind
         .parse::<ArtifactKind>()
@@ -359,6 +361,7 @@ pub async fn render_projection_with_body(
         canonical_key,
         None,
         false,
+        None,
     )
     .await
 }
@@ -382,7 +385,9 @@ async fn render_projection_inner(
     canonical_key: Option<&str>,
     explicit_path: Option<PathBuf>,
     create_only: bool,
+    body_metadata: Option<&Frontmatter>,
 ) -> anyhow::Result<PathBuf> {
+    crate::constellation::facade::ensure_workspace_config_valid(workspace)?;
     let artifact_kind = kind.parse::<ArtifactKind>().unwrap_or(ArtifactKind::Note);
     let dir = workspace.join(artifact_kind.dir_name());
     tokio::fs::create_dir_all(&dir).await?;
@@ -434,7 +439,7 @@ async fn render_projection_inner(
     // under. An existing document keeps the key it already carries — the
     // canonical key is immutable through ordinary updates, and the
     // preserved frontmatter is where it survives a re-render.
-    let preserved_fm = match preserved_fm {
+    let mut preserved_fm = match preserved_fm {
         Some(fm) => Some(fm),
         None => canonical_key.map(|key| {
             let mut fm = Frontmatter::new();
@@ -445,6 +450,9 @@ async fn render_projection_inner(
             fm
         }),
     };
+    if let Some(incoming) = body_metadata {
+        merge_body_metadata(preserved_fm.get_or_insert_with(Frontmatter::new), incoming);
+    }
 
     let content = render_markdown_with_extras(
         id,
@@ -702,6 +710,7 @@ pub async fn sync_file_to_store(
     workspace: &Path,
     record: &crate::db::store::ArtifactRecord,
 ) -> anyhow::Result<bool> {
+    crate::constellation::facade::ensure_workspace_config_valid(workspace)?;
     let drift = compare_projection(guard, store, workspace, record).await?;
     if !drift.unwritable.is_empty() {
         anyhow::bail!(
@@ -1081,6 +1090,46 @@ mod sync_drift_tests {
             .await
             .unwrap()
             .expect("row exists")
+    }
+
+    #[tokio::test]
+    async fn invalid_full_config_blocks_projection_creation_without_file_or_row_changes() {
+        let (_tmp, ws, store, lock) = fixture().await;
+        let context = MutationContext::new(&ws, &lock, Some(&store));
+        let original_path =
+            create_artifact_with_projection(&context, &art("PRD-001", "prd", "Original"))
+                .await
+                .unwrap();
+        let original_record = record(&lock, &store, "PRD-001").await;
+        let original_file = std::fs::read(&original_path).unwrap();
+        let config = b"integrity:\n  duplicate_threshold: 2\n";
+        std::fs::write(ws.join("config.yaml"), config).unwrap();
+
+        let create =
+            create_artifact_with_canonical_key(&context, &art("PRD-002", "prd", "Blocked")).await;
+        assert!(
+            create.is_err(),
+            "invalid full config must refuse projection creation"
+        );
+        let update =
+            update_metadata_with_projection(&context, "PRD-001", Some("active"), Some("Changed"))
+                .await;
+        assert!(
+            update.is_err(),
+            "invalid full config must refuse projection updates"
+        );
+
+        assert_eq!(std::fs::read(ws.join("config.yaml")).unwrap(), config);
+        assert_eq!(std::fs::read(&original_path).unwrap(), original_file);
+        assert!(!ws.join("prds/PRD-002.md").exists());
+        let rows = store.list_records(&lock, None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let after = record(&lock, &store, "PRD-001").await;
+        assert_eq!(after.canonical_key, original_record.canonical_key);
+        assert_eq!(after.title, original_record.title);
+        assert_eq!(after.status, original_record.status);
+        assert_eq!(after.body, original_record.body);
+        assert_eq!(after.updated_at, original_record.updated_at);
     }
 
     #[tokio::test]
@@ -2017,6 +2066,7 @@ pub async fn stamp_agent_identity(
     title: &str,
     identity: &crate::artifact::identity::AgentIdentity,
 ) -> anyhow::Result<()> {
+    crate::constellation::facade::ensure_workspace_config_valid(workspace)?;
     let artifact_kind = kind.parse::<ArtifactKind>().unwrap_or(ArtifactKind::Note);
     let dir = workspace.join(artifact_kind.dir_name());
     let filepath = document_file_by_id(workspace, kind, None, id, title)
@@ -2245,6 +2295,7 @@ pub async fn create_artifact_with_canonical_key(
     ctx: &MutationContext<'_>,
     artifact: &crate::db::store::NewArtifact,
 ) -> MutationResult<PathBuf> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     crate::db::store::validate_artifact_id(&artifact.id)
@@ -2304,6 +2355,7 @@ pub async fn create_artifact_with_canonical_key(
         Some(&artifact.canonical_key),
         Some(filepath),
         true,
+        None,
     )
     .await?;
 
@@ -2323,6 +2375,7 @@ async fn create_artifact_projection(
     artifact: &crate::db::store::NewArtifact,
     body_mode: ProjectionBodyMode,
 ) -> MutationResult<PathBuf> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     if body_mode == ProjectionBodyMode::CanonicalFile {
@@ -2393,6 +2446,7 @@ async fn create_artifact_projection(
             Some(key),
             Some(path),
             true,
+            None,
         )
         .await
         .map_err(MutationError::StoreFatal)?;
@@ -2443,6 +2497,7 @@ async fn create_artifact_projection(
         None,
         Some(legacy_path),
         true,
+        None,
     )
     .await?;
     if let Some(store) = store {
@@ -2496,6 +2551,7 @@ pub async fn delete_artifact_with_projection(
     ctx: &MutationContext<'_>,
     id: &str,
 ) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     crate::db::store::validate_artifact_id(id)
         .map_err(|_| MutationError::InvalidId(id.to_string()))?;
@@ -2614,6 +2670,7 @@ pub async fn update_metadata_with_projection(
     status: Option<&str>,
     title: Option<&str>,
 ) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     // Audit follow-up: this helper is the canary for the `MutationError`
@@ -2772,6 +2829,14 @@ fn carry_identity_forward(old_body: &str, new_body: &str) -> String {
     frontmatter::render_frontmatter(&fm, &prose).unwrap_or_else(|_| new_body.to_string())
 }
 
+// Lifecycle state belongs to the body but may have an older outer copy.
+// Identity, assignment and other metadata retain their existing ownership.
+fn merge_body_metadata(outer: &mut Frontmatter, incoming: &Frontmatter) {
+    if let Some(state) = incoming.get("hypothesis_state") {
+        outer.insert("hypothesis_state".to_string(), state.clone());
+    }
+}
+
 /// Replace artifact body with the supplied content. Unlike other mutation
 /// helpers, this does NOT call `sync_before_mutation` — the caller is
 /// explicitly overwriting whatever is on disk with a CLI/MCP-supplied body,
@@ -2799,6 +2864,7 @@ pub async fn update_body_with_projection(
     id: &str,
     body: &str,
 ) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     crate::db::store::validate_artifact_id(id)
@@ -2839,6 +2905,7 @@ pub async fn update_body_with_projection(
     let links = store.get_relations(ctx.guard(), &current_key).await?;
     frontmatter::refuse_canonical_key_change(&current_key, body)
         .map_err(MutationError::StoreFatal)?;
+    let body_metadata = frontmatter::parse_frontmatter(body).ok().map(|(fm, _)| fm);
 
     // PROB-060 / ADR-012: preserve the body-frontmatter fields the replacement
     // would otherwise delete — every field the record does not own, not just
@@ -2873,10 +2940,9 @@ pub async fn update_body_with_projection(
     //    Use the *new* status if the frontmatter carries one, so the rendered
     //    file frontmatter matches the projection row.
     let effective_status = derived_status.as_deref().unwrap_or(&record.status);
-    render_projection_with_body(
+    render_projection_inner(
         workspace,
         &record.id,
-        Some(&current_key),
         &record.kind,
         &record.title,
         effective_status,
@@ -2887,6 +2953,12 @@ pub async fn update_body_with_projection(
         body,
         &links,
         &record.tags,
+        true,
+        ProjectionBodyMode::Body,
+        Some(&current_key),
+        None,
+        false,
+        body_metadata.as_ref(),
     )
     .await?;
 
@@ -2924,6 +2996,7 @@ pub async fn update_depth_with_projection(
     id: &str,
     depth: &str,
 ) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     crate::db::store::validate_artifact_id(id)
@@ -2962,6 +3035,7 @@ pub async fn add_tags_with_projection(
     id: &str,
     tags: &[String],
 ) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     crate::db::store::validate_artifact_id(id)
@@ -2995,6 +3069,7 @@ pub async fn remove_tags_with_projection(
     id: &str,
     tags: &[String],
 ) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     crate::db::store::validate_artifact_id(id)
@@ -3038,6 +3113,7 @@ pub async fn add_link_with_projection(
     target: &str,
     relation: &str,
 ) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     crate::db::store::validate_artifact_id(source)
@@ -3130,6 +3206,7 @@ pub async fn delete_link_with_projection(
     target: &str,
     relation: &str,
 ) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     crate::db::store::validate_artifact_id(source)
@@ -3256,6 +3333,7 @@ pub async fn replace_link_with_projection(
     target: &str,
     relation: &str,
 ) -> MutationResult<LinkUpsertOutcome> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     crate::db::store::validate_artifact_id(source)
@@ -3483,6 +3561,8 @@ pub async fn update_metadata_file_first(
 ///   replacement that omits them.
 /// - status sync — a `status:` declared inside the NEW body's own
 ///   frontmatter propagates into the projection block (audit-r7 F1 rule).
+/// - explicitly supplied body-owned metadata replaces stale outer copies;
+///   projection-owned metadata other than status remains unchanged.
 /// - the write is atomic and skipped when nothing would change.
 pub async fn update_body_file_first(artifact_path: &Path, new_body: &str) -> anyhow::Result<()> {
     let content = tokio::fs::read_to_string(artifact_path).await?;
@@ -3498,6 +3578,9 @@ pub async fn update_body_file_first(artifact_path: &Path, new_body: &str) -> any
     frontmatter::refuse_canonical_key_change(&current_key, new_body)?;
 
     let carried = carry_identity_forward(&body, new_body);
+    if let Ok((incoming, _)) = frontmatter::parse_frontmatter(new_body) {
+        merge_body_metadata(&mut fm, &incoming);
+    }
     if let Some(derived_status) =
         frontmatter::parse_frontmatter(&carried)
             .ok()
@@ -3581,6 +3664,7 @@ pub async fn update_valid_until_with_projection(
     id: &str,
     valid_until: &str,
 ) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     crate::db::store::validate_artifact_id(id)
@@ -3717,6 +3801,7 @@ pub async fn sync_artifact_from_file(
     ctx: &MutationContext<'_>,
     artifact: &crate::db::store::NewArtifact,
 ) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     crate::db::store::validate_artifact_id(&artifact.id)
@@ -3818,6 +3903,7 @@ pub async fn sync_body_from_file(
     title: &str,
     body: &str,
 ) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     crate::db::store::validate_artifact_id(id)
@@ -3908,6 +3994,7 @@ pub async fn sync_metadata_from_file(
     // Path-blind helper: `ctx.workspace` is unused today but kept on the
     // signature so Phase 3d can wire projection-mismatch checks without
     // breaking call sites again.
+    ctx.ensure_config_admitted()?;
     let store = ctx.legacy_sink;
     crate::db::store::validate_artifact_id(id)
         .map_err(|_| MutationError::InvalidId(id.to_string()))?;
@@ -3952,6 +4039,7 @@ pub async fn sync_relation_from_file(
     relation: &str,
 ) -> MutationResult<()> {
     // Path-blind helper — see `sync_metadata_from_file` note.
+    ctx.ensure_config_admitted()?;
     let store = ctx.legacy_sink;
     crate::db::store::validate_artifact_id(source)
         .map_err(|_| MutationError::InvalidId(source.to_string()))?;
@@ -3986,6 +4074,7 @@ pub async fn sync_relation_from_file(
 ///   perform; the orphan belongs to the constellation index, and this
 ///   reports that rather than claiming a prune it did not make.
 pub async fn delete_orphan_artifact(ctx: &MutationContext<'_>, id: &str) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     crate::db::store::validate_artifact_id(id)
         .map_err(|_| MutationError::InvalidId(id.to_string()))?;
     // Derived-index-only step: the markdown is already gone (reindex
@@ -4019,6 +4108,7 @@ pub async fn delete_orphan_relation(
     target: &str,
     relation: &str,
 ) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     crate::db::store::validate_artifact_id(source)
         .map_err(|_| MutationError::InvalidId(source.to_string()))?;
     // Qualified targets must also be *deletable* — reindex Phase 3 only
@@ -4043,6 +4133,7 @@ pub async fn import_links_with_projection(
     ctx: &MutationContext<'_>,
     links: &[(String, String, String)],
 ) -> MutationResult<usize> {
+    ctx.ensure_config_admitted()?;
     crate::workspace::lock::WorkspaceReadPermit::matches_workspace(ctx.guard(), ctx.workspace)?;
     let documents = crate::artifact::documents::workspace_candidates(ctx.workspace).await?;
     let normalize_target = |target: &str| -> anyhow::Result<String> {
@@ -4259,6 +4350,7 @@ pub async fn add_links_batch_with_projection(
     ctx: &MutationContext<'_>,
     links: &[(String, String, String)],
 ) -> MutationResult<usize> {
+    ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
     if links.is_empty() {
@@ -4380,6 +4472,7 @@ pub async fn delete_artifact_after_soft_delete(
     ctx: &MutationContext<'_>,
     id: &str,
 ) -> MutationResult<()> {
+    ctx.ensure_config_admitted()?;
     // The source was moved by soft_delete_capture. Prove the corresponding
     // durable preimage before removing any derived row.
     crate::db::store::validate_artifact_id(id)
@@ -4498,6 +4591,164 @@ mod tests {
             after.contains("Original body."),
             "the document must stay untouched"
         );
+    }
+
+    #[tokio::test]
+    async fn hypothesis_body_update_persists_authoritative_state_for_both_owners() {
+        use crate::db::store::{LanceStore, NewArtifact};
+        use crate::hypothesis::{
+            HypothesisState, apply_transition_to_body, current_state_from_frontmatter,
+        };
+        use crate::workspace::{init_workspace, lock::acquire_workspace_lock};
+
+        let key = "hyp-first-k0123456789abcdef0123456789abcdef";
+        for legacy in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let ws = init_workspace(tmp.path(), "hypothesis-persistence").unwrap();
+            let lock = acquire_workspace_lock(&ws).await.unwrap();
+            let store = if legacy {
+                Some(LanceStore::init_new(&ws, &lock).await.unwrap())
+            } else {
+                None
+            };
+            let ctx = MutationContext::new(&ws, &lock, store.as_ref());
+            let artifact = NewArtifact {
+                canonical_key: key.to_string(),
+                id: "HYP-001".to_string(),
+                kind: "hypothesis".to_string(),
+                status: "draft".to_string(),
+                title: "First hypothesis".to_string(),
+                body: "---\nhypothesis_state: parked\ncustom_body: retained\nassigned_number: 7\n---\n\n## Lifecycle State\n".to_string(),
+                depth: "standard".to_string(),
+                author: None,
+                parent_epic: None,
+                valid_until: None,
+                tags: vec![],
+            };
+            let path = create_artifact_with_canonical_key(&ctx, &artifact)
+                .await
+                .unwrap();
+            // The explicit outer state wins over the contradictory nested state.
+            let original = format!(
+                "---\nid: HYP-001\nkind: hypothesis\ntitle: First hypothesis\nstatus: draft\nslug: {key}\nhypothesis_state: strong-inferred\n---\n\n{}",
+                artifact.body
+            );
+            tokio::fs::write(&path, &original).await.unwrap();
+            let (fm, _) = frontmatter::parse_frontmatter(&original).unwrap();
+            let old = current_state_from_frontmatter(&fm);
+            assert_eq!(old, HypothesisState::StrongInferred);
+            let updated = apply_transition_to_body(
+                &original,
+                HypothesisState::Verified,
+                "2026-11-24",
+                old,
+                &["evid-first".to_string()],
+                "confirmed",
+            )
+            .unwrap();
+            if legacy {
+                update_body_with_projection(&ctx, key, &updated)
+                    .await
+                    .unwrap();
+            } else {
+                update_body_file_first(&path, &updated).await.unwrap();
+            }
+            let persisted = tokio::fs::read_to_string(&path).await.unwrap();
+            let (fm, _) = frontmatter::parse_frontmatter(&persisted).unwrap();
+            assert_eq!(
+                current_state_from_frontmatter(&fm),
+                HypothesisState::Verified
+            );
+            assert_eq!(fm.get("status").and_then(|v| v.as_str()), Some("active"));
+            assert_eq!(fm.get("slug").and_then(|v| v.as_str()), Some(key));
+            assert_eq!(
+                fm.get("title").and_then(|v| v.as_str()),
+                Some("First hypothesis")
+            );
+            assert_eq!(
+                fm.get("custom_body").and_then(|v| v.as_str()),
+                Some("retained")
+            );
+            assert_eq!(fm.get("assigned_number").and_then(|v| v.as_i64()), Some(7));
+            assert!(
+                persisted.contains(
+                    "strong-inferred → verified (refs: evid-first; rationale: confirmed)"
+                )
+            );
+
+            if !legacy {
+                let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+                update_body_file_first(&path, &updated).await.unwrap();
+                assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), persisted);
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().modified().unwrap(),
+                    modified
+                );
+            }
+
+            // Omitted body-owned fields survive, while a body update cannot
+            // change projection-owned title. The new state must beat the
+            // previously explicit outer state.
+            let replacement = "---\nhypothesis_state: refuted\nstatus: deprecated\ntitle: Wrong title\n---\n\nReplacement.\n";
+            if legacy {
+                update_body_with_projection(&ctx, key, replacement)
+                    .await
+                    .unwrap();
+            } else {
+                update_body_file_first(&path, replacement).await.unwrap();
+            }
+            let persisted = tokio::fs::read_to_string(&path).await.unwrap();
+            let (fm, _) = frontmatter::parse_frontmatter(&persisted).unwrap();
+            assert_eq!(
+                current_state_from_frontmatter(&fm),
+                HypothesisState::Refuted
+            );
+            assert_eq!(
+                fm.get("status").and_then(|v| v.as_str()),
+                Some("deprecated")
+            );
+            assert_eq!(
+                fm.get("title").and_then(|v| v.as_str()),
+                Some("First hypothesis")
+            );
+            assert_eq!(fm.get("slug").and_then(|v| v.as_str()), Some(key));
+            assert_eq!(
+                fm.get("custom_body").and_then(|v| v.as_str()),
+                Some("retained")
+            );
+            assert_eq!(fm.get("assigned_number").and_then(|v| v.as_i64()), Some(7));
+
+            let padded_slug = format!("slug: ' {key} '");
+            for slug in [
+                "slug: null",
+                "slug: ''",
+                "slug: 42",
+                "slug: '   '",
+                padded_slug.as_str(),
+            ] {
+                let replacement = format!(
+                    "---\n{slug}\nassigned_number: 999\nhypothesis_state: refuted\nstatus: deprecated\n---\n\nReplacement.\n"
+                );
+                if legacy {
+                    update_body_with_projection(&ctx, key, &replacement)
+                        .await
+                        .unwrap();
+                } else {
+                    update_body_file_first(&path, &replacement).await.unwrap();
+                }
+                let persisted = tokio::fs::read_to_string(&path).await.unwrap();
+                let (fm, _) = frontmatter::parse_frontmatter(&persisted).unwrap();
+                assert_eq!(fm.get("slug").and_then(|value| value.as_str()), Some(key));
+                assert_eq!(
+                    fm.get("assigned_number").and_then(|value| value.as_i64()),
+                    Some(7)
+                );
+                assert_eq!(
+                    current_state_from_frontmatter(&fm),
+                    HypothesisState::Refuted
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -5485,10 +5736,10 @@ mod tests {
         drop(store);
         drop(lock);
 
-        LanceStore::drain_identity_semantic_backlog(&ws)
+        crate::db::store::test_v5_automatic_reconcile(&ws)
             .await
             .unwrap();
-        LanceStore::drain_identity_semantic_backlog(&ws)
+        crate::db::store::test_v5_automatic_reconcile(&ws)
             .await
             .unwrap();
         let permit = crate::workspace::lock::acquire_workspace_read_lock(&ws)
@@ -5542,6 +5793,12 @@ mod tests {
         let retained = create_artifact_with_projection(&ctx, &art("NOTE-002", "note"))
             .await
             .unwrap();
+        drop(store);
+        crate::db::migrate::run_identity_v5_migration(&ws, &lock)
+            .await
+            .unwrap();
+        let store = LanceStore::open_for_write(&ws, &lock).await.unwrap();
+        let ctx = MutationContext::new(&ws, &lock, Some(&store));
         let retained_bytes = tokio::fs::read(&retained).await.unwrap();
         delete_artifact_with_projection(&ctx, "NOTE-001")
             .await
@@ -5561,11 +5818,7 @@ mod tests {
         // Stop after the file-first replacement but before the post-write drain.
         drop(store);
         drop(lock);
-
-        LanceStore::drain_identity_semantic_backlog(&ws)
-            .await
-            .unwrap();
-        LanceStore::drain_identity_semantic_backlog(&ws)
+        crate::db::store::test_v5_automatic_reconcile(&ws)
             .await
             .unwrap();
         let permit = crate::workspace::lock::acquire_workspace_read_lock(&ws)
@@ -5579,7 +5832,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(updated.title, "Replacement");
-        assert!(updated.body.contains("Replacement content."));
+        assert_eq!(updated.body, "Replacement content.\n");
         assert_eq!(
             tokio::fs::read(&new_path).await.unwrap(),
             replacement.as_bytes()
@@ -5591,6 +5844,27 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+        let recovered = serde_json::to_value(&updated).unwrap();
+        drop(reopened);
+        drop(permit);
+        crate::db::store::test_v5_automatic_reconcile(&ws)
+            .await
+            .unwrap();
+        let permit = crate::workspace::lock::acquire_workspace_read_lock(&ws)
+            .await
+            .unwrap();
+        let reopened = LanceStore::open(&ws).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(
+                reopened
+                    .get_record(&permit, "NOTE-001")
+                    .await
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap(),
+            recovered
         );
     }
 
@@ -5610,6 +5884,12 @@ mod tests {
         let retained = create_artifact_with_projection(&ctx, &art("NOTE-002", "note"))
             .await
             .unwrap();
+        drop(store);
+        crate::db::migrate::run_identity_v5_migration(&ws, &lock)
+            .await
+            .unwrap();
+        let store = LanceStore::open_for_write(&ws, &lock).await.unwrap();
+        let ctx = MutationContext::new(&ws, &lock, Some(&store));
         let source_bytes = tokio::fs::read(&source).await.unwrap();
         let retained_bytes = tokio::fs::read(&retained).await.unwrap();
         let other_tmp = TempDir::new().unwrap();
@@ -5651,7 +5931,7 @@ mod tests {
         assert!(store.get_record(&lock, "NOTE-001").await.unwrap().is_none());
         drop(store);
         drop(lock);
-        LanceStore::drain_identity_semantic_backlog(&ws)
+        crate::db::store::test_v5_automatic_reconcile(&ws)
             .await
             .unwrap();
         let permit = crate::workspace::lock::acquire_workspace_read_lock(&ws)
@@ -5848,6 +6128,7 @@ mod tests {
     async fn render_projection_preserves_user_edited_body() {
         let tmp = TempDir::new().unwrap();
         let ws = tmp.path().join(".forgeplan");
+        tokio::fs::create_dir_all(&ws).await.unwrap();
 
         // Step 1: create projection with template body
         let template_body = "## Summary\n\n{Fill in summary here}";
@@ -5913,6 +6194,7 @@ mod tests {
     async fn render_projection_updates_frontmatter_preserves_body() {
         let tmp = TempDir::new().unwrap();
         let ws = tmp.path().join(".forgeplan");
+        tokio::fs::create_dir_all(&ws).await.unwrap();
 
         let body = "## Summary\n\nSame content.\n\n";
 
@@ -5978,6 +6260,7 @@ mod tests {
     async fn render_projection_preserves_file_body_even_when_db_has_template() {
         let tmp = TempDir::new().unwrap();
         let ws = tmp.path().join(".forgeplan");
+        tokio::fs::create_dir_all(&ws).await.unwrap();
 
         let template_body = "## Template\n\n{placeholder}";
 
@@ -6161,6 +6444,7 @@ mod tests {
     async fn render_projection_with_body_overrides_file() {
         let tmp = TempDir::new().unwrap();
         let ws = tmp.path().join(".forgeplan");
+        tokio::fs::create_dir_all(&ws).await.unwrap();
 
         // Step 1: create projection with template body
         let template_body = "## Template\n\n{placeholder}";
@@ -6419,6 +6703,7 @@ mod tests {
         // (e.g. forgeplan_link). The stamp must survive.
         let tmp = TempDir::new().unwrap();
         let ws = tmp.path().join(".forgeplan");
+        tokio::fs::create_dir_all(&ws).await.unwrap();
 
         // Step 1: render initial projection
         let path = render_projection(
@@ -6477,6 +6762,7 @@ mod tests {
     async fn stamp_overwrites_previous_identity() {
         let tmp = TempDir::new().unwrap();
         let ws = tmp.path().join(".forgeplan");
+        tokio::fs::create_dir_all(&ws).await.unwrap();
 
         render_projection(
             &ws,
@@ -7631,6 +7917,13 @@ mod tests {
         let file = document_file(&ws, "PRD-911", "prd", "Test PRD-911").await;
         assert!(file.exists());
         let original = tokio::fs::read(&file).await.unwrap();
+        drop(store);
+        crate::db::migrate::run_identity_v5_migration(&ws, &lock)
+            .await
+            .unwrap();
+        let store = crate::db::store::LanceStore::open_for_write(&ws, &lock)
+            .await
+            .unwrap();
         let ctx = MutationContext::new(&ws, &lock, Some(&store));
         assert!(
             delete_artifact_after_soft_delete(&ctx, "PRD-911")
@@ -7661,7 +7954,7 @@ mod tests {
         );
         drop(store);
         drop(lock);
-        crate::db::store::LanceStore::drain_identity_semantic_backlog(&ws)
+        crate::db::store::test_v5_automatic_reconcile(&ws)
             .await
             .unwrap();
         let permit = crate::workspace::lock::acquire_workspace_read_lock(&ws)
@@ -8505,7 +8798,7 @@ mod tests {
         .unwrap();
         drop(store);
         drop(lock);
-        crate::db::store::LanceStore::drain_identity_semantic_backlog(&ws)
+        crate::db::store::test_v5_automatic_reconcile(&ws)
             .await
             .unwrap();
         let lock = crate::workspace::acquire_workspace_lock(&ws).await.unwrap();

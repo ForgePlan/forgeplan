@@ -157,7 +157,13 @@ pub async fn run(memory_id: &str, kind: &str) -> Result<()> {
     if store.is_none() {
         common::note_constellation_owns_index();
         drop(lock);
-        common::reconcile_after_file_mutation(&workspace).await;
+        common::reconcile_after_file_mutation(&workspace)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error).context(format!(
+                    "promotion of {memory_id} to {new_id} ({new_key}) committed"
+                ))
+            })?;
     } else {
         drop(store);
         drop(lock);
@@ -226,14 +232,13 @@ mod tests {
             )
             .expect("write memory document");
         }
-        let capability =
-            forgeplan_core::constellation::facade::MaintainCapability::for_strict_maintenance(
-                workspace.canonicalize().expect("canonical workspace"),
-            );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let capability = super::common::open_maintenance_capability(&workspace, deadline)
+            .expect("open maintenance source root");
         forgeplan_core::constellation::facade::maintain_index(
             &capability,
             forgeplan_core::constellation::capture::CaptureLimits::default(),
-            std::time::Instant::now() + std::time::Duration::from_secs(120),
+            deadline,
         )
         .await
         .expect("publish Constellation index");

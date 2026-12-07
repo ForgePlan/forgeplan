@@ -498,6 +498,7 @@ mod tests {
             evaluated_at: "2026-10-17T00:00:00.000Z".to_string(),
             source_set_digest: "srcset".to_string(),
             config_digest: "cfg".to_string(),
+            config_disposition: super::super::capture::ConfigDisposition::Present,
             layout: crate::embed::tokenizer::SectionLayout::from_metadata(
                 "tok".to_string(),
                 "tokcfg".to_string(),

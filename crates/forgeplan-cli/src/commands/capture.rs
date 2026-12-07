@@ -98,7 +98,14 @@ pub async fn run(decision: &str, context: Option<&str>) -> anyhow::Result<()> {
         // Lock must drop before reconcile — it re-acquires the same lock per
         // storage commit, and a held guard would time the capture out.
         drop(lock);
-        common::reconcile_after_file_mutation(&workspace).await;
+        common::reconcile_after_file_mutation(&workspace)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error).context(format!(
+                    "capture {id} ({canonical_key}) committed at {}",
+                    filepath.display()
+                ))
+            })?;
     } else {
         drop(store);
         drop(lock);

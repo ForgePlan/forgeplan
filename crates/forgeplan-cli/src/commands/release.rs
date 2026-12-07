@@ -20,11 +20,9 @@ pub async fn run(id: &str, agent: Option<&str>, force: bool, json: bool) -> anyh
     workspace::find_workspace(&cwd)
         .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?;
 
-    let (ws, source, _read_guard) = common::open_read_source().await?;
-    let resolution = match &source {
-        common::ReadSource::Legacy(_) => common::resolve_against_workspace(&ws, id).await?,
-        common::ReadSource::Captured(read) => common::resolve_against_capture(read, id),
-    };
+    let (ws, source, _read_guard) = common::open_read_source(&[id]).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let resolution = common::resolve_against_capture(read, id);
     let (id_owned, ref_form) = match &resolution.outcome {
         forgeplan_mcp::convert::Resolution::NotFound => (id.to_string(), id.to_string()),
         _ => common::require_found_identity(id, &resolution)?,
@@ -45,14 +43,8 @@ pub async fn run(id: &str, agent: Option<&str>, force: bool, json: bool) -> anyh
     drop(_read_guard);
     let _lock = workspace::lock::acquire_workspace_lock(&ws).await?;
     let locked_source = common::read_source_for(&ws, &_lock).await?;
-    let locked_resolution = match &locked_source {
-        common::ReadSource::Legacy(_) => {
-            common::resolve_against_workspace(&ws, original_selector).await?
-        }
-        common::ReadSource::Captured(read) => {
-            common::resolve_against_capture(read, original_selector)
-        }
-    };
+    let common::ReadSource::Captured(read) = &locked_source;
+    let locked_resolution = common::resolve_against_capture(read, original_selector);
     let locked_identity = match &locked_resolution.outcome {
         forgeplan_mcp::convert::Resolution::NotFound => {
             (original_selector.to_string(), original_selector.to_string())
@@ -81,7 +73,7 @@ pub async fn run(id: &str, agent: Option<&str>, force: bool, json: bool) -> anyh
                     "force": force,
                     "_next_action": hints::primary_action(&next_hints),
                 });
-                println!("{}", serde_json::to_string_pretty(&body)?);
+                crate::json_envelope::emit_result(&body)?;
             } else {
                 println!("Released claim on {ref_form}");
                 if force {
@@ -127,7 +119,18 @@ pub async fn run(id: &str, agent: Option<&str>, force: bool, json: bool) -> anyh
                     "_next_action": hints::primary_action(&fix_hints),
                     "_alternative_action": override_cmd,
                 });
-                println!("{}", serde_json::to_string_pretty(&body)?);
+                let mut details = body
+                    .as_object()
+                    .expect("release refusal is an object")
+                    .clone();
+                details.remove("error");
+                let message = format!("Claim on {id} held by {held_by}, not by requester");
+                crate::json_envelope::emit_failure(
+                    &body,
+                    "not_held_by_requester",
+                    &message,
+                    &details,
+                )?;
             } else {
                 eprintln!("Error: Claim on {id} held by {held_by}, not by requester");
                 if let Some(fix) = hints::primary_action(&fix_hints) {

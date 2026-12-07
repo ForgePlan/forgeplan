@@ -5,14 +5,9 @@ use forgeplan_core::scoring::decay;
 use crate::commands::common;
 
 pub async fn run(json: bool) -> anyhow::Result<()> {
-    let (_ws, source, _read_guard) = common::open_read_source().await?;
-    // Both-sided evidence accounting (incoming AND outgoing) is preserved by
-    // the captured variant, so the R_eff numbers a migrated workspace prints
-    // are the same ones the legacy path computed.
-    let entries = match &source {
-        common::ReadSource::Legacy(store) => decay::decay_report(store, &_read_guard).await?,
-        common::ReadSource::Captured(read) => decay::decay_report_captured(read).await?,
-    };
+    let (_ws, source, _read_guard) = common::open_read_source(&[]).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let entries = decay::decay_report_captured(read).await?;
 
     if json {
         // Mirrors the `forgeplan_decay` MCP wire shape (DecayResponse).
@@ -66,7 +61,7 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
             "total_affected": total,
             "_next_action": next_action,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

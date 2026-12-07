@@ -7,11 +7,9 @@ use crate::commands::common;
 use crate::ui;
 
 pub async fn run(json: bool) -> anyhow::Result<()> {
-    let (_, source, _read_guard) = common::open_read_source().await?;
-    let gaps = match source {
-        common::ReadSource::Legacy(store) => gaps::find_gaps(&store, &_read_guard).await?,
-        common::ReadSource::Captured(read) => gaps::find_gaps_captured(&read),
-    };
+    let (_, source, _read_guard) = common::open_read_source(&[]).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let gaps = gaps::find_gaps_captured(read);
 
     if json {
         // No MCP twin: the shape follows the anomalies convention —
@@ -64,7 +62,7 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
             "could": could_count,
             "_next_action": next_action,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

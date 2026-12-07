@@ -65,6 +65,19 @@ async fn mcp_score_recovers_after_supersede_and_flags_excluded() {
     )
     .await
     .assert_ok();
+
+    let evidence_score = fx
+        .call_tool_json("forgeplan_score", serde_json::json!({"id": supports}))
+        .await;
+    let evidence_get = fx
+        .call_tool_json("forgeplan_get", serde_json::json!({"id": supports}))
+        .await;
+    assert_eq!(evidence_score.assert_ok()["r_eff"].as_f64(), Some(1.0));
+    assert_eq!(
+        evidence_get.assert_ok()["r_eff_score"].as_f64(),
+        Some(1.0),
+        "MCP get and score must use the same captured recursive evidence metric"
+    );
     fx.call_tool_json(
         "forgeplan_supersede",
         serde_json::json!({"id": refutes, "by": supports}),

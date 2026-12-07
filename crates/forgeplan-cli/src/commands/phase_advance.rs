@@ -61,7 +61,7 @@ pub async fn run(id: &str, to: PhaseArg, reason: Option<&str>, json: bool) -> an
     // Serialize the phase store's read-modify-write without opening an
     // artifact index merely to find the workspace.
     let (ws, _lock) = common::open_workspace_locked().await?;
-    let source = common::read_source_for(&ws, &_lock).await?;
+    let source = common::read_source_for_selector(&ws, &_lock, id).await?;
 
     // Phase 2.5 (PROB-060) — accept slug or display id form. Phase state
     // file named by canonical id; without resolver slug input creates
@@ -113,10 +113,7 @@ pub async fn run(id: &str, to: PhaseArg, reason: Option<&str>, json: bool) -> an
             "suggested_next": state.current_phase.suggested_next().map(|p| p.as_str()),
             "_next_action": hints::primary_action(&hints_vec),
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_default()
-        );
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

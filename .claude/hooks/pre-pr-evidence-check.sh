@@ -144,72 +144,71 @@ else
   exit 0
 fi
 
-# Check evidence links for each non-evidence artifact.
-missing_artifacts=()
+# Use the artifact catalog to resolve display IDs and canonical graph
+# endpoints. A name prefix or a prose mention is not a typed evidence link.
+refs=()
 for artifact_id in $artifact_ids; do
   case "$artifact_id" in
-    EVID-*|NOTE-*)
-      continue
-      ;;
+    EVID-*|NOTE-*) continue ;;
+    *) refs+=("$artifact_id") ;;
   esac
-
-  has_evidence=0
-
-  # Primary path: structured query on graph JSON via jq (exact JSON-shape match,
-  # avoids the greedy-grep bug Round-2 audit caught — `.*` could cross record
-  # boundaries when relations are checked positionally).
-  #
-  # FIX (dogfood discovery 2026-05-21): the previous query looked for edges
-  # where `source == artifact_id` with `target_kind == evidence`. That's the
-  # WRONG direction — evidence pattern is `EVID-NNN --informs--> ARTIFACT`,
-  # so the EVID is the SOURCE, the artifact is the TARGET. The old query
-  # matched zero edges and blocked every PR. Corrected logic: find any edge
-  # where `target == artifact_id`, `source` starts with `EVID-`, relation
-  # in (informs, based_on).
-  if command -v jq &>/dev/null; then
-    graph_json=$("$forgeplan_bin" graph --json 2>/dev/null || echo "")
-    if [[ -n "$graph_json" ]]; then
-      # The graph schema may use `from`/`to` or `source`/`target`; try both.
-      # Match: any edge where TARGET == artifact_id, SOURCE is an EVID-*,
-      # relation in (informs, based_on). This pins the correct direction.
-      match=$(echo "$graph_json" | jq -r --arg id "$artifact_id" '
-        ([.edges[]?, .relations[]?] | map(select(. != null))) as $edges
-        | $edges
-        | map(select(
-            ((.target // .to) == $id) and
-            ((.source // .from) | tostring | startswith("EVID-")) and
-            ((.relation // .kind) == "informs" or (.relation // .kind) == "based_on")
-          ))
-        | length
-      ' 2>/dev/null || echo 0)
-      if [[ "$match" -gt 0 ]]; then
-        has_evidence=1
-      fi
-    fi
-  fi
-
-  # Fallback path: heuristic body-text scan, but scoped to the relations
-  # section so prose mentions of "informs" don't cause false positives.
-  if [[ "$has_evidence" -eq 0 ]]; then
-    body=$("$forgeplan_bin" get "$artifact_id" 2>/dev/null || echo "")
-    if [[ -n "$body" ]]; then
-      # Audit-r-release F4 (code-reviewer): the range syntax
-      # `/start/,/end/` matches inclusive on both endpoints — when the
-      # start pattern also matches the end pattern (both begin with
-      # `^## `), the range collapses to a single line. Use a flag-based
-      # awk script so we skip the start marker and terminate cleanly on
-      # the next heading.
-      relations_section=$(echo "$body" | awk '/^## (Related|Links|Relations)/{flag=1; next} /^## /{flag=0} flag' || true)
-      if echo "$relations_section" | grep -qE '(EVID-[0-9]+|evidence|informs|based_on)'; then
-        has_evidence=1
-      fi
-    fi
-  fi
-
-  if [[ "$has_evidence" -eq 0 ]]; then
-    missing_artifacts+=("$artifact_id")
-  fi
 done
+[[ ${#refs[@]} -gt 0 ]] || exit 0
+
+if ! command -v jq &>/dev/null; then
+  echo "Cannot verify PR evidence: install jq." >&2
+  exit 2
+fi
+if ! catalog_json=$("$forgeplan_bin" list --json 2>/dev/null) ||
+   ! graph_json=$("$forgeplan_bin" graph --json 2>/dev/null); then
+  echo "Cannot verify PR evidence: ForgePlan could not read the artifact catalog or graph." >&2
+  exit 2
+fi
+
+if ! missing_ids=$(printf '%s\n%s\n' "$catalog_json" "$graph_json" |
+  jq -ers --arg refs "${refs[*]}" '
+    def payload:
+      if type == "object" and has("ok") then
+        if .ok == true then .result else error("failed ForgePlan response") end
+      else . end;
+    def node_for($nodes; $ref):
+      [$nodes[] | select([.canonical_key, .slug, .id] | index($ref) != null)]
+      | if length == 1 then .[0] else null end;
+
+    if length != 2 then error("expected catalog and graph") else . end
+    | (.[0] | payload) as $nodes
+    | (.[1] | payload | .edges // .relations) as $edges
+    | if ($nodes | type) != "array" or ($edges | type) != "array"
+      then error("unexpected ForgePlan catalog or graph") else . end
+    | [
+        ($refs | split(" "))[] as $ref
+        | node_for($nodes; $ref) as $target
+        | select(
+            $target == null or (
+              any($edges[];
+                (.target // .to) as $to
+                | (.source // .from) as $from
+                | (.relation // .kind) as $relation
+                | ($relation == "informs" or $relation == "based_on")
+                  and ($to | type == "string")
+                  and ($from | type == "string")
+                  and (node_for($nodes; $to) == $target)
+                  and (node_for($nodes; $from) | (.kind // "" | ascii_downcase) == "evidence")
+              ) | not
+            )
+          )
+        | $ref
+      ]
+    | join("\n")
+  ' 2>/dev/null); then
+  echo "Cannot verify PR evidence: invalid artifact catalog or graph JSON." >&2
+  exit 2
+fi
+
+missing_artifacts=()
+while IFS= read -r artifact_id; do
+  [[ -z "$artifact_id" ]] || missing_artifacts+=("$artifact_id")
+done <<< "$missing_ids"
 
 # Decision.
 if (( ${#missing_artifacts[@]} > 0 )); then

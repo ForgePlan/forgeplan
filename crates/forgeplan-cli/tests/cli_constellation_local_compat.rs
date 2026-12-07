@@ -872,3 +872,48 @@ fn init_scan_imports_on_a_migrated_workspace_without_retired_tables() {
     );
     assert_no_retired_tables_added(migrated.path(), &baseline);
 }
+
+#[test]
+fn get_reports_kind_from_canonical_directory_without_mutating_source() {
+    let workspace = init_legacy();
+    let missing_kind = artifact(
+        workspace.path(),
+        "prds/PRD-092-derived-index.md",
+        "---\nid: PRD-092\nstatus: active\ntitle: Derived index\n---\n\nPersisted PRD without a kind field.\n",
+    );
+    let explicit_kind = artifact(
+        workspace.path(),
+        "prds/PRD-093-explicit-kind.md",
+        "---\nid: PRD-093\nkind: prd\nstatus: draft\ntitle: Explicit PRD\n---\n\nExplicit kind.\n",
+    );
+    let before = [
+        std::fs::read(&missing_kind).unwrap(),
+        std::fs::read(&explicit_kind).unwrap(),
+    ];
+    run_ok(workspace.path(), &["index"]);
+
+    let inferred = run_json(workspace.path(), &["get", "PRD-092", "--json"]);
+    assert_eq!(inferred["kind"], "prd");
+    let explicit = run_json(workspace.path(), &["get", "PRD-093", "--json"]);
+    assert_eq!(explicit["kind"], "prd");
+
+    let malformed_kind = artifact(
+        workspace.path(),
+        "prds/PRD-094-unknown-kind.md",
+        "---\nid: PRD-094\nkind: mythical\nstatus: draft\ntitle: Unknown kind\n---\n\nMust not be inferred as a PRD.\n",
+    );
+    let malformed_before = std::fs::read(&malformed_kind).unwrap();
+    let (ok, stdout, stderr) = run(workspace.path(), &["get", "PRD-094", "--json"]);
+    assert!(
+        !ok,
+        "unknown explicit kind must not produce a get record: {stdout}"
+    );
+    let diagnostic = format!("{stdout}\n{stderr}");
+    assert!(
+        diagnostic.contains("kind"),
+        "unknown explicit kind refusal should identify the invalid kind: {diagnostic}"
+    );
+    assert_eq!(std::fs::read(&missing_kind).unwrap(), before[0]);
+    assert_eq!(std::fs::read(&explicit_kind).unwrap(), before[1]);
+    assert_eq!(std::fs::read(&malformed_kind).unwrap(), malformed_before);
+}

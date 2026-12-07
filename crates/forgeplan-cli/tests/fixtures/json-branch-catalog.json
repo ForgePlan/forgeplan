@@ -1,0 +1,600 @@
+{
+  "format": "forgeplan-json-branch-catalog-v1",
+  "status": "proposed; independent review required, no execution authorization",
+  "source_revision": "71c310d83150ee7c0fe19811a3a11387b72989ce",
+  "declaration_inventory": "local://release0391-json-inventory.json",
+  "envelope": "local://release0391-json-envelope-v2.schema.json is framing metadata only and rejects validation at root",
+  "usage": "Select exact command and observed branch via catalog_pointer. For patch-v1 validate entire stdout once against target_v1 when present; otherwise use the branch v1 schema and target-v1 inheritance policy. Historical v1 schemas and exits record broken source observations and are never patch oracles when overridden. For v2 use the branch v2 schema. Resolve refs against the originating schema document. Assert target exit, stderr and side effects separately; apply named stage-specific schemas to reason create/link/drain failures. Never validate using abstract envelope alone.",
+  "contracts": [
+    {
+      "command": "activity",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/0",
+      "branch_count": 4,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/activity.rs:19-95",
+        "crates/forgeplan-core/src/activity/mod.rs:29-65",
+        "crates/forgeplan-core/src/activity/query.rs:44-106"
+      ]
+    },
+    {
+      "command": "activity-stats",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/1",
+      "branch_count": 4,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/activity_stats.rs:16-68",
+        "crates/forgeplan-core/src/activity/query.rs:131-155"
+      ]
+    },
+    {
+      "command": "anomalies",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/10",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/anomalies.rs:8-126"
+    },
+    {
+      "command": "blindspots",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/7",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/blindspots.rs:7-44"
+    },
+    {
+      "command": "blocked",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/6",
+      "branch_count": 2,
+      "source_refs": "crates/forgeplan-cli/src/commands/blocked.rs:7-116"
+    },
+    {
+      "command": "ci-assign-id",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/18",
+      "branch_count": 5,
+      "source_refs": "crates/forgeplan-cli/src/commands/ci_assign_id.rs:145-208,233-393,1293-1295; crates/forgeplan-cli/src/main.rs:1550-1575"
+    },
+    {
+      "command": "claim",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/14",
+      "branch_count": 3,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/claim.rs:31-185"
+      ]
+    },
+    {
+      "command": "claims",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/15",
+      "branch_count": 3,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/claims.rs:13-64"
+      ]
+    },
+    {
+      "command": "constellation get",
+      "source_owner": "F",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/11",
+      "branch_count": 8,
+      "source_refs": "crates/forgeplan-cli/src/commands/constellation.rs:39-83,614-833; crates/forgeplan-core/src/constellation/federation.rs:111-182"
+    },
+    {
+      "command": "constellation graph",
+      "source_owner": "F",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/13",
+      "branch_count": 2,
+      "source_refs": "crates/forgeplan-cli/src/commands/constellation.rs:907-945; crates/forgeplan-core/src/constellation/graph.rs:52-108"
+    },
+    {
+      "command": "constellation impact",
+      "source_owner": "F",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/14",
+      "branch_count": 3,
+      "source_refs": "crates/forgeplan-cli/src/commands/constellation.rs:39-83,946-991; crates/forgeplan-core/src/constellation/impact.rs:71-146"
+    },
+    {
+      "command": "constellation pack",
+      "source_owner": "F",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/12",
+      "branch_count": 2,
+      "source_refs": "crates/forgeplan-cli/src/commands/constellation.rs:834-906,1129-1135; crates/forgeplan-core/src/constellation/context_pack.rs:29-143,182-207"
+    },
+    {
+      "command": "constellation search",
+      "source_owner": "F",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/10",
+      "branch_count": 2,
+      "source_refs": "crates/forgeplan-cli/src/commands/constellation.rs:573-613,1184-1210; crates/forgeplan-core/src/constellation/federation.rs:72-182"
+    },
+    {
+      "command": "context",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/18",
+      "branch_count": 5,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/context.rs:19-30,94-127,192-198,220-295,390-434",
+        "crates/forgeplan-core/src/status/derived.rs:21-29"
+      ]
+    },
+    {
+      "command": "contradictions",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/9",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/contradictions.rs:9-44; crates/forgeplan-core/src/brownfield.rs:537-559"
+    },
+    {
+      "command": "coverage",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/3",
+      "branch_count": 3,
+      "source_refs": "crates/forgeplan-cli/src/commands/coverage.rs:68-115,173-239; crates/forgeplan-cli/src/main.rs:1439-1445"
+    },
+    {
+      "command": "decay",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/16",
+      "branch_count": 3,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/decay.rs:7-70",
+        "crates/forgeplan-core/src/scoring/decay.rs:12-25"
+      ]
+    },
+    {
+      "command": "dispatch",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/4",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/dispatch.rs:22-235,281-321; crates/forgeplan-core/src/dispatch/mod.rs:310-320"
+    },
+    {
+      "command": "drift",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/5",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/drift.rs:6-63"
+    },
+    {
+      "command": "estimate",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/8",
+      "branch_count": 3,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/estimate.rs:14-94,97-225",
+        "crates/forgeplan-core/src/estimate/types.rs:8-16,75-83,126-134,192-236"
+      ]
+    },
+    {
+      "command": "export",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/13",
+      "branch_count": 2,
+      "source_refs": "crates/forgeplan-cli/src/commands/export.rs:5-133"
+    },
+    {
+      "command": "fgr",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/2",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/fgr.rs:35-151"
+    },
+    {
+      "command": "fpf check",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/9",
+      "branch_count": 4,
+      "source_refs": "crates/forgeplan-cli/src/commands/fpf.rs:684-748; crates/forgeplan-core/src/fpf/mod.rs:330-368"
+    },
+    {
+      "command": "fpf rules",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/8",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/fpf.rs:485-529; crates/forgeplan-core/src/fpf/mod.rs:325-329; crates/forgeplan-core/src/fpf/ext/rules.rs:18-48,146-151,243-257"
+    },
+    {
+      "command": "gaps",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/1",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/gaps.rs:9-68"
+    },
+    {
+      "command": "get",
+      "source_owner": "J2",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/19",
+      "branch_count": 4,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/get.rs:31-41,110-139",
+        "crates/forgeplan-core/src/constellation/workspace_read.rs:445-465"
+      ]
+    },
+    {
+      "command": "graph",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/9",
+      "branch_count": 3,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/graph.rs:11-59,76-94,114-145"
+      ]
+    },
+    {
+      "command": "health",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/12",
+      "branch_count": 4,
+      "source_refs": "crates/forgeplan-cli/src/commands/health.rs:46-166; crates/forgeplan-core/src/health/mod.rs:1140-1287"
+    },
+    {
+      "command": "ingest",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/0",
+      "branch_count": 5,
+      "source_refs": "crates/forgeplan-cli/src/commands/ingest.rs:129-390,663-815; crates/forgeplan-core/src/ingest/engine.rs:65-120; crates/forgeplan-core/src/ingest/types.rs:345-370"
+    },
+    {
+      "command": "journal",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/11",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/journal.rs:7-67"
+    },
+    {
+      "command": "list",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/4",
+      "branch_count": 3,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/list.rs:14-119"
+      ]
+    },
+    {
+      "command": "log",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/19",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/log_cmd.rs:8-45; crates/forgeplan-core/src/changelog/mod.rs:5-33"
+    },
+    {
+      "command": "migrate-dry-run",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/15",
+      "branch_count": 3,
+      "source_refs": "crates/forgeplan-cli/src/commands/migrate_dry_run.rs:315-454,594-635"
+    },
+    {
+      "command": "migrate-secrets",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/16",
+      "branch_count": 3,
+      "source_refs": "crates/forgeplan-cli/src/commands/migrate_secrets.rs:59,122-207,366-374,429-458"
+    },
+    {
+      "command": "order",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/15",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/order.rs:9-95"
+    },
+    {
+      "command": "orphans",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/8",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/orphans.rs:7-48; crates/forgeplan-core/src/brownfield.rs:675-688"
+    },
+    {
+      "command": "phase",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/16",
+      "branch_count": 2,
+      "source_refs": "crates/forgeplan-cli/src/commands/phase.rs:20-69,128-150; crates/forgeplan-core/src/phase/mod.rs:167-207"
+    },
+    {
+      "command": "phase-advance",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/17",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/phase_advance.rs:51-120; crates/forgeplan-core/src/phase/mod.rs:98-107"
+    },
+    {
+      "command": "playbook list",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/1",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/playbook.rs:124-150,616-650"
+    },
+    {
+      "command": "playbook run",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/4",
+      "branch_count": 6,
+      "source_refs": "crates/forgeplan-cli/src/commands/playbook.rs:367-590,750-795,850-864,894-1006; crates/forgeplan-core/src/playbook/executor.rs:70-116,301-321; crates/forgeplan-core/src/playbook/journal.rs:80-90"
+    },
+    {
+      "command": "playbook show",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/2",
+      "branch_count": 2,
+      "source_refs": "crates/forgeplan-cli/src/commands/playbook.rs:206-242,894-1006; crates/forgeplan-core/src/playbook/types.rs:39-223,256-260"
+    },
+    {
+      "command": "playbook validate",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/3",
+      "branch_count": 2,
+      "source_refs": "crates/forgeplan-cli/src/commands/playbook.rs:312-355,894-1006"
+    },
+    {
+      "command": "plugins doctor",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/6",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/plugins.rs:84-185,188-253"
+    },
+    {
+      "command": "plugins info",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/7",
+      "branch_count": 2,
+      "source_refs": "crates/forgeplan-cli/src/commands/plugins.rs:311-345,378-383"
+    },
+    {
+      "command": "plugins list",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/5",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/plugins.rs:27-41; crates/forgeplan-core/src/plugins/types.rs:42-55,99-157"
+    },
+    {
+      "command": "progress",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/13",
+      "branch_count": 6,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/progress.rs:10-35,73-141",
+        "crates/forgeplan-core/src/progress/mod.rs:8-35"
+      ]
+    },
+    {
+      "command": "reason",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/17",
+      "branch_count": 8,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/reason.rs:109-334,353-480",
+        "crates/forgeplan-core/src/llm/reason.rs:49-91"
+      ]
+    },
+    {
+      "command": "recall",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/20",
+      "branch_count": 1,
+      "source_refs": "crates/forgeplan-cli/src/commands/recall.rs:9-114"
+    },
+    {
+      "command": "reconcile-ids",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-c.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaf-c:proposal",
+      "catalog_pointer": "/leaves/17",
+      "branch_count": 15,
+      "source_refs": "crates/forgeplan-cli/src/commands/reconcile_ids.rs:860-974,1110-1153,1228-1440,1501-1524,1550-1646,1669-2034; crates/forgeplan-core/src/artifact/identity_repair.rs:125-140,192,243-267; crates/forgeplan-core/src/constellation/facade.rs:3017-3042; crates/forgeplan-core/src/constellation/manifest.rs:47-53,179-188; crates/forgeplan-core/src/constellation/capture.rs:108-112"
+    },
+    {
+      "command": "release",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/0",
+      "branch_count": 2,
+      "source_refs": "crates/forgeplan-cli/src/commands/release.rs:18-143"
+    },
+    {
+      "command": "restore",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/2",
+      "branch_count": 3,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/restore.rs:16-127",
+        "crates/forgeplan-core/src/undo/restore.rs:31-44,120-175,193-240,285-321,620-700"
+      ]
+    },
+    {
+      "command": "score",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/7",
+      "branch_count": 4,
+      "source_refs": [
+        "crates/forgeplan-cli/src/main.rs:1295-1301",
+        "crates/forgeplan-cli/src/commands/score.rs:15-200,366-456",
+        "crates/forgeplan-core/src/scoring/reff.rs:37-54,146-168,260-267",
+        "crates/forgeplan-core/src/scoring/fgr.rs:13-42"
+      ]
+    },
+    {
+      "command": "search",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/10",
+      "branch_count": 7,
+      "source_refs": [
+        "crates/forgeplan-cli/src/main.rs:1338-1377",
+        "crates/forgeplan-cli/src/commands/search.rs:20-249,314-377,459-537,568-578,585-737",
+        "crates/forgeplan-core/src/search/semantic.rs:173-181"
+      ]
+    },
+    {
+      "command": "session",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/12",
+      "branch_count": 2,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/session.rs:9-25,118-132",
+        "crates/forgeplan-cli/src/main.rs:1379-1387",
+        "crates/forgeplan-core/src/session/mod.rs:17-36,48-60"
+      ]
+    },
+    {
+      "command": "stale",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/11",
+      "branch_count": 3,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/stale.rs:6-58"
+      ]
+    },
+    {
+      "command": "status",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/5",
+      "branch_count": 4,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/status.rs:10-62"
+      ]
+    },
+    {
+      "command": "tree",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-b.schema.json",
+      "schema_id": "urn:forgeplan:release0391:leaves-b:proposal",
+      "catalog_pointer": "/x-branch-catalog/14",
+      "branch_count": 2,
+      "source_refs": "crates/forgeplan-cli/src/commands/tree.rs:12-90,403-483"
+    },
+    {
+      "command": "undo-last",
+      "source_owner": "J",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/3",
+      "branch_count": 3,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/undo_last.rs:17-126",
+        "crates/forgeplan-core/src/undo/restore.rs:31-44"
+      ]
+    },
+    {
+      "command": "validate",
+      "source_owner": "B",
+      "schema_uri": "local://release0391-json-leaves-a.schema.json",
+      "schema_id": "urn:forgeplan:release0391:json-leaves-a:proposal",
+      "catalog_pointer": "/x-catalog/6",
+      "branch_count": 5,
+      "source_refs": [
+        "crates/forgeplan-cli/src/commands/validate.rs:9-115,128-211",
+        "crates/forgeplan-core/src/validation/mod.rs:9-42"
+      ]
+    }
+  ]
+}

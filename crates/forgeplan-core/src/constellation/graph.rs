@@ -82,6 +82,8 @@ pub struct GraphEdge {
     pub resolved: Option<String>,
     /// Source containing the resolved target, if the edge resolves.
     pub resolved_source_id: Option<String>,
+    /// A missing or non-unique target is never presented as a binding.
+    pub unresolved_reason: Option<&'static str>,
     /// The file inside the source that declared the edge, when the
     /// channel records one (markdown and pinned-git carry it; the
     /// pinned relations table does not).
@@ -90,7 +92,7 @@ pub struct GraphEdge {
 
 /// The envelope every graph read returns — the raw sets plus the
 /// honesty fields the other federated reads carry.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct GraphOutcome {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
@@ -105,6 +107,21 @@ pub struct GraphOutcome {
     /// The bound the read ran under — echoed so a consumer can tell a
     /// capped view from a genuinely small graph.
     pub limit: usize,
+}
+
+/// Presentation copy with source roots and operating-system errors hidden.
+pub fn public_graph(outcome: &GraphOutcome) -> GraphOutcome {
+    let mut public = outcome.clone();
+    for source in &mut public.sources {
+        *source = super::federation::public_source(source);
+    }
+    for node in &mut public.nodes {
+        node.source = super::federation::public_source(&node.source);
+    }
+    for failure in &mut public.failures {
+        *failure = super::federation::public_failure(failure);
+    }
+    public
 }
 
 /// Fold one source's graph into the envelope under the bound.
@@ -160,6 +177,7 @@ fn absorb(
             resolved_source_id: resolved
                 .as_ref()
                 .map(|(i, _)| graphs[*i].source.source_id.clone()),
+            unresolved_reason: resolved.is_none().then_some("missing_or_ambiguous"),
             declared_in: graph.nodes.get(from).and_then(|n| {
                 n.has_path
                     .then(|| n.candidate.relative_path.to_string_lossy().into_owned())
@@ -186,9 +204,21 @@ pub async fn graph_live(
     bounds: GraphBounds,
     mode: QueryMode,
 ) -> Result<GraphOutcome, ConstellationError> {
+    let mut budget = super::capture::CaptureBudget::default();
+    let selected = super::federation::bind_ad_hoc_sources(specs, &mut budget);
+    graph_registered(&selected, bounds, mode, &mut budget).await
+}
+
+/// Read a graph from roots already bound by registry selection.
+pub async fn graph_registered(
+    selected: &super::federation::RegisteredSources,
+    bounds: GraphBounds,
+    mode: QueryMode,
+    budget: &mut super::capture::CaptureBudget,
+) -> Result<GraphOutcome, ConstellationError> {
     if bounds.limit == 0 {
         return Err(ConstellationError::Io {
-            detail: "a federated graph read with limit 0 cannot return anything".to_string(),
+            detail: "a federated graph read with limit 0 cannot return anything".into(),
         });
     }
     let mut out = GraphOutcome {
@@ -201,14 +231,14 @@ pub async fn graph_live(
         limit: bounds.limit,
     };
     let mut graphs = Vec::new();
-    for spec in specs {
-        match impact::source_graph_live(spec).await {
+    for binding in &selected.bindings {
+        match impact::source_graph_registered(binding, budget).await {
             Ok(graph) => graphs.push(graph),
-            Err(f) => {
-                if failure_is_fatal(spec, mode) {
-                    return Err(source_unavailable(&f));
+            Err(failure) => {
+                if failure_is_fatal(&binding.spec, mode) {
+                    return Err(source_unavailable(&failure));
                 }
-                out.failures.push(f);
+                out.failures.push(failure);
             }
         }
     }
@@ -248,8 +278,9 @@ pub fn graph_snapshot(
         limit: bounds.limit,
     };
     let mut graphs = Vec::new();
+    let mut operation = super::capture::CaptureBudget::default();
     for entry in &snapshot.sources {
-        match impact::source_graph_snapshot(entry) {
+        match impact::source_graph_snapshot(entry, &mut operation) {
             Ok(graph) => graphs.push(graph),
             Err(reason) => out.failures.push(SourceFailure {
                 path: entry.source_path.clone(),
@@ -304,8 +335,12 @@ mod tests {
     /// channel — the fixture the spec requires next to a markdown one.
     async fn publish(tmp: &TempDir) {
         resume_admission();
-        let capability =
-            MaintainCapability::for_strict_maintenance(tmp.path().canonicalize().unwrap());
+        let workspace = tmp.path().canonicalize().unwrap();
+        let mut budget = super::super::capture::CaptureBudget::default();
+        let opened =
+            super::super::source_root::OpenedSourceRoot::open_registered(&workspace, &mut budget)
+                .unwrap();
+        let capability = MaintainCapability::from_opened_root(workspace, opened).unwrap();
         maintain_index(
             &capability,
             CaptureLimits::default(),
@@ -399,15 +434,14 @@ mod tests {
         assert_eq!(dangling.relation, "informs");
         assert!(dangling.resolved.is_none());
 
-        // The pinned channel emits edges from its relations table — the
-        // from-side file is not recorded there.
+        // The pinned relation retains its declaring frontmatter file path.
         let pinned_edge = out
             .edges
             .iter()
             .find(|e| e.relation == "based_on")
             .expect("ADR-002 -> ADR-001 edge");
         assert_eq!(pinned_edge.resolved.as_deref(), Some("ADR-001"));
-        assert!(pinned_edge.declared_in.is_none());
+        assert_eq!(pinned_edge.declared_in.as_deref(), Some("adrs/B.md"));
     }
 
     /// The cap is a named boundary: cutting the node set flips
@@ -748,7 +782,6 @@ mod tests {
         assert!(partial.partial);
         assert_eq!(partial.failures.len(), 1);
         assert_eq!(partial.failures[0].path, bad_path.display().to_string());
-        assert!(partial.failures[0].reason.contains("adrs/BROKEN.md"));
         assert_eq!(partial.sources.len(), 1);
         assert!(
             partial
@@ -766,31 +799,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canonical_key_collision_is_a_source_failure() {
+    async fn canonical_key_collision_leaves_references_unresolved() {
         let good = workspace_with(&[("adrs", "ADR-001.md", &doc("ADR-001", "adr", &[]))]);
         let duplicate = doc("ADR-777", "adr", &[]);
-        let bad = workspace_with(&[("adrs", "A.md", &duplicate), ("adrs", "B.md", &duplicate)]);
-        let bad_path = bad.path().to_path_buf();
-        let specs = vec![SourceSpec::new(good.path()), SourceSpec::new(&bad_path)];
-
-        let strict = graph_live(&specs, GraphBounds::default(), QueryMode::Strict)
-            .await
-            .expect_err("duplicate canonical keys must refuse a strict graph");
-        assert!(matches!(
-            strict,
-            ConstellationError::SourceUnavailable { .. }
-        ));
-
-        let partial = graph_live(&specs, GraphBounds::default(), QueryMode::AllowPartial)
+        let dependent = doc("ADR-778", "adr", &[("ADR-777", "based_on")]);
+        let bad = workspace_with(&[
+            ("adrs", "A.md", &duplicate),
+            ("adrs", "B.md", &duplicate),
+            ("adrs", "dependent.md", &dependent),
+        ]);
+        let specs = vec![SourceSpec::new(good.path()), SourceSpec::new(bad.path())];
+        let graph = graph_live(&specs, GraphBounds::default(), QueryMode::Strict)
             .await
             .unwrap();
-        assert!(partial.partial);
-        assert_eq!(partial.failures.len(), 1);
-        assert_eq!(partial.failures[0].path, bad_path.display().to_string());
-        assert!(partial.failures[0].reason.contains("IdentityCollision"));
-        assert_eq!(partial.sources.len(), 1);
+        assert!(!graph.partial);
+        assert_eq!(graph.sources.len(), 2);
+        assert!(graph.failures.is_empty());
         assert!(
-            partial
+            graph
+                .edges
+                .iter()
+                .any(|edge| edge.target == "ADR-777" && edge.resolved.is_none())
+        );
+        assert!(
+            graph
                 .nodes
                 .iter()
                 .all(|node| node.display_id.as_deref() != Some("ADR-777"))
@@ -825,7 +857,6 @@ mod tests {
             std::fs::canonicalize(&outcome.failures[0].path).unwrap(),
             fp.canonicalize().unwrap()
         );
-        assert!(outcome.failures[0].reason.contains("adrs/BROKEN.md"));
         assert!(outcome.sources.is_empty());
         assert!(outcome.nodes.is_empty());
     }

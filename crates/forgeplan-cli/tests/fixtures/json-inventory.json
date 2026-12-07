@@ -1,0 +1,15 @@
+{
+  "base_commit": "71c310d83150ee7c0fe19811a3a11387b72989ce",
+  "basis": "/tmp/forgeplan-release039-security",
+  "method": "Rust tree-sitter enum_variant nodes via /opt/homebrew/bin/ast-grep, exact enclosing enum and field boundaries; inspected tuple-variant Args structs and explicit clap command name; source inspection only, no binary execution",
+  "sha256": {"main.rs":"55eebb15b423bea481a3e2439332727304e81f04f42f22d6cadf852cd3f97dbb", "commands/constellation.rs":"325e1080dbb024f15a9643e56e8ebdd3ed7cd780c289f0f9fecc68e7d6f2e33c", "json_envelope.rs":"c16a480836cfbe540e53801d3dd626236cb46d5f2857ca3a0a6b7a73788b4d5a"},
+  "flag": "--json",
+  "verified_leaf_counts": {"direct_main_enum":42,"playbook":4,"plugins":3,"fpf":2,"constellation":5,"flattened_args":3,"total":59},
+  "payload_caveats": {"status":"project,workspace,total,by_kind,by_status,_next_action at top level","constellation search":"hits,sources,failures,truncated,partial","estimate":"legacy result member preserved; v2 uses result.result","score --all":"results and errors retained, partial exit 0","pack":"v2 full-envelope measured rendering; version-bound continuation; IncompletePack and InsufficientBudget refusals"},
+  "direct_main_enum": {"activity":40,"activity-stats":61,"restore":74,"undo-last":85,"list":134,"status":150,"validate":177,"score":191,"estimate":202,"graph":258,"search":270,"stale":308,"session":314,"progress":323,"claim":331,"claims":348,"decay":354,"reason":408,"context":427,"get":435,"release":508,"gaps":590,"fgr":596,"coverage":610,"dispatch":619,"drift":640,"blocked":646,"blindspots":654,"orphans":661,"contradictions":668,"anomalies":676,"journal":694,"health":706,"export":736,"tree":765,"order":776,"phase":787,"phase-advance":800,"ci-assign-id":821,"log":902,"recall":930,"ingest":993},
+  "nested_main_enums": {"playbook list":1070,"playbook show":1076,"playbook validate":1084,"playbook run":1092,"plugins list":1119,"plugins doctor":1125,"plugins info":1131,"fpf rules":1195,"fpf check":1204},
+  "constellation_enum": {"constellation search":151,"constellation get":169,"constellation pack":184,"constellation graph":234,"constellation impact":251},
+  "flattened_args": {"migrate-dry-run":"commands/migrate_dry_run.rs:34,52", "migrate-secrets":"commands/migrate_secrets.rs:63,77; main.rs:864 command name", "reconcile-ids":"commands/reconcile_ids.rs:103,123"},
+  "non_json_formats": {"release-notes":"--output json; no --json; main.rs:529", "constellation export":"--format jsonl|scip, optional --out; no --json; commands/constellation.rs:274", "discover":"start/list/show/complete have no --json; main.rs:1141", "mcp install":"no --json; main.rs:1044"},
+  "limits": "Declarations plus direct dispatcher reviewed, not a proof each branch already emits valid JSON or a complete runtime outcome catalogue. File line numbers are in the frozen archive."
+}

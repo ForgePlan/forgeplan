@@ -517,7 +517,37 @@ pub async fn run(since: Option<&str>) -> anyhow::Result<()> {
         drop(guard);
         // One complete transaction handles A/M/D together. Row-by-row writes
         // cannot rebuild safely while another deleted row remains in the batch.
-        let changes = LanceStore::reconcile_identity_v5_source(&ws).await?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let canonical_ws = ws.canonicalize()?;
+        let mut capture_budget =
+            forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+        let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+            &canonical_ws,
+            &mut capture_budget,
+        )?;
+        let capability =
+            forgeplan_core::constellation::facade::MaintainCapability::from_opened_root(
+                canonical_ws,
+                root,
+            )?;
+        #[cfg(feature = "semantic-search")]
+        let authorized = {
+            let home = forgeplan_core::constellation::runtime::semantic_user_home()?;
+            forgeplan_core::constellation::runtime::load_optional_semantic_authority_for(
+                capability.clone(),
+                &home,
+                forgeplan_core::constellation::authority::Operation::CachedMaintenance,
+                deadline,
+            )
+            .await?
+        };
+        #[cfg(not(feature = "semantic-search"))]
+        let authorized: Option<
+            forgeplan_core::constellation::authority::AuthorizedWorkspace,
+        > = None;
+        let changes =
+            LanceStore::reconcile_identity_v5_source(&capability, authorized.as_ref(), deadline)
+                .await?;
         let (audit_ws, audit_guard, audit_store) = common::open_store_locked().await?;
         if audit_ws != ws {
             anyhow::bail!("workspace changed before Git audit");
@@ -563,6 +593,7 @@ pub async fn run(since: Option<&str>) -> anyhow::Result<()> {
         drop(history);
         drop(audit_store);
         drop(audit_guard);
+        #[cfg(feature = "semantic-search")]
         common::drain_legacy_semantic_after_mutation(&ws).await?;
         (synced, deleted)
     } else {
@@ -571,7 +602,7 @@ pub async fn run(since: Option<&str>) -> anyhow::Result<()> {
         let current =
             forgeplan_core::constellation::facade::open_workspace_read_with_permit(&ws, &guard)
                 .await?;
-        if !current.captured().is_complete() {
+        if !current.is_complete_capture() {
             anyhow::bail!("git-sync requires a complete source capture");
         }
         let mut planned: Vec<(

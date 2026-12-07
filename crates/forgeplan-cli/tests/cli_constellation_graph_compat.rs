@@ -14,11 +14,17 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn run(root: &Path, args: &[&str]) -> Output {
+    let parent = root.parent().unwrap();
+    let home = parent.join("home");
     Command::cargo_bin("forgeplan")
         .unwrap()
         .args(args)
         .current_dir(root)
-        .env("HOME", root.join("home"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", &home)
+        .env("FORGEPLAN_MODEL_CACHE", parent.join("models"))
         .env("HF_HUB_OFFLINE", "1")
         .env("NO_COLOR", "1")
         .env("CLICOLOR_FORCE", "0")
@@ -149,10 +155,33 @@ fn artifact(
     path
 }
 
-fn paired(seed: fn(&Path)) -> [TempDir; 2] {
-    let roots = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+struct Fixture {
+    _temp: TempDir,
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("project");
+        for path in [
+            &root,
+            &temp.path().join("home"),
+            &temp.path().join("models"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        Self { _temp: temp, root }
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+fn paired(seed: fn(&Path)) -> [Fixture; 2] {
+    let roots = [Fixture::new(), Fixture::new()];
     for root in &roots {
-        std::fs::create_dir(root.path().join("home")).unwrap();
         historical_lance::init_legacy_workspace(root.path(), "Graph compatibility fixture");
         seed(root.path());
         success(root.path(), &["reindex"]);

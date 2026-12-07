@@ -13,6 +13,7 @@
 use std::path::Path;
 
 use assert_cmd::Command;
+use forgeplan_core::constellation::federation::{SourceSpec, spec_source_id};
 use predicates::prelude::*;
 use tempfile::TempDir;
 
@@ -48,6 +49,29 @@ fn constellation(home: &Path, args: &[&str]) -> assert_cmd::assert::Assert {
     home_env(forgeplan().args(&full), home).assert()
 }
 
+fn assert_partial_search(home: &Path, args: &[&str], live_id: &str, dead_id: &str) {
+    let result = constellation(home, args)
+        .success()
+        .stdout(predicate::str::contains("Auth"))
+        .stdout(predicate::str::contains("partial"))
+        .stdout(predicate::str::contains(format!("[{live_id}]")))
+        .stderr(predicate::str::contains("warning: a source is unavailable"));
+    let out = String::from_utf8_lossy(&result.get_output().stdout);
+    assert!(
+        out.lines().any(|line| {
+            line.starts_with(&format!("Source {live_id} version "))
+                && line.contains(": coverage Complete ")
+        }),
+        "{out}"
+    );
+    assert!(
+        out.lines().any(|line| line.starts_with(&format!(
+            "Source {dead_id} version unknown: coverage Unavailable "
+        ))),
+        "{out}"
+    );
+}
+
 /// Every live-read surface shares the role contract: a dead required
 /// source is a strict error on each of them, and `--allow-partial`
 /// turns each into a partial answer instead.
@@ -65,17 +89,15 @@ fn a_dead_required_source_fails_strict_reads_and_allow_partial_recovers() {
     new_prd(&ws_a, &home, "Auth");
     init_workspace(&ws_b, &home);
 
+    let forgeplan_a = ws_a.join(".forgeplan");
     let forgeplan_b = ws_b.join(".forgeplan");
+    let live_id = spec_source_id(&SourceSpec::new(&forgeplan_a)).unwrap();
+    let dead_id = spec_source_id(&SourceSpec::new(&forgeplan_b)).unwrap();
     constellation(&home, &["create", "crew"]).success();
     constellation(&home, &["add", &forgeplan_b.display().to_string()]).success();
-    constellation(
-        &home,
-        &["add", &ws_a.join(".forgeplan").display().to_string()],
-    )
-    .success();
+    constellation(&home, &["add", &forgeplan_a.display().to_string()]).success();
 
-    // The second source dies after registration — the whole point of the
-    // role contract is that the registry does not know yet.
+    // The required source dies after registration; the registry still lists it.
     std::fs::remove_dir_all(&ws_b).unwrap();
 
     // Strict reads refuse outright on every surface — a partial envelope
@@ -90,16 +112,18 @@ fn a_dead_required_source_fails_strict_reads_and_allow_partial_recovers() {
     ] {
         constellation(&home, &args)
             .failure()
+            .stdout(predicate::str::is_empty())
             .stderr(predicate::str::contains("source_unavailable"));
     }
 
     // `--allow-partial` is the caller opting into a partial answer: the
     // live source still responds and the dead one is a named failure.
-    constellation(&home, &["search", "auth", "--allow-partial"])
-        .success()
-        .stdout(predicate::str::contains("Auth"))
-        .stdout(predicate::str::contains("partial"))
-        .stderr(predicate::str::contains("unread"));
+    assert_partial_search(
+        &home,
+        &["search", "auth", "--allow-partial"],
+        &live_id,
+        &dead_id,
+    );
     constellation(&home, &["get", "PRD-001", "--allow-partial"])
         .success()
         .stdout(predicate::str::contains("Auth"));
@@ -134,13 +158,12 @@ fn an_optional_source_outage_is_partial_not_fatal() {
     new_prd(&ws_a, &home, "Auth");
     init_workspace(&ws_b, &home);
 
+    let forgeplan_a = ws_a.join(".forgeplan");
     let forgeplan_b = ws_b.join(".forgeplan");
+    let live_id = spec_source_id(&SourceSpec::new(&forgeplan_a)).unwrap();
+    let dead_id = spec_source_id(&SourceSpec::new(&forgeplan_b)).unwrap();
     constellation(&home, &["create", "crew"]).success();
-    constellation(
-        &home,
-        &["add", &ws_a.join(".forgeplan").display().to_string()],
-    )
-    .success();
+    constellation(&home, &["add", &forgeplan_a.display().to_string()]).success();
     constellation(
         &home,
         &["add", &forgeplan_b.display().to_string(), "--optional"],
@@ -155,11 +178,7 @@ fn an_optional_source_outage_is_partial_not_fatal() {
 
     std::fs::remove_dir_all(&ws_b).unwrap();
 
-    constellation(&home, &["search", "auth"])
-        .success()
-        .stdout(predicate::str::contains("Auth"))
-        .stdout(predicate::str::contains("partial"))
-        .stderr(predicate::str::contains("unread"));
+    assert_partial_search(&home, &["search", "auth"], &live_id, &dead_id);
     constellation(&home, &["get", "PRD-001"])
         .success()
         .stdout(predicate::str::contains("Auth"));
@@ -168,10 +187,9 @@ fn an_optional_source_outage_is_partial_not_fatal() {
         .stdout(predicate::str::contains("partial"));
 }
 
-/// `sources` and `doctor` print the registered role — a dead required
-/// source reads as the outage it is, not a bearable degradation.
+/// Match each role in `sources` to its actual health in `doctor`.
 #[test]
-fn sources_and_doctor_show_the_role() {
+fn sources_and_doctor_report_role_and_health_for_the_same_sources() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let ws_a = tmp.path().join("ws-a");
@@ -182,38 +200,47 @@ fn sources_and_doctor_show_the_role() {
 
     init_workspace(&ws_a, &home);
     init_workspace(&ws_b, &home);
+    let forgeplan_a = ws_a.join(".forgeplan").canonicalize().unwrap();
+    let forgeplan_b = ws_b.join(".forgeplan").canonicalize().unwrap();
+    let live_id = spec_source_id(&SourceSpec::new(&forgeplan_a)).unwrap();
+    let dead_id = spec_source_id(&SourceSpec::new(&forgeplan_b)).unwrap();
 
     constellation(&home, &["create", "crew"]).success();
-    constellation(
-        &home,
-        &["add", &ws_a.join(".forgeplan").display().to_string()],
-    )
-    .success()
-    .stdout(predicate::str::contains("required"));
-    constellation(
-        &home,
-        &[
-            "add",
-            &ws_b.join(".forgeplan").display().to_string(),
-            "--optional",
-        ],
-    )
-    .success();
-
-    constellation(&home, &["sources"])
+    constellation(&home, &["add", forgeplan_a.to_str().unwrap()])
         .success()
-        .stdout(predicate::str::contains("required"))
-        .stdout(predicate::str::contains("optional"))
-        .stdout(predicate::str::contains("ws-a"))
-        .stdout(predicate::str::contains("ws-b"));
+        .stdout(predicate::str::contains("required"));
+    constellation(&home, &["add", forgeplan_b.to_str().unwrap(), "--optional"]).success();
+
+    let result = constellation(&home, &["sources"]).success();
+    let sources = String::from_utf8_lossy(&result.get_output().stdout);
+    for (role, path) in [("required", &forgeplan_a), ("optional", &forgeplan_b)] {
+        assert!(
+            sources.lines().any(|line| {
+                line.split_once(char::is_whitespace)
+                    .is_some_and(|(label, value)| {
+                        label == role && value.trim_start() == path.to_str().unwrap()
+                    })
+            }),
+            "{sources}"
+        );
+    }
 
     std::fs::remove_dir_all(&ws_b).unwrap();
-    constellation(&home, &["doctor"])
-        .success()
-        .stdout(predicate::str::contains("broken"))
-        .stdout(predicate::str::contains("optional"))
-        .stdout(predicate::str::contains("required"))
-        .stdout(predicate::str::contains("1 source(s) need attention"));
+    let result = constellation(&home, &["doctor"]).success();
+    let doctor = String::from_utf8_lossy(&result.get_output().stdout);
+    assert!(
+        doctor
+            .lines()
+            .any(|line| line.starts_with(&format!("healthy [crew] {live_id} @ "))),
+        "{doctor}"
+    );
+    assert!(
+        doctor
+            .lines()
+            .any(|line| line == format!("unavailable [crew] {dead_id} @ unknown")),
+        "{doctor}"
+    );
+    assert!(!doctor.contains(tmp.path().canonicalize().unwrap().to_str().unwrap()));
 }
 
 #[test]

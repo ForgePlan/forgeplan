@@ -16,46 +16,15 @@
 //! `helpers::run_subprocess`, не нужен `tokio::process::Command`,
 //! не нужны env-allowlist'ы и timeout.
 //!
-//! # Phase 6 v1 limitation (intentional stub)
-//!
-//! Phase 6 Wave 1 — minimal viable: `SkillDispatcher::dispatch` **не
-//! загружает skill в реальный агентский контекст**. В рантайме исполнителя
-//! playbook (executor под тестами) у нас нет доступа к runtime-агента
-//! Claude Code — он сам и есть тот процесс, кто читает stdout. Поэтому v1
-//! ограничивается тем, что:
-//!
-//! 1. Эмитит **одну строку trace** в stdout: `[skill-invoke] /<name>` или
-//!    `[skill-invoke] /<pack>/<name>` (если `pack` задан). Эту строку
-//!    Claude Code-харнесс может перехватывать и интерпретировать как
-//!    инструкцию активировать соответствующий skill в текущем сеансе.
-//! 2. Возвращает `DispatchOutcome { success: true, output_path: step.produces_at.clone(), .. }`.
-//!    Никаких реальных артефактов skill сам по себе не пишет — `produces_at`
-//!    приходит из step-конфига и просто прокидывается дальше для совместимости
-//!    с executor-агрегацией artifact-paths.
-//! 3. Не падает на отсутствие skill в registry: registry в v1 ещё нет.
-//!
-//! # Wave 5+ plan (real skill loader)
-//!
-//! Когда в Phase 6 Wave 5 появится **skill registry** (либо чтение
-//! `~/.claude/skills/*` либо запрос к MCP-серверу marketplace), этот
-//! dispatcher будет:
-//! - резолвить `name` (+`pack`) в filesystem-путь skill manifest;
-//! - валидировать что skill установлен и совместим с текущим harness;
-//! - инжектировать skill инструкции в активный turn (через MCP tool call,
-//!   либо через слот в Task input — TBD по результатам Wave 5 spike);
-//! - возвращать `DispatchError::DelegateMissing` если skill не найден;
-//! - сохранять идемпотентность: повторный dispatch того же skill в одном
-//!   playbook-run должен быть no-op (skill уже активен).
-//!
-//! Deviation from EVID-090 contract (subprocess-based dispatchers) задокументирован
-//! как Wave 5 follow-up в EVID-090 §"Open questions" — этот файл служит
-//! reference impl для in-process delegation pattern.
+//! Human mode emits the established `[skill-invoke]` trace for a harness to
+//! consume. Machine mode instead returns a structured `SkillHandoff`; it
+//! does not claim the requested skill ran or produced an artifact.
 
 use std::path::PathBuf;
 
 use async_trait::async_trait;
 
-use super::{DispatchError, DispatchOutcome, Dispatcher};
+use super::{DispatchError, DispatchOutcome, Dispatcher, SkillRequest};
 use crate::playbook::types::{Delegation, Step};
 
 /// FR-3: Production skill dispatcher (Phase 6 v1 stub — see module doc).
@@ -66,12 +35,23 @@ use crate::playbook::types::{Delegation, Step};
 pub struct SkillDispatcher {
     #[allow(dead_code)] // Wave 5: skill-registry path resolution.
     workspace_root: PathBuf,
+    machine_handoff: bool,
 }
 
 impl SkillDispatcher {
     /// Construct dispatcher with workspace root (used by Wave 5 skill registry).
     pub fn new(workspace_root: PathBuf) -> Self {
-        Self { workspace_root }
+        Self {
+            workspace_root,
+            machine_handoff: false,
+        }
+    }
+
+    pub(crate) fn with_machine_handoff(workspace_root: PathBuf) -> Self {
+        Self {
+            workspace_root,
+            machine_handoff: true,
+        }
     }
 
     /// Format the v1 skill-invoke trace line. Stable contract — Claude Code
@@ -97,6 +77,20 @@ impl Dispatcher for SkillDispatcher {
                 )));
             }
         };
+        if self.machine_handoff {
+            return Err(DispatchError::SkillHandoff(SkillRequest {
+                name: name.to_owned(),
+                pack: pack.map(str::to_owned),
+                input_yaml: step
+                    .input
+                    .as_ref()
+                    .map(serde_yaml::to_string)
+                    .transpose()
+                    .map_err(|_| DispatchError::Transport("cannot encode skill input".into()))?,
+                input_withheld: false,
+                produces_at: step.produces_at.clone(),
+            }));
+        }
 
         // v1: emit trace line — Claude Code harness can intercept stdout
         // and translate into actual slash-command invocation. See module doc.

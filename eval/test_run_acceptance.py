@@ -37,6 +37,17 @@ def metadata(*targets: dict) -> dict:
 
 
 class AcceptanceRunnerTests(unittest.TestCase):
+    def test_interrupted_serialization_does_not_replace_committed_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "result.json"
+            previous = {"result": "RUNNING", "groups": [{"target": "one", "status": "PASS"}]}
+            runner.save_report(previous, receipt)
+            incomplete = {"result": "RUNNING"}
+            incomplete["recursive"] = incomplete
+            with self.assertRaisesRegex(ValueError, "Circular reference"):
+                runner.save_report(incomplete, receipt)
+            self.assertEqual(json.loads(receipt.read_text()), previous)
+            self.assertEqual(list(receipt.parent.iterdir()), [receipt])
 
     def test_empty_mandatory_phase_refuses_execution(self) -> None:
         with patch.dict(runner.PHASE_GROUPS, {"empty-required-phase": []}):
@@ -116,6 +127,15 @@ class AcceptanceRunnerTests(unittest.TestCase):
         self.assertEqual(runner.parse_test_counts("0 failed; build completed\n"),
                          {"passed": 0, "failed": 0, "ignored": 0})
 
+    def test_libtest_counts_only_the_top_level_harness(self) -> None:
+        stdout = (
+            "running 2 tests\n"
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored;\n"
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored;\n"
+        )
+        self.assertEqual(runner._libtest_counts(stdout), {"passed": 1, "failed": 1, "ignored": 0})
+        self.assertEqual(runner.parse_test_counts(stdout), {"passed": 1, "failed": 2, "ignored": 0})
+
     def test_real_child_exit_is_not_overridden_by_success_looking_stdout(self) -> None:
         result = runner.run([sys.executable, "-c",
             "import sys; print('test result: ok. 99 passed; 0 failed; 0 ignored;'); sys.exit(17)"],
@@ -131,10 +151,66 @@ class AcceptanceRunnerTests(unittest.TestCase):
             executable = Path(temporary) / "zero-cases"
             executable.write_text(f"#!{sys.executable}\nraise SystemExit(0)\n", encoding="utf-8")
             executable.chmod(0o755)
-            result = runner.execute(str(executable), timeout=10)
+            result = runner.execute(str(executable), timeout=10, manifest=runner.REPO / "Cargo.toml",
+                                    test_parent=Path(temporary))
             self.assertEqual(result["exit"], 0)
             self.assertTrue(result["ran_nothing"])
             self.assertEqual(result["counts"], {"passed": 0, "failed": 0, "ignored": 0})
+
+    def test_child_reads_package_input_and_leaves_inherited_fixture_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            package = root / "package"
+            package.mkdir()
+            (package / "fixture.txt").write_text("package-only example", encoding="utf-8")
+            shared = root / "shared"
+            shared.mkdir()
+            marker = shared / "state"
+            marker.write_text("untouched", encoding="utf-8")
+            executable = root / "proof"
+            executable.write_text(
+                f"#!{sys.executable}\n"
+                "import os, tempfile\n"
+                "from pathlib import Path\n"
+                "value = Path('fixture.txt').read_text()\n"
+                "assert value == (Path(os.environ['CARGO_MANIFEST_DIR']) / 'fixture.txt').read_text()\n"
+                "model_cache = Path(os.environ['FORGEPLAN_MODEL_CACHE'])\n"
+                "if os.environ.get('FORGEPLAN_REQUIRE_MODEL_IN_TESTS') == '1':\n"
+                "    assert (model_cache / 'state').read_text() == 'untouched'\n"
+                "else:\n"
+                "    assert model_cache == Path.home() / 'models'\n"
+                "    assert not (model_cache / 'state').exists()\n"
+                "state = os.environ.get('FORGEPLAN_WORKSPACE')\n"
+                "private = Path(state) if state else Path(tempfile.gettempdir())\n"
+                "(private / 'state').write_text(value)\n"
+                "(Path.home() / 'state').write_text(value)\n"
+                "print('test result: ok. 1 passed; 0 failed; 0 ignored;')\n",
+                encoding="utf-8",
+            )
+            executable.chmod(0o755)
+            inherited = {"HOME": str(shared), "TMPDIR": str(shared),
+                         "FORGEPLAN_WORKSPACE": str(shared), "FORGEPLAN_MODEL_CACHE": str(shared)}
+            for requires_model in (False, True):
+                with self.subTest(requires_model=requires_model), patch.dict(os.environ, inherited):
+                    if requires_model:
+                        os.environ["FORGEPLAN_REQUIRE_MODEL_IN_TESTS"] = "1"
+                    else:
+                        os.environ.pop("FORGEPLAN_REQUIRE_MODEL_IN_TESTS", None)
+                    result = runner.execute(str(executable), 10, manifest=package / "Cargo.toml",
+                                            test_parent=root)
+                    self.assertEqual(result["exit"], 0, result["stderr_tail"])
+                    self.assertEqual(result["counts"], {"passed": 1, "failed": 0, "ignored": 0})
+            self.assertEqual(marker.read_text(encoding="utf-8"), "untouched")
+            self.assertEqual(set(root.iterdir()), {package, shared, executable})
+
+    def test_refuses_test_scratch_that_could_discover_an_enclosing_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            (workspace / ".forgeplan").mkdir()
+            nested = workspace / "tmp"
+            nested.mkdir()
+            with self.assertRaisesRegex(runner.Failure, "outside any Forgeplan workspace"):
+                runner.test_scratch_parent(str(nested))
 
     def test_timeout_retains_actual_signal_exit_and_partial_logs(self) -> None:
         result = runner.run([sys.executable, "-u", "-c",
@@ -167,6 +243,10 @@ class AcceptanceRunnerTests(unittest.TestCase):
             tracked.write_text("pub fn tracked() {}\n", encoding="utf-8")
             (root / "Cargo.lock").write_text("lock\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(root), "add", "Cargo.lock", "crates/forgeplan-core/src/lib.rs"], check=True)
+            template = root / "templates/prd/_TEMPLATE.md"
+            template.parent.mkdir(parents=True)
+            template.write_text("original template\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "templates"], check=True)
             new = root / "crates/forgeplan-core/tests/new_owned.rs"
             new.parent.mkdir()
             new.write_text("new behavioral test\n", encoding="utf-8")
@@ -186,6 +266,14 @@ class AcceptanceRunnerTests(unittest.TestCase):
                 self.assertNotEqual(before["tests"], changed["tests"])
                 tracked.unlink()
                 self.assertNotEqual(changed["production"], runner.source_fingerprints()["production"])
+                without_source = runner.source_fingerprints()["production"]
+                template.write_text("updated template\n", encoding="utf-8")
+                with_template_change = runner.source_fingerprints()["production"]
+                self.assertNotEqual(without_source, with_template_change)
+                config = root / ".cargo/config.toml"
+                config.parent.mkdir()
+                config.write_text("[build]\njobs = 1\n", encoding="utf-8")
+                self.assertNotEqual(with_template_change, runner.source_fingerprints()["production"])
 
     def test_model_fingerprint_hashes_bytes_not_same_size_and_mtime(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

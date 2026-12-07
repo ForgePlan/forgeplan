@@ -548,3 +548,63 @@ fn audit_evidence_breakdown_reports_the_score_actually_used() {
          that pack ({score}) — the breakdown is the explanation of the rollup"
     );
 }
+#[test]
+fn get_and_score_report_the_same_recursive_leaf_evidence_value() {
+    let tmp = init_workspace();
+    forgeplan()
+        .args(["new", "evidence", "Measurement"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+    let evidence_path = sole_evidence_path(&tmp);
+    std::fs::write(
+        &evidence_path,
+        "---\nid: EVID-001\nkind: evidence\nstatus: active\ntitle: Measurement\nslug: evid-measurement\ndepth: standard\n---\n\nverdict: weakens\ncongruence_level: 3\nevidence_type: measurement\n",
+    )
+    .unwrap();
+
+    let score = score_json(&tmp, "evid-measurement")["r_eff"]
+        .as_f64()
+        .unwrap();
+    let get = forgeplan()
+        .args(["get", "evid-measurement", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        get.status.success(),
+        "get failed: {}",
+        String::from_utf8_lossy(&get.stderr)
+    );
+    let get: serde_json::Value =
+        serde_json::from_slice(&get.stdout).expect("get --json must emit valid JSON");
+    let get_score = get["r_eff"].as_f64().unwrap();
+
+    let prd_path = tmp.path().join(".forgeplan/prds/PRD-001-unindexed.md");
+    std::fs::create_dir_all(prd_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &prd_path,
+        "---\nid: PRD-001\nkind: prd\nstatus: active\ntitle: Score target\nslug: prd-score-target\ndepth: standard\n---\n\nUnindexed canonical decision.\n",
+    )
+    .unwrap();
+    let all = forgeplan()
+        .args(["score", "--all", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        all.status.success(),
+        "score --all failed: {}",
+        String::from_utf8_lossy(&all.stderr)
+    );
+    let all: serde_json::Value =
+        serde_json::from_slice(&all.stdout).expect("score --all --json must be valid JSON");
+    let results = all["results"].as_array().unwrap();
+    assert!(
+        results.iter().any(|result| result["id"] == "PRD-001"),
+        "score --all omitted a newly discovered canonical decision"
+    );
+    assert_eq!(score, 0.5);
+    assert_eq!(get_score, score);
+    assert_eq!(get["canonical_key"], "evid-measurement");
+}

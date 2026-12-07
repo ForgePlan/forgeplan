@@ -21,6 +21,7 @@ use forgeplan_core::artifact::frontmatter::{
 };
 use forgeplan_core::artifact::identity::AgentIdentity;
 use forgeplan_core::artifact::types::{ArtifactKind, Mode, render_display_id};
+use forgeplan_core::constellation::{facade, read_selection::SelectedSourceBasis};
 use forgeplan_core::db::store::{ArtifactFilter, ArtifactRecord, LanceStore, NewArtifact};
 use forgeplan_core::estimate::{
     calculator, confidence, domain, extractor, overrides, scorer, types::*,
@@ -35,7 +36,13 @@ use forgeplan_core::template::{get_embedded_template, render_template};
 use forgeplan_core::validation;
 use forgeplan_core::workspace;
 
+use crate::convert::Resolution;
 use crate::types::*;
+
+tokio::task_local! {
+    static SELECTED_AUDIT_WORKSPACE: std::cell::RefCell<Option<PathBuf>>;
+    static SELECTED_AUDIT_CONSTELLATION: std::cell::RefCell<Option<(PathBuf, String)>>;
+}
 
 // ── Workspace resolution types (PRD-078 / ADR-015) ──────────
 
@@ -99,6 +106,12 @@ pub(crate) enum DetectionPolicy {
     /// here via `resolve_workspace_read`, so the variant now has live non-test
     /// constructors and the Phase-1 `#[allow(dead_code)]` marker is removed.
     SoftFallback,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManagedReadRefresh {
+    CapturedOnly,
+    PublishStale,
 }
 
 /// Result of `ForgeplanServer::resolve_workspace`.
@@ -177,6 +190,138 @@ pub(crate) enum ReadSource {
     Legacy(Arc<LanceStore>),
 }
 
+#[cfg(feature = "semantic-search")]
+struct SettledMcpSearch {
+    authorization: forgeplan_core::constellation::authority::AuthorizedWorkspace,
+    proof: forgeplan_core::constellation::runtime::SemanticSettle,
+    deadline: std::time::Instant,
+}
+
+#[cfg(test)]
+fn opened_maintenance_capability(
+    workspace: &Path,
+    deadline: std::time::Instant,
+) -> anyhow::Result<forgeplan_core::constellation::facade::MaintainCapability> {
+    let canonical = workspace.canonicalize()?;
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )?;
+    Ok(
+        forgeplan_core::constellation::facade::MaintainCapability::from_opened_root(
+            canonical, root,
+        )?,
+    )
+}
+
+#[cfg(feature = "semantic-search")]
+async fn open_settled_mcp_search(
+    workspace: &Path,
+    deadline: std::time::Instant,
+) -> anyhow::Result<
+    Option<(
+        ReadSource,
+        forgeplan_core::workspace::lock::WorkspaceReadAdmission,
+        SettledMcpSearch,
+    )>,
+> {
+    use forgeplan_core::constellation::{
+        authority::{ModelPolicy, Operation},
+        capture,
+        facade::MaintainCapability,
+        read_selection,
+        runtime::{self, MaintenanceSupervisor},
+        source_root::OpenedSourceRoot,
+    };
+    use forgeplan_core::workspace::lock::WorkspaceReadAdmission;
+    let require_complete = |census: &capture::CanonicalSourceCapture| {
+        if census.is_complete() {
+            return Ok(());
+        }
+        Err(forgeplan_core::constellation::ConstellationError::Resolve(
+            forgeplan_core::artifact::canonical_key::ResolveError::IncompleteCapture {
+                message: forgeplan_core::constellation::workspace_read::incomplete_capture_message(
+                    census.coverage(),
+                    census.unusable(),
+                ),
+            },
+        ))
+    };
+    let canonical = workspace.canonicalize()?;
+    let mut budget = capture::CaptureBudget::until(deadline);
+    let root = OpenedSourceRoot::open_registered(&canonical, &mut budget)?;
+    let capability = MaintainCapability::from_opened_root(&canonical, root)?;
+    let home = runtime::semantic_user_home()?;
+    let Some(authorization) = runtime::load_optional_semantic_authority_for(
+        capability,
+        &home,
+        Operation::CachedMaintenance,
+        deadline,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let capability = authorization.maintenance_capability();
+    let root = capability.opened_root()?;
+    let mut target_capture = capture::capture_canonical_census_at_with_budget(
+        &capture::CaptureRequest::new(capability.workspace()),
+        capture::CaptureLimits::default(),
+        &mut budget,
+        root,
+    )
+    .await?;
+    let proof = loop {
+        require_complete(&target_capture)?;
+        if ModelPolicy::from_capture(&target_capture)? != *authorization.model_policy() {
+            anyhow::bail!("semantic readiness target does not match the authorized capture");
+        }
+        let capture_paused_at = std::time::Instant::now();
+        let proof =
+            if let Some(supervisor) = MaintenanceSupervisor::registered(capability.workspace()) {
+                let target =
+                    runtime::semantic_readiness_target(&authorization, &target_capture, deadline)
+                        .await?;
+                match supervisor.request_ready(authorization.clone(), target, deadline) {
+                    Ok(ticket) => ticket.wait().await?,
+                    Err(forgeplan_core::constellation::ConstellationError::IndexBusy {
+                        ..
+                    }) => runtime::settle_semantics(&authorization, deadline).await?,
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                runtime::settle_semantics(&authorization, deadline).await?
+            };
+        budget.resume_after_non_capture(capture_paused_at, deadline);
+        target_capture = capture::capture_canonical_census_at_with_budget(
+            &capture::CaptureRequest::new(capability.workspace()),
+            capture::CaptureLimits::default(),
+            &mut budget,
+            root,
+        )
+        .await?;
+        require_complete(&target_capture)?;
+        if proof.matches_capture(&authorization, &target_capture)? {
+            break proof;
+        }
+    };
+    let capture = Arc::new(target_capture);
+    let basis = Arc::new(read_selection::select_source_basis_at(root, capture, &mut budget).await?);
+    let read = forgeplan_core::constellation::workspace_read::WorkspaceRead::from_rooted_basis(
+        basis.clone(),
+    )?;
+    Ok(Some((
+        ReadSource::Workspace(Box::new(read)),
+        WorkspaceReadAdmission::Rooted(basis),
+        SettledMcpSearch {
+            authorization,
+            proof,
+            deadline,
+        },
+    )))
+}
+
 impl ReadSource {
     /// Records matching a kind/status filter.
     pub async fn list_records(
@@ -213,16 +358,19 @@ impl ReadSource {
             Self::Legacy(store) => store.get_record(permit, id).await,
         }
     }
-
-    /// Canonical id for a display id, a normalized `KIND-N`, or an ADR-012 slug.
-    pub async fn resolve_id(
+    /// Load a record by the identity returned from the canonical resolver.
+    async fn get_record_by_canonical_key(
         &self,
         permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
-        input: &str,
-    ) -> anyhow::Result<Option<String>> {
+        canonical_key: &str,
+    ) -> anyhow::Result<Option<ArtifactRecord>> {
         match self {
-            Self::Workspace(read) => Ok(read.resolve_id(input)),
-            Self::Legacy(store) => store.resolve_id(permit, input).await,
+            Self::Workspace(read) => Ok(read.get_record_by_key(canonical_key).cloned()),
+            Self::Legacy(store) => {
+                store
+                    .get_record_by_canonical_key(permit, canonical_key)
+                    .await
+            }
         }
     }
 
@@ -316,6 +464,16 @@ impl ReadSource {
         }
     }
 
+    async fn get_resolved_relations(
+        &self,
+        permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
+    ) -> anyhow::Result<Vec<(String, String, String)>> {
+        match self {
+            Self::Workspace(read) => Ok(read.get_resolved_relations()),
+            Self::Legacy(store) => store.get_resolved_relations(permit).await,
+        }
+    }
+
     /// Case-insensitive substring match over title and body.
     pub async fn search_body(
         &self,
@@ -360,26 +518,36 @@ impl ReadSource {
     /// existing `forgeplan_constellation_search` handler uses — no download, no
     /// legacy store. `(None, false)` stays the answer whenever real scores do
     /// not exist; it is never replaced with an empty map or zeros.
-    pub async fn semantic_scores(
+    async fn semantic_scores(
         &self,
-        permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
+        admission: &forgeplan_core::workspace::lock::WorkspaceReadAdmission,
         query: &str,
         candidate_limit: usize,
+        #[cfg(feature = "semantic-search")] settled: Option<&SettledMcpSearch>,
     ) -> anyhow::Result<(Option<HashMap<String, f64>>, bool)> {
-        match self {
-            Self::Legacy(store) => {
-                forgeplan_core::search::semantic::semantic_scores_with_limit(
-                    store,
-                    permit,
-                    query,
-                    candidate_limit,
-                )
-                .await
-            }
-            Self::Workspace(read) => {
-                forgeplan_core::search::semantic::workspace_semantic_scores(read, permit, query)
-                    .await
-            }
+        #[cfg(feature = "semantic-search")]
+        {
+            let Some(settled) = settled else {
+                return Ok((None, false));
+            };
+            let Self::Workspace(read) = self else {
+                anyhow::bail!("semantic query requires the settled rooted source");
+            };
+            forgeplan_core::search::semantic::workspace_semantic_scores_settled(
+                read,
+                admission,
+                &settled.authorization,
+                &settled.proof,
+                query,
+                candidate_limit.max(1),
+                settled.deadline,
+            )
+            .await
+        }
+        #[cfg(not(feature = "semantic-search"))]
+        {
+            let _ = (self, admission, query, candidate_limit);
+            Ok((None, false))
         }
     }
 
@@ -609,41 +777,47 @@ fn get_links_response(
     })
 }
 
-/// Signal the derived index after a canonical write, and say honestly whether
-/// it is still pending.
-///
-/// Order is load-bearing and is the reverse of the naive one:
-///
-/// 1. **The caller must have released the `WorkspaceLock` and the
-///    `MutationContext` first.** `maintain_index` takes the workspace lock
-///    itself for the storage commit; a still-held guard turns the capture into
-///    a lock timeout, which would be reported here as a bogus
-///    `index_pending`.
-/// 2. `mark_dirty` — if a `MaintenanceSupervisor` is registered for THIS
-///    workspace, it owns upkeep and this process must not duplicate the pass
-///    (a second publisher for one index is exactly what the protocol forbids).
-///    It returns `false` when no runtime is live, which is the normal case for
-///    a short MCP process.
-/// 3. With no live runtime, exactly one bounded `maintain_index` pass, no
-///    inference and no model download. Failure is reported as
-///    `index_pending: true` with the reason — the canonical write stands
-///    either way, and a caller must never read `index_pending` as "the write
-///    was rolled back".
+/// Reconcile a committed canonical write after its workspace guard is released.
+/// Any error leaves the write intact and reports the derived index as pending.
 pub(crate) async fn reconcile_after_canonical_write(
     workspace: &std::path::Path,
 ) -> ReconcileReport {
     use forgeplan_core::constellation::facade::MaintainCapability;
 
-    // Release-before-signal: nothing here may run while the write guard is up.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let capability = (|| -> anyhow::Result<MaintainCapability> {
+        let canonical = workspace.canonicalize()?;
+        let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+            &canonical,
+            &mut forgeplan_core::constellation::capture::CaptureBudget::until(deadline),
+        )?;
+        Ok(MaintainCapability::from_opened_root(canonical, root)?)
+    })();
+    let capability = match capability {
+        Ok(capability) => capability,
+        Err(_) => {
+            return ReconcileReport {
+                index_pending: true,
+                reason: Some("canonical update committed; index source unavailable".into()),
+                generation: None,
+            };
+        }
+    };
+    match settle_postcommit_semantics(&capability, deadline).await {
+        #[cfg(feature = "semantic-search")]
+        Ok(Some(PostcommitSemantic::Managed(generation))) => return ReconcileReport {
+            index_pending: false, reason: None, generation: Some(generation),
+        },
+        Ok(Some(_)) | Err(_) => return ReconcileReport {
+            index_pending: true,
+            reason: Some("canonical update committed; semantic backlog remains pending or readiness is unconfirmed".into()),
+            generation: None,
+        },
+        Ok(None) => {}
+    }
     if forgeplan_core::constellation::runtime::mark_dirty(workspace) {
         return ReconcileReport::handed_to_runtime();
     }
-
-    let canonical = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf());
-    let capability = MaintainCapability::for_strict_maintenance(canonical);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     match forgeplan_core::constellation::facade::maintain_index(
         &capability,
         forgeplan_core::constellation::capture::CaptureLimits::default(),
@@ -666,192 +840,72 @@ pub(crate) async fn reconcile_after_canonical_write(
     }
 }
 
-/// SPEC-013 / RFC-021 Phase 1 — lazy sync on read (MCP boundary).
-///
-/// Mirror of the CLI `reconcile_workspace_for_read` with the same contract:
-/// reconcile canonical markdown with the published Constellation index
-/// BEFORE the caller takes the workspace read lock, so a file-first
-/// `.md` edit is never served stale through an MCP read.
-///
-/// Behavior:
-/// * Legacy layout, incomplete capture, or no published generation →
-///   return; a read neither bootstraps an index nor errors on one that
-///   was never born.
-/// * Unchanged tree → the unlocked capture's `source_set_digest` +
-///   `config_digest` match the published manifest and the call returns —
-///   the no-op cost is one bounded scan.
-/// * Changed tree → one bounded `maintain_index` pass publishes the delta.
-/// * `IndexBusy` or any other failure → `tracing::warn!` and return; the
-///   read proceeds against the last published generation rather than
-///   erroring on a lock it cannot take.
-///
-/// CALLERS MUST invoke this BEFORE acquiring the workspace read lock:
-/// `maintain_index` re-acquires the workspace lock itself per storage
-/// commit, and a still-held shared guard turns that acquisition into a
-/// lock timeout.
-pub(crate) async fn reconcile_workspace_for_read(workspace: &Path) {
-    use forgeplan_core::constellation::{capture, facade, reconciler, storage};
-
-    if !facade::workspace_is_migrated(workspace) {
-        return;
-    }
-    let canonical = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf());
-    let index_root = canonical.join("lance");
-
-    // Gate pass: an unlocked capture answers "did the source move?" without
-    // taking the owner or the workspace lock. An incomplete or failed
-    // capture must not trigger a write from a read — the read path itself
-    // reports the diagnostic corpus honestly.
-    let request = capture::CaptureRequest::new(canonical.clone());
-    let captured = match capture::capture_source(&request, capture::CaptureLimits::default()).await
-    {
-        Ok(captured) if captured.is_complete() => captured,
-        _ => return,
-    };
-
-    let descriptor = match storage::read_current(&index_root) {
-        Ok(Some(descriptor)) => descriptor,
-        _ => return,
-    };
-    let published = match storage::read_manifest(&index_root, &descriptor) {
-        Ok(manifest) => manifest,
-        Err(_) => return,
-    };
-
-    // Digest equality is the whole no-op question: the source set AND the
-    // config the sections were measured under both match, so the pinned
-    // generation is current and no commit may happen.
-    if published.source_set_digest == captured.source_set_digest
-        && published.config_digest == captured.config_digest
-    {
-        return;
-    }
-
-    let plan = reconciler::plan_reconcile(&captured, Some(&published));
-    let changed = plan.count(reconciler::DeltaAction::Create)
-        + plan.count(reconciler::DeltaAction::Update)
-        + plan.count(reconciler::DeltaAction::Delete);
-
-    let capability = facade::MaintainCapability::for_strict_maintenance(canonical);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    match facade::maintain_index(&capability, capture::CaptureLimits::default(), deadline).await {
-        Ok(_) => {
-            tracing::info!("lazy-sync on read reconciled {changed} file(s)");
-        }
-        Err(forgeplan_core::constellation::ConstellationError::IndexBusy { .. }) => {
-            tracing::warn!("derived index is busy — reading the last published generation");
-        }
-        Err(error) => {
-            tracing::warn!(
-                "derived index reconcile failed ({error}) — reading the last published generation"
-            );
-        }
-    }
+enum PostcommitSemantic {
+    #[cfg(feature = "semantic-search")]
+    Managed(String),
+    #[cfg(feature = "semantic-search")]
+    Legacy,
 }
 
-/// The Constellation-read-server twin of [`reconcile_workspace_for_read`]:
-/// reconcile one federated source's `.forgeplan` directory before a scope
-/// pins its version token at `constellation_open`.
-///
-/// `spec.path` already names the `.forgeplan` directory (resolve_source
-/// requires `looks_like_forgeplan_dir`), and `reconcile_workspace_for_read`
-/// takes the `.forgeplan` root — the same "workspace" the CLI helper sees
-/// from `find_workspace` — so the spec path is passed through, not stepped
-/// up. Stepping up would probe `<repo>/lance`, find nothing, and silently
-/// skip every federated reconcile.
-pub(crate) async fn reconcile_source_for_read(
-    spec: &forgeplan_core::constellation::federation::SourceSpec,
-) {
-    reconcile_workspace_for_read(&spec.path).await;
-}
-/// Drain semantic work queued by a canonical file-first write.
-///
-/// Read the embedding profile after the canonical commit so this uses the
-/// workspace's current model rather than a server-startup snapshot.
-#[cfg(feature = "semantic-search")]
-async fn drain_file_first_semantic_queue(workspace: &std::path::Path) -> anyhow::Result<bool> {
-    use anyhow::Context;
-    use forgeplan_core::constellation::{facade, jobs, runtime};
-
-    // Reconciliation already signalled this workspace's runtime. The request
-    // must not load a second model or mistake its active drain for a failure.
-    if runtime::MaintenanceSupervisor::registered(workspace).is_some() {
-        return Ok(false);
-    }
-    let config = forgeplan_core::workspace::load_config(workspace)
-        .context("canonical update committed; cannot read embedding configuration")?;
-    let Some(embedding) = config.embedding.as_ref() else {
-        return Ok(false);
-    };
-    let model = embedding.model.as_str();
-    let repo = forgeplan_core::embed::resolve_repo(model).ok_or_else(|| {
-        anyhow::anyhow!("canonical update committed; unsupported embedding model `{model}`")
-    })?;
-    let resolved = jobs::ResolvedProfile::open(
-        &forgeplan_core::embed::resolve_cache_dir(),
-        repo,
-        facade::ENGINE_VERSION,
-        embedding.chunk_size,
-    )
-    .context("canonical update committed; configured embedding model is unavailable")?;
-    let canonical = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf());
-    let capability = facade::MaintainCapability::for_strict_maintenance(canonical);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    let control = runtime::DrainControl::never();
-
-    let mut worker = runtime::InferenceWorker::spawn_resolved(model, &resolved)
-        .context("canonical update committed; could not start semantic inference worker")?;
-    let drained = facade::drain_embedding_queue(
-        &capability,
-        &resolved.profile,
-        &mut worker,
+/// Determine configuration from the held source and settle only with an
+/// existing, same-root grant. A configuration entry is never consent.
+async fn settle_postcommit_semantics(
+    capability: &forgeplan_core::constellation::facade::MaintainCapability,
+    deadline: std::time::Instant,
+) -> anyhow::Result<Option<PostcommitSemantic>> {
+    use forgeplan_core::constellation::{authority::Operation, runtime};
+    let home = runtime::semantic_user_home()?;
+    let Some(authorization) = runtime::load_optional_semantic_authority_for(
+        capability.clone(),
+        &home,
+        Operation::CachedMaintenance,
         deadline,
-        &control,
     )
-    .await;
-    let shutdown = worker.shutdown();
-    let outcome =
-        drained.context("canonical update committed; owner-specific semantic drain failed")?;
-    let outcome = match shutdown
-        .context("canonical update committed; semantic worker did not shut down")?
-    {
-        runtime::ShutdownOutcome::Joined => outcome,
-        runtime::ShutdownOutcome::Detached => {
-            anyhow::bail!(
-                "canonical update committed; semantic worker detached before inference completed"
-            )
-        }
+    .await?
+    else {
+        return Ok(None);
     };
-
-    let eligible = outcome.after.eligible_keys();
-    let cannot_judge = outcome.after.cannot_judge();
-    if outcome.failed > 0 || !eligible.is_empty() || !cannot_judge.is_empty() {
-        anyhow::bail!(
-            "canonical update committed; semantic backlog was not fully drained ({} failed, {} still eligible, {} cannot be judged)",
-            outcome.failed,
-            eligible.len(),
-            cannot_judge.len(),
-        );
+    #[cfg(feature = "semantic-search")]
+    {
+        match runtime::settle_semantics(&authorization, deadline).await? {
+            runtime::SemanticSettle::Managed(proof) => {
+                Ok(Some(PostcommitSemantic::Managed(proof.generation_id)))
+            }
+            runtime::SemanticSettle::LegacyV5(_) => Ok(Some(PostcommitSemantic::Legacy)),
+        }
     }
-    Ok(true)
+    #[cfg(not(feature = "semantic-search"))]
+    {
+        let _ = authorization;
+        anyhow::bail!("semantic backend is unavailable in this build")
+    }
 }
 
-#[cfg(not(feature = "semantic-search"))]
-async fn drain_file_first_semantic_queue(workspace: &std::path::Path) -> anyhow::Result<bool> {
-    use anyhow::Context;
-
-    let config = forgeplan_core::workspace::load_config(workspace)
-        .context("canonical update committed; cannot read embedding configuration")?;
-    if config.embedding.is_some() {
-        anyhow::bail!(
-            "canonical update committed; semantic backlog remains pending because this binary was built without semantic-search"
-        );
+async fn reconcile_after_legacy_write(workspace: &std::path::Path) -> ReconcileReport {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let result: anyhow::Result<Option<PostcommitSemantic>> = async {
+        let canonical = workspace.canonicalize()?;
+        let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+            &canonical,
+            &mut forgeplan_core::constellation::capture::CaptureBudget::until(deadline),
+        )?;
+        let capability =
+            forgeplan_core::constellation::facade::MaintainCapability::from_opened_root(
+                canonical, root,
+            )?;
+        settle_postcommit_semantics(&capability, deadline).await
     }
-    Ok(false)
+    .await;
+    match result {
+        #[cfg(feature = "semantic-search")]
+        Ok(Some(PostcommitSemantic::Legacy)) => ReconcileReport::legacy_projection_owns_index(),
+        Ok(None) => ReconcileReport::legacy_projection_owns_index(),
+        Ok(Some(_)) | Err(_) => ReconcileReport {
+            index_pending: true,
+            reason: Some("canonical update committed; semantic backlog remains pending or readiness is unconfirmed".into()),
+            generation: None,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -891,6 +945,24 @@ mod workspace_trace_unit_tests {
         // Non-object gets wrapped.
         assert!(merged.get("data").is_some());
         assert_eq!(merged["resolved_workspace"], "/tmp/repo/.forgeplan");
+    }
+
+    #[tokio::test]
+    async fn postcommit_legacy_drain_failure_keeps_identity_and_reports_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("config.yaml"), "invalid: [\n").unwrap();
+        let report = reconcile_after_legacy_write(temp.path()).await;
+        assert!(report.index_pending);
+        let value = report.merge_into(serde_json::json!({
+            "id": "NOTE-007", "canonical_key": "note-example",
+        }));
+        assert_eq!(value["id"], "NOTE-007");
+        assert_eq!(value["canonical_key"], "note-example");
+        assert_eq!(value["index_pending"], true);
+        let text = value.to_string();
+        assert!(text.contains("semantic backlog remains pending"));
+        assert!(!text.contains(temp.path().to_str().unwrap()));
+        assert!(!text.contains("invalid:"));
     }
 
     #[test]
@@ -952,6 +1024,7 @@ pub struct ForgeplanServer {
     /// `resolve_workspace_core` Step 3 both read the default workspace's store
     /// from THIS cache.
     workspace_store_cache: Arc<RwLock<HashMap<PathBuf, Arc<LanceStore>>>>,
+    audit_home: Option<forgeplan_core::activity::LogHome>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -964,8 +1037,21 @@ impl ForgeplanServer {
             default_workspace: Arc::new(RwLock::new(ws)),
             current_identity: Arc::new(RwLock::new(None)),
             workspace_store_cache: Arc::new(RwLock::new(HashMap::new())),
+            audit_home: match forgeplan_core::activity::LogHome::for_current_user() {
+                Ok(home) => Some(home),
+                Err(error) => {
+                    tracing::warn!("activity logging unavailable: {error}");
+                    None
+                }
+            },
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Set the trusted host's activity authority before serving requests.
+    pub fn with_audit_home(mut self, home: forgeplan_core::activity::LogHome) -> Self {
+        self.audit_home = Some(home);
+        self
     }
 
     /// Best-effort stamp of `last_modified_by` / `last_modified_at` onto an
@@ -1048,30 +1134,18 @@ impl ForgeplanServer {
         &self,
         param_workspace: Option<&str>,
     ) -> Result<ResolvedWorkspace, McpError> {
-        self.resolve_workspace_core(param_workspace, DetectionPolicy::SoftFallback)
-            .await
+        let (workspace_dir, resolved_via) = self
+            .resolve_workspace_dir(param_workspace, DetectionPolicy::SoftFallback)
+            .await?;
+        Ok(ResolvedWorkspace {
+            workspace_dir,
+            resolved_via,
+            legacy_store: None,
+        })
     }
 
-    /// Resolve the workspace for a **migrated-capable** read and choose its
-    /// data source.
-    ///
-    /// This is [`Self::resolve_workspace_read`] plus the one decision that
-    /// decides whether a legacy store may be opened at all. The chain itself is
-    /// unchanged — `resolve_workspace_dir` is the same call the store-backed
-    /// resolver makes — so an explicit `workspace` param still routes to exactly
-    /// that workspace and nothing else.
-    ///
-    /// The branch is on the workspace's *own* index state, read from
-    /// `CURRENT`/`PROTOCOL.json`:
-    ///
-    /// * migrated → capture → [`ensure_read_view`] → [`ReadSource::Workspace`].
-    ///   No `LanceStore` is opened, so no legacy table is created and no
-    ///   migration runs, whatever the legacy projection happens to contain.
-    /// * not migrated → [`Self::get_or_open_store`], byte-identical to before.
-    ///
-    /// A non-migrated workspace is the only case where a read may still open the
-    /// legacy store, and it is the case where that store is the only projection
-    /// that exists.
+    /// Resolve a read from one rooted canonical census without opening or
+    /// reconciling a legacy index.
     pub(crate) async fn resolve_read_source(
         &self,
         param_workspace: Option<&str>,
@@ -1080,43 +1154,109 @@ impl ForgeplanServer {
             PathBuf,
             ResolutionSource,
             ReadSource,
-            forgeplan_core::workspace::lock::WorkspaceReadLock,
+            forgeplan_core::workspace::lock::WorkspaceReadAdmission,
         ),
         McpError,
     > {
         let (workspace_dir, resolved_via) = self
             .resolve_workspace_dir(param_workspace, DetectionPolicy::SoftFallback)
             .await?;
-        // SPEC-013 lazy sync: reconcile BEFORE the shared read lock exists —
-        // the maintenance pass takes the exclusive workspace lock per commit.
-        // Failure degrades to the last published generation, never to a read
-        // error (mirrors the CLI `reconcile_workspace_for_read`).
-        reconcile_workspace_for_read(&workspace_dir).await;
-        let guard = forgeplan_core::workspace::lock::acquire_workspace_read_lock(&workspace_dir)
-            .await
-            .map_err(safe_mcp_error)?;
-        let legacy_store =
-            if forgeplan_core::constellation::facade::workspace_is_migrated(&workspace_dir) {
-                None
-            } else {
-                Some(
-                    self.get_or_open_store_with_permit(&workspace_dir, &guard)
-                        .await
-                        .map_err(|e| {
-                            safe_invalid_params(
-                                format!(
-                                    "workspace found at `{}` but store could not be opened: {e}",
-                                    workspace_dir.display()
-                                ),
-                                None,
-                            )
-                        })?,
-                )
-            };
-        let read = self
-            .read_source_for(&workspace_dir, &guard, legacy_store)
-            .await?;
+        let (read, guard) = Self::rooted_read(&workspace_dir).await?;
         Ok((workspace_dir, resolved_via, read, guard))
+    }
+
+    async fn rooted_read(
+        workspace_dir: &Path,
+    ) -> Result<
+        (
+            ReadSource,
+            forgeplan_core::workspace::lock::WorkspaceReadAdmission,
+        ),
+        McpError,
+    > {
+        let basis = Self::rooted_read_basis(workspace_dir).await?;
+        Self::rooted_read_from_basis(basis)
+    }
+
+    async fn rooted_read_basis(
+        workspace_dir: &Path,
+    ) -> Result<forgeplan_core::constellation::read_selection::SelectedSourceBasis, McpError> {
+        forgeplan_core::constellation::facade::open_rooted_canonical_read(
+            workspace_dir,
+            forgeplan_core::constellation::capture::CaptureLimits::default(),
+        )
+        .await
+        .map_err(rooted_admission_error)
+    }
+
+    async fn refresh_rooted_read(
+        basis: SelectedSourceBasis,
+    ) -> Result<SelectedSourceBasis, McpError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        facade::refresh_stale_managed_read(basis, deadline)
+            .await
+            .map(|(basis, _)| basis)
+            .map_err(rooted_admission_error)
+    }
+
+    fn rooted_read_from_basis(
+        basis: forgeplan_core::constellation::read_selection::SelectedSourceBasis,
+    ) -> Result<
+        (
+            ReadSource,
+            forgeplan_core::workspace::lock::WorkspaceReadAdmission,
+        ),
+        McpError,
+    > {
+        if !basis.census().is_complete() {
+            return Err(incomplete_census_error(basis.census()));
+        }
+        let basis = Arc::new(basis);
+        let read = forgeplan_core::constellation::workspace_read::WorkspaceRead::from_rooted_basis(
+            basis.clone(),
+        )
+        .map_err(safe_mcp_error)?;
+        Ok((
+            ReadSource::Workspace(Box::new(read)),
+            forgeplan_core::workspace::lock::WorkspaceReadAdmission::Rooted(basis),
+        ))
+    }
+
+    async fn rooted_select(
+        workspace_dir: &Path,
+        input: &str,
+        refresh: ManagedReadRefresh,
+    ) -> Result<
+        Option<forgeplan_core::constellation::workspace_read::SelectedWorkspaceRead>,
+        McpError,
+    > {
+        let mut basis = Self::rooted_read_basis(workspace_dir).await?;
+        if refresh == ManagedReadRefresh::PublishStale && basis.stale_managed_manifest().is_some() {
+            if facade::resolve_canonical_diagnostic_artifact(basis.census(), input)
+                .map_err(Self::rooted_selection_error)?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            basis = Self::refresh_rooted_read(basis).await?;
+        }
+        let read = forgeplan_core::constellation::workspace_read::WorkspaceRead::from_rooted_basis(
+            Arc::new(basis),
+        )
+        .map_err(safe_mcp_error)?;
+        read.select_artifact(input)
+            .map_err(Self::rooted_selection_error)
+    }
+
+    fn rooted_selection_error(
+        error: forgeplan_core::artifact::canonical_key::ResolveError,
+    ) -> McpError {
+        let refusal = resolve_error_result(error);
+        let data = refusal.content.first().and_then(|content| match content {
+            rmcp::model::ContentBlock::Text(text) => serde_json::from_str(&text.text).ok(),
+            _ => None,
+        });
+        McpError::invalid_params("artifact resolution failed", data)
     }
 
     /// The read source for a workspace that resolution has already decided
@@ -1133,12 +1273,22 @@ impl ForgeplanServer {
         permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
         legacy_store: Option<Arc<LanceStore>>,
     ) -> Result<ReadSource, McpError> {
+        permit
+            .matches_workspace(workspace_dir)
+            .map_err(safe_mcp_error)?;
         if let Some(store) = legacy_store {
             return Ok(ReadSource::Legacy(store));
         }
-        let read =
-            forgeplan_core::constellation::facade::open_workspace_read_with_permit(workspace_dir, permit)
-            .await
+        let basis = forgeplan_core::constellation::facade::open_rooted_canonical_read(
+            workspace_dir,
+            forgeplan_core::constellation::capture::CaptureLimits::default(),
+        )
+        .await
+        .map_err(rooted_admission_error)?;
+        if !basis.census().is_complete() {
+            return Err(incomplete_census_error(basis.census()));
+        }
+        let read = forgeplan_core::constellation::workspace_read::WorkspaceRead::from_rooted_basis(Arc::new(basis))
             .map_err(|e| match e {
                 forgeplan_core::constellation::ConstellationError::Resolve(error) => {
                     let refusal = resolve_error_result(error);
@@ -1174,36 +1324,19 @@ impl ForgeplanServer {
         (
             ResolvedWorkspace,
             ReadSource,
-            forgeplan_core::workspace::lock::WorkspaceReadLock,
+            forgeplan_core::workspace::lock::WorkspaceReadAdmission,
         ),
         McpError,
     > {
         let (workspace_dir, resolved_via) = self
             .resolve_workspace_dir(param_workspace, DetectionPolicy::Strict)
             .await?;
-        // SPEC-013 lazy sync on read — see `resolve_read_source`.
-        reconcile_workspace_for_read(&workspace_dir).await;
-        let guard = forgeplan_core::workspace::lock::acquire_workspace_read_lock(&workspace_dir)
-            .await
-            .map_err(safe_mcp_error)?;
-        let legacy_store =
-            if forgeplan_core::constellation::facade::workspace_is_migrated(&workspace_dir) {
-                None
-            } else {
-                Some(
-                    self.get_or_open_store_with_permit(&workspace_dir, &guard)
-                        .await
-                        .map_err(safe_mcp_error)?,
-                )
-            };
-        let read = self
-            .read_source_for(&workspace_dir, &guard, legacy_store.clone())
-            .await?;
+        let (read, guard) = Self::rooted_read(&workspace_dir).await?;
         Ok((
             ResolvedWorkspace {
                 workspace_dir,
                 resolved_via,
-                legacy_store,
+                legacy_store: None,
             },
             read,
             guard,
@@ -1336,6 +1469,21 @@ impl ForgeplanServer {
         param_workspace: Option<&str>,
         policy: DetectionPolicy,
     ) -> Result<(PathBuf, ResolutionSource), McpError> {
+        let (workspace_dir, source) = self
+            .resolve_workspace_dir_inner(param_workspace, policy)
+            .await?;
+        workspace::ensure_project_workspace_dir(&workspace_dir).map_err(safe_mcp_error)?;
+        let _ = SELECTED_AUDIT_WORKSPACE.try_with(|selected| {
+            *selected.borrow_mut() = Some(workspace_dir.clone());
+        });
+        Ok((workspace_dir, source))
+    }
+
+    async fn resolve_workspace_dir_inner(
+        &self,
+        param_workspace: Option<&str>,
+        policy: DetectionPolicy,
+    ) -> Result<(PathBuf, ResolutionSource), McpError> {
         // ── Step 1: param ────────────────────────────────────────────────
         if let Some(raw) = param_workspace {
             // Expand leading `~` to the home directory.
@@ -1362,6 +1510,7 @@ impl ForgeplanServer {
                     None,
                 ));
             }
+            workspace::ensure_project_workspace_dir(&candidate).map_err(safe_mcp_error)?;
 
             // find_workspace walks up until it finds `.forgeplan/`.
             match workspace::find_workspace(&candidate) {
@@ -2089,7 +2238,7 @@ fn artifact_not_found(id: &str) -> CallToolResult {
 /// The body is a JSON object, so a caller can branch on the outcome
 /// WITHOUT parsing prose:
 ///
-/// - `code` — which of the four outcomes happened (`not_found`,
+/// - `code` — which outcome happened (`not_found`,
 ///   `ambiguous`, `conflicting_canonical_key`, `invalid_selector`,
 ///   `incomplete_capture`);
 /// - `input` — the selector as the caller wrote it;
@@ -2098,14 +2247,21 @@ fn artifact_not_found(id: &str) -> CallToolResult {
 /// - `message` — the same sentence a human reads;
 /// - `_next_action` — how to recover.
 ///
-/// A refusal that names no document is NOT a miss: an ambiguity and a
-/// contested key each name their candidates, and an incomplete document set
-/// says so. `not_found` is the only outcome with an empty candidate list.
+/// An ambiguity or contested key names candidates. An incomplete document set
+/// is not a miss even though it has no candidates to report.
 ///
 /// The id is sanitized before it reaches the body (the C-2 concern
 /// `_next_action` already guards against), and a candidate path is
 /// workspace-relative, so no absolute path is disclosed.
 fn resolution_error(input: &str, resolution: &crate::convert::Resolution) -> CallToolResult {
+    resolution_error_with_hint(input, resolution, None)
+}
+
+fn resolution_error_with_hint(
+    input: &str,
+    resolution: &crate::convert::Resolution,
+    hint: Option<&str>,
+) -> CallToolResult {
     use crate::convert::{Resolution, describe_candidates, resolution_code};
 
     let code = resolution_code(resolution);
@@ -2157,6 +2313,7 @@ fn resolution_error(input: &str, resolution: &crate::convert::Resolution) -> Cal
             "Run `forgeplan index` to rebuild the derived index from the markdown.".to_string(),
         ),
     };
+    let next_action = hint.unwrap_or(&next_action);
 
     let candidate_payload: Vec<serde_json::Value> = candidates
         .iter()
@@ -2187,6 +2344,67 @@ fn resolution_error(input: &str, resolution: &crate::convert::Resolution) -> Cal
     )])
 }
 
+fn incomplete_census_error(
+    census: &forgeplan_core::constellation::capture::CanonicalSourceCapture,
+) -> McpError {
+    let message = forgeplan_core::constellation::workspace_read::incomplete_capture_message(
+        census.coverage(),
+        census.unusable(),
+    );
+    incomplete_capture_mcp_error(&message)
+}
+
+fn incomplete_capture_mcp_error(message: &str) -> McpError {
+    safe_invalid_params(
+        "canonical corpus is incomplete",
+        Some(serde_json::json!({
+            "error": "incomplete_capture",
+            "code": "incomplete_capture",
+            "input": "",
+            "candidates": [],
+            "candidates_text": "",
+            "message": message,
+            "_next_action": "Restore the missing canonical document or inspect the workspace before retrying.",
+        })),
+    )
+}
+
+fn incomplete_admission_error(
+    error: &forgeplan_core::constellation::ConstellationError,
+) -> Option<McpError> {
+    use forgeplan_core::artifact::canonical_key::ResolveError;
+    use forgeplan_core::constellation::ConstellationError;
+
+    match error {
+        ConstellationError::Resolve(ResolveError::IncompleteCapture { message }) => {
+            Some(incomplete_capture_mcp_error(message))
+        }
+        _ => None,
+    }
+}
+
+fn rooted_admission_error(error: forgeplan_core::constellation::ConstellationError) -> McpError {
+    incomplete_admission_error(&error).unwrap_or_else(|| safe_mcp_error(error))
+}
+
+fn rooted_admission_tool_error(
+    prefix: &str,
+    error: forgeplan_core::constellation::ConstellationError,
+) -> Result<CallToolResult, McpError> {
+    match incomplete_admission_error(&error) {
+        Some(error) => read_source_error_result(error),
+        None => Ok(safe_err_result(prefix, error)),
+    }
+}
+
+#[cfg(feature = "semantic-search")]
+fn settled_search_error(error: anyhow::Error) -> Result<CallToolResult, McpError> {
+    if let Some(error) = error.downcast_ref().and_then(incomplete_admission_error) {
+        return read_source_error_result(error);
+    }
+    Ok(safe_err_result("semantic search: ", error))
+}
+
 fn resolve_error_result(
     error: forgeplan_core::artifact::canonical_key::ResolveError,
 ) -> CallToolResult {
@@ -2199,6 +2417,135 @@ fn resolve_error_result(
         ResolveError::IncompleteCapture { .. } => String::new(),
     };
     resolution_error(&input, &crate::convert::Resolution::from(Err(error)))
+}
+fn brownfield_capture_error(
+    read: &ReadSource,
+) -> Option<forgeplan_core::artifact::canonical_key::ResolveError> {
+    let ReadSource::Workspace(view) = read else {
+        return None;
+    };
+    if view.is_complete_capture() {
+        return None;
+    }
+    if let Err(
+        error @ forgeplan_core::artifact::canonical_key::ResolveError::IncompleteCapture { .. },
+    ) = view.resolve_artifact("brownfield-census-check")
+    {
+        return Some(error);
+    }
+    let key = view
+        .rooted_basis()?
+        .census()
+        .conflict_artifacts()
+        .first()?
+        .canonical_key
+        .as_str();
+    view.resolve_artifact(key).err()
+}
+
+fn brownfield_census_error(error: anyhow::Error, census: bool) -> Result<CallToolResult, McpError> {
+    use forgeplan_core::artifact::canonical_key::ResolveError;
+    let census = census
+        || error
+            .to_string()
+            .starts_with("legacy artifact census is ambiguous");
+    if let Some(problem) = error.downcast_ref::<ResolveError>() {
+        let (input, hint) = match problem {
+            ResolveError::Ambiguous { input, .. } => (
+                input.as_str(),
+                census.then_some("Plan identity repair with `forgeplan reconcile-ids --plan-out`."),
+            ),
+            ResolveError::ConflictingCanonicalKey { key, .. } => (
+                key.as_str(),
+                census.then_some("Plan identity repair with `forgeplan reconcile-ids --plan-out`."),
+            ),
+            ResolveError::InvalidSelector { input } => (input.as_str(), None),
+            ResolveError::IncompleteCapture { .. } => (
+                "",
+                Some(
+                    "Restore the missing canonical document or inspect the workspace before retrying.",
+                ),
+            ),
+        };
+        return Ok(resolution_error_with_hint(
+            input,
+            &crate::convert::Resolution::from(Err(problem.clone())),
+            hint,
+        ));
+    }
+    Err(safe_mcp_error_anyhow(&error))
+}
+
+#[cfg(test)]
+mod brownfield_census_error_tests {
+    use super::*;
+    use forgeplan_core::artifact::canonical_key::{ArtifactCandidate, ResolveError};
+
+    #[test]
+    fn preserves_typed_census_variants_through_context() {
+        let candidate = ArtifactCandidate {
+            canonical_key: "uc-key".into(),
+            display_id: "UC-001".into(),
+            title: "Claimant".into(),
+            relative_path: "use_cases/claimant.md".into(),
+        };
+        for (problem, code, input, repair) in [
+            (
+                ResolveError::Ambiguous {
+                    input: "UC-001".into(),
+                    candidates: vec![candidate.clone()],
+                },
+                "ambiguous",
+                "UC-001",
+                true,
+            ),
+            (
+                ResolveError::ConflictingCanonicalKey {
+                    key: "uc-key".into(),
+                    candidates: vec![candidate],
+                },
+                "conflicting_canonical_key",
+                "uc-key",
+                true,
+            ),
+            (
+                ResolveError::InvalidSelector {
+                    input: "bad!".into(),
+                },
+                "invalid_selector",
+                "bad",
+                false,
+            ),
+            (
+                ResolveError::IncompleteCapture {
+                    message: "missing UC-001".into(),
+                },
+                "incomplete_capture",
+                "",
+                false,
+            ),
+        ] {
+            let error = anyhow::Error::new(problem).context("outer context");
+            let response = brownfield_census_error(error, true).unwrap();
+            assert_eq!(response.is_error, Some(true));
+            let ContentBlock::Text(text) = &response.content[0] else {
+                panic!("expected JSON text")
+            };
+            let payload: serde_json::Value = serde_json::from_str(&text.text).unwrap();
+            assert_eq!(payload["code"], code);
+            assert_eq!(payload["input"], input);
+            assert_eq!(
+                payload["_next_action"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reconcile-ids"),
+                repair
+            );
+            if repair {
+                assert_eq!(payload["candidates"][0]["canonical_key"], "uc-key");
+            }
+        }
+    }
 }
 
 fn import_preflight_error(error: anyhow::Error) -> CallToolResult {
@@ -2608,6 +2955,12 @@ struct ActivityQueryParams {
     /// PRD-078 / ADR-015. Accepts an absolute or tilde-expanded path.
     #[serde(default)]
     workspace: Option<String>,
+    /// Query a named constellation journal.
+    #[serde(default)]
+    constellation: Option<String>,
+    /// Query the server-wide journal.
+    #[serde(default)]
+    server: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2622,6 +2975,12 @@ struct ActivityStatsParams {
     /// PRD-078 / ADR-015. Accepts an absolute or tilde-expanded path.
     #[serde(default)]
     workspace: Option<String>,
+    /// Query a named constellation journal.
+    #[serde(default)]
+    constellation: Option<String>,
+    /// Query the server-wide journal.
+    #[serde(default)]
+    server: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3553,6 +3912,11 @@ impl ForgeplanServer {
 
         let ws = workspace::init_workspace(&self.workspace_root, &project_name)
             .map_err(|e| safe_mcp_error(anyhow::anyhow!("Init failed: {e}")))?;
+        // Record the SAME canonical workspace identity normal routing
+        // records: an aliased init root must not make the audit entry
+        // disagree with the bucket its entry lands in.
+        let _ = SELECTED_AUDIT_WORKSPACE
+            .try_with(|selected| *selected.borrow_mut() = Some(Self::canonical_ws_dir(ws.clone())));
         let init_guard = forgeplan_core::workspace::acquire_workspace_lock(&ws)
             .await
             .map_err(safe_mcp_error)?;
@@ -3940,13 +4304,7 @@ impl ForgeplanServer {
         let reconcile = if migrated {
             reconcile_after_canonical_write(&ws).await
         } else {
-            if let Err(e) = LanceStore::drain_identity_semantic_backlog(&ws).await {
-                return Ok(safe_err_result(
-                    "canonical committed, semantic backlog pending",
-                    e,
-                ));
-            }
-            ReconcileReport::legacy_projection_owns_index()
+            reconcile_after_legacy_write(&ws).await
         };
 
         let traced = with_workspace_trace(base_response, &trace);
@@ -3967,17 +4325,20 @@ impl ForgeplanServer {
         &self,
         Parameters(p): Parameters<ListParams>,
     ) -> Result<CallToolResult, McpError> {
-        // ADR-016 Phase 3c: read tools resolve via SoftFallback (worktree-aware,
-        // no `-32602` gate, no lock). Honours the `workspace` param.
-        //
-        // C12/C03: the data source is chosen before anything is opened — a
-        // migrated workspace is answered from one read view and opens no legacy
-        // store.
-        let (_ws, _via, read, _read_guard) =
-            match self.resolve_read_source(p.workspace.as_deref()).await {
-                Ok(r) => r,
-                Err(e) => return read_source_error_result(e),
-            };
+        // Full MCP publishes a stale managed local index before listing.
+        // The separate read-profile router never takes this maintenance path.
+        let resolved = async {
+            let (workspace, _) = self
+                .resolve_workspace_dir(p.workspace.as_deref(), DetectionPolicy::SoftFallback)
+                .await?;
+            let basis = Self::rooted_read_basis(&workspace).await?;
+            Self::rooted_read_from_basis(Self::refresh_rooted_read(basis).await?)
+        }
+        .await;
+        let (read, _read_guard) = match resolved {
+            Ok(result) => result,
+            Err(error) => return read_source_error_result(error),
+        };
         let _permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit = &_read_guard;
 
         let filter = if p.kind.is_some() || p.status.is_some() {
@@ -4135,50 +4496,19 @@ impl ForgeplanServer {
             Ok(resolved) => resolved,
             Err(error) => return read_source_error_result(error),
         };
-        // SPEC-013 lazy sync on read — reconcile before the read guard exists.
-        reconcile_workspace_for_read(&ws).await;
-        let _read_guard =
-            match forgeplan_core::workspace::lock::acquire_workspace_read_lock(&ws).await {
-                Ok(guard) => guard,
-                Err(error) => return read_source_error_result(safe_mcp_error(error)),
-            };
-        let _permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit = &_read_guard;
-        let migrated = forgeplan_core::constellation::facade::workspace_is_migrated(&ws);
-        let selected = if let Some(target_id) = p.id.as_deref().filter(|_| migrated) {
-            match forgeplan_core::constellation::facade::open_workspace_selector_with_permit(
-                &ws, _permit, target_id,
-            )
-            .await
-            {
+        let selected = if let Some(target_id) = p.id.as_deref() {
+            match Self::rooted_select(&ws, target_id, ManagedReadRefresh::CapturedOnly).await {
                 Ok(Some(selected)) => Some(selected),
                 Ok(None) => return Ok(artifact_not_found(target_id)),
-                Err(forgeplan_core::constellation::ConstellationError::Resolve(error)) => {
-                    return Ok(resolve_error_result(error));
-                }
-                Err(error) => return Ok(safe_err_result("", error)),
+                Err(error) => return read_source_error_result(error),
             }
         } else {
             None
         };
         let read = if selected.is_none() {
-            let legacy = if migrated {
-                None
-            } else {
-                match self.get_or_open_store_with_permit(&ws, _permit).await {
-                    Ok(store) => Some(store),
-                    Err(error) => {
-                        return read_source_error_result(safe_invalid_params(
-                            format!(
-                                "workspace found at `{}` but store could not be opened: {error}",
-                                ws.display()
-                            ),
-                            None,
-                        ));
-                    }
-                }
-            };
-            match self.read_source_for(&ws, _permit, legacy).await {
-                Ok(read) => Some(read),
+            match Self::rooted_read(&ws).await {
+                Ok((ReadSource::Workspace(read), _admission)) => Some(read),
+                Ok((ReadSource::Legacy(_), _)) => unreachable!("rooted read source"),
                 Err(error) => return read_source_error_result(error),
             }
         } else {
@@ -4187,28 +4517,9 @@ impl ForgeplanServer {
         let to_validate: Vec<ArtifactRecord> = if let Some(selected) = &selected {
             vec![selected.record().clone()]
         } else {
-            let read = read.as_ref().expect("unselected read source");
-            let records = read
-                .list_records(_permit, None)
-                .await
-                .map_err(|e| safe_mcp_error_anyhow(&e))?;
-            if let Some(target_id) = &p.id {
-                let canonical = match read.resolve_artifact(_permit, &ws, target_id).await {
-                    Ok(Some(key)) => key,
-                    Ok(None) => return Ok(artifact_not_found(target_id)),
-                    Err(error) => return Ok(error),
-                };
-                let filtered: Vec<_> = records
-                    .into_iter()
-                    .filter(|record| record.canonical_key == canonical)
-                    .collect();
-                if filtered.is_empty() {
-                    return Ok(artifact_not_found(target_id));
-                }
-                filtered
-            } else {
-                records
-            }
+            read.as_ref()
+                .expect("unselected read source")
+                .list_records(None)
         };
 
         let mut results = Vec::new();
@@ -4220,13 +4531,9 @@ impl ForgeplanServer {
             let fm = if let Some(selected) = &selected {
                 selected.frontmatter_map_with_links()
             } else {
-                match read.as_ref().expect("unselected read source") {
-                    ReadSource::Workspace(view) => view.frontmatter_map_with_links(record),
-                    ReadSource::Legacy(store) => store
-                        .frontmatter_map_with_links(_permit, record)
-                        .await
-                        .map_err(|e| safe_mcp_error_anyhow(&e))?,
-                }
+                read.as_ref()
+                    .expect("unselected read source")
+                    .frontmatter_map_with_links(record)
             };
             let kind = record
                 .kind
@@ -4950,13 +5257,7 @@ impl ForgeplanServer {
         let reconcile = if migrated {
             reconcile_after_canonical_write(&ws).await
         } else {
-            if let Err(e) = LanceStore::drain_identity_semantic_backlog(&ws).await {
-                return Ok(safe_err_result(
-                    "canonical committed, semantic backlog pending",
-                    e,
-                ));
-            }
-            ReconcileReport::legacy_projection_owns_index()
+            reconcile_after_legacy_write(&ws).await
         };
         let traced = with_workspace_trace(base, &trace);
         Ok(json_result(&reconcile.merge_into(traced)))
@@ -5130,13 +5431,7 @@ impl ForgeplanServer {
         let reconcile = if migrated {
             reconcile_after_canonical_write(&ws).await
         } else {
-            if let Err(e) = LanceStore::drain_identity_semantic_backlog(&ws).await {
-                return Ok(safe_err_result(
-                    "canonical committed, semantic backlog pending",
-                    e,
-                ));
-            }
-            ReconcileReport::legacy_projection_owns_index()
+            reconcile_after_legacy_write(&ws).await
         };
         let traced = with_workspace_trace(base, &trace);
         Ok(json_result(&reconcile.merge_into(traced)))
@@ -5171,134 +5466,107 @@ impl ForgeplanServer {
             Ok(resolved) => resolved,
             Err(error) => return read_source_error_result(error),
         };
-        // SPEC-013 lazy sync on read — reconcile before the read guard exists.
-        reconcile_workspace_for_read(&ws).await;
-        let _read_guard =
-            match forgeplan_core::workspace::lock::acquire_workspace_read_lock(&ws).await {
-                Ok(guard) => guard,
-                Err(error) => return read_source_error_result(safe_mcp_error(error)),
+        let selected = match Self::rooted_select(&ws, &p.id, ManagedReadRefresh::PublishStale).await
+        {
+            Ok(Some(selected)) => selected,
+            Ok(None) => return Ok(artifact_not_found(&p.id)),
+            Err(error) => return read_source_error_result(error),
+        };
+        let canonical = selected.canonical_key().to_string();
+        let r = match selected.record_with_assurance().await {
+            Ok(record) => record,
+            Err(error) => return Ok(safe_err_result("captured assurance", error)),
+        };
+        let links =
+            match get_links_response(Ok(selected.relations()), Ok(selected.incoming_relations())) {
+                Ok(links) => links,
+                Err(error) => return Ok(error),
             };
-        let _permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit = &_read_guard;
-        let (canonical, record, links) =
-            if forgeplan_core::constellation::facade::workspace_is_migrated(&ws) {
-                let selected = match forgeplan_core::constellation::facade::open_workspace_selector_with_permit(&ws, _permit, &p.id).await {
-                Ok(Some(selected)) => selected,
-                Ok(None) => return Ok(artifact_not_found(&p.id)),
-                Err(forgeplan_core::constellation::ConstellationError::Resolve(error)) => return Ok(resolve_error_result(error)),
-                Err(error) => return Ok(safe_err_result("", error)),
-            };
-                let links = match get_links_response(
-                    Ok(selected.relations()),
-                    Ok(selected.incoming_relations()),
-                ) {
-                    Ok(links) => links,
-                    Err(error) => return Ok(error),
-                };
-                (
-                    selected.canonical_key().to_string(),
-                    Ok(Some(selected.record().clone())),
-                    links,
-                )
-            } else {
-                let store = match self.get_or_open_store_with_permit(&ws, _permit).await {
-                    Ok(store) => store,
-                    Err(error) => return Ok(safe_err_result("", error)),
-                };
-                let read = ReadSource::Legacy(Arc::clone(&store));
-                let canonical = match read.resolve_artifact(_permit, &ws, &p.id).await {
-                    Ok(Some(id)) => id,
-                    Ok(None) => return Ok(artifact_not_found(&p.id)),
-                    Err(error) => return Ok(error),
-                };
-                let record = store.get_record_by_canonical_key(_permit, &canonical).await;
-                let links = match get_links_response(
-                    read.get_relations(_permit, &canonical).await,
-                    read.get_incoming_relations(_permit, &canonical).await,
-                ) {
-                    Ok(links) => links,
-                    Err(error) => return Ok(error),
-                };
-                (canonical, record, links)
-            };
-        match record {
-            Ok(Some(r)) => {
-                // PROB-060 / SPEC-005 / ADR-012 (W1.B, CD-5) — emit slug
-                // pre-merge (`assigned_number: null`) and display id
-                // post-merge so the agent's next command produces canonical
-                // commit `Refs:` lines. `sanitize_for_hint` defends against
-                // prompt-injection vectors in the slug itself (audit C-2).
-                let ref_form =
-                    forgeplan_core::artifact::frontmatter::refs_form_from_body(&r.body, &r.id);
-                let safe_id = sanitize_for_hint(&ref_form);
-                // PRD-071: single primary action per status. No multi-step
-                // chains; downstream steps surface as the agent re-calls
-                // each tool and reads its own hint.
-                let mut next_action = match r.status.as_str() {
-                    "draft" => format!("Draft. Validate: `forgeplan_validate {safe_id}`."),
-                    "active" => {
-                        format!("Active. Verify trust: `forgeplan_score {safe_id}`.")
-                    }
-                    "superseded" | "deprecated" => format!(
-                        "Terminal state ({}). Read-only — find successor: \
-                         `forgeplan_search query=\"{safe_id}\"`.",
-                        r.status
-                    ),
-                    "stale" => format!(
-                        "Stale (evidence decayed). Extend valid_until: \
-                         `forgeplan_renew {safe_id}`."
-                    ),
-                    other => {
-                        format!("Status: {other}. Inspect lifecycle: `forgeplan_review {safe_id}`.")
-                    }
-                };
-
-                // PRD-056 FR-007: surface current phase in _next_action when
-                // tracking is active. Advisory — silent if missing.
-                let phase = forgeplan_core::phase::store::read_phase_for(&ws, &canonical, &r.id)
-                    .await
-                    .map_err(|e| safe_mcp_error_anyhow(&e))?;
-                if let Some(phase_state) = phase {
-                    let phase_label = phase_state.current_phase.as_str();
-                    let phase_hint = match phase_state.current_phase.suggested_next() {
-                        Some(next) => {
-                            format!(" Phase: `{phase_label}` → next `{}`.", next.as_str())
-                        }
-                        None => format!(" Phase: `{phase_label}` (terminal)."),
-                    };
-                    next_action.push_str(&phase_hint);
-                }
-
-                // PRD-057 FR-013: surface live claim info — orchestrators
-                // routing `forgeplan_get` for decision-making need to know
-                // if an agent already owns this work.
-                let claim_store = forgeplan_core::claim::ClaimStore::new(&ws);
-                let claim = claim_store
-                    .get_for(&canonical, &r.id)
-                    .await
-                    .map_err(|e| safe_err_result("claim lookup: ", e));
-                let claim = match claim {
-                    Ok(claim) => claim,
-                    Err(error) => return Ok(error),
-                };
-                if let Some(claim) = claim {
-                    let safe_holder = sanitize_for_hint(&claim.agent_id);
-                    // PRD-071: single primary action — route new work
-                    // elsewhere via dispatch.
-                    let claim_hint = format!(
-                        " Claim: held by `{safe_holder}` until {}. Route new work: \
-                         `forgeplan_dispatch agents=3`.",
-                        claim.expires_at.to_rfc3339(),
-                    );
-                    next_action.push_str(&claim_hint);
-                }
-
-                let mut dto = ArtifactRecordDto::from(r);
-                dto.links = links;
-                hinted_result(&dto, next_action)
+        // PROB-060 / SPEC-005 / ADR-012 (W1.B, CD-5) — emit slug
+        // pre-merge (`assigned_number: null`) and display id
+        // post-merge so the agent's next command produces canonical
+        // commit `Refs:` lines. `sanitize_for_hint` defends against
+        // prompt-injection vectors in the slug itself (audit C-2).
+        let ref_form = forgeplan_core::artifact::frontmatter::refs_form(
+            selected.captured_frontmatter(),
+            &r.id,
+        );
+        let safe_id = sanitize_for_hint(ref_form);
+        // PRD-071: single primary action per status. No multi-step
+        // chains; downstream steps surface as the agent re-calls
+        // each tool and reads its own hint.
+        let mut next_action = match r.status.as_str() {
+            "draft" => format!("Draft. Validate: `forgeplan_validate {safe_id}`."),
+            "active" => {
+                format!("Active. Verify trust: `forgeplan_score {safe_id}`.")
             }
-            Ok(None) => Ok(artifact_not_found(&p.id)),
-            Err(e) => Ok(safe_err_result("", e)),
+            "superseded" | "deprecated" => format!(
+                "Terminal state ({}). Read-only — find successor: \
+                         `forgeplan_search query=\"{safe_id}\"`.",
+                r.status
+            ),
+            "stale" => format!(
+                "Stale (evidence decayed). Extend valid_until: \
+                         `forgeplan_renew {safe_id}`."
+            ),
+            other => {
+                format!("Status: {other}. Inspect lifecycle: `forgeplan_review {safe_id}`.")
+            }
+        };
+
+        // PRD-056 FR-007: surface current phase in _next_action when
+        // tracking is active. Advisory — silent if missing.
+        let phase = forgeplan_core::phase::store::read_phase_for(&ws, &canonical, &r.id)
+            .await
+            .map_err(|e| safe_mcp_error_anyhow(&e))?;
+        if let Some(phase_state) = phase {
+            let phase_label = phase_state.current_phase.as_str();
+            let phase_hint = match phase_state.current_phase.suggested_next() {
+                Some(next) => {
+                    format!(" Phase: `{phase_label}` → next `{}`.", next.as_str())
+                }
+                None => format!(" Phase: `{phase_label}` (terminal)."),
+            };
+            next_action.push_str(&phase_hint);
         }
+
+        // PRD-057 FR-013: surface live claim info — orchestrators
+        // routing `forgeplan_get` for decision-making need to know
+        // if an agent already owns this work.
+        let claim_store = forgeplan_core::claim::ClaimStore::new(&ws);
+        let claim = claim_store
+            .get_for(&canonical, &r.id)
+            .await
+            .map_err(|e| safe_err_result("claim lookup: ", e));
+        let claim = match claim {
+            Ok(claim) => claim,
+            Err(error) => return Ok(error),
+        };
+        if let Some(claim) = claim {
+            let safe_holder = sanitize_for_hint(&claim.agent_id);
+            // PRD-071: single primary action — route new work
+            // elsewhere via dispatch.
+            let claim_hint = format!(
+                " Claim: held by `{safe_holder}` until {}. Route new work: \
+                         `forgeplan_dispatch agents=3`.",
+                claim.expires_at.to_rfc3339(),
+            );
+            next_action.push_str(&claim_hint);
+        }
+
+        let identity = crate::convert::identity_from_frontmatter(
+            &r.id,
+            &r.kind,
+            Some(selected.captured_frontmatter()),
+        );
+        let mut dto = ArtifactRecordDto::from(r);
+        dto.slug = identity.slug;
+        dto.predicted_number = identity.predicted_number;
+        dto.assigned_number = identity.assigned_number;
+        dto.id_canonical = identity.id_canonical;
+        dto.id_display = identity.id_display;
+        dto.links = links;
+        hinted_result(&dto, next_action)
     }
 
     #[tool(
@@ -5531,29 +5799,9 @@ impl ForgeplanServer {
         // `reconcile_after_canonical_write`.
         drop(_lock_guard);
         let reconcile = if migrated {
-            let mut reconcile = reconcile_after_canonical_write(&ws).await;
-            match drain_file_first_semantic_queue(&ws).await {
-                Ok(true) => {
-                    reconcile.index_pending = false;
-                    reconcile.reason = None;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    // The source commit succeeded; report deferred indexing
-                    // without inviting a retry of an already committed write.
-                    reconcile.index_pending = true;
-                    reconcile.reason =
-                        Some(forgeplan_core::projection::sanitize_error_chain(&error));
-                }
-            }
-            reconcile
+            reconcile_after_canonical_write(&ws).await
         } else {
-            let mut reconcile = ReconcileReport::legacy_projection_owns_index();
-            if let Err(error) = LanceStore::drain_identity_semantic_backlog(&ws).await {
-                reconcile.index_pending = true;
-                reconcile.reason = Some(forgeplan_core::projection::sanitize_error_chain(&error));
-            }
-            reconcile
+            reconcile_after_legacy_write(&ws).await
         };
         let traced = with_workspace_trace(base, &trace);
         Ok(json_result(&reconcile.merge_into(traced)))
@@ -5707,13 +5955,7 @@ impl ForgeplanServer {
         let reconcile = if migrated {
             reconcile_after_canonical_write(&ws).await
         } else {
-            if let Err(e) = LanceStore::drain_identity_semantic_backlog(&ws).await {
-                return Ok(safe_err_result(
-                    "canonical committed, semantic backlog pending",
-                    e,
-                ));
-            }
-            ReconcileReport::legacy_projection_owns_index()
+            reconcile_after_legacy_write(&ws).await
         };
         let traced = with_workspace_trace(base, &trace);
         Ok(json_result(&reconcile.merge_into(traced)))
@@ -5806,46 +6048,22 @@ impl ForgeplanServer {
         &self,
         Parameters(p): Parameters<ReviewParams>,
     ) -> Result<CallToolResult, McpError> {
-        // ADR-016 Phase 3c: read tools resolve via SoftFallback (worktree-aware,
-        // no `-32602` gate, no lock). Honours the `workspace` param.
-        let resolved = match self.resolve_workspace_read(p.workspace.as_deref()).await {
-            Ok(r) => r,
-            Err(e) => return Ok(safe_err_result("", e)),
-        };
-        // SPEC-013 lazy sync on read — reconcile before the read guard exists.
-        reconcile_workspace_for_read(&resolved.workspace_dir).await;
-        let read_guard = match forgeplan_core::workspace::lock::acquire_workspace_read_lock(
-            &resolved.workspace_dir,
-        )
-        .await
-        {
-            Ok(guard) => guard,
-            Err(error) => return Ok(safe_err_result("", error)),
-        };
+        let (_ws, _via, read, read_guard) =
+            match self.resolve_read_source(p.workspace.as_deref()).await {
+                Ok(value) => value,
+                Err(error) => return read_source_error_result(error),
+            };
         let _permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit = &read_guard;
-        // `review` needs the artifact's relation graph for the build-on-draft
-        // warnings and the evidence gate. A migrated workspace has that graph
-        // in the canonical Markdown, so this resolves a ReadSource instead of
-        // requiring the legacy projection — one branch, same answer.
-        let read = match self
-            .read_source_for(
-                &resolved.workspace_dir,
-                _permit,
-                resolved.legacy_store.clone(),
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return read_source_error_result(e),
-        };
         let review = match &read {
-            ReadSource::Legacy(store) => {
-                forgeplan_core::lifecycle::review(&read_guard, store, &p.id).await
-            }
             ReadSource::Workspace(view) => {
-                let canonical = view.resolve_id(&p.id).unwrap_or_else(|| p.id.clone());
+                let canonical = match view.resolve_artifact(&p.id) {
+                    Ok(Some(found)) => found.identity.canonical_key,
+                    Ok(None) => return Ok(artifact_not_found(&p.id)),
+                    Err(error) => return Ok(resolve_error_result(error)),
+                };
                 forgeplan_core::lifecycle::canonical::review_captured(view, &canonical)
             }
+            ReadSource::Legacy(_) => unreachable!("rooted read source"),
         };
         match review {
             Ok(result) => {
@@ -6101,13 +6319,7 @@ impl ForgeplanServer {
                 let reconcile = if migrated {
                     reconcile_after_canonical_write(&ws).await
                 } else {
-                    if let Err(e) = LanceStore::drain_identity_semantic_backlog(&ws).await {
-                        return Ok(safe_err_result(
-                            "canonical committed, semantic backlog pending",
-                            e,
-                        ));
-                    }
-                    ReconcileReport::legacy_projection_owns_index()
+                    reconcile_after_legacy_write(&ws).await
                 };
                 // PRD-078 Phase 3 (W3 FR-007 / NFR-004): inject workspace trace.
                 let base = serde_json::json!({
@@ -6361,13 +6573,7 @@ impl ForgeplanServer {
                 let reconcile = if migrated {
                     reconcile_after_canonical_write(&ws).await
                 } else {
-                    if let Err(e) = LanceStore::drain_identity_semantic_backlog(&ws).await {
-                        return Ok(safe_err_result(
-                            "canonical committed, semantic backlog pending",
-                            e,
-                        ));
-                    }
-                    ReconcileReport::legacy_projection_owns_index()
+                    reconcile_after_legacy_write(&ws).await
                 };
                 // PRD-078 Phase 3 (W3 FR-007 / NFR-004): inject workspace trace.
                 let base = serde_json::json!({
@@ -6613,13 +6819,7 @@ impl ForgeplanServer {
                 let reconcile = if migrated {
                     reconcile_after_canonical_write(&ws).await
                 } else {
-                    if let Err(e) = LanceStore::drain_identity_semantic_backlog(&ws).await {
-                        return Ok(safe_err_result(
-                            "canonical committed, semantic backlog pending",
-                            e,
-                        ));
-                    }
-                    ReconcileReport::legacy_projection_owns_index()
+                    reconcile_after_legacy_write(&ws).await
                 };
                 // PRD-078 Phase 3 (W3 FR-007 / NFR-004): inject workspace trace.
                 let base = serde_json::json!({
@@ -6866,18 +7066,13 @@ impl ForgeplanServer {
             Ok(g) => g,
             Err(e) => return Ok(safe_err_result("workspace lock", e)),
         };
-        let legacy_store = if forgeplan_core::constellation::facade::workspace_is_migrated(&ws) {
-            None
-        } else {
-            match self.get_or_open_store_with_permit(&ws, &_lock_guard).await {
-                Ok(store) => Some(store),
-                Err(e) => return Ok(safe_err_result("", e)),
-            }
-        };
-        let read = match self.read_source_for(&ws, &_lock_guard, legacy_store).await {
+        let read = match self.read_source_for(&ws, &_lock_guard, None).await {
             Ok(read) => read,
             Err(e) => return read_source_error_result(e),
         };
+        if let Some(error) = brownfield_capture_error(&read) {
+            return brownfield_census_error(error.into(), true);
+        }
 
         // Parse + validate filter inputs. Bad shapes fail loud so callers
         // can fix their query rather than silently getting the wrong
@@ -6942,22 +7137,10 @@ impl ForgeplanServer {
                 .await
                 {
                     Ok(r) => r,
-                    Err(e) => return Ok(safe_err_result("detect_anomalies", e)),
+                    Err(e) => return brownfield_census_error(e, false),
                 }
             }
-            ReadSource::Legacy(store) => {
-                match forgeplan_core::anomalies::detect_anomalies_with_journal(
-                    store,
-                    &_lock_guard,
-                    &ws,
-                    &filter,
-                )
-                .await
-                {
-                    Ok(r) => r,
-                    Err(e) => return Ok(safe_err_result("detect_anomalies", e)),
-                }
-            }
+            ReadSource::Legacy(_) => unreachable!("rooted anomaly scan"),
         };
         if let Err(e) = forgeplan_core::anomalies::persist_anomaly_journal(&ws, &scan.journal).await
         {
@@ -7061,9 +7244,50 @@ impl ForgeplanServer {
         // revision left `p.domain_model_id` and `other.kind` raw — that's a
         // prompt-injection vector via the hint protocol channel (CWE-117).
         let safe_id = sanitize_for_hint(&p.domain_model_id);
-        let dm_record = match read.get_record(_permit, &p.domain_model_id).await {
-            Ok(Some(r)) if r.kind.eq_ignore_ascii_case("domain_model") => r,
-            Ok(Some(other)) => {
+        let dm_record = match &read {
+            ReadSource::Workspace(view) => match view.resolve_artifact(&p.domain_model_id) {
+                Ok(Some(resolved)) => match view.get_record_by_key(&resolved.identity.canonical_key)
+                {
+                    Some(record) => Some(record.clone()),
+                    None => return Ok(resolve_error_result(
+                        forgeplan_core::artifact::canonical_key::ResolveError::IncompleteCapture {
+                            message: "resolved domain model is unavailable in the captured view"
+                                .into(),
+                        },
+                    )),
+                },
+                Ok(None) => {
+                    return Ok(resolution_error(&p.domain_model_id, &Resolution::NotFound));
+                }
+                Err(error) => return Ok(resolve_error_result(error)),
+            },
+            ReadSource::Legacy(store) => {
+                let canonical_key = match read
+                    .resolve_artifact(_permit, &_ws, &p.domain_model_id)
+                    .await
+                {
+                    Ok(Some(key)) => key,
+                    Ok(None) => {
+                        return Ok(resolution_error(&p.domain_model_id, &Resolution::NotFound));
+                    }
+                    Err(result) => return Ok(result),
+                };
+                match store
+                    .get_record_by_canonical_key(_permit, &canonical_key)
+                    .await
+                {
+                    Ok(record) => record,
+                    Err(error) => return brownfield_census_error(error, false),
+                }
+            }
+        };
+        let all_records = match read.list_records(_permit, None).await {
+            Ok(records) => records,
+            Err(error) => return brownfield_census_error(error, true),
+        };
+        let dm_record = match dm_record {
+            Some(r) if r.kind.eq_ignore_ascii_case("domain_model") => r,
+            Some(other) => {
                 let safe_kind = sanitize_for_hint(&other.kind);
                 return Ok(err_hinted(
                     &format!(
@@ -7073,15 +7297,10 @@ impl ForgeplanServer {
                     "Fix: pass a DM- artifact id (kind=domain_model).",
                 ));
             }
-            Ok(None) => return Ok(artifact_not_found(&p.domain_model_id)),
-            Err(e) => return Ok(safe_err_result("get_record", e)),
+            None => return Ok(resolution_error(&p.domain_model_id, &Resolution::NotFound)),
         };
-        let all_records = read
-            .list_records(_permit, None)
-            .await
-            .map_err(|e| safe_mcp_error_anyhow(&e))?;
         let relations = read
-            .get_all_relations(_permit)
+            .get_resolved_relations(_permit)
             .await
             .map_err(|e| safe_mcp_error_anyhow(&e))?;
         let report = forgeplan_core::brownfield::coverage_business_report(
@@ -7163,12 +7382,15 @@ impl ForgeplanServer {
                 Err(e) => return read_source_error_result(e),
             };
         let _permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit = &_read_guard;
-        let all_records = read
-            .list_records(_permit, None)
-            .await
-            .map_err(|e| safe_mcp_error_anyhow(&e))?;
+        if let Some(error) = brownfield_capture_error(&read) {
+            return brownfield_census_error(error.into(), true);
+        }
+        let all_records = match read.list_records(_permit, None).await {
+            Ok(records) => records,
+            Err(error) => return brownfield_census_error(error, true),
+        };
         let relations = read
-            .get_all_relations(_permit)
+            .get_resolved_relations(_permit)
             .await
             .map_err(|e| safe_mcp_error_anyhow(&e))?;
         let report = forgeplan_core::brownfield::orphans_report(&all_records, &relations);
@@ -7473,13 +7695,7 @@ impl ForgeplanServer {
         let reconcile = if migrated {
             reconcile_after_canonical_write(&ws).await
         } else {
-            if let Err(e) = LanceStore::drain_identity_semantic_backlog(&ws).await {
-                return Ok(safe_err_result(
-                    "canonical committed, semantic backlog pending",
-                    e,
-                ));
-            }
-            ReconcileReport::legacy_projection_owns_index()
+            reconcile_after_legacy_write(&ws).await
         };
         let traced = with_workspace_trace(payload, &_trace);
         Ok(json_result(&reconcile.merge_into(traced)))
@@ -7565,19 +7781,20 @@ impl ForgeplanServer {
         for record in &records {
             match record.kind.as_str() {
                 "hypothesis" => {
-                    match forgeplan_core::artifact::frontmatter::parse_frontmatter(&record.body) {
-                        Ok((fm, _)) => {
-                            let state =
-                                forgeplan_core::hypothesis::current_state_from_frontmatter(&fm);
-                            hypothesis_states.insert(record.canonical_key.clone(), state);
+                    let state = match &read {
+                        ReadSource::Workspace(view) => view
+                            .captured_frontmatter(&record.canonical_key)
+                            .map(forgeplan_core::hypothesis::current_state_from_frontmatter),
+                        ReadSource::Legacy(_) => {
+                            forgeplan_core::artifact::frontmatter::parse_frontmatter(&record.body)
+                                .ok()
+                                .map(|(fm, _)| {
+                                    forgeplan_core::hypothesis::current_state_from_frontmatter(&fm)
+                                })
                         }
-                        Err(err) => {
-                            tracing::warn!(
-                                id = record.id.as_str(),
-                                error = %err,
-                                "graph: failed to parse hypothesis frontmatter; using default state"
-                            );
-                        }
+                    };
+                    if let Some(state) = state {
+                        hypothesis_states.insert(record.canonical_key.clone(), state);
                     }
                 }
                 "domain_model" => {
@@ -7827,10 +8044,10 @@ impl ForgeplanServer {
         description = "Smart search across artifacts: BM25 keyword + optional semantic + graph expansion. Supports filters by kind/status/depth/evidence/since and graph expansion toggle.",
         annotations(
             title = "Smart Search",
-            read_only_hint = true,
+            read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,
-            open_world_hint = false,
+            open_world_hint = true,
         )
     )]
     async fn forgeplan_search(
@@ -7887,16 +8104,50 @@ impl ForgeplanServer {
             1 => Some(filters.into_iter().next().unwrap()),
             _ => Some(SearchFilter::And(filters)),
         };
-        // ADR-016 Phase 3c: read tools resolve via SoftFallback (worktree-aware,
-        // no `-32602` gate, no lock). Honours the newly-added `workspace` param.
-        //
-        // C12/C03: one source choice, before any open — a migrated workspace is
-        // ranked from one captured/pinned read view and opens no legacy store.
-        let (_ws, _via, read, _read_guard) =
-            match self.resolve_read_source(p.workspace.as_deref()).await {
-                Ok(r) => r,
-                Err(e) => return read_source_error_result(e),
-            };
+        let workspace_policy = if mode == "keyword" {
+            DetectionPolicy::SoftFallback
+        } else {
+            DetectionPolicy::Strict
+        };
+        let (workspace, _via) = match self
+            .resolve_workspace_dir(p.workspace.as_deref(), workspace_policy)
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => return read_source_error_result(error),
+        };
+        #[cfg(feature = "semantic-search")]
+        let (read, _read_guard, settled) = if mode != "keyword" {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            match open_settled_mcp_search(&workspace, deadline).await {
+                Ok(Some((read, admission, settled))) => (read, admission, Some(settled)),
+                Ok(None) if mode == "semantic" => {
+                    return Ok(err_result(
+                        "semantic authorization required; run `forgeplan setup --semantic`",
+                    ));
+                }
+                Ok(None) => match Self::rooted_read(&workspace).await {
+                    Ok((read, admission)) => (read, admission, None),
+                    Err(error) => return read_source_error_result(error),
+                },
+                Err(error) => return settled_search_error(error),
+            }
+        } else {
+            match Self::rooted_read(&workspace).await {
+                Ok((read, admission)) => (read, admission, None),
+                Err(error) => return read_source_error_result(error),
+            }
+        };
+        #[cfg(not(feature = "semantic-search"))]
+        let (read, _read_guard) = {
+            if mode == "semantic" {
+                return Ok(err_result("semantic search is unavailable in this build"));
+            }
+            match Self::rooted_read(&workspace).await {
+                Ok(pair) => pair,
+                Err(error) => return read_source_error_result(error),
+            }
+        };
         let _permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit = &_read_guard;
 
         let limit = if p.limit == 0 { 20 } else { p.limit };
@@ -8029,9 +8280,23 @@ impl ForgeplanServer {
         // path, or no eligible rows — is passed through as honest absence. It is
         // NOT substituted with zeros: a zero vector reads as "scored, and
         // matched nothing", which is indistinguishable from a real weak hit.
-        let candidate_limit = if mode == "keyword" { 50 } else { records.len() };
+        let candidate_limit = match &read {
+            ReadSource::Workspace(source) => records.len().saturating_add(
+                source
+                    .rooted_basis()
+                    .and_then(|basis| basis.manifest())
+                    .map_or(0, |manifest| manifest.section_bindings.len()),
+            ),
+            ReadSource::Legacy(_) => records.len(),
+        };
         let (semantic_scores, has_embeddings) = read
-            .semantic_scores(_permit, &p.query, candidate_limit)
+            .semantic_scores(
+                &_read_guard,
+                &p.query,
+                candidate_limit,
+                #[cfg(feature = "semantic-search")]
+                settled.as_ref(),
+            )
             .await
             .map_err(|error| safe_mcp_error_anyhow(&error))?;
 
@@ -8237,37 +8502,53 @@ impl ForgeplanServer {
     ) -> Result<CallToolResult, McpError> {
         // C12/C03: one source choice, before any open — a migrated workspace is
         // answered from one pinned read view and opens no legacy store.
-        let (_ws, _via, read, _read_guard) =
+        let (ws, _via, read, _read_guard) =
             match self.resolve_read_source(p.workspace.as_deref()).await {
                 Ok(r) => r,
                 Err(e) => return read_source_error_result(e),
             };
-        let _permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit = &_read_guard;
+        let permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit = &_read_guard;
 
-        let records = read
-            .list_records(_permit, None)
-            .await
-            .map_err(|e| safe_mcp_error_anyhow(&e))?;
-
-        let to_report: Vec<&ArtifactRecord> = if let Some(ref target_id) = p.id {
-            let upper = target_id.to_uppercase();
-            let filtered: Vec<_> = records
-                .iter()
-                .filter(|r| r.id.to_uppercase() == upper)
-                .collect();
-            if filtered.is_empty() {
+        let legacy_record;
+        let legacy_records;
+        let to_report = if let Some(target_id) = p.id.as_deref() {
+            let key = match read.resolve_artifact(permit, &ws, target_id).await {
+                Ok(Some(key)) => key,
+                Ok(None) => return Ok(artifact_not_found(target_id)),
+                Err(result) => return Ok(result),
+            };
+            let record = match &read {
+                ReadSource::Workspace(view) => view.get_record_by_key(&key),
+                ReadSource::Legacy(_) => {
+                    legacy_record = read
+                        .get_record_by_canonical_key(permit, &key)
+                        .await
+                        .map_err(|e| safe_mcp_error_anyhow(&e))?;
+                    legacy_record.as_ref()
+                }
+            };
+            let Some(record) = record else {
                 return Ok(artifact_not_found(target_id));
-            }
-            filtered
+            };
+            std::slice::from_ref(record)
         } else {
-            records.iter().collect()
+            match &read {
+                ReadSource::Workspace(view) => view.records(),
+                ReadSource::Legacy(_) => {
+                    legacy_records = read
+                        .list_records(permit, None)
+                        .await
+                        .map_err(|e| safe_mcp_error_anyhow(&e))?;
+                    legacy_records.as_slice()
+                }
+            }
         };
 
         let mut dtos = Vec::new();
         let mut total_checkboxes = 0usize;
         let mut total_completed = 0usize;
 
-        for record in &to_report {
+        for record in to_report {
             let count = progress::count_checkboxes(&record.body);
             if p.id.is_some() || count.total > 0 {
                 let percent = if count.total > 0 {
@@ -8542,9 +8823,17 @@ impl ForgeplanServer {
         let trace = WorkspaceTrace::from_resolved(&resolved);
         let ws = &resolved.workspace_dir;
 
-        let record = match read.get_record(_permit, &p.id).await {
+        let canonical_key = match read.resolve_artifact(_permit, ws, &p.id).await {
+            Ok(Some(key)) => key,
+            Ok(None) => return Ok(resolution_error(&p.id, &Resolution::NotFound)),
+            Err(result) => return Ok(result),
+        };
+        let record = match read
+            .get_record_by_canonical_key(_permit, &canonical_key)
+            .await
+        {
             Ok(Some(r)) => r,
-            Ok(None) => return Ok(artifact_not_found(&p.id)),
+            Ok(None) => return Ok(resolution_error(&p.id, &Resolution::NotFound)),
             Err(e) => return Ok(safe_err_result("", e)),
         };
 
@@ -8626,9 +8915,17 @@ impl ForgeplanServer {
         let trace = WorkspaceTrace::from_resolved(&resolved);
         let ws = &resolved.workspace_dir;
 
-        let record = match read.get_record(_permit, &p.id).await {
+        let canonical_key = match read.resolve_artifact(_permit, ws, &p.id).await {
+            Ok(Some(key)) => key,
+            Ok(None) => return Ok(resolution_error(&p.id, &Resolution::NotFound)),
+            Err(result) => return Ok(result),
+        };
+        let record = match read
+            .get_record_by_canonical_key(_permit, &canonical_key)
+            .await
+        {
             Ok(Some(r)) => r,
-            Ok(None) => return Ok(artifact_not_found(&p.id)),
+            Ok(None) => return Ok(resolution_error(&p.id, &Resolution::NotFound)),
             Err(e) => return Ok(safe_err_result("", e)),
         };
 
@@ -8816,13 +9113,7 @@ impl ForgeplanServer {
         let reconcile = if migrated {
             reconcile_after_canonical_write(&ws).await
         } else {
-            if let Err(e) = LanceStore::drain_identity_semantic_backlog(&ws).await {
-                return Ok(safe_err_result(
-                    "canonical committed, semantic backlog pending",
-                    e,
-                ));
-            }
-            ReconcileReport::legacy_projection_owns_index()
+            reconcile_after_legacy_write(&ws).await
         };
         let traced = with_workspace_trace(base, &trace);
         Ok(json_result(&reconcile.merge_into(traced)))
@@ -9060,39 +9351,22 @@ impl ForgeplanServer {
         drop(plan);
         drop(legacy_sink);
         drop(guard);
-        let drain = if attempted && !migrated {
-            LanceStore::drain_identity_semantic_backlog(ws).await
-        } else {
-            Ok(())
-        };
         let reconcile = if attempted && migrated {
             reconcile_after_canonical_write(ws).await
+        } else if attempted {
+            reconcile_after_legacy_write(ws).await
         } else {
             ReconcileReport::legacy_projection_owns_index()
         };
-        let relations_imported = match (batch, drain) {
-            (Ok(count), Ok(())) => count,
-            (Err(error), Ok(())) if attempted => {
+        let relations_imported = match batch {
+            Ok(count) => count,
+            Err(error) if attempted => {
                 return Ok(safe_err_result(
                     "import failed; canonical files may be partially committed: ",
                     error,
                 ));
             }
-            (Err(error), Ok(())) => return Ok(safe_err_result("import failed: ", error)),
-            (Ok(_), Err(error)) => {
-                return Ok(safe_err_result(
-                    "canonical committed, semantic backlog pending: ",
-                    error,
-                ));
-            }
-            (Err(error), Err(drain_error)) => {
-                return Ok(safe_err_result(
-                    &format!(
-                        "canonical files may be partially committed, semantic backlog pending ({drain_error:#}): "
-                    ),
-                    error,
-                ));
-            }
+            Err(error) => return Ok(safe_err_result("import failed: ", error)),
         };
         let next_action = if imported == 0 && skipped == 0 {
             "Empty bundle — no artifacts. Check bundle structure.".to_string()
@@ -9761,7 +10035,6 @@ impl ForgeplanServer {
             Ok(r) => r,
             Err(e) => return read_source_error_result(e),
         };
-        let _permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit = &_read_guard;
         let workspace_root = ws.parent().unwrap_or(&ws).to_path_buf();
 
         // The same git comparison over the same record source. A capture that
@@ -9773,12 +10046,7 @@ impl ForgeplanServer {
                     Err(e) => return Ok(safe_err_result("check_drift", e)),
                 }
             }
-            ReadSource::Legacy(store) => {
-                match forgeplan_core::drift::check_drift(store, _permit, &workspace_root).await {
-                    Ok(reports) => reports,
-                    Err(e) => return Ok(safe_err_result("check_drift", e)),
-                }
-            }
+            ReadSource::Legacy(_) => unreachable!("rooted read source"),
         };
 
         let total = reports.len();
@@ -9898,9 +10166,17 @@ impl ForgeplanServer {
         let _permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit = &_read_guard;
         let ws = ws.clone();
 
-        let record = match read.get_record(_permit, &p.id).await {
+        let canonical_key = match read.resolve_artifact(_permit, &ws, &p.id).await {
+            Ok(Some(key)) => key,
+            Ok(None) => return Ok(resolution_error(&p.id, &Resolution::NotFound)),
+            Err(result) => return Ok(result),
+        };
+        let record = match read
+            .get_record_by_canonical_key(_permit, &canonical_key)
+            .await
+        {
             Ok(Some(r)) => r,
-            Ok(None) => return Ok(artifact_not_found(&p.id)),
+            Ok(None) => return Ok(resolution_error(&p.id, &Resolution::NotFound)),
             Err(e) => return Ok(safe_err_result("Failed to retrieve artifact", e)),
         };
 
@@ -10369,13 +10645,7 @@ impl ForgeplanServer {
         let reconcile = if migrated {
             reconcile_after_canonical_write(&ws).await
         } else {
-            if let Err(e) = LanceStore::drain_identity_semantic_backlog(&ws).await {
-                return Ok(safe_err_result(
-                    "canonical committed, semantic backlog pending",
-                    e,
-                ));
-            }
-            ReconcileReport::legacy_projection_owns_index()
+            reconcile_after_legacy_write(&ws).await
         };
 
         Ok(json_result(&reconcile.merge_into(serde_json::json!({
@@ -10515,11 +10785,47 @@ impl ForgeplanServer {
         &self,
         Parameters(p): Parameters<ActivityQueryParams>,
     ) -> Result<CallToolResult, McpError> {
-        // ADR-016 Phase 3: SoftFallback read resolution (worktree-aware, no gate,
-        // no lock). No store needed by this handler.
-        let ws = match self.resolve_workspace_read(p.workspace.as_deref()).await {
-            Ok(r) => r.workspace_dir,
-            Err(e) => return Ok(safe_err_result("", e)),
+        if (p.server && (p.constellation.is_some() || p.workspace.is_some()))
+            || (p.constellation.is_some() && p.workspace.is_some())
+        {
+            return Ok(err_result(
+                "workspace, constellation and server selectors are mutually exclusive",
+            ));
+        }
+        let ws = if !p.server && p.constellation.is_none() {
+            match self.resolve_workspace_read(p.workspace.as_deref()).await {
+                Ok(r) => Some(r.workspace_dir),
+                Err(e) => return Ok(safe_err_result("", e)),
+            }
+        } else {
+            None
+        };
+        if let Some(ws) = ws.as_deref() {
+            workspace::load_config(ws).map_err(safe_mcp_error)?;
+        }
+        let registry = if p.constellation.is_some() {
+            Some(
+                forgeplan_core::activity::FederationIdentity::new(
+                    &forgeplan_core::constellation::registry::default_registry_path()
+                        .map_err(safe_mcp_error)?,
+                )
+                .map_err(safe_mcp_error)?,
+            )
+        } else {
+            None
+        };
+        if let (Some(identity), Some(name)) = (registry.as_ref(), p.constellation.as_ref()) {
+            let _ = SELECTED_AUDIT_CONSTELLATION.try_with(|selected| {
+                *selected.borrow_mut() = Some((identity.as_path().to_path_buf(), name.clone()))
+            });
+        }
+        let scope = match (ws.as_deref(), registry.as_ref(), p.constellation.as_deref()) {
+            (Some(ws), _, _) => forgeplan_core::activity::LogScope::Project(ws),
+            (_, Some(identity), Some(name)) => forgeplan_core::activity::LogScope::Constellation {
+                registry: identity.as_path(),
+                name,
+            },
+            _ => forgeplan_core::activity::LogScope::Server,
         };
 
         let since = p.since_hours.unwrap_or(24).clamp(1, 720);
@@ -10544,7 +10850,11 @@ impl ForgeplanServer {
             limit: Some(limit),
         };
 
-        let result = forgeplan_core::activity::query::query(&ws, &filter)
+        let home = self
+            .audit_home
+            .as_ref()
+            .ok_or_else(|| safe_mcp_error("activity home unavailable"))?;
+        let result = forgeplan_core::activity::query::query(home, scope, &filter)
             .await
             .map_err(|e| safe_mcp_error(anyhow::anyhow!("activity query failed: {e}")))?;
 
@@ -10598,11 +10908,47 @@ impl ForgeplanServer {
         &self,
         Parameters(p): Parameters<ActivityStatsParams>,
     ) -> Result<CallToolResult, McpError> {
-        // ADR-016 Phase 3: SoftFallback read resolution (worktree-aware, no gate,
-        // no lock). No store needed by this handler.
-        let ws = match self.resolve_workspace_read(p.workspace.as_deref()).await {
-            Ok(r) => r.workspace_dir,
-            Err(e) => return Ok(safe_err_result("", e)),
+        if (p.server && (p.constellation.is_some() || p.workspace.is_some()))
+            || (p.constellation.is_some() && p.workspace.is_some())
+        {
+            return Ok(err_result(
+                "workspace, constellation and server selectors are mutually exclusive",
+            ));
+        }
+        let ws = if !p.server && p.constellation.is_none() {
+            match self.resolve_workspace_read(p.workspace.as_deref()).await {
+                Ok(r) => Some(r.workspace_dir),
+                Err(e) => return Ok(safe_err_result("", e)),
+            }
+        } else {
+            None
+        };
+        if let Some(ws) = ws.as_deref() {
+            workspace::load_config(ws).map_err(safe_mcp_error)?;
+        }
+        let registry = if p.constellation.is_some() {
+            Some(
+                forgeplan_core::activity::FederationIdentity::new(
+                    &forgeplan_core::constellation::registry::default_registry_path()
+                        .map_err(safe_mcp_error)?,
+                )
+                .map_err(safe_mcp_error)?,
+            )
+        } else {
+            None
+        };
+        if let (Some(identity), Some(name)) = (registry.as_ref(), p.constellation.as_ref()) {
+            let _ = SELECTED_AUDIT_CONSTELLATION.try_with(|selected| {
+                *selected.borrow_mut() = Some((identity.as_path().to_path_buf(), name.clone()))
+            });
+        }
+        let scope = match (ws.as_deref(), registry.as_ref(), p.constellation.as_deref()) {
+            (Some(ws), _, _) => forgeplan_core::activity::LogScope::Project(ws),
+            (_, Some(identity), Some(name)) => forgeplan_core::activity::LogScope::Constellation {
+                registry: identity.as_path(),
+                name,
+            },
+            _ => forgeplan_core::activity::LogScope::Server,
         };
 
         let since = p.since_hours.unwrap_or(24).clamp(1, 720);
@@ -10613,7 +10959,11 @@ impl ForgeplanServer {
             limit: None,
         };
 
-        let result = forgeplan_core::activity::query::query(&ws, &filter)
+        let home = self
+            .audit_home
+            .as_ref()
+            .ok_or_else(|| safe_mcp_error("activity home unavailable"))?;
+        let result = forgeplan_core::activity::query::query(home, scope, &filter)
             .await
             .map_err(|e| safe_mcp_error(anyhow::anyhow!("activity query failed: {e}")))?;
 
@@ -10677,44 +11027,14 @@ impl ForgeplanServer {
             Ok(resolved) => resolved,
             Err(error) => return read_source_error_result(error),
         };
-        // SPEC-013 lazy sync on read — reconcile before the read guard exists.
-        reconcile_workspace_for_read(&ws).await;
-        let _read_guard =
-            match forgeplan_core::workspace::lock::acquire_workspace_read_lock(&ws).await {
-                Ok(guard) => guard,
-                Err(error) => return read_source_error_result(safe_mcp_error(error)),
-            };
-        let _permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit = &_read_guard;
-        let (canonical_key, display_id) =
-            if forgeplan_core::constellation::facade::workspace_is_migrated(&ws) {
-                let selected = match forgeplan_core::constellation::facade::open_workspace_selector_with_permit(&ws, _permit, &p.id).await {
-                Ok(Some(selected)) => selected,
-                Ok(None) => return Ok(artifact_not_found(&p.id)),
-                Err(forgeplan_core::constellation::ConstellationError::Resolve(error)) => return Ok(resolve_error_result(error)),
-                Err(error) => return Ok(safe_err_result("", error)),
-            };
-                (
-                    selected.canonical_key().to_string(),
-                    selected.record().id.clone(),
-                )
-            } else {
-                let store = match self.get_or_open_store_with_permit(&ws, _permit).await {
-                    Ok(store) => store,
-                    Err(error) => return Ok(safe_err_result("", error)),
-                };
-                let read = ReadSource::Legacy(store);
-                let canonical = match read.resolve_artifact(_permit, &ws, &p.id).await {
-                    Ok(Some(key)) => key,
-                    Ok(None) => return Ok(artifact_not_found(&p.id)),
-                    Err(error) => return Ok(error),
-                };
-                let record = match read.get_record(_permit, &canonical).await {
-                    Ok(Some(record)) => record,
-                    Ok(None) => return Ok(artifact_not_found(&p.id)),
-                    Err(error) => return Ok(safe_err_result("", error)),
-                };
-                (canonical, record.id)
-            };
+        let selected = match Self::rooted_select(&ws, &p.id, ManagedReadRefresh::CapturedOnly).await
+        {
+            Ok(Some(selected)) => selected,
+            Ok(None) => return Ok(artifact_not_found(&p.id)),
+            Err(error) => return read_source_error_result(error),
+        };
+        let canonical_key = selected.canonical_key().to_string();
+        let display_id = selected.record().id.clone();
         let safe_id = sanitize_for_hint(&p.id);
         match forgeplan_core::phase::store::read_phase_for(&ws, &canonical_key, &display_id).await {
             Ok(Some(mut state)) => {
@@ -11246,13 +11566,35 @@ impl ForgeplanServer {
         &self,
         Parameters(p): Parameters<DispatchParams>,
     ) -> Result<CallToolResult, McpError> {
-        // C12/C03: one source choice, before any open — the plan is built from
-        // one pinned read view on a migrated workspace.
-        let (ws, _via, read, _read_guard) =
-            match self.resolve_read_source(p.workspace.as_deref()).await {
-                Ok(r) => r,
-                Err(e) => return read_source_error_result(e),
-            };
+        use forgeplan_core::artifact::canonical_key::ResolveError;
+        use forgeplan_core::constellation::facade::resolve_canonical_diagnostic_artifact;
+
+        let (ws, _) = match self
+            .resolve_workspace_dir(p.workspace.as_deref(), DetectionPolicy::SoftFallback)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => return read_source_error_result(error),
+        };
+        let basis = match Self::rooted_read_basis(&ws).await {
+            Ok(basis) => basis,
+            Err(error) => return read_source_error_result(error),
+        };
+        // Admission has verified any managed pins. A complete collision
+        // inventory can explain the refusal, but it must never reach hydration.
+        let census = basis.census();
+        if !census.is_complete()
+            && basis.config_error().is_none()
+            && let Some(claimant) = census.conflict_artifacts().first()
+            && let Err(error @ ResolveError::ConflictingCanonicalKey { .. }) =
+                resolve_canonical_diagnostic_artifact(census, &claimant.canonical_key)
+        {
+            return Ok(resolve_error_result(error));
+        }
+        let (read, _read_guard) = match Self::rooted_read_from_basis(basis) {
+            Ok(value) => value,
+            Err(error) => return read_source_error_result(error),
+        };
         let _permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit = &_read_guard;
 
         // R3 audit HIGH (security) + MED: clamp unbounded user input
@@ -11373,11 +11715,13 @@ impl ForgeplanServer {
         for summary in &summaries {
             let fields = match &read {
                 ReadSource::Workspace(view) => view
-                    .captured()
-                    .artifacts
-                    .iter()
-                    .find(|artifact| artifact.canonical_key == summary.canonical_key)
-                    .map(|artifact| dispatch_fm_fields(&artifact.frontmatter, &artifact.body))
+                    .captured_frontmatter(&summary.canonical_key)
+                    .zip(
+                        records
+                            .iter()
+                            .find(|record| record.canonical_key == summary.canonical_key),
+                    )
+                    .map(|(frontmatter, record)| dispatch_fm_fields(frontmatter, &record.body))
                     .unwrap_or(DispatchFmFields {
                         parse_failed: true,
                         ..Default::default()
@@ -11663,13 +12007,7 @@ impl ForgeplanServer {
                 let reconcile = if store.is_none() {
                     reconcile_after_canonical_write(&ws).await
                 } else {
-                    if let Err(e) = LanceStore::drain_identity_semantic_backlog(&ws).await {
-                        return Ok(safe_err_result(
-                            "canonical committed, semantic backlog pending",
-                            e,
-                        ));
-                    }
-                    ReconcileReport::legacy_projection_owns_index()
+                    reconcile_after_legacy_write(&ws).await
                 };
                 let safe_id = sanitize_for_hint(&report.artifact_id);
                 let op_str = match report.op {
@@ -11878,13 +12216,7 @@ impl ForgeplanServer {
                 let reconcile = if store.is_none() {
                     reconcile_after_canonical_write(ws).await
                 } else {
-                    if let Err(e) = LanceStore::drain_identity_semantic_backlog(ws).await {
-                        return Ok(safe_err_result(
-                            "canonical committed, semantic backlog pending",
-                            e,
-                        ));
-                    }
-                    ReconcileReport::legacy_projection_owns_index()
+                    reconcile_after_legacy_write(ws).await
                 };
                 let safe_id = sanitize_for_hint(&report.artifact_id);
                 let op_str = match report.op {
@@ -12329,7 +12661,7 @@ impl ForgeplanServer {
             }
         };
 
-        let dispatcher = RoutingDispatcher::new(project_root.clone());
+        let dispatcher = RoutingDispatcher::for_machine(project_root.clone());
 
         // PRD-074 §FR-2+§FR-6: resolve effective allow-shell signal from
         // MCP `allow_shell` parameter OR workspace config opt-in. Mirrors
@@ -12366,6 +12698,22 @@ impl ForgeplanServer {
 
         let report = match executor.run(&pb).await {
             Ok(r) => r,
+            Err(forgeplan_core::playbook::executor::ExecutorError::JournalProgress {
+                kind,
+                report,
+                pending_steps,
+            }) => {
+                let body = serde_json::json!({
+                    "error": format!("journal write failed after partial execution ({kind:?})"),
+                    "report": report,
+                    "pending_steps": pending_steps,
+                    "journal_state": "unconfirmed",
+                    "_next_action": "Inspect the journal and review any withheld skill input before deciding how to proceed.",
+                });
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    body.to_string(),
+                )]));
+            }
             Err(e) => {
                 return Ok(err_hinted(
                     &format!("playbook execution failed: {e}"),
@@ -12379,7 +12727,9 @@ impl ForgeplanServer {
         };
 
         // PRD-071: terminal Done. on clean run, otherwise show for diagnosis.
-        let next_action = if report.failed > 0 || report.skipped > 0 {
+        let next_action = if report.handoffs > 0 {
+            "Execute the requested skill handoff before continuing".to_string()
+        } else if report.failed > 0 || report.skipped > 0 {
             format!(
                 "forgeplan_playbook_show target=\"{}\"",
                 sanitize_for_hint(&pb.name)
@@ -12751,20 +13101,28 @@ impl ForgeplanServer {
         // 2. Resolve id → canonical and load the record. We accept both slug
         //    and display-id input shapes (resolver handles uppercase
         //    normalisation, slug lookup, etc.).
-        let canonical_id = match read.resolve_id(_permit, &p.hypothesis_id).await {
-            Ok(Some(id)) => id,
-            Ok(None) => return Ok(artifact_not_found(&p.hypothesis_id)),
-            Err(e) => return Ok(safe_err_result("resolve_id", e)),
+        let canonical_key = match read.resolve_artifact(_permit, &ws, &p.hypothesis_id).await {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                return Ok(resolution_error(
+                    &p.hypothesis_id,
+                    &crate::convert::Resolution::NotFound,
+                ));
+            }
+            Err(result) => return Ok(result),
         };
-        let record = match read.get_record(_permit, &canonical_id).await {
+        let record = match read
+            .get_record_by_canonical_key(_permit, &canonical_key)
+            .await
+        {
             Ok(Some(r)) => r,
-            Ok(None) => return Ok(artifact_not_found(&canonical_id)),
+            Ok(None) => return Ok(artifact_not_found(&p.hypothesis_id)),
             Err(e) => return Ok(safe_err_result("get_record", e)),
         };
 
         // 3. Kind gate — only Hypothesis artifacts are promotable.
         if record.kind != "hypothesis" {
-            let safe_id = sanitize_for_hint(&canonical_id);
+            let safe_id = sanitize_for_hint(&canonical_key);
             let safe_kind = sanitize_for_hint(&record.kind);
             return Ok(err_hinted(
                 &format!("artifact `{safe_id}` is kind=`{safe_kind}`, expected `hypothesis`"),
@@ -12774,8 +13132,26 @@ impl ForgeplanServer {
 
         // 4. Read current state from frontmatter (defaults to Parked when
         //    field missing — see `current_state_from_frontmatter` docs).
+        let captured_body = match &read {
+            ReadSource::Workspace(view) => {
+                let bytes = view
+                    .rooted_basis()
+                    .and_then(|basis| basis.census().artifact(&canonical_key))
+                    .map(|artifact| artifact.raw_bytes.as_ref())
+                    .or_else(|| {
+                        view.captured()
+                            .and_then(|capture| capture.artifact(&canonical_key))
+                            .map(|artifact| artifact.raw_bytes.as_ref())
+                    });
+                match bytes.and_then(|bytes| std::str::from_utf8(bytes).ok()) {
+                    Some(body) => body,
+                    None => return Ok(err_result("captured hypothesis document unavailable")),
+                }
+            }
+            ReadSource::Legacy(_) => record.body.as_str(),
+        };
         let (fm, _body_only) =
-            match forgeplan_core::artifact::frontmatter::parse_frontmatter(&record.body) {
+            match forgeplan_core::artifact::frontmatter::parse_frontmatter(captured_body) {
                 Ok(pair) => pair,
                 Err(e) => return Ok(safe_err_result("parse_frontmatter", e)),
             };
@@ -12789,7 +13165,7 @@ impl ForgeplanServer {
                 .into_iter()
                 .map(|s| s.as_str())
                 .collect();
-            let safe_id = sanitize_for_hint(&canonical_id);
+            let safe_id = sanitize_for_hint(&canonical_key);
             return Ok(err_hinted(
                 &format!(
                     "illegal hypothesis transition for `{safe_id}`: `{}` → `{}`",
@@ -12810,10 +13186,11 @@ impl ForgeplanServer {
         // audit-line is misleading. Return "unchanged" envelope without
         // mutating the body.
         if old_state == new_state {
-            let safe_id = sanitize_for_hint(&canonical_id);
+            let safe_id = sanitize_for_hint(&canonical_key);
             return hinted_result(
                 &serde_json::json!({
-                    "id": canonical_id,
+                    "id": record.id,
+                    "canonical_key": canonical_key,
                     "old_state": old_state.as_str(),
                     "new_state": new_state.as_str(),
                     "unchanged": true,
@@ -12875,6 +13252,7 @@ impl ForgeplanServer {
         // refuted) derive `status: draft` or `status: deprecated` —
         // neither activates the artifact, so existence-check is not
         // required there.
+        let mut evidence_refs_for_write = p.evidence_refs.clone();
         if matches!(
             new_state,
             forgeplan_core::hypothesis::HypothesisState::Verified
@@ -12885,30 +13263,31 @@ impl ForgeplanServer {
                     "Fix: supply at least one EVID- id that exists in the workspace (e.g. evidence_refs=[\"EVID-001\"]).",
                 ));
             }
-            for r in &p.evidence_refs {
-                match read.resolve_id(_permit, r).await {
-                    Ok(Some(canonical_ref)) => {
-                        match read.get_record(_permit, &canonical_ref).await {
-                            Ok(Some(_)) => {} // OK — exists
-                            Ok(None) | Err(_) => {
-                                let safe_ref = sanitize_for_hint(r);
-                                return Ok(err_hinted(
-                                    &format!(
-                                        "evidence_ref `{safe_ref}` resolved but artifact not found"
-                                    ),
-                                    "Fix: ensure each evidence_ref names an existing artifact (run `forgeplan_list kind=evidence`).",
-                                ));
-                            }
-                        }
-                    }
+            evidence_refs_for_write.clear();
+            for reference in &p.evidence_refs {
+                let evidence_key = match read.resolve_artifact(_permit, &ws, reference).await {
+                    Ok(Some(key)) => key,
                     Ok(None) => {
-                        let safe_ref = sanitize_for_hint(r);
-                        return Ok(err_hinted(
-                            &format!("evidence_ref `{safe_ref}` does not exist in workspace"),
-                            "Fix: create the evidence first (`forgeplan_new kind=evidence ...`) before promoting to verified.",
+                        return Ok(resolution_error(
+                            reference,
+                            &crate::convert::Resolution::NotFound,
                         ));
                     }
-                    Err(e) => return Ok(safe_err_result("resolve_id", e)),
+                    Err(result) => return Ok(result),
+                };
+                match read
+                    .get_record_by_canonical_key(_permit, &evidence_key)
+                    .await
+                {
+                    Ok(Some(_)) => evidence_refs_for_write.push(evidence_key),
+                    Ok(None) => {
+                        let safe_ref = sanitize_for_hint(reference);
+                        return Ok(err_hinted(
+                            &format!("evidence_ref `{safe_ref}` resolved but artifact not found"),
+                            "Fix: ensure each evidence_ref names an existing artifact (run `forgeplan_list kind=evidence`).",
+                        ));
+                    }
+                    Err(error) => return Ok(safe_err_result("get_record", error)),
                 }
             }
         }
@@ -12917,11 +13296,11 @@ impl ForgeplanServer {
         //    so multi-agent promotes from different timezones still sort.
         let today = Utc::now().format("%Y-%m-%d").to_string();
         let new_body = match forgeplan_core::hypothesis::apply_transition_to_body(
-            &record.body,
+            captured_body,
             new_state,
             &today,
             old_state,
-            &p.evidence_refs,
+            &evidence_refs_for_write,
             &p.rationale,
         ) {
             Ok(b) => b,
@@ -12931,7 +13310,8 @@ impl ForgeplanServer {
         // Read the cascade before the canonical write so a failed relation
         // lookup cannot produce a successful response with a false empty list,
         // nor turn a committed mutation into an apparent pre-write failure.
-        let cascade: Vec<String> = match read.get_incoming_relations(_permit, &canonical_id).await {
+        let cascade: Vec<String> = match read.get_incoming_relations(_permit, &canonical_key).await
+        {
             Ok(rels) => rels
                 .into_iter()
                 .filter(|(_src, rel)| rel == "informs" || rel == "based_on")
@@ -12954,7 +13334,7 @@ impl ForgeplanServer {
         };
         let ctx = projection::MutationContext::new(&ws, &_lock_guard, legacy_sink.as_deref());
         if let Err(e) =
-            projection::update_body_with_projection(&ctx, &canonical_id, &new_body).await
+            projection::update_body_with_projection(&ctx, &canonical_key, &new_body).await
         {
             let prefix = if migrated {
                 "update_body_with_projection"
@@ -12967,7 +13347,7 @@ impl ForgeplanServer {
         // 9. Response. Sanitize the hypothesis id splice into `_next_action`
         //    via `sanitize_for_hint` (same C-2 defence used by `forgeplan_update`).
         // Audit-r4 CODE-L1: prefix with `Next:` per PRD-071 hint contract.
-        let safe_id = sanitize_for_hint(&canonical_id);
+        let safe_id = sanitize_for_hint(&canonical_key);
         let next_action =
             format!("Next: re-score downstream artifacts — `forgeplan_score {safe_id}`.");
         // Release the write guard before the index signal — see
@@ -12976,19 +13356,14 @@ impl ForgeplanServer {
         let reconcile = if migrated {
             reconcile_after_canonical_write(&ws).await
         } else {
-            if let Err(e) = LanceStore::drain_identity_semantic_backlog(&ws).await {
-                return Ok(safe_err_result(
-                    "canonical committed, semantic backlog pending",
-                    e,
-                ));
-            }
-            ReconcileReport::legacy_projection_owns_index()
+            reconcile_after_legacy_write(&ws).await
         };
         let payload = serde_json::json!({
-            "id": canonical_id,
+            "id": record.id,
+            "canonical_key": canonical_key,
             "old_state": old_state.as_str(),
             "new_state": new_state.as_str(),
-            "evidence_refs": p.evidence_refs,
+            "evidence_refs": evidence_refs_for_write,
             "rationale": p.rationale,
             "cascade": cascade,
             "_next_action": next_action,
@@ -13111,7 +13486,7 @@ impl ForgeplanServer {
     }
 
     #[tool(
-        description = "Constellation index status — the published generation, its coverage,                        and the pinned table versions it serves from. This is the corrected                        0A/0B index; `present: false` means `forgeplan index` has not run on                        this workspace yet.",
+        description = "Constellation index status for the held rooted selection. A missing usable generation is reported as not present.",
         annotations(
             title = "Constellation Status",
             read_only_hint = true,
@@ -13128,28 +13503,24 @@ impl ForgeplanServer {
             Ok(r) => r,
             Err(e) => return Ok(safe_err_result("", e)),
         };
-        let index_root = workspace_dir.join("lance");
-
-        // Read-only: CURRENT + manifest. No locks, no maintenance trigger —
-        // status answers from what is published, never starts work.
-        let descriptor = match forgeplan_core::constellation::storage::read_current(&index_root) {
-            Ok(Some(descriptor)) => descriptor,
-            Ok(None) => {
-                return hinted_result(
-                    &serde_json::json!({
-                        "present": false,
-                        "index_root": index_root.display().to_string(),
-                    }),
-                    "No published generation. Run `forgeplan index` once to bootstrap.",
-                );
-            }
-            Err(e) => return Ok(safe_err_result("constellation status: ", e)),
+        let basis = match forgeplan_core::constellation::facade::open_rooted_canonical_read(
+            &workspace_dir,
+            forgeplan_core::constellation::capture::CaptureLimits::default(),
+        )
+        .await
+        {
+            Ok(basis) => basis,
+            Err(error) => return rooted_admission_tool_error("constellation status: ", error),
         };
-        let manifest =
-            match forgeplan_core::constellation::storage::read_manifest(&index_root, &descriptor) {
-                Ok(manifest) => manifest,
-                Err(e) => return Ok(safe_err_result("constellation manifest: ", e)),
-            };
+        let Some(manifest) = basis.manifest() else {
+            return hinted_result(
+                &serde_json::json!({
+                    "present": false,
+                    "index_root": workspace_dir.join("lance").display().to_string(),
+                }),
+                "No usable published generation was selected for this source.",
+            );
+        };
 
         hinted_result(
             &serde_json::json!({
@@ -13169,13 +13540,13 @@ impl ForgeplanServer {
     }
 
     #[tool(
-        description = "Lexical search over the pinned Constellation artifacts table —                        case-insensitive substring match on canonical_key, title and body                        at the *published* generation (a pinned reader, never latest).                        Each hit reports its stored `semantic_state` honestly; ANN/vector                        search is a later stage and is not claimed here.",
+        description = "Search the selected rooted canonical source. Reports semantic results only when eligible vectors match the captured inputs; otherwise reports lexical results.",
         annotations(
             title = "Constellation Search",
-            read_only_hint = true,
+            read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,
-            open_world_hint = false,
+            open_world_hint = true,
         )
     )]
     async fn forgeplan_constellation_search(
@@ -13183,13 +13554,12 @@ impl ForgeplanServer {
         Parameters(p): Parameters<ConstellationSearchParams>,
     ) -> Result<CallToolResult, McpError> {
         let (workspace_dir, _via) = match self
-            .resolve_workspace_dir(p.workspace.as_deref(), DetectionPolicy::SoftFallback)
+            .resolve_workspace_dir(p.workspace.as_deref(), DetectionPolicy::Strict)
             .await
         {
             Ok(r) => r,
             Err(e) => return Ok(safe_err_result("", e)),
         };
-        let index_root = workspace_dir.join("lance");
         let query = p.query.trim();
         if query.is_empty() {
             return Ok(err_hinted(
@@ -13199,180 +13569,127 @@ impl ForgeplanServer {
         }
         let limit = p.limit.unwrap_or(10).clamp(1, 100) as usize;
 
-        // Semantic channel, attempted before lexical: only when this build has
-        // the engine, the model snapshot is already cached (a query never
-        // downloads), the embedding profile resolves, and the query embeds.
-        // Every failure degrades to lexical with the reason reported — never
-        // to an empty hit list masquerading as a complete answer.
+        use forgeplan_core::constellation::facade;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let filter = facade::PinnedFilter::default();
         #[cfg(feature = "semantic-search")]
-        let (semantic, semantic_reason): (Option<(String, Vec<f32>)>, Option<String>) = {
-            use forgeplan_core::constellation::jobs;
-            // One constructor for every read path: verified cached snapshot,
-            // resolved profile, and a refusal when the cache does not hold the
-            // revision the index pinned. `Embedder::new()` — and the
-            // hand-rolled `find_snapshot` + `from_snapshot` this replaces —
-            // could construct against a half-fetched directory or start a
-            // download; neither is possible here.
-            let pinned = forgeplan_core::constellation::storage::read_current(&index_root)
-                .ok()
-                .flatten()
-                .and_then(|d| d.profile_id);
-            match pinned {
-                Some(profile) => {
-                    match forgeplan_core::constellation::runtime::cached_query_embedding(
-                        jobs::DEFAULT_MODEL_NAME,
-                        Some(&profile),
-                        workspace::load_config(&workspace_dir)
-                            .ok()
-                            .and_then(|config| {
-                                config.embedding.map(|embedding| embedding.chunk_size)
-                            })
-                            .unwrap_or(jobs::DEFAULT_BODY_PREFIX_CHARS),
-                        query,
+        let semantic_reason = match open_settled_mcp_search(&workspace_dir, deadline).await {
+            Ok(Some((ReadSource::Workspace(read), admission, settled))) => {
+                use forgeplan_core::search::semantic::SettledSemanticOutcome;
+                let outcome = match forgeplan_core::search::semantic::query_settled_semantic(
+                    &read,
+                    &admission,
+                    &settled.authorization,
+                    &settled.proof,
+                    query,
+                    limit,
+                    deadline,
+                )
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => return Ok(safe_err_result("semantic search: ", error)),
+                };
+                match (&settled.proof, outcome) {
+                    (
+                        forgeplan_core::constellation::runtime::SemanticSettle::Managed(proof),
+                        SettledSemanticOutcome::Managed(outcome),
+                    ) if outcome.eligible_rows > 0 => {
+                        return hinted_result(
+                            &serde_json::json!({
+                                "mode": "semantic", "semantic_available": true,
+                                "profile_id": proof.profile_id, "generation_id": outcome.generation_id,
+                                "pinned_artifacts_version": outcome.pinned_artifacts_version,
+                                "pinned_sections_version": outcome.pinned_sections_version,
+                                "semantic_scope": outcome.semantic_scope,
+                                "eligible_rows": outcome.eligible_rows, "hits": outcome.hits,
+                            }),
+                            "Read one artifact fully: `forgeplan_constellation_get key=\"<canonical_key-or-id>\"`.",
+                        );
+                    }
+                    (
+                        forgeplan_core::constellation::runtime::SemanticSettle::LegacyV5(proof),
+                        SettledSemanticOutcome::LegacyV5 {
+                            hits,
+                            eligible_rows,
+                            artifacts_version,
+                            relations_version,
+                            evidence_version,
+                        },
+                    ) if eligible_rows > 0 => {
+                        let hits: Vec<_> = hits.iter().map(|hit| serde_json::json!({
+                            "canonical_key": hit.record.canonical_key, "id": hit.record.id,
+                            "title": hit.record.title, "kind": hit.record.kind, "status": hit.record.status,
+                            "similarity": hit.similarity(), "distance": hit.distance,
+                        })).collect();
+                        return hinted_result(
+                            &serde_json::json!({
+                                "mode": "semantic", "index": "identity-v5", "semantic_available": true,
+                                "profile_digest": proof.profile_digest(), "snapshot_digest": proof.snapshot_digest(),
+                                "source_digest": proof.source_digest(), "pinned_artifacts_version": artifacts_version,
+                                "pinned_relations_version": relations_version, "pinned_evidence_version": evidence_version,
+                                "semantic_scope": "prefix", "eligible_rows": eligible_rows, "hits": hits,
+                            }),
+                            "Read one artifact fully: `forgeplan_constellation_get key=\"<canonical_key-or-id>\"`.",
+                        );
+                    }
+                    (
+                        forgeplan_core::constellation::runtime::SemanticSettle::Managed(_),
+                        SettledSemanticOutcome::Managed(_),
                     )
-                    .await
-                    {
-                        Ok(result) => (Some(result), None),
-                        Err(error) => (None, Some(error.to_string())),
+                    | (
+                        forgeplan_core::constellation::runtime::SemanticSettle::LegacyV5(_),
+                        SettledSemanticOutcome::LegacyV5 { .. },
+                    ) => Some("no eligible semantic rows in the settled source"),
+                    _ => {
+                        return Ok(err_result(
+                            "settled semantic result does not match its readiness proof",
+                        ));
                     }
                 }
-                None => (
-                    None,
-                    Some("No embedding profile is published for this index".to_string()),
-                ),
             }
+            Ok(Some((ReadSource::Legacy(_), _, _))) => {
+                return Ok(err_result(
+                    "semantic query requires the settled rooted source",
+                ));
+            }
+            Ok(None) => Some("semantic authorization is unavailable"),
+            Err(error) => return settled_search_error(error),
         };
-        #[cfg(not(feature = "semantic-search"))]
-        let (semantic, semantic_reason): (Option<(String, Vec<f32>)>, Option<String>) =
-            (None, None);
-
-        if let Some((profile_id, query_vector)) = semantic {
-            match forgeplan_core::constellation::facade::search_pinned_semantic(
-                &index_root,
-                &query_vector,
-                &profile_id,
-                limit,
-                &forgeplan_core::constellation::facade::PinnedFilter::default(),
-            )
-            .await
-            {
-                Ok(o) => {
-                    // `pinned_sections_version` is always a number: the pinned
-                    // generation always names the sections version it read.
-                    // A generation with no semantic sections pins the version
-                    // its empty commit produced, so this key is no longer a
-                    // "did this generation predate sections table" probe —
-                    // `semantic_scope` is what says whether section rows were
-                    // in the candidate set, and it is decided by the
-                    // generation's recorded section membership rather than by
-                    // whether a sections table happened to be open.
-                    return hinted_result(
-                        &serde_json::json!({
-                            "mode": "semantic",
-                            "semantic_available": true,
-                            "profile_id": profile_id,
-                            "generation_id": o.generation_id,
-                            "pinned_artifacts_version": o.pinned_artifacts_version,
-                            "pinned_sections_version": o.pinned_sections_version,
-                            "semantic_scope": o.semantic_scope,
-                            "eligible_rows": o.eligible_rows,
-                            "hits": o.hits,
-                        }),
-                        if o.eligible_rows == 0 {
-                            "No rows hold a ready vector under this profile — run `forgeplan index --embed-profile` to drain the queue."
-                        } else {
-                            "Read one artifact fully: `forgeplan_constellation_get key=\"<canonical_key-or-id>\"`. A hit whose canonical_key contains `#s` is a section row — get its `parent_key`."
-                        },
-                    );
-                }
-                Err(
-                    forgeplan_core::constellation::ConstellationError::IndexGenerationUnavailable {
-                        detail,
-                    },
-                ) => {
-                    return hinted_result(
-                        &serde_json::json!({
-                            "mode": "semantic",
-                            "hits": [],
-                            "index_present": false,
-                            "detail": detail,
-                        }),
-                        "No usable published generation. Run `forgeplan index` once to bootstrap.",
-                    );
-                }
-                Err(e) => {
-                    // The engine ran but the pinned ANN failed — report the
-                    // failure on the lexical result rather than hiding it.
-                    let outcome =
-                        match forgeplan_core::constellation::facade::search_pinned_lexical(
-                            &index_root,
-                            query,
-                            limit,
-                            &forgeplan_core::constellation::facade::PinnedFilter::default(),
-                        )
-                        .await
-                        {
-                            Ok(o) => o,
-                            Err(e2) => return Ok(safe_err_result("constellation search: ", e2)),
-                        };
-                    return hinted_result(
-                        &serde_json::json!({
-                            "mode": "lexical",
-                            "via_trigram": outcome.via_trigram,
-                            "semantic_available": true,
-                            "semantic_error": e.to_string(),
-                            "generation_id": outcome.generation_id,
-                            "pinned_artifacts_version": outcome.pinned_artifacts_version,
-                            "rows_scanned": outcome.rows_scanned,
-                            "truncated": outcome.truncated,
-                            "hits": outcome.hits,
-                        }),
-                        "Semantic channel failed; lexical ran instead — see `semantic_error`.",
-                    );
-                }
-            }
-        }
-
-        let outcome = match forgeplan_core::constellation::facade::search_pinned_lexical(
-            &index_root,
-            query,
-            limit,
-            &forgeplan_core::constellation::facade::PinnedFilter::default(),
+        let basis = match facade::open_rooted_canonical_read(
+            &workspace_dir,
+            forgeplan_core::constellation::capture::CaptureLimits::default(),
         )
         .await
         {
-            Ok(o) => o,
-            Err(
-                forgeplan_core::constellation::ConstellationError::IndexGenerationUnavailable {
-                    detail,
-                },
-            ) => {
-                return hinted_result(
-                    &serde_json::json!({
-                        "mode": "lexical",
-                        "hits": [],
-                        "index_present": false,
-                        "detail": detail,
-                    }),
-                    "No usable published generation. Run `forgeplan index` once to bootstrap.",
-                );
-            }
-            Err(e) => return Ok(safe_err_result("constellation search: ", e)),
+            Ok(basis) => basis,
+            Err(error) => return rooted_admission_tool_error("constellation search: ", error),
         };
-
+        #[cfg(not(feature = "semantic-search"))]
+        let semantic_reason: Option<&str> = Some("semantic search is unavailable in this build");
+        let outcome =
+            match facade::search_rooted_lexical(&basis, query, limit, &filter, deadline).await {
+                Ok(outcome) => outcome,
+                Err(error) => return Ok(safe_err_result("constellation search: ", error)),
+            };
+        let pinned_artifacts_version = if basis.is_persisted() {
+            match (basis.descriptor(), basis.manifest()) {
+                (Some(descriptor), Some(manifest)) => Some(
+                    descriptor
+                        .effective_artifacts_version(manifest)
+                        .map_err(safe_mcp_error)?,
+                ),
+                _ => return Ok(err_result("selected generation metadata is unavailable")),
+            }
+        } else {
+            None
+        };
         hinted_result(
             &serde_json::json!({
-                "mode": "lexical",
-                "via_trigram": outcome.via_trigram,
-                "semantic_available": false,
-                // Why the vector channel did not answer. "Unavailable" without
-                // a reason is indistinguishable from "this index has no
-                // vectors", and those two need different work.
-                "semantic_unavailable": semantic_reason,
-                "generation_id": outcome.generation_id,
-                "pinned_artifacts_version": outcome.pinned_artifacts_version,
-                "rows_scanned": outcome.rows_scanned,
-                "truncated": outcome.truncated,
+                "mode": "lexical", "via_trigram": false,
+                "semantic_available": false, "semantic_unavailable": semantic_reason,
+                "generation_id": outcome.generation_id, "pinned_artifacts_version": pinned_artifacts_version,
+                "rows_scanned": outcome.rows_scanned, "truncated": outcome.truncated,
                 "hits": outcome.hits,
             }),
             "Read one artifact fully: `forgeplan_constellation_get key=\"<canonical_key-or-id>\"`.",
@@ -13380,7 +13697,7 @@ impl ForgeplanServer {
     }
 
     #[tool(
-        description = "Read ONE artifact at the pinned Constellation generation —                        exact match on `canonical_key` or the human id (`SPEC-001`).                        Returns the stored row verbatim: body, digests, semantic_state.                        A miss is `found: false`, never a substituted row.",
+        description = "Read one artifact from the selected rooted canonical source. Reports published generation metadata only when it matches that source.",
         annotations(
             title = "Constellation Get",
             read_only_hint = true,
@@ -13400,53 +13717,78 @@ impl ForgeplanServer {
             Ok(r) => r,
             Err(e) => return Ok(safe_err_result("", e)),
         };
-        let index_root = workspace_dir.join("lance");
         let key = p.key.trim();
 
-        match forgeplan_core::constellation::facade::get_pinned_artifact(&index_root, key).await {
-            Ok(pinned) => match pinned.result {
-                Ok(Some(artifact)) => hinted_result(
-                    &serde_json::json!({
-                        "found": true,
-                        "generation_id": pinned.generation_id,
-                        "source_set_digest": pinned.source_set_digest,
-                        "pinned_artifacts_version": pinned.artifacts_version,
-                        "artifact": {
-                            "canonical_key": artifact.canonical_key,
-                            "id": artifact.display_id,
-                            "title": artifact.title,
-                            "kind": artifact.kind,
-                            "status": artifact.status,
-                            "source_path": artifact.source_path,
-                            "source_digest": artifact.source_digest,
-                            "semantic_state": artifact.semantic_state,
-                            "body": artifact.body,
-                        },
-                    }),
-                    "Search the same generation: `forgeplan_constellation_search query=\"<text>\"`.",
-                ),
-                Ok(None) => hinted_result(
-                    &serde_json::json!({
-                        "found": false,
-                        "key": key,
-                        "generation_id": pinned.generation_id,
-                        "source_set_digest": pinned.source_set_digest,
-                        "pinned_artifacts_version": pinned.artifacts_version,
-                    }),
-                    "No artifact with that canonical_key or id at the pinned generation.",
-                ),
-                Err(error) => Ok(safe_err_result("constellation get: ", error)),
-            },
-            Err(
-                forgeplan_core::constellation::ConstellationError::IndexGenerationUnavailable {
-                    detail,
-                },
-            ) => hinted_result(
-                &serde_json::json!({ "found": false, "index_present": false, "detail": detail }),
-                "No usable published generation. Run `forgeplan index` once to bootstrap.",
-            ),
-            Err(e) => Ok(safe_err_result("constellation get: ", e)),
+        let basis = match forgeplan_core::constellation::facade::open_rooted_canonical_read(
+            &workspace_dir,
+            forgeplan_core::constellation::capture::CaptureLimits::default(),
+        )
+        .await
+        {
+            Ok(basis) => Arc::new(basis),
+            Err(error) => return rooted_admission_tool_error("constellation get: ", error),
+        };
+        if !basis.census().is_complete() {
+            return Ok(err_result("canonical corpus is incomplete"));
         }
+        let read = forgeplan_core::constellation::workspace_read::WorkspaceRead::from_rooted_basis(
+            basis.clone(),
+        )
+        .map_err(safe_mcp_error)?;
+        let selected = match read.select_artifact(key) {
+            Ok(selected) => selected,
+            Err(error) => return Ok(resolve_error_result(error)),
+        };
+        let (generation_id, source_set_digest, pinned_artifacts_version) = if basis.is_persisted() {
+            match (basis.descriptor(), basis.manifest()) {
+                (Some(descriptor), Some(manifest)) => (
+                    Some(manifest.generation_id.as_str()),
+                    manifest.source_set_digest.as_str(),
+                    Some(
+                        descriptor
+                            .effective_artifacts_version(manifest)
+                            .map_err(safe_mcp_error)?,
+                    ),
+                ),
+                _ => return Ok(err_result("selected generation metadata is unavailable")),
+            }
+        } else {
+            (None, basis.census().source_set_digest(), None)
+        };
+        let Some(selected) = selected else {
+            return hinted_result(
+                &serde_json::json!({
+                    "found": false, "key": key, "generation_id": generation_id,
+                    "source_set_digest": source_set_digest, "pinned_artifacts_version": pinned_artifacts_version,
+                }),
+                "No artifact with that canonical key or id in the selected source.",
+            );
+        };
+        let artifact = basis
+            .census()
+            .artifact(selected.canonical_key())
+            .expect("selected artifact belongs to the same census");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let states = basis
+            .semantic_states(&[selected.canonical_key()], deadline)
+            .await
+            .map_err(safe_mcp_error)?;
+        let semantic_state = states
+            .get(selected.canonical_key())
+            .map(|state| state.as_str());
+        hinted_result(
+            &serde_json::json!({
+                "found": true, "generation_id": generation_id,
+                "source_set_digest": source_set_digest, "pinned_artifacts_version": pinned_artifacts_version,
+                "artifact": {
+                    "canonical_key": artifact.canonical_key, "id": artifact.display_id,
+                    "title": artifact.title, "kind": artifact.kind, "status": artifact.status,
+                    "source_path": artifact.relative_path, "source_digest": artifact.source_digest,
+                    "semantic_state": semantic_state, "body": artifact.body.as_ref(),
+                },
+            }),
+            "Search the selected source: `forgeplan_constellation_search query=\"<text>\"`.",
+        )
     }
 }
 
@@ -13991,7 +14333,19 @@ impl rmcp::ServerHandler for ForgeplanServer {
         }
 
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, params, context);
-        let result = self.tool_router.call(tcc).await;
+        let (result, workspace_for_log, constellation_for_log) = SELECTED_AUDIT_WORKSPACE
+            .scope(
+                std::cell::RefCell::new(None),
+                SELECTED_AUDIT_CONSTELLATION.scope(std::cell::RefCell::new(None), async {
+                    let result = self.tool_router.call(tcc).await;
+                    let workspace =
+                        SELECTED_AUDIT_WORKSPACE.with(|selected| selected.borrow().clone());
+                    let constellation =
+                        SELECTED_AUDIT_CONSTELLATION.with(|selected| selected.borrow().clone());
+                    (result, workspace, constellation)
+                }),
+            )
+            .await;
 
         let duration_ms = start.elapsed().as_millis() as u64;
         let status = match &result {
@@ -14001,51 +14355,36 @@ impl rmcp::ServerHandler for ForgeplanServer {
             Ok(_) => forgeplan_core::activity::status::OK,
             Err(_) => forgeplan_core::activity::status::RPC_ERR,
         };
-        // `forgeplan_init` always acts on the server's configured root; it
-        // does not accept a `workspace` argument. Resolve that actual target
-        // after dispatch, including the directory it just created.
-        let workspace_for_log = if tool_name == "forgeplan_init" {
-            workspace::find_workspace(&self.workspace_root).map(Self::canonical_ws_dir)
-        } else {
-            // Honor `workspace` only when this tool's public input schema
-            // declares it. Unknown JSON fields are otherwise ignored by the
-            // handler DTO and must not redirect its observer record.
-            let request_workspace = self
-                .tool_router
-                .get(&tool_name)
-                .and_then(|tool| tool.input_schema.get("properties"))
-                .and_then(serde_json::Value::as_object)
-                .filter(|properties| properties.contains_key("workspace"))
-                .and_then(|_| args_val.get("workspace"))
-                .and_then(serde_json::Value::as_str);
-            self.resolve_workspace_dir(request_workspace, DetectionPolicy::SoftFallback)
-                .await
-                .ok()
-                .map(|(ws, _)| ws)
+        let ci = client_info_tuple.map(|(name, version)| forgeplan_core::activity::ClientInfo {
+            name,
+            version: if version.is_empty() {
+                None
+            } else {
+                Some(version)
+            },
+        });
+        let entry = forgeplan_core::activity::make_entry(
+            tool_name,
+            &args_val,
+            duration_ms,
+            status,
+            workspace_for_log
+                .as_deref()
+                .unwrap_or_else(|| Path::new("")),
+            ci,
+            false,
+        );
+        let scope = match (workspace_for_log.as_deref(), constellation_for_log.as_ref()) {
+            (Some(ws), _) => forgeplan_core::activity::LogScope::Project(ws),
+            (_, Some((registry, name))) => {
+                forgeplan_core::activity::LogScope::Constellation { registry, name }
+            }
+            _ => forgeplan_core::activity::LogScope::Server,
         };
-        // Observer resolution remains best-effort; a path-resolution failure
-        // never changes the dispatched tool result.
-        if let Some(ws) = workspace_for_log {
-            // PRD-057 FR-009: pass the captured name/version into the
-            // activity log so retrospective audits can reconstruct *which*
-            // agent did what. Previously this was always `None`.
-            let ci = client_info_tuple.map(|(n, v)| forgeplan_core::activity::ClientInfo {
-                name: n,
-                version: if v.is_empty() { None } else { Some(v) },
-            });
-            let entry = forgeplan_core::activity::make_entry(
-                tool_name,
-                &args_val,
-                duration_ms,
-                status,
-                &ws,
-                ci,
-                false, // include_args: off by default (PRD-054 FR-004)
-            );
-            // Fire-and-forget: spawn so we don't block the response.
-            tokio::spawn(async move {
-                forgeplan_core::activity::append_best_effort(&ws, &entry).await;
-            });
+        if let Some(home) = &self.audit_home {
+            forgeplan_core::activity::append_best_effort(home, scope, &entry).await;
+        } else {
+            tracing::warn!("activity record not written: activity home unavailable");
         }
 
         result
@@ -15457,17 +15796,20 @@ mod claim_mcp_tests {
 
         seed_real_prd(&server, &ws, "PRD-960", "Parent", &["a.rs"], None).await;
         seed_real_prd(&server, &ws, "PRD-961", "Child", &["b.rs"], None).await;
-        // Use the server's own store handle so the relation and subsequent
-        // list_records/get_all_relations calls observe the same state.
-        let store = server.require_store().await.expect("store initialized");
-        let guard = forgeplan_core::workspace::acquire_workspace_lock(&ws)
+        // Dispatch reads canonical Markdown, so seed the relation through the
+        // same mutation path as a real caller rather than only the legacy index.
+        let linked = server
+            .forgeplan_link(Parameters(LinkParams {
+                source: "PRD-961".into(),
+                target: "PRD-960".into(),
+                relation: RelationKind::BasedOn,
+                replace: false,
+                auto_activate_source_if_complete: false,
+                workspace: None,
+            }))
             .await
             .unwrap();
-        store
-            .add_relation_for_test(&guard, "PRD-961", "PRD-960", "based_on")
-            .await
-            .unwrap();
-        drop(guard);
+        assert_ne!(linked.is_error, Some(true));
 
         let r = server.forgeplan_dispatch(Parameters(dp(2))).await.unwrap();
         let body = response_json(&r);
@@ -15991,6 +16333,32 @@ mod prob060_response_shape_tests {
     }
 
     #[tokio::test]
+    async fn rooted_report_reads_fresh_canonical_metadata_without_opening_index() {
+        let tmp = TempDir::new().unwrap();
+        let ws = forgeplan_core::workspace::init_workspace(tmp.path(), "rooted-read").unwrap();
+        let path = ws.join("adrs/ADR-001-rooted.md");
+        std::fs::write(&path, "---\nid: ADR-001\nslug: adr-rooted\nkind: adr\ntitle: Rooted\nstatus: active\ndepth: standard\naffected_files:\n  - src/changed.rs\n---\n\nOriginal body.\n").unwrap();
+        let server = ForgeplanServer::new(tmp.path().to_path_buf()).await;
+        let before = ws.join("lance").exists();
+        let (_, _, read, _admission) = server
+            .resolve_read_source(Some(tmp.path().to_str().unwrap()))
+            .await
+            .unwrap();
+        std::fs::write(&path, "---\nid: ADR-001\nslug: adr-rooted\nkind: adr\ntitle: Changed\nstatus: active\ndepth: standard\n---\n\nChanged body.\n").unwrap();
+        let ReadSource::Workspace(view) = read else {
+            panic!("expected rooted source")
+        };
+        let record = view.get_record("adr-rooted").unwrap();
+        assert_eq!(record.title, "Rooted");
+        let fields = dispatch_fm_fields(
+            view.captured_frontmatter(&record.canonical_key).unwrap(),
+            &record.body,
+        );
+        assert_eq!(fields.files, vec!["src/changed.rs".to_string()]);
+        assert_eq!(ws.join("lance").exists(), before);
+    }
+
+    #[tokio::test]
     async fn force_init_refuses_existing_workspace_without_deleting_it() {
         let (server, tmp) = fresh_server().await;
         let ws = tmp.path().join(".forgeplan");
@@ -16067,6 +16435,38 @@ mod prob060_response_shape_tests {
         assert!(server.default_workspace.read().await.is_some());
     }
 
+    /// The audit selection for `forgeplan_init` records the SAME canonical
+    /// workspace identity normal routing records — an aliased init root
+    /// must not make the audit entry disagree with its bucket.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn init_binds_the_canonical_audit_workspace_for_an_aliased_root() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let real = tmp.path().join("real-root");
+        std::fs::create_dir(&real).unwrap();
+        let alias = tmp.path().join("alias-root");
+        symlink(&real, &alias).unwrap();
+        let server = ForgeplanServer::new(alias).await;
+
+        let selected = super::SELECTED_AUDIT_WORKSPACE
+            .scope(std::cell::RefCell::new(None), async {
+                let result = server
+                    .forgeplan_init(Parameters(InitParams { force: Some(true) }))
+                    .await
+                    .unwrap();
+                assert_ne!(result.is_error, Some(true));
+                super::SELECTED_AUDIT_WORKSPACE.with(|cell| cell.borrow().clone())
+            })
+            .await;
+
+        let expected = real
+            .join(".forgeplan")
+            .canonicalize()
+            .expect("init created the workspace");
+        assert_eq!(selected.as_ref(), Some(&expected));
+    }
+
     #[tokio::test]
     async fn init_without_force_reports_existing_workspace_without_deleting_it() {
         let (server, tmp) = fresh_server().await;
@@ -16104,47 +16504,150 @@ mod prob060_response_shape_tests {
         }
     }
 
-    #[cfg(debug_assertions)]
-    fn install_failing_semantic_backend(
-        ws: &std::path::Path,
-    ) -> forgeplan_core::db::store::SemanticTestBackendGuard {
-        let mut config = forgeplan_core::workspace::load_config(ws).unwrap();
-        config.embedding = Some(forgeplan_core::config::types::EmbeddingConfig {
-            model: "forgeplan-test".to_string(),
-            chunk_size: 2000,
-        });
+    #[tokio::test]
+    async fn constellation_tools_read_unindexed_canonical_census_without_creating_index() {
+        let tmp = TempDir::new().unwrap();
+        forgeplan_core::workspace::init_workspace(tmp.path(), "rooted").unwrap();
+        let ws = tmp.path().join(".forgeplan");
         std::fs::write(
-            ws.join("config.yaml"),
-            serde_yaml::to_string(&config).unwrap(),
+            ws.join("notes/note-rooted.md"),
+            "---\nid: NOTE-007\nslug: note-rooted\nkind: note\ntitle: Rooted needle\nstatus: draft\n---\n\nCaptured body.\n",
+        ).unwrap();
+        let server = ForgeplanServer::new(tmp.path().to_path_buf()).await;
+        let workspace = Some(tmp.path().to_str().unwrap().to_string());
+        let found = server
+            .forgeplan_constellation_get(Parameters(ConstellationGetParams {
+                key: "NOTE-007".into(),
+                workspace: workspace.clone(),
+            }))
+            .await
+            .unwrap();
+        let found = body_value(&found);
+        assert_eq!(found["found"], true);
+        assert_eq!(found["artifact"]["canonical_key"], "note-rooted");
+        assert_eq!(found["artifact"]["source_path"], "notes/note-rooted.md");
+        assert!(found["generation_id"].is_null());
+        assert!(found["artifact"]["semantic_state"].is_null());
+        std::fs::write(
+            ws.join("notes/note-rooted.md"),
+            "---\nid: NOTE-007\nslug: note-rooted\nkind: note\ntitle: Changed needle\nstatus: draft\n---\n\nNew body.\n",
+        ).unwrap();
+        let search = server
+            .forgeplan_constellation_search(Parameters(ConstellationSearchParams {
+                query: "changed".into(),
+                limit: Some(10),
+                workspace,
+            }))
+            .await
+            .unwrap();
+        let search = body_value(&search);
+        assert_eq!(search["mode"], "lexical");
+        assert_eq!(search["semantic_available"], false);
+        assert_eq!(search["hits"][0]["canonical_key"], "note-rooted");
+        assert_eq!(search["hits"][0]["title"], "Changed needle");
+        assert!(search["generation_id"].is_null());
+        assert!(!ws.join("lance").exists());
+    }
+
+    /// Publish `ws` through the public bootstrap path and hand back the
+    /// capability that published it, so a test can later hand the SAME
+    /// capability to [`recover_pending_fixture`].
+    ///
+    /// Precondition: `ws` carries no legacy derived state. Cold bootstrap
+    /// deliberately refuses preexisting legacy tables with
+    /// `IndexProtocolMismatch` — that refusal is production protocol, not a
+    /// fixture bug to route around. The callers below therefore initialise a
+    /// bare canonical workspace and publish it first (the shape
+    /// `publish_workspace` builds in the migrated-write e2e suite), because
+    /// they exercise managed post-commit owner-busy rather than implicit
+    /// migration.
+    #[cfg(debug_assertions)]
+    async fn publish_pending_fixture(
+        ws: &std::path::Path,
+    ) -> forgeplan_core::constellation::facade::MaintainCapability {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let capability = opened_maintenance_capability(ws, deadline).unwrap();
+        forgeplan_core::constellation::facade::maintain_index(
+            &capability,
+            forgeplan_core::constellation::capture::CaptureLimits::default(),
+            deadline,
         )
+        .await
         .unwrap();
-        forgeplan_core::db::store::install_semantic_backend_for_test(
-            ws,
-            std::sync::Arc::new(|_| Err(anyhow::anyhow!("backend unavailable"))),
-        )
-        .unwrap()
+        capability
     }
 
     #[cfg(debug_assertions)]
-    fn assert_semantic_pending(result: &CallToolResult) {
-        assert_eq!(result.is_error, Some(true));
-        let rmcp::model::ContentBlock::Text(text) = &result.content[0] else {
-            panic!("expected text error");
-        };
+    fn assert_owner_pending(result: &CallToolResult) {
+        assert_ne!(result.is_error, Some(true));
+        let response = body_value(result);
+        assert_eq!(response["index_pending"], true, "{response}");
+        let reason = response["index_pending_reason"].as_str().unwrap();
+        assert!(reason.to_ascii_lowercase().contains("busy"), "{response}");
+        assert!(response.get("index_generation").is_none(), "{response}");
+    }
+
+    #[cfg(debug_assertions)]
+    async fn recover_pending_fixture(
+        capability: &forgeplan_core::constellation::facade::MaintainCapability,
+        before: &[u8],
+        canonical_key: &str,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let (published, _) = forgeplan_core::constellation::facade::maintain_index(
+            capability,
+            forgeplan_core::constellation::capture::CaptureLimits::default(),
+            deadline,
+        )
+        .await
+        .unwrap();
         assert!(
-            text.text
-                .contains("canonical committed, semantic backlog pending")
+            published
+                .manifest
+                .source_entries
+                .iter()
+                .any(|entry| entry.canonical_key == canonical_key)
         );
-        assert!(!text.text.contains("Updated successfully"));
+        assert_ne!(
+            std::fs::read(capability.workspace().join("lance/CURRENT.json")).unwrap(),
+            before
+        );
     }
 
     #[cfg(debug_assertions)]
     #[tokio::test]
     #[serial_test::serial(env_forgeplan_workspace)]
-    async fn new_reports_pending_after_canonical_commit_when_backend_fails() {
-        let (server, _tmp) = fresh_server().await;
-        let ws = server.default_workspace.read().await.clone().unwrap();
-        let _backend = install_failing_semantic_backend(&ws);
+    async fn new_reports_pending_after_canonical_commit_when_owner_busy() {
+        // Managed fixture. `fresh_server` seeds a legacy Lance projection, and
+        // cold bootstrap refuses preexisting legacy state with
+        // IndexProtocolMismatch — so the workspace is initialised bare and
+        // published before any handler runs. No derived legacy tables exist at
+        // any point; this test exercises managed post-commit owner-busy.
+        let tmp = TempDir::new().unwrap();
+        forgeplan_core::workspace::init_workspace(tmp.path(), "prob060-managed-new").unwrap();
+        let server = ForgeplanServer::new(tmp.path().to_path_buf()).await;
+        let ws = server
+            .default_workspace
+            .read()
+            .await
+            .clone()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let capability = publish_pending_fixture(&ws).await;
+        let current = std::fs::read(ws.join("lance/CURRENT.json")).unwrap();
+        let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+        let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+            &ws,
+            &mut budget,
+        )
+        .unwrap();
+        let owner = forgeplan_core::constellation::facade::hold_owner_for_test(
+            &root,
+            &ws,
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
         let result = server
             .forgeplan_new(Parameters(NewParams {
                 kind: ArtifactKindArg::Prd,
@@ -16154,22 +16657,46 @@ mod prob060_response_shape_tests {
             }))
             .await
             .unwrap();
-        assert_semantic_pending(&result);
+        assert_owner_pending(&result);
         let documents = forgeplan_core::artifact::documents::workspace_candidates(&ws)
             .await
             .unwrap();
-        assert!(
-            documents
-                .iter()
-                .any(|d| d.title == "Semantic failure on create")
+        let key = documents
+            .iter()
+            .find(|d| d.title == "Semantic failure on create")
+            .expect("canonical creation committed")
+            .canonical_key
+            .clone();
+        assert_eq!(
+            std::fs::read(ws.join("lance/CURRENT.json")).unwrap(),
+            current
         );
+        drop(owner);
+        recover_pending_fixture(&capability, &current, &key).await;
     }
 
     #[cfg(debug_assertions)]
     #[tokio::test]
     #[serial_test::serial(env_forgeplan_workspace)]
-    async fn update_reports_pending_after_canonical_commit_when_backend_fails() {
-        let (server, _tmp) = fresh_server().await;
+    async fn update_reports_pending_after_canonical_commit_when_owner_busy() {
+        // Managed fixture — same bare-then-published shape as the sibling
+        // `new_…_when_owner_busy`. Publishing comes FIRST because there is no
+        // legacy store to write through: `forgeplan_new` below commits into an
+        // already-published workspace with no owner held, so it publishes its
+        // own generation. The update under the held owner is the commit this
+        // test asserts on.
+        let tmp = TempDir::new().unwrap();
+        forgeplan_core::workspace::init_workspace(tmp.path(), "prob060-managed-update").unwrap();
+        let server = ForgeplanServer::new(tmp.path().to_path_buf()).await;
+        let ws = server
+            .default_workspace
+            .read()
+            .await
+            .clone()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let capability = publish_pending_fixture(&ws).await;
         let created = server
             .forgeplan_new(Parameters(NewParams {
                 kind: ArtifactKindArg::Prd,
@@ -16183,8 +16710,19 @@ mod prob060_response_shape_tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let ws = server.default_workspace.read().await.clone().unwrap();
-        let _backend = install_failing_semantic_backend(&ws);
+        let current = std::fs::read(ws.join("lance/CURRENT.json")).unwrap();
+        let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+        let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+            &ws,
+            &mut budget,
+        )
+        .unwrap();
+        let owner = forgeplan_core::constellation::facade::hold_owner_for_test(
+            &root,
+            &ws,
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
         let result = server
             .forgeplan_update(Parameters(UpdateParams {
                 id: key.clone(),
@@ -16198,6 +16736,7 @@ mod prob060_response_shape_tests {
         let response = body_value(&result);
         assert_eq!(response["canonical_key"], key);
         assert_eq!(response["index_pending"], true);
+        assert_owner_pending(&result);
         let documents = forgeplan_core::artifact::documents::workspace_candidates(&ws)
             .await
             .unwrap();
@@ -16206,15 +16745,46 @@ mod prob060_response_shape_tests {
                 .iter()
                 .any(|d| d.canonical_key == key && d.title == "After semantic failure")
         );
+        assert_eq!(
+            std::fs::read(ws.join("lance/CURRENT.json")).unwrap(),
+            current
+        );
+        drop(owner);
+        recover_pending_fixture(&capability, &current, &key).await;
     }
 
     #[cfg(debug_assertions)]
     #[tokio::test]
     #[serial_test::serial(env_forgeplan_workspace)]
-    async fn import_reports_pending_after_canonical_commit_when_backend_fails() {
-        let (server, _tmp) = fresh_server().await;
-        let ws = server.default_workspace.read().await.clone().unwrap();
-        let _backend = install_failing_semantic_backend(&ws);
+    async fn import_reports_pending_after_canonical_commit_when_owner_busy() {
+        // Managed fixture — see `new_reports_pending_after_canonical_commit_when_owner_busy`:
+        // bare canonical workspace, published before the handler runs, so no
+        // legacy derived state ever exists for cold bootstrap to refuse.
+        let tmp = TempDir::new().unwrap();
+        forgeplan_core::workspace::init_workspace(tmp.path(), "prob060-managed-import").unwrap();
+        let server = ForgeplanServer::new(tmp.path().to_path_buf()).await;
+        let ws = server
+            .default_workspace
+            .read()
+            .await
+            .clone()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        let capability = publish_pending_fixture(&ws).await;
+        let current = std::fs::read(ws.join("lance/CURRENT.json")).unwrap();
+        let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+        let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+            &ws,
+            &mut budget,
+        )
+        .unwrap();
+        let owner = forgeplan_core::constellation::facade::hold_owner_for_test(
+            &root,
+            &ws,
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
         let bundle = serde_json::json!({
             "artifacts": [{
                 "id": "PRD-501",
@@ -16232,15 +16802,22 @@ mod prob060_response_shape_tests {
             }))
             .await
             .unwrap();
-        assert_semantic_pending(&result);
+        assert_owner_pending(&result);
         let documents = forgeplan_core::artifact::documents::workspace_candidates(&ws)
             .await
             .unwrap();
-        assert!(
-            documents
-                .iter()
-                .any(|d| d.title == "Semantic import failure")
+        let key = documents
+            .iter()
+            .find(|d| d.title == "Semantic import failure")
+            .expect("canonical import committed")
+            .canonical_key
+            .clone();
+        assert_eq!(
+            std::fs::read(ws.join("lance/CURRENT.json")).unwrap(),
+            current
         );
+        drop(owner);
+        recover_pending_fixture(&capability, &current, &key).await;
     }
 
     #[tokio::test]
@@ -17139,110 +17716,46 @@ mod phase5_tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// RAII guard that captures HOME + cwd at construction and restores
-    /// both on drop, including when a test panics.
-    ///
-    /// Without this, an assertion failure mid-test would drop the
-    /// associated `TempDir` while the process working directory still
-    /// pointed inside it — the next test's `std::env::current_dir()` then
-    /// errors with `NotFound`. Restoring via Drop ensures the state is
-    /// always returned to the caller's view of the world even on panic.
-    struct EnvSnapshot {
-        prev_home: std::ffi::OsString,
-        prev_cwd: PathBuf,
-    }
-
-    impl Drop for EnvSnapshot {
-        fn drop(&mut self) {
-            // SAFETY: process-wide env mutation in test fixture; tests
-            // are serialized by the `test_lock()` guard each test holds,
-            // so no other thread is observing HOME concurrently.
-            unsafe { std::env::set_var("HOME", &self.prev_home) };
-            // Best-effort cwd restore. If the previous cwd vanished —
-            // shouldn't happen in practice, but defend against it — fall
-            // back to `/` so subsequent tests can call `current_dir()`.
-            if std::env::set_current_dir(&self.prev_cwd).is_err() {
-                let _ = std::env::set_current_dir("/");
-            }
+    /// Run each fixture in its own process with a private home beside the
+    /// checkout, never inside it. The parent test runner keeps its HOME and cwd.
+    async fn isolated_server() -> Option<(ForgeplanServer, PathBuf)> {
+        const CHILD_TEST: &str = "FORGEPLAN_PHASE5_FIXTURE_TEST";
+        let thread = std::thread::current();
+        let test = thread.name().expect("Phase 5 test name");
+        if std::env::var_os(CHILD_TEST).as_deref() != Some(std::ffi::OsStr::new(test)) {
+            let sandbox = TempDir::new().unwrap();
+            let home = TempDir::new_in(sandbox.path()).unwrap();
+            let project = TempDir::new_in(sandbox.path()).unwrap();
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .current_dir(project.path())
+                .kill_on_drop(true)
+                .env(CHILD_TEST, test)
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env_remove("FORGEPLAN_WORKSPACE")
+                .output()
+                .await
+                .expect("run isolated Phase 5 test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{test}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return None;
         }
-    }
 
-    /// Spin up a minimally-initialized MCP server in a tempdir + isolate
-    /// `$HOME` and the process working directory so plugin/playbook
-    /// discovery + the HIGH-S1 path-confinement check both anchor inside
-    /// the test workspace (not the host machine's clone of the repo).
-    async fn isolated_server() -> (ForgeplanServer, TempDir, EnvSnapshot) {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().to_path_buf();
-        // PRD-078 Phase 3: resolve_workspace now opens a LanceStore; use init_workspace
-        // so the store is available (same approach as initialized_server()).
+        let root = std::env::current_dir().unwrap();
         let ws = forgeplan_core::workspace::init_workspace(&root, "phase5-test").unwrap();
-        // Also ensure playbooks and journal subdirectories exist for phase5 tests.
         tokio::fs::create_dir_all(ws.join("playbooks"))
             .await
             .unwrap();
         tokio::fs::create_dir_all(ws.join("journal")).await.unwrap();
         let store = init_test_store(&ws).await.unwrap();
         let server = ForgeplanServer::new(root.clone()).await;
-        // ADR-016 Phase 2: the split-brain `workspace_path` + `store` fields are
-        // gone. Pre-seed the server through the same path `forgeplan_init` uses:
-        // one default workspace + its store in the single cache.
-        server
-            .seed_default(ws.clone(), std::sync::Arc::new(store))
-            .await;
-
-        // Snapshot HOME + cwd so the [`EnvSnapshot`] guard can restore them.
-        let prev_home = std::env::var_os("HOME").unwrap_or_default();
-        let prev_cwd = std::env::current_dir().unwrap();
-        // Point HOME at the tempdir → no ~/.claude/plugins on dev machine.
-        // SAFETY: tests run serially within this module via `test_lock()`
-        // (taken before `isolated_server` is called); we accept the cost
-        // of a brief env mutation in exchange for true filesystem isolation.
-        unsafe { std::env::set_var("HOME", root.to_str().unwrap()) };
-        // Anchor cwd inside the tempdir so HIGH-S1's `phase5_allowed_roots`
-        // resolves to this test's `.forgeplan/` rather than the developer's.
-        std::env::set_current_dir(&root).unwrap();
-
-        (
-            server,
-            tmp,
-            EnvSnapshot {
-                prev_home,
-                prev_cwd,
-            },
-        )
-    }
-
-    /// Explicit restore-on-success entry point. The Drop impl on
-    /// [`EnvSnapshot`] handles the panic / early-return cases — call sites
-    /// invoke this at the end of happy-path tests for symmetry with the
-    /// older fixture API. Functionally identical to letting the snapshot
-    /// drop at scope exit.
-    fn restore_env(_snap: EnvSnapshot) {
-        // Drop runs the actual restore.
-    }
-
-    /// Global mutex to serialize tests that mutate the process-wide
-    /// `HOME` env var (cargo runs tests in parallel by default within a
-    /// crate). Uses `tokio::sync::Mutex` so the guard can be held across
-    /// `.await` points (clippy::await_holding_lock).
-    ///
-    /// CR-H6 (audit closure) equivalence: this mutex serves the same
-    /// purpose as `#[serial_test::serial(env_home)]` but with async
-    /// semantics. Tests in this module use `let _g = test_lock().await`
-    /// as the first line; the lock is process-wide just like a
-    /// `serial_test` lock keyed by `env_home`. Both mechanisms are
-    /// in-process — cargo runs each crate's tests as a separate binary,
-    /// so neither protects against `forgeplan-cli` or `forgeplan-core`
-    /// tests running concurrently. Cross-crate races are bounded by
-    /// cargo's default of running one test binary at a time per crate.
-    /// Documented here as a contract so a future audit doesn't ask
-    /// "why isn't this tagged with the macro?".
-    async fn test_lock() -> tokio::sync::MutexGuard<'static, ()> {
-        use std::sync::OnceLock;
-        use tokio::sync::Mutex;
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(())).lock().await
+        server.seed_default(ws, std::sync::Arc::new(store)).await;
+        Some((server, root))
     }
 
     fn body_of(r: &CallToolResult) -> serde_json::Value {
@@ -17256,8 +17769,9 @@ mod phase5_tests {
 
     #[tokio::test]
     async fn playbook_list_returns_empty_for_empty_workspace() {
-        let _g = test_lock().await;
-        let (server, _tmp, snap) = isolated_server().await;
+        let Some((server, _)) = isolated_server().await else {
+            return;
+        };
         let r = server
             .forgeplan_playbook_list(Parameters(EmptyParams::default()))
             .await
@@ -17268,13 +17782,13 @@ mod phase5_tests {
         assert!(body["playbooks"].as_array().unwrap().is_empty());
         // PRD-071: empty → terminal Done.
         assert_eq!(body["_next_action"].as_str().unwrap(), "Done.");
-        restore_env(snap);
     }
 
     #[tokio::test]
     async fn playbook_validate_fails_on_malformed() {
-        let _g = test_lock().await;
-        let (server, tmp, snap) = isolated_server().await;
+        let Some((server, root)) = isolated_server().await else {
+            return;
+        };
         // Write a malformed playbook (cycle in requires:). HIGH-S1 path
         // confinement now requires the file to live under the workspace
         // root, so it goes into `.forgeplan/playbooks/` rather than the
@@ -17291,7 +17805,7 @@ steps:
     delegate_to: { type: agent, name: y }
     requires: [a]
 "#;
-        let pb_dir = tmp.path().join(".forgeplan").join("playbooks");
+        let pb_dir = root.join(".forgeplan").join("playbooks");
         tokio::fs::create_dir_all(&pb_dir).await.unwrap();
         let file = pb_dir.join("bad.yaml");
         tokio::fs::write(&file, yaml).await.unwrap();
@@ -17307,13 +17821,13 @@ steps:
             next.contains("forgeplan_playbook_validate"),
             "Fix hint must point back at validate, got: {next}"
         );
-        restore_env(snap);
     }
 
     #[tokio::test]
     async fn playbook_run_refuses_without_yes() {
-        let _g = test_lock().await;
-        let (server, _tmp, snap) = isolated_server().await;
+        let Some((server, _)) = isolated_server().await else {
+            return;
+        };
         // Seed a valid playbook in the workspace so `target` resolves.
         let yaml = r#"
 schema_version: "1.0"
@@ -17356,20 +17870,20 @@ steps:
             }
             _ => panic!("expected text"),
         }
-        restore_env(snap);
     }
 
     // -- Group B: Ingest tool ------------------------------------------
 
     #[tokio::test]
     async fn ingest_dry_run_returns_drafts() {
-        let _g = test_lock().await;
-        let (server, tmp, snap) = isolated_server().await;
+        let Some((server, root)) = isolated_server().await else {
+            return;
+        };
         // Wave 3 ingest is dry-only — minimal mapping + source files
         // need to exist; the tool surfaces a planned response. HIGH-S1
         // requires the files to live under the workspace.
-        let mapping = tmp.path().join(".forgeplan").join("mapping.yaml");
-        let source = tmp.path().join(".forgeplan").join("source.md");
+        let mapping = root.join(".forgeplan").join("mapping.yaml");
+        let source = root.join(".forgeplan").join("source.md");
         tokio::fs::write(&mapping, "schema_version: \"1.0\"\n")
             .await
             .unwrap();
@@ -17399,15 +17913,15 @@ steps:
             next.contains("forgeplan ingest"),
             "_next_action should point to CLI, got: {next}"
         );
-        restore_env(snap);
     }
 
     // -- Group C: Plugins tools ----------------------------------------
 
     #[tokio::test]
     async fn plugins_list_uses_extended_registry() {
-        let _g = test_lock().await;
-        let (server, _tmp, snap) = isolated_server().await;
+        let Some((server, _)) = isolated_server().await else {
+            return;
+        };
         let r = server
             .forgeplan_plugins_list(Parameters(EmptyParams::default()))
             .await
@@ -17434,13 +17948,13 @@ steps:
             has_forgeplan,
             "built-in forgeplan must be reported as installed"
         );
-        restore_env(snap);
     }
 
     #[tokio::test]
     async fn plugins_doctor_reports_missing_with_install_hints() {
-        let _g = test_lock().await;
-        let (server, _tmp, snap) = isolated_server().await;
+        let Some((server, _)) = isolated_server().await else {
+            return;
+        };
         let r = server
             .forgeplan_plugins_doctor(Parameters(EmptyParams::default()))
             .await
@@ -17464,15 +17978,15 @@ steps:
             next.contains("install") || next.contains("Install"),
             "doctor _next_action should mention install, got: {next}"
         );
-        restore_env(snap);
     }
 
     // -- Sanity: plugins_info on missing entry returns hinted error ----
 
     #[tokio::test]
     async fn plugins_info_unknown_plugin_returns_hinted_error() {
-        let _g = test_lock().await;
-        let (server, _tmp, snap) = isolated_server().await;
+        let Some((server, _)) = isolated_server().await else {
+            return;
+        };
         let r = server
             .forgeplan_plugins_info(Parameters(PluginsInfoParams {
                 name: "definitely-not-a-real-plugin-xyz".to_string(),
@@ -17490,15 +18004,15 @@ steps:
             }
             _ => panic!("expected text"),
         }
-        restore_env(snap);
     }
 
     // ── HIGH-S1: path canonicalization rejects out-of-workspace paths ──
 
     #[tokio::test]
     async fn phase5_resolve_target_rejects_etc_passwd() {
-        let _g = test_lock().await;
-        let (server, _tmp, snap) = isolated_server().await;
+        let Some((server, _)) = isolated_server().await else {
+            return;
+        };
         let workspace_dir = server
             .default_workspace
             .read()
@@ -17517,12 +18031,12 @@ steps:
             !err.contains("/etc/passwd"),
             "error must not echo target path, got: {err}"
         );
-        restore_env(snap);
     }
     #[tokio::test]
     async fn phase5_resolve_target_rejects_traversal_attempt() {
-        let _g = test_lock().await;
-        let (server, _tmp, snap) = isolated_server().await;
+        let Some((server, _)) = isolated_server().await else {
+            return;
+        };
         let workspace_dir = server
             .default_workspace
             .read()
@@ -17532,20 +18046,22 @@ steps:
         let scope = Phase5Scope::from_workspace_dir(
             workspace_dir.canonicalize().expect("workspace exists"),
         );
-        // `..` traversal — even when the underlying path exists, the
-        // canonical form should land outside the allowed roots.
-        let err = phase5_resolve_target("../../../etc/passwd", &scope).expect_err("must refuse");
-        assert!(
-            !err.contains("/etc/passwd"),
-            "error must not echo traversal target, got: {err}"
-        );
-        restore_env(snap);
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let filename = "phase5-outside.yaml";
+        std::fs::write(home.join(filename), "outside the workspace").unwrap();
+        let traversal = Path::new("..")
+            .join(home.file_name().unwrap())
+            .join(filename);
+        let err = phase5_resolve_target(traversal.to_str().unwrap(), &scope)
+            .expect_err("must refuse an existing file in a sibling directory");
+        assert_eq!(err, "path is outside the allowed roots");
     }
 
     #[tokio::test]
     async fn phase5_resolve_target_accepts_workspace_path() {
-        let _g = test_lock().await;
-        let (server, tmp, snap) = isolated_server().await;
+        let Some((server, root)) = isolated_server().await else {
+            return;
+        };
         let workspace_dir = server
             .default_workspace
             .read()
@@ -17565,25 +18081,21 @@ steps:
   - id: only
     delegate_to: { type: agent, name: a }
 "#;
-        let pb_path = tmp
-            .path()
-            .join(".forgeplan")
-            .join("playbooks")
-            .join("ws.yaml");
+        let pb_path = root.join(".forgeplan").join("playbooks").join("ws.yaml");
         tokio::fs::write(&pb_path, yaml).await.unwrap();
         // Path-mode resolve should canonicalize and pass the allow-list.
         let resolved = phase5_resolve_target(pb_path.to_str().unwrap(), &scope)
             .expect("workspace path must resolve");
         assert!(resolved.ends_with("ws.yaml"));
-        restore_env(snap);
     }
 
     // ── HIGH-S6 / HIGH-S1: serde_yaml error content is NOT echoed ──
 
     #[tokio::test]
     async fn playbook_validate_redacts_yaml_error_content() {
-        let _g = test_lock().await;
-        let (server, tmp, snap) = isolated_server().await;
+        let Some((server, root)) = isolated_server().await else {
+            return;
+        };
 
         // Write a YAML file that contains a recognisable secret-looking
         // string and then fails to parse. If `serde_yaml::Error` content
@@ -17593,11 +18105,7 @@ steps:
         let bad = format!(
             "schema_version: \"1.0\"\nname: bad\nsecret: {SECRET_TOKEN}\nsteps: [: invalid"
         );
-        let bad_path = tmp
-            .path()
-            .join(".forgeplan")
-            .join("playbooks")
-            .join("bad.yaml");
+        let bad_path = root.join(".forgeplan").join("playbooks").join("bad.yaml");
         tokio::fs::write(&bad_path, &bad).await.unwrap();
 
         let r = server
@@ -17620,22 +18128,17 @@ steps:
             errors[0]["kind"].is_string(),
             "first error must carry a structured `kind`"
         );
-
-        restore_env(snap);
     }
 
     // ── HIGH-S2: oversized YAML is rejected before parsing ──
 
     #[tokio::test]
     async fn playbook_validate_rejects_oversized_yaml() {
-        let _g = test_lock().await;
-        let (server, tmp, snap) = isolated_server().await;
+        let Some((server, root)) = isolated_server().await else {
+            return;
+        };
 
-        let big_path = tmp
-            .path()
-            .join(".forgeplan")
-            .join("playbooks")
-            .join("huge.yaml");
+        let big_path = root.join(".forgeplan").join("playbooks").join("huge.yaml");
         let big = "k: ".to_string() + &"a".repeat((PHASE5_MAX_PLAYBOOK_SIZE as usize) + 4096);
         tokio::fs::write(&big_path, big).await.unwrap();
 
@@ -17657,23 +18160,18 @@ steps:
             }
             _ => panic!("expected text"),
         }
-
-        restore_env(snap);
     }
 
     // ── HIGH-S5: --step N wires through to executor on real run ──
 
     #[tokio::test]
     async fn playbook_run_step_skips_earlier_via_mcp() {
-        let _g = test_lock().await;
-        let (server, tmp, snap) = isolated_server().await;
+        let Some((server, root)) = isolated_server().await else {
+            return;
+        };
 
-        // 3-step independent playbook. We use no `requires:` so the
-        // executor's predecessor-not-successful skip rule doesn't compound
-        // with the explicit `--step` skip — we only want to verify that
-        // step=2 leaves exactly s1 marked Skipped and s2/s3 succeed.
-        // Phase 6 Wave 4 swap: skill delegate (in-process v1 stub returns
-        // success unconditionally — no external binary, no LanceStore needed).
+        // Independent skill steps after --step become explicit handoffs,
+        // not fictitious completed executions.
         let yaml = r#"
 schema_version: "1.0"
 name: three-pb
@@ -17686,11 +18184,7 @@ steps:
   - id: s3
     delegate_to: { type: skill, name: dummy }
 "#;
-        let pb_path = tmp
-            .path()
-            .join(".forgeplan")
-            .join("playbooks")
-            .join("three.yaml");
+        let pb_path = root.join(".forgeplan").join("playbooks").join("three.yaml");
         tokio::fs::write(&pb_path, yaml).await.unwrap();
 
         let r = server
@@ -17717,7 +18211,7 @@ steps:
         );
         let body = body_of(&r);
         let report = &body["report"];
-        // s1 should be skipped, s2 + s3 should succeed.
+        // s1 is skipped and s2/s3 are handoffs, not completed skills.
         assert_eq!(
             report["skipped"].as_u64(),
             Some(1),
@@ -17725,9 +18219,10 @@ steps:
         );
         assert_eq!(
             report["success"].as_u64(),
-            Some(2),
-            "step=2 must execute the remaining two steps; body={body}"
+            Some(0),
+            "requested skills are not completed executions; body={body}"
         );
+        assert_eq!(report["handoffs"].as_u64(), Some(2));
         // The skipped step must specifically be s1 (the one before --step).
         let per_step = report["per_step"].as_array().expect("per_step array");
         let s1 = per_step
@@ -17735,8 +18230,14 @@ steps:
             .find(|e| e["step_id"].as_str() == Some("s1"))
             .expect("s1 reported");
         assert_eq!(s1["status"].as_str(), Some("skipped"));
-
-        restore_env(snap);
+        for id in ["s2", "s3"] {
+            let step = per_step
+                .iter()
+                .find(|e| e["step_id"].as_str() == Some(id))
+                .unwrap();
+            assert_eq!(step["status"].as_str(), Some("handoff"));
+            assert_eq!(step["skill_request"]["name"].as_str(), Some("dummy"));
+        }
     }
 }
 
@@ -17885,11 +18386,8 @@ mod resolve_workspace_tests {
         let dir = TempDir::new().expect("tempdir");
         std::fs::create_dir_all(dir.path().join(".forgeplan")).expect("mkdir .forgeplan");
         // Place a minimal config.yaml so `load_config` does not panic.
-        std::fs::write(
-            dir.path().join(".forgeplan").join("config.yaml"),
-            "# minimal\n",
-        )
-        .expect("write config.yaml");
+        std::fs::write(dir.path().join(".forgeplan").join("config.yaml"), "{}\n")
+            .expect("write config.yaml");
         dir
     }
 
@@ -18038,6 +18536,9 @@ mod resolve_workspace_tests {
     #[serial(env_forgeplan_workspace)]
     async fn resolve_workspace_strict_and_read_agree_on_param() {
         let ws = mk_fake_workspace();
+        init_test_store(&ws.path().join(".forgeplan"))
+            .await
+            .expect("initialize the legacy store required by strict write resolution");
         let server = make_server(ws.path()).await;
 
         // Ensure env does not interfere — both calls hit the param branch.
@@ -18324,9 +18825,8 @@ mod resolve_workspace_tests {
     /// migrated workspace is answered without opening a legacy store.
     ///
     /// Two properties in one test because they are one decision:
-    /// `resolve_read_source` must (a) key the branch on the workspace the param
-    /// named, not the server's default, and (b) take the Constellation branch
-    /// for a migrated workspace and the legacy branch otherwise.
+    /// Explicit workspace selection uses a rooted canonical read regardless of
+    /// whether a legacy or Constellation index exists.
     ///
     /// The migrated fixture is published through `maintain_index`, so
     /// `CURRENT.json`/`PROTOCOL.json` really exist — a hand-written marker file
@@ -18340,14 +18840,14 @@ mod resolve_workspace_tests {
         // The capability takes the **markdown workspace**, not the project root —
         // see the note on the sibling test. From the root it would publish into
         // `<root>/lance` and the migrated precondition below would never hold.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let capability =
-            forgeplan_core::constellation::facade::MaintainCapability::for_strict_maintenance(
-                param_ws.path().join(".forgeplan").canonicalize().unwrap(),
-            );
+            opened_maintenance_capability(&param_ws.path().join(".forgeplan"), deadline)
+                .expect("open the resolved workspace root");
         forgeplan_core::constellation::facade::maintain_index(
             &capability,
             forgeplan_core::constellation::capture::CaptureLimits::default(),
-            std::time::Instant::now() + std::time::Duration::from_secs(120),
+            deadline,
         )
         .await
         .expect("publish the param workspace so it is genuinely migrated");
@@ -18415,29 +18915,23 @@ mod resolve_workspace_tests {
             "the migrated branch exposes no legacy store"
         );
 
-        // The server's own default is still not migrated, so it must take the
-        // other branch — which proves the branch is per-workspace state and not
-        // a one-time decision made from whichever workspace was seen first.
+        // The legacy-layout default also reads its own canonical census.
         let (_, _, default_source, _default_guard) = server
             .resolve_read_source(Some(default_ws.path().to_str().unwrap()))
             .await
             .expect("the default workspace resolves");
         assert!(
-            matches!(default_source, ReadSource::Legacy(_)),
-            "a non-migrated workspace must keep the legacy fallback"
+            matches!(default_source, ReadSource::Workspace(_)),
+            "a legacy layout must also use the rooted canonical source"
         );
     }
 
-    /// A workspace with no `PROTOCOL.json` and no `CURRENT` is not migrated,
-    /// so its reads must still be answered from the legacy store.
-    ///
-    /// This is the half of the branch that protects pre-existing workspaces: a
-    /// migration that decided every workspace is migrated would silently break
-    /// every one of them.
+    /// An unindexed workspace is readable without creating a legacy index.
     #[tokio::test]
     #[serial(env_forgeplan_workspace)]
-    async fn an_unindexed_workspace_still_resolves_to_the_legacy_source() {
-        let ws = mk_fake_workspace();
+    async fn an_unindexed_workspace_resolves_to_the_rooted_source() {
+        let ws = TempDir::new().unwrap();
+        forgeplan_core::workspace::init_workspace(ws.path(), "rooted").unwrap();
         assert!(
             !forgeplan_core::constellation::facade::workspace_is_migrated(
                 &ws.path().join(".forgeplan")
@@ -18449,25 +18943,12 @@ mod resolve_workspace_tests {
         // SAFETY: serialised with `#[serial(env_forgeplan_workspace)]`.
         unsafe { std::env::remove_var("FORGEPLAN_WORKSPACE") };
 
-        // Store open may fail for an uninitialised Lance index; the branch is
-        // still observable, because it is decided before any open is attempted.
-        match server
+        let (_, _, source, _guard) = server
             .resolve_read_source(Some(ws.path().to_str().unwrap()))
             .await
-        {
-            Ok((_, _, source, _guard)) => assert!(
-                matches!(source, ReadSource::Legacy(_)),
-                "an unindexed workspace must take the legacy branch"
-            ),
-            Err(e) => {
-                let msg = e.message.clone();
-                assert!(
-                    !msg.contains("no `.forgeplan/`"),
-                    "resolution reached the store step and failed there, not at \
-                     workspace lookup: {msg}"
-                );
-            }
-        }
+            .expect("unindexed canonical workspace resolves");
+        assert!(matches!(source, ReadSource::Workspace(_)));
+        assert!(!ws.path().join(".forgeplan/lance").exists());
     }
 
     /// ADR-016 Phase 3 (Journey-1 read-back): the read resolution path a read
@@ -18561,14 +19042,13 @@ mod resolve_workspace_tests {
         // `.forgeplan/` this test then resolves — so `workspace_is_migrated`
         // reads a workspace that was never migrated and the test silently
         // exercises the legacy branch it exists to rule out.
-        let capability =
-            forgeplan_core::constellation::facade::MaintainCapability::for_strict_maintenance(
-                ws.path().join(".forgeplan").canonicalize().unwrap(),
-            );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let capability = opened_maintenance_capability(&ws.path().join(".forgeplan"), deadline)
+            .expect("open the workspace root");
         forgeplan_core::constellation::facade::maintain_index(
             &capability,
             forgeplan_core::constellation::capture::CaptureLimits::default(),
-            std::time::Instant::now() + std::time::Duration::from_secs(120),
+            deadline,
         )
         .await
         .expect("publish the workspace so it is genuinely migrated");
@@ -18698,7 +19178,7 @@ mod resolve_workspace_tests {
 mod public_compat_context_tests {
     use super::*;
     use forgeplan_core::constellation::capture::CaptureLimits;
-    use forgeplan_core::constellation::facade::{MaintainCapability, maintain_index};
+    use forgeplan_core::constellation::facade::maintain_index;
     use forgeplan_core::db::auxiliary::AuxiliaryStore;
     use forgeplan_core::db::store::FpfChunk;
     use std::time::{Duration, Instant};
@@ -18710,7 +19190,7 @@ mod public_compat_context_tests {
         TempDir,
         PathBuf,
         ReadSource,
-        forgeplan_core::workspace::lock::WorkspaceReadLock,
+        forgeplan_core::workspace::lock::WorkspaceReadAdmission,
     ) {
         let tmp = TempDir::new().expect("temporary workspace");
         let ws = workspace::init_workspace(tmp.path(), "mcp-context").expect("init workspace");
@@ -18771,16 +19251,12 @@ mod public_compat_context_tests {
         }
         drop(guard);
         if migrated {
-            let capability = MaintainCapability::for_strict_maintenance(
-                ws.canonicalize().expect("canonical workspace"),
-            );
-            maintain_index(
-                &capability,
-                CaptureLimits::default(),
-                Instant::now() + Duration::from_secs(120),
-            )
-            .await
-            .expect("publish managed workspace");
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let capability =
+                opened_maintenance_capability(&ws, deadline).expect("open managed workspace root");
+            maintain_index(&capability, CaptureLimits::default(), deadline)
+                .await
+                .expect("publish managed workspace");
         }
         let server = ForgeplanServer::new(tmp.path().to_path_buf()).await;
         let (_, _, read, guard) = server
@@ -18792,12 +19268,17 @@ mod public_compat_context_tests {
 
     #[cfg(feature = "semantic-search")]
     #[tokio::test]
-    async fn managed_update_hands_publication_to_runtime_but_standalone_reports_model_failure() {
-        use forgeplan_core::constellation::runtime::MaintenanceSupervisor;
+    async fn managed_update_hands_off_then_standalone_publishes_lexical_without_a_grant() {
+        use forgeplan_core::constellation::{
+            facade::open_rooted_canonical_read, jobs::SemanticState,
+            runtime::MaintenanceSupervisor, storage,
+        };
 
         let (tmp, ws, read, guard) = context_workspace(true).await;
         drop(guard);
         drop(read);
+        let index_root = ws.join("lance");
+        let before = storage::read_current(&index_root).unwrap().unwrap();
         let config_path = ws.join("config.yaml");
         let mut config: serde_yaml::Value =
             serde_yaml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
@@ -18823,12 +19304,23 @@ mod public_compat_context_tests {
             serde_json::from_str(wire["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(payload["canonical_key"], "NOTE-001");
         assert_eq!(payload["index_pending"], true);
+        assert!(
+            payload["index_pending_reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("maintenance has been signalled"))
+        );
+        assert!(payload.get("index_generation").is_none());
+        assert!(runtime.is_dirty());
+        assert_eq!(
+            storage::read_current(&index_root).unwrap().as_ref(),
+            Some(&before)
+        );
         let path = ws.join("notes/NOTE-001.md");
         assert!(std::fs::read_to_string(&path).unwrap().contains(first_body));
         runtime.shutdown().unwrap();
 
-        let second_body = "CanonicalBodyBeforeStandaloneModelFailure_20261110";
-        let failed = server
+        let second_body = "CanonicalBodyPublishedLexically_20261110";
+        let published = server
             .forgeplan_update(Parameters(UpdateParams {
                 id: "NOTE-001".into(),
                 status: None,
@@ -18838,12 +19330,28 @@ mod public_compat_context_tests {
             }))
             .await
             .unwrap();
-        assert_ne!(failed.is_error, Some(true));
-        let wire = serde_json::to_value(&failed).unwrap();
-        let pending: serde_json::Value =
+        assert_ne!(published.is_error, Some(true));
+        let wire = serde_json::to_value(&published).unwrap();
+        let payload: serde_json::Value =
             serde_json::from_str(wire["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(pending["canonical_key"], "NOTE-001");
-        assert_eq!(pending["index_pending"], true);
+        assert_eq!(payload["canonical_key"], "NOTE-001");
+        assert_eq!(payload["index_pending"], false);
+        assert!(payload.get("index_pending_reason").is_none());
+        let basis = open_rooted_canonical_read(&ws, CaptureLimits::default())
+            .await
+            .unwrap();
+        assert!(
+            basis.is_persisted(),
+            "CURRENT must match the new canonical body"
+        );
+        let after = basis.descriptor().unwrap();
+        assert_ne!(before.generation_id, after.generation_id);
+        assert_eq!(payload["index_generation"], after.generation_id);
+        let states = basis
+            .semantic_states(&["NOTE-001"], Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(states.get("NOTE-001"), Some(&SemanticState::Unavailable));
         let committed = std::fs::read_to_string(path).unwrap();
         assert!(committed.contains(second_body));
         assert!(!committed.contains(first_body));
@@ -19020,15 +19528,12 @@ mod public_compat_context_tests {
             }
             drop(guard);
             if migrated {
-                let capability =
-                    MaintainCapability::for_strict_maintenance(ws.canonicalize().unwrap());
-                maintain_index(
-                    &capability,
-                    CaptureLimits::default(),
-                    Instant::now() + Duration::from_secs(120),
-                )
-                .await
-                .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(120);
+                let capability = opened_maintenance_capability(&ws, deadline)
+                    .expect("open managed workspace root");
+                maintain_index(&capability, CaptureLimits::default(), deadline)
+                    .await
+                    .unwrap();
             }
             let server = ForgeplanServer::new(tmp.path().to_path_buf()).await;
             let (_, _, read, guard) = server

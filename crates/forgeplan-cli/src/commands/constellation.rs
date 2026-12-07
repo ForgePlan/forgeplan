@@ -23,17 +23,89 @@ use forgeplan_core::constellation::graph::{self, GraphBounds, GraphOutcome};
 use forgeplan_core::constellation::impact::{self, ImpactBounds, ImpactReport, ImpactSeverity};
 use forgeplan_core::constellation::registry::{self, SourceRole};
 use forgeplan_core::constellation::snapshot as snap;
-use forgeplan_core::constellation::storage;
 
 use super::common;
 
 fn print_get_failures(failures: &[federation::SourceFailure]) {
-    for failure in failures {
-        println!(
-            "  (incomplete: unread source {} — {})",
-            failure.path, failure.reason
-        );
+    for _failure in failures {
+        println!("  (incomplete: source unavailable)");
     }
+}
+
+#[derive(Debug)]
+struct PublicReadError {
+    legacy_code: String,
+    v2_code: &'static str,
+    details: serde_json::Map<String, serde_json::Value>,
+}
+
+impl std::fmt::Display for PublicReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.legacy_code)
+    }
+}
+
+impl std::error::Error for PublicReadError {}
+
+fn public_read_error(error: forgeplan_core::constellation::ConstellationError) -> anyhow::Error {
+    use forgeplan_core::artifact::canonical_key::ResolveError;
+    use forgeplan_core::constellation::ConstellationError;
+    let legacy_code = error.code().as_str().to_owned();
+    let mut details = serde_json::Map::new();
+    let v2_code = match error {
+        ConstellationError::SourceUnavailable { .. } => "constellation_source_unavailable",
+        ConstellationError::InvalidPackRequest { .. } => "invalid_pack_options",
+        ConstellationError::Resolve(ResolveError::InvalidSelector { .. }) => "invalid_cursor",
+        ConstellationError::IncompletePack { .. } => {
+            details.insert("detail".into(), serde_json::json!("pack is incomplete"));
+            "incomplete_pack"
+        }
+        ConstellationError::InsufficientBudget {
+            budget_tokens,
+            smallest_unit_tokens,
+        } => {
+            details.insert("budget_tokens".into(), serde_json::json!(budget_tokens));
+            details.insert(
+                "smallest_unit_tokens".into(),
+                serde_json::json!(smallest_unit_tokens),
+            );
+            "insufficient_budget"
+        }
+        _ => "internal",
+    };
+    anyhow::Error::new(PublicReadError {
+        legacy_code,
+        v2_code,
+        details,
+    })
+}
+
+fn public_pack_error(error: forgeplan_core::constellation::ConstellationError) -> anyhow::Error {
+    // The pack builders use this variant only for a stale continuation;
+    // snapshot loading is classified separately before calling them.
+    let stale = matches!(
+        error,
+        forgeplan_core::constellation::ConstellationError::IndexGenerationUnavailable { .. }
+    );
+    let mut public = public_read_error(error);
+    if stale && let Some(classified) = public.downcast_mut::<PublicReadError>() {
+        classified.v2_code = "invalid_cursor";
+    }
+    public
+}
+
+/// Classify only errors whose typed source is valid for this command's schema.
+pub fn json_v2_failure<'a>(
+    error: &'a anyhow::Error,
+    leaf: &str,
+) -> Option<(&'static str, &'a serde_json::Map<String, serde_json::Value>)> {
+    let error = error.downcast_ref::<PublicReadError>()?;
+    let allowed = match leaf {
+        "search" => error.v2_code == "constellation_source_unavailable",
+        "pack" => true,
+        _ => false,
+    };
+    allowed.then_some((error.v2_code, &error.details))
 }
 
 fn refuse_resolution(
@@ -41,6 +113,14 @@ fn refuse_resolution(
     input: &str,
     json: bool,
 ) -> Result<()> {
+    let error = match error {
+        forgeplan_core::artifact::canonical_key::ResolveError::IncompleteCapture { .. } => {
+            forgeplan_core::artifact::canonical_key::ResolveError::IncompleteCapture {
+                message: "source capture is incomplete".into(),
+            }
+        }
+        other => other,
+    };
     let outcome: common::Resolution = Err(error).into();
     let failure = common::resolution_failure(&outcome, input, &[]);
     if json {
@@ -56,15 +136,16 @@ fn refuse_resolution(
                 })
             })
             .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "error": failure.code,
-                "input": failure.input,
-                "candidates": candidates,
-                "message": failure.message,
-            }))?
-        );
+        let legacy = serde_json::json!({
+            "error": failure.code, "input": failure.input,
+            "candidates": candidates, "message": failure.message,
+        });
+        let details = legacy.as_object().expect("resolution payload");
+        let code = match failure.code {
+            "not_found" | "conflicting_canonical_key" | "ambiguous" => failure.code,
+            _ => "internal",
+        };
+        crate::json_envelope::emit_failure(&legacy, code, "artifact resolution failed", details)?;
         // The rich payload above IS the machine answer — richer than the
         // generic `{"ok":false,"error":…}` envelope `main` would append on
         // top of it via `report_error`. Returning `Err` here produced two
@@ -110,10 +191,9 @@ pub enum ConstellationAction {
         from: Option<String>,
     },
     /// Rebind a source after its checkout moved. Source identity is
-    /// path-derived, so a moved checkout is a new source: this rewrites
-    /// the registry path and, by default, the index's path-bound marker so
-    /// `forgeplan index` answers at the new location. References qualified
-    /// by the old `src:` id stop resolving — that is the contract.
+    /// path-derived, so a moved checkout is a new source. Rebind updates
+    /// the registry and, by default, publishes a generation bound to the
+    /// new location if an index exists. The old `src:` id stops resolving.
     Rebind {
         /// Stored path, path fragment, or `src:` id (or fragment) of the source
         source: String,
@@ -122,7 +202,7 @@ pub enum ConstellationAction {
         /// Constellation to rebind in (default: the active one)
         #[arg(long)]
         of: Option<String>,
-        /// Do not rewrite the index's PROTOCOL marker at the new path
+        /// Update only the registry. A stale index stays unavailable until rebound.
         #[arg(long)]
         skip_index_marker: bool,
         /// Rebind even when the marker at the new path names a checkout
@@ -288,19 +368,6 @@ pub enum ConstellationAction {
     },
 }
 
-/// What the index marker at a rebind target claims, classified against
-/// both sides of the move — the rebind continuity check.
-enum MarkerClaim {
-    /// No `PROTOCOL.json` — a fresh workspace; nothing to verify or rewrite.
-    Absent,
-    /// The marker claims the *old* path's bound id — provably the moved index.
-    BoundToOld,
-    /// The marker already claims the *new* path's bound id — a re-run.
-    BoundToNew,
-    /// The marker claims a third checkout — a foreign index at this path.
-    Foreign(String),
-}
-
 /// Load the per-user registry (`~/.forgeplan/constellations.yaml`).
 ///
 /// `pub(crate)` so `link` can check a `KEY@qualifier` target against the
@@ -309,6 +376,22 @@ pub(crate) fn load_registry() -> Result<(PathBuf, registry::ConstellationRegistr
     let path = registry::default_registry_path().map_err(|e| anyhow::anyhow!("{e}"))?;
     let registry = registry::load(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok((path, registry))
+}
+
+fn bind_active(
+    registry: &registry::ConstellationRegistry,
+    budget: &mut forgeplan_core::constellation::capture::CaptureBudget,
+) -> Result<federation::RegisteredSources> {
+    let name = registry
+        .current
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("no active constellation"))?;
+    let selected = registry::bind_named_sources(registry, name, budget)
+        .ok_or_else(|| anyhow::anyhow!("active constellation is not registered"))?;
+    if selected.is_empty() {
+        anyhow::bail!("the active constellation has no sources");
+    }
+    Ok(selected)
 }
 
 fn save_registry(path: &std::path::Path, registry: &registry::ConstellationRegistry) -> Result<()> {
@@ -383,48 +466,16 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
         } => {
             let (reg_path, mut registry) = load_registry()?;
             let name = resolve_name(&registry, of.as_deref())?;
-            // Resolve the selector and validate the new path in memory
-            // first. The registry is saved only after the marker check
-            // passes, so a refusal here costs the file nothing.
+            // Save the registry only after the rooted index handoff succeeded.
             let outcome = registry::rebind_source(&mut registry, &name, &source, &new_path)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let new_index_root = Path::new(&outcome.new_path).join("lance");
-            let old_index_root = Path::new(&outcome.old_path).join("lance");
-
-            // Continuity check — cheap, and it is what keeps `rebind` from
-            // pointing the registry at a *different* checkout's index. A
-            // marker claiming the old path's bound id is provably the moved
-            // index; one claiming the new path's is already rebound;
-            // anything else is a foreign index that only --force may claim.
-            let old_bound = facade::path_bound_checkout_id(&old_index_root);
-            let new_bound = facade::path_bound_checkout_id(&new_index_root);
-            let marker_state =
-                storage::read_marker(&new_index_root).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let claim = match marker_state.marker() {
-                None => MarkerClaim::Absent,
-                Some(marker) if marker.checkout_id == old_bound => MarkerClaim::BoundToOld,
-                Some(marker) if marker.checkout_id == new_bound => MarkerClaim::BoundToNew,
-                Some(marker) => MarkerClaim::Foreign(marker.checkout_id.clone()),
+            let index = if skip_index_marker {
+                None
+            } else {
+                // Use the ordinary explicit `forgeplan index` maintenance budget.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+                Some(facade::rebind_index_identity(&outcome, force, deadline).await?)
             };
-            match &claim {
-                MarkerClaim::Foreign(claimed) if !force && !skip_index_marker => {
-                    anyhow::bail!(
-                        "the index at {} claims checkout `{claimed}` — the moved workspace's index \
-                         would claim `{old_bound}`. Refusing to rebind a foreign index; rerun with \
-                         --force to claim it anyway.",
-                        new_index_root.display()
-                    );
-                }
-                MarkerClaim::Foreign(claimed) if skip_index_marker => {
-                    eprintln!(
-                        "warning: the index at {} claims checkout `{claimed}` — left untouched \
-                         (--skip-index-marker); `forgeplan index` will refuse it until rebound",
-                        new_index_root.display()
-                    );
-                }
-                _ => {}
-            }
-
             save_registry(&reg_path, &registry)?;
             println!("Rebound in '{name}':");
             println!("  path:      {} → {}", outcome.old_path, outcome.new_path);
@@ -432,41 +483,30 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                 "  source id: {} → {}",
                 outcome.old_source_id, outcome.new_source_id
             );
-            if skip_index_marker {
-                println!("  index:     marker left untouched (--skip-index-marker)");
-            } else {
-                match facade::rebind_index_identity(&new_index_root)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
-                {
-                    Some(report) => println!(
-                        "  index:     checkout {} → {}, epoch {} → {}",
-                        report.old_checkout_id,
-                        report.new_checkout_id,
-                        report.old_epoch,
-                        report.new_epoch
-                    ),
-                    None => match claim {
-                        MarkerClaim::Absent => println!(
-                            "  index:     no marker at {} — nothing to rewrite",
-                            new_index_root.display()
-                        ),
-                        MarkerClaim::BoundToNew => {
-                            println!("  index:     marker already bound to this path")
-                        }
-                        MarkerClaim::BoundToOld | MarkerClaim::Foreign(_) => {
-                            // Unreachable in practice — a present marker
-                            // bound to neither path is Foreign, and Foreign
-                            // without --force bailed above — but the only
-                            // wrong move here is claiming a rewrite that
-                            // did not happen.
-                            println!("  index:     nothing rewritten")
-                        }
-                    },
+            match index {
+                None => println!("  index:     marker left untouched (--skip-index-marker)"),
+                Some(facade::RebindIndexOutcome::NoMarker) => {
+                    println!(
+                        "  index:     no marker at {} — nothing to rewrite",
+                        Path::new(&outcome.new_path).join("lance").display()
+                    );
                 }
+                Some(facade::RebindIndexOutcome::AlreadyBound) => {
+                    println!("  index:     marker already bound to this path");
+                }
+                Some(facade::RebindIndexOutcome::Rebound(report)) => println!(
+                    "  index:     checkout {} → {}, epoch {} → {}",
+                    report.old_checkout_id,
+                    report.new_checkout_id,
+                    report.old_epoch,
+                    report.new_epoch
+                ),
             }
-            match Path::new(&outcome.new_path).parent() {
-                Some(root) => println!("Next: cd {} && forgeplan index", root.display()),
-                None => println!("Next: forgeplan index"),
+            if !skip_index_marker {
+                match Path::new(&outcome.new_path).parent() {
+                    Some(root) => println!("Next: cd {} && forgeplan index", root.display()),
+                    None => println!("Next: forgeplan index"),
+                }
             }
             Ok(())
         }
@@ -512,36 +552,49 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
         }
         ConstellationAction::Doctor => {
             let (_path, registry) = load_registry()?;
-            let rows = registry::doctor(&registry);
-            if rows.is_empty() {
+            if registry
+                .constellations
+                .values()
+                .all(|scope| scope.sources.is_empty())
+            {
                 println!("No sources registered.");
                 return Ok(());
             }
-            let mut problems = 0usize;
-            for (constellation, health) in &rows {
-                let state = if !health.readable {
-                    problems += 1;
-                    "broken"
-                } else if health.indexed {
-                    "indexed"
-                } else {
-                    "markdown"
-                };
-                let detail = health
-                    .detail
-                    .as_deref()
-                    .map(|d| format!(" — {d}"))
-                    .unwrap_or_default();
-                println!(
-                    "{state:<8} {:<8} [{constellation}] {}{detail}",
-                    health.role.as_str(),
-                    health.path
-                );
-            }
-            if problems > 0 {
-                println!("{problems} source(s) need attention.");
-            } else {
-                println!("All sources healthy.");
+            let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+            for name in registry.constellations.keys() {
+                let selected = registry::bind_named_sources(&registry, name, &mut budget)
+                    .ok_or_else(|| anyhow::anyhow!("registered constellation disappeared"))?;
+                let outcome = federation::search_registered(
+                    &selected,
+                    "",
+                    1,
+                    QueryMode::AllowPartial,
+                    &mut budget,
+                )
+                .await
+                .map_err(public_read_error)?;
+                for source in &outcome.diagnostics.sources {
+                    let state = match source.coverage {
+                        federation::SearchCoverage::Complete if source.observed_group_count > 0 => {
+                            "searchable-conflicted"
+                        }
+                        federation::SearchCoverage::Complete if !source.diagnostics.is_empty() => {
+                            "searchable-with-warnings"
+                        }
+                        federation::SearchCoverage::Complete => "healthy",
+                        federation::SearchCoverage::Partial => "partial",
+                        federation::SearchCoverage::Unavailable => "unavailable",
+                        federation::SearchCoverage::Skipped => "skipped",
+                    };
+                    println!(
+                        "{state} [{name}] {} @ {}",
+                        source.source_id,
+                        source.version.as_deref().unwrap_or("unknown")
+                    );
+                    for diagnostic in &source.diagnostics {
+                        println!("  {}", serde_json::to_string(diagnostic)?);
+                    }
+                }
             }
             Ok(())
         }
@@ -555,23 +608,21 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
             if specs.is_empty() {
                 anyhow::bail!("the active constellation has no sources");
             }
-            let snapshot =
-                snap::capture_snapshot(&specs, Some(&name)).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+            let bound = registry::bind_named_sources(&registry, &name, &mut budget)
+                .ok_or_else(|| anyhow::anyhow!("no active constellation to snapshot"))?;
+            let snapshot = snap::capture_registered_snapshot(&bound, Some(&name), &mut budget)
+                .map_err(public_read_error)?;
             let home = dirs::home_dir()
                 .ok_or_else(|| anyhow::anyhow!("cannot locate the user home directory"))?;
             let path = snap::snapshot_path(&home, &snapshot.snapshot_id);
             snap::write_snapshot(&path, &snapshot).map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("Snapshot {} → {}", snapshot.snapshot_id, path.display());
+            println!("Snapshot {} → saved", snapshot.snapshot_id);
             for entry in &snapshot.sources {
-                println!(
-                    "  {} @ {} ({} files)",
-                    entry.checkout_root,
-                    &entry.git_oid[..12],
-                    entry.files
-                );
+                println!("  . @ {} ({} files)", &entry.git_oid[..12], entry.files);
             }
-            for skip in &snapshot.skipped {
-                eprintln!("  skipped {} — {}", skip.path, skip.reason);
+            for _skip in &snapshot.skipped {
+                eprintln!("  skipped source — unavailable");
             }
             Ok(())
         }
@@ -588,20 +639,25 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                 let home = dirs::home_dir()
                     .ok_or_else(|| anyhow::anyhow!("cannot locate the user home directory"))?;
                 let snap = snap::load_snapshot(&snap::snapshot_path(&home, id))
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                snap::snapshot_search(&snap, &query, limit)?
+                    .map_err(public_read_error)?;
+                snap::snapshot_search(&snap, &query, limit, mode).map_err(public_read_error)?
             } else {
-                let specs = registry::current_sources(&registry).ok_or_else(|| {
+                let name = registry.current.as_deref().ok_or_else(|| {
                     anyhow::anyhow!(
                         "no active constellation — `forgeplan constellation create` then `add`"
                     )
                 })?;
-                if specs.is_empty() {
+                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                let selected = registry::bind_named_sources(&registry, name, &mut budget)
+                    .ok_or_else(|| anyhow::anyhow!("active constellation is not registered"))?;
+                if selected.is_empty() {
                     anyhow::bail!(
                         "the active constellation has no sources — `forgeplan constellation add <path>`"
                     );
                 }
-                federation::federated_search(&specs, &query, limit, mode).await?
+                federation::search_registered(&selected, &query, limit, mode, &mut budget)
+                    .await
+                    .map_err(public_read_error)?
             };
             if json {
                 print_search_json(&outcome)?;
@@ -629,25 +685,20 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                 let home = dirs::home_dir()
                     .ok_or_else(|| anyhow::anyhow!("cannot locate the user home directory"))?;
                 let snap = snap::load_snapshot(&snap::snapshot_path(&home, snap_id))
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    .map_err(public_read_error)?;
                 let found = match snap::snapshot_get(&snap, &id, qualifier.as_deref()) {
                     Ok(found) => found,
                     Err(forgeplan_core::constellation::ConstellationError::Resolve(error)) => {
                         return refuse_resolution(error, &requested_id, json);
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => return Err(public_read_error(error)),
                 };
                 return match found.len() {
                     0 => {
                         if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&serde_json::json!({
-                                    "result": "not_found",
-                                    "id": id,
-                                    "snapshot": snap_id,
-                                }))?
-                            );
+                            crate::json_envelope::emit_result(&serde_json::json!({
+                                "result": "not_found", "id": id, "snapshot": snap_id,
+                            }))?;
                         } else {
                             println!("Not found at snapshot {snap_id}: {id}");
                         }
@@ -656,15 +707,10 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                     1 => {
                         let (source, rel, bytes) = &found[0];
                         if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&serde_json::json!({
-                                    "result": "found",
-                                    "source": source,
-                                    "relative_path": rel,
-                                    "body": String::from_utf8_lossy(bytes),
-                                }))?
-                            );
+                            crate::json_envelope::emit_result(&serde_json::json!({
+                                "result": "found", "source": federation::public_source(source),
+                                "relative_path": rel, "body": String::from_utf8_lossy(bytes),
+                            }))?;
                         } else {
                             println!("{id} at {} [{}]", rel, &source.version_key[..40]);
                             print!("{}", String::from_utf8_lossy(bytes));
@@ -673,21 +719,12 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                     }
                     _ => {
                         if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&serde_json::json!({
-                                    "result": "ambiguous",
-                                    "id": id,
-                                    "snapshot": snap_id,
-                                    "sources": found
-                                        .iter()
-                                        .map(|(source, rel, _)| serde_json::json!({
-                                            "relative_path": rel,
-                                            "source_id": source.source_id,
-                                        }))
-                                        .collect::<Vec<_>>(),
-                                }))?
-                            );
+                            crate::json_envelope::emit_result(&serde_json::json!({
+                                "result": "ambiguous", "id": id, "snapshot": snap_id,
+                                "sources": found.iter().map(|(source, rel, _)| serde_json::json!({
+                                    "relative_path": rel, "source_id": source.source_id,
+                                })).collect::<Vec<_>>(),
+                            }))?;
                         } else {
                             println!(
                                 "'{id}' is claimed by {} sources at this snapshot:",
@@ -701,55 +738,35 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                     }
                 };
             }
-            let mut specs = registry::current_sources(&registry)
-                .ok_or_else(|| anyhow::anyhow!("no active constellation"))?;
+            let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+            let mut selected = bind_active(&registry, &mut budget)?;
             if let Some(qualifier) = &qualifier {
-                specs = federation::specs_matching(&specs, qualifier)
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                if specs.is_empty() {
-                    let known: Vec<String> = registry::current_sources(&registry)
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|s| {
-                            let id = federation::spec_source_id(s)
-                                .unwrap_or_else(|| "unreadable".into());
-                            format!("{} ({id})", s.path.display())
-                        })
-                        .collect();
-                    anyhow::bail!(
-                        "qualifier @{qualifier} matches no source. Registered:
-  {}",
-                        known.join(
-                            "
-  "
-                        )
-                    );
+                selected = selected.matching(qualifier);
+                if selected.is_empty() {
+                    anyhow::bail!("qualifier @{qualifier} matches no source");
                 }
             }
-            let result = federation::federated_get(&specs, &id, mode).await?;
+            let result = federation::get_registered(&selected, &id, mode, &mut budget)
+                .await
+                .map_err(public_read_error)?;
             let federation::FederatedGet { result, read } = result;
             match result {
                 federation::FederatedGetResult::Found(artifact) => {
                     if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "result": "found",
-                                "canonical_key": artifact.canonical_key,
-                                "display_id": artifact.display_id,
-                                "title": artifact.title,
-                                "kind": artifact.kind,
-                                "status": artifact.status,
-                                "semantic_state": artifact.semantic_state,
-                                "body": artifact.body,
-                                "source": artifact.source,
-                                "sources": read.sources,
-                                "failures": read.failures,
-                                "partial": read.partial,
-                            }))?
-                        );
+                        crate::json_envelope::emit_result(&serde_json::json!({
+                            "result": "found",
+                            "canonical_key": artifact.canonical_key,
+                            "display_id": artifact.display_id,
+                            "title": artifact.title,
+                            "kind": artifact.kind,
+                            "status": artifact.status,
+                            "semantic_state": artifact.semantic_state,
+                            "body": artifact.body,
+                            "source": federation::public_source(&artifact.source),
+                            "sources": read.sources.iter().map(federation::public_source).collect::<Vec<_>>(),
+                            "failures": read.failures.iter().map(federation::public_failure).collect::<Vec<_>>(),
+                            "partial": read.partial,
+                        }))?;
                     } else {
                         println!(
                             "{} ({}) — {} [{}:{}]",
@@ -768,46 +785,34 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                 }
                 federation::FederatedGetResult::Ambiguous { sources } => {
                     if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "result": "ambiguous",
-                                "id": id,
-                                "sources": sources
-                                    .iter()
-                                    .map(|s| serde_json::json!({
-                                        "path": s.path,
-                                        "source_id": s.source_id,
-                                    }))
-                                    .collect::<Vec<_>>(),
-                                "scanned_sources": read.sources,
-                                "failures": read.failures,
-                                "partial": read.partial,
-                            }))?
-                        );
+                        crate::json_envelope::emit_result(&serde_json::json!({
+                            "result": "ambiguous", "id": id,
+                            "sources": sources.iter().map(|s| serde_json::json!({
+                                "path": ".", "source_id": s.source_id,
+                            })).collect::<Vec<_>>(),
+                            "scanned_sources": read.sources.iter().map(federation::public_source).collect::<Vec<_>>(),
+                            "failures": read.failures.iter().map(federation::public_failure).collect::<Vec<_>>(),
+                            "partial": read.partial,
+                        }))?;
                     } else {
                         println!(
                             "'{id}' is claimed by {} sources — qualify which you mean:",
                             sources.len()
                         );
                         for source in &sources {
-                            println!("  {} ({})", source.path, source.source_id);
+                            println!("  . ({})", source.source_id);
                         }
                         print_get_failures(&read.failures);
                     }
                 }
                 federation::FederatedGetResult::NotFound => {
                     if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "result": "not_found",
-                                "id": id,
-                                "sources": read.sources,
-                                "failures": read.failures,
-                                "partial": read.partial,
-                            }))?
-                        );
+                        crate::json_envelope::emit_result(&serde_json::json!({
+                            "result": "not_found", "id": id,
+                            "sources": read.sources.iter().map(federation::public_source).collect::<Vec<_>>(),
+                            "failures": read.failures.iter().map(federation::public_failure).collect::<Vec<_>>(),
+                            "partial": read.partial,
+                        }))?;
                     } else {
                         println!("Not found: {id}");
                         print_get_failures(&read.failures);
@@ -838,6 +843,10 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
         } => {
             let (_path, registry) = load_registry()?;
             let mode = query_mode(allow_partial);
+            let json_version = json.then(|| {
+                crate::json_envelope::selected_version()
+                    .unwrap_or(crate::json_envelope::JsonVersion::V1)
+            });
             let options = context_pack::PackOptions {
                 budget_tokens: budget,
                 byte_cap,
@@ -848,33 +857,49 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                 max_millis,
                 require_complete,
                 cursor,
-                presentation: if json { "cli-json" } else { "cli-text" }.into(),
+                presentation: match json_version {
+                    Some(crate::json_envelope::JsonVersion::V1) => "cli-json",
+                    Some(crate::json_envelope::JsonVersion::V2) => "cli-json-v2",
+                    None => "cli-text",
+                }
+                .into(),
                 request_context: snapshot.clone().unwrap_or_else(|| "active".into()),
                 mermaid,
                 retrieval_mode,
             };
-            let measure = |pack: &ContextPack| render_pack(pack, json).map(|s| s.len());
+            let measure = |pack: &ContextPack| measure_pack(pack, json_version);
             let pack = if let Some(id) = &snapshot {
                 let home = dirs::home_dir()
                     .ok_or_else(|| anyhow::anyhow!("cannot locate the user home directory"))?;
                 let snap = snap::load_snapshot(&snap::snapshot_path(&home, id))
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    .map_err(public_read_error)?;
                 context_pack::pack_snapshot(&snap, &task, &options, &measure)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .map_err(public_pack_error)?
             } else {
-                let specs = registry::current_sources(&registry)
-                    .ok_or_else(|| anyhow::anyhow!("no active constellation"))?;
-                if specs.is_empty() {
-                    anyhow::bail!("the active constellation has no sources");
-                }
-                context_pack::pack_live(&specs, &task, &options, mode, &measure)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                let selected = bind_active(&registry, &mut budget)?;
+                context_pack::pack_registered(
+                    &selected,
+                    &task,
+                    &options,
+                    mode,
+                    &measure,
+                    &mut budget,
+                )
+                .await
+                .map_err(public_pack_error)?
             };
-            print!(
-                "{}",
-                render_pack(&pack, json).map_err(|e| anyhow::anyhow!("{e}"))?
-            );
+            if json {
+                crate::json_envelope::emit_result(&context_pack::public_pack(&pack))?;
+            } else {
+                let bytes = render_pack_text(&pack).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let stdout = std::io::stdout();
+                let mut output = stdout.lock();
+                std::io::Write::write_all(&mut output, &bytes)
+                    .map_err(crate::json_envelope::EmissionError::Publish)?;
+                std::io::Write::flush(&mut output)
+                    .map_err(crate::json_envelope::EmissionError::Publish)?;
+            }
             Ok(())
         }
         ConstellationAction::Graph {
@@ -890,20 +915,18 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                 let home = dirs::home_dir()
                     .ok_or_else(|| anyhow::anyhow!("cannot locate the user home directory"))?;
                 let snap = snap::load_snapshot(&snap::snapshot_path(&home, snap_id))
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                graph::graph_snapshot(&snap, bounds).map_err(|e| anyhow::anyhow!("{e}"))?
+                    .map_err(public_read_error)?;
+                graph::graph_snapshot(&snap, bounds).map_err(public_read_error)?
             } else {
-                let specs = registry::current_sources(&registry)
-                    .ok_or_else(|| anyhow::anyhow!("no active constellation"))?;
-                if specs.is_empty() {
-                    anyhow::bail!("the active constellation has no sources");
-                }
-                graph::graph_live(&specs, bounds, mode)
+                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                let selected = bind_active(&registry, &mut budget)?;
+                graph::graph_registered(&selected, bounds, mode, &mut budget)
                     .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .map_err(public_read_error)?
             };
+            let outcome = graph::public_graph(&outcome);
             if json {
-                println!("{}", serde_json::to_string_pretty(&outcome)?);
+                crate::json_envelope::emit_result(&outcome)?;
             } else {
                 print_graph_text(&outcome);
             }
@@ -930,12 +953,9 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 impact::impact_snapshot(&snap, &id, bounds)
             } else {
-                let specs = registry::current_sources(&registry)
-                    .ok_or_else(|| anyhow::anyhow!("no active constellation"))?;
-                if specs.is_empty() {
-                    anyhow::bail!("the active constellation has no sources");
-                }
-                impact::impact_live(&specs, &id, bounds, mode).await
+                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                let selected = bind_active(&registry, &mut budget)?;
+                impact::impact_registered(&selected, &id, bounds, mode, &mut budget).await
             };
             let report = match report {
                 Ok(report) => report,
@@ -944,10 +964,11 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                     error,
                     ..
                 }) => return refuse_resolution(error, &id, json),
-                Err(error) => return Err(anyhow::anyhow!("{error}")),
+                Err(error) => return Err(public_read_error(error)),
             };
+            let report = impact::public_impact(&report);
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                crate::json_envelope::emit_result(&report)?;
             } else {
                 print_impact_text(&report);
             }
@@ -959,7 +980,7 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
             allow_partial,
             out,
         } => {
-            let (scope, parsed) = if let Some(id) = &snapshot {
+            let (scope, mut parsed) = if let Some(id) = &snapshot {
                 let home = dirs::home_dir()
                     .ok_or_else(|| anyhow::anyhow!("cannot locate the user home directory"))?;
                 let snap = snap::load_snapshot(&snap::snapshot_path(&home, id))
@@ -969,18 +990,28 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                 (scope, parsed)
             } else {
                 let (_path, registry) = load_registry()?;
-                let specs = registry::current_sources(&registry)
+                let name = registry
+                    .current
+                    .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("no active constellation"))?;
-                if specs.is_empty() {
+                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                let selected = registry::bind_named_sources(&registry, name, &mut budget)
+                    .ok_or_else(|| anyhow::anyhow!("active constellation is not registered"))?;
+                if selected.is_empty() {
                     anyhow::bail!("the active constellation has no sources");
                 }
-                let name = registry.current.clone().unwrap_or_else(|| "active".into());
                 let (scope, _jsonl, parsed) =
-                    exp::export_live(&specs, &name, query_mode(allow_partial))
+                    exp::export_registered(&selected, name, query_mode(allow_partial), &mut budget)
                         .await
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
                 (scope, parsed)
             };
+            for source in &mut parsed.sources {
+                source.label = ".".into();
+            }
+            for failure in &mut parsed.failures {
+                *failure = federation::public_failure(failure);
+            }
             let text = match format.as_str() {
                 "jsonl" => exp::render_jsonl(
                     &scope,
@@ -1122,13 +1153,38 @@ fn print_graph_text(outcome: &GraphOutcome) {
     }
 }
 
-/// Render the exact public output, including its terminating newline.
-fn render_pack(pack: &ContextPack, json: bool) -> Result<String, String> {
-    if json {
-        return serde_json::to_string(pack)
-            .map(|s| format!("{s}\n"))
-            .map_err(|e| e.to_string());
+/// Count the exact encoded bytes without retaining a serialized JSON copy.
+fn measure_pack(
+    pack: &ContextPack,
+    json_version: Option<crate::json_envelope::JsonVersion>,
+) -> Result<usize, String> {
+    if let Some(version) = json_version {
+        struct Counter(usize);
+        impl std::io::Write for Counter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| std::io::Error::other("pack byte count overflow"))?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut counter = Counter(0);
+        crate::json_envelope::write_result(&mut counter, version, &context_pack::public_pack(pack))
+            .map_err(|error| error.to_string())?;
+        Ok(counter.0)
+    } else {
+        render_pack_text(pack).map(|bytes| bytes.len())
     }
+}
+
+/// Render the human-readable output, including its terminating newline.
+fn render_pack_text(pack: &ContextPack) -> Result<Vec<u8>, String> {
+    let public = context_pack::public_pack(pack);
+    let pack = &public;
     let mut metadata = pack.clone();
     metadata.units.clear();
     let mut text = format!(
@@ -1149,18 +1205,69 @@ fn render_pack(pack: &ContextPack, json: bool) -> Result<String, String> {
             text.push('\n');
         }
     }
-    Ok(text)
+    Ok(text.into_bytes())
 }
 
 fn print_search_text(outcome: &federation::FederatedSearchOutcome) {
-    for failure in &outcome.failures {
-        eprintln!(
-            "warning: source {} unread — {}",
-            failure.path, failure.reason
+    for _failure in &outcome.failures {
+        eprintln!("warning: a source is unavailable");
+    }
+    for source in &outcome.diagnostics.sources {
+        println!(
+            "Source {} version {}: coverage {:?} ({} conflict groups)",
+            source.source_id,
+            source.version.as_deref().unwrap_or("unknown"),
+            source.coverage,
+            source.observed_group_count
         );
+        for diagnostic in &source.diagnostics {
+            match diagnostic {
+                federation::SearchDiagnostic::CanonicalCollision {
+                    canonical_key,
+                    claimants,
+                    dedup_key,
+                    reference_coverage,
+                    check_command,
+                    check_context,
+                    lookup_instruction,
+                    filing_instruction,
+                    repair_instruction,
+                } => {
+                    println!("  canonical collision {canonical_key} ({dedup_key})");
+                    for claimant in claimants {
+                        println!("    {} [{}]", claimant.relative_path, claimant.display_id);
+                    }
+                    println!("    reference coverage: {reference_coverage}");
+                    println!("    check: {check_command}");
+                    println!("    context: {check_context}");
+                    println!("    lookup: {lookup_instruction}");
+                    println!("    filing: {filing_instruction}");
+                    println!("    repair: {repair_instruction}");
+                }
+                federation::SearchDiagnostic::InvalidLinks {
+                    relative_path,
+                    detail,
+                } => {
+                    println!("  invalid links in {relative_path}: {detail}");
+                }
+                federation::SearchDiagnostic::IncompleteContent {
+                    relative_path,
+                    detail,
+                } => {
+                    println!(
+                        "  incomplete {}: {detail}",
+                        relative_path.as_deref().unwrap_or("source")
+                    );
+                }
+            }
+        }
     }
     if outcome.hits.is_empty() {
-        println!("No matches.");
+        if outcome.partial {
+            println!("No matches in readable sources; coverage is incomplete.");
+        } else {
+            println!("No matches.");
+        }
         return;
     }
     for hit in &outcome.hits {
@@ -1171,7 +1278,17 @@ fn print_search_text(outcome: &federation::FederatedSearchOutcome) {
             hit.semantic_state.as_deref().unwrap_or("—"),
             hit.title,
         );
-        println!("    {} ({})", hit.source.path, hit.source.source_id);
+        println!(
+            "    . [{}] {} @ {}{}",
+            hit.source.source_id,
+            hit.relative_path,
+            hit.source.version_key,
+            if hit.conflicting {
+                " (conflicting key)"
+            } else {
+                ""
+            }
+        );
     }
     if outcome.truncated {
         println!("(truncated — raise --limit)");
@@ -1188,24 +1305,373 @@ fn print_search_json(outcome: &federation::FederatedSearchOutcome) -> Result<()>
         .map(|h| {
             serde_json::json!({
                 "canonical_key": h.canonical_key,
+                "relative_path": h.relative_path,
+                "conflicting": h.conflicting,
                 "display_id": h.display_id,
                 "title": h.title,
                 "kind": h.kind,
                 "status": h.status,
                 "semantic_state": h.semantic_state,
-                "source": h.source,
+                "source": federation::public_source(&h.source),
             })
         })
         .collect();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "hits": hits,
-            "sources": outcome.sources,
-            "failures": outcome.failures,
-            "truncated": outcome.truncated,
-            "partial": outcome.partial,
-        }))?
-    );
+    crate::json_envelope::emit_result(&serde_json::json!({
+        "hits": hits,
+        "sources": outcome.sources.iter().map(federation::public_source).collect::<Vec<_>>(),
+        "diagnostics": outcome.diagnostics,
+        "failures": outcome.failures.iter().map(federation::public_failure).collect::<Vec<_>>(),
+        "truncated": outcome.truncated,
+        "partial": outcome.partial,
+    }))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod pack_render_tests {
+    use super::*;
+    use crate::json_envelope::JsonVersion;
+
+    #[test]
+    fn pack_v2_receipt_measures_the_complete_envelope_and_newline() {
+        let snapshot = snap::ConstellationSnapshot {
+            version: snap::SNAPSHOT_FORMAT_VERSION,
+            snapshot_id: "snap-fixture".into(),
+            taken_at: "2026-01-01T00:00:00Z".into(),
+            constellation: None,
+            sources: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let options = context_pack::PackOptions {
+            presentation: "cli-json-v2".into(),
+            ..Default::default()
+        };
+        let measure = |pack: &ContextPack| measure_pack(pack, Some(JsonVersion::V2));
+        let pack = context_pack::pack_snapshot(&snapshot, "task", &options, &measure).unwrap();
+        let mut bytes = Vec::new();
+        crate::json_envelope::write_result(
+            &mut bytes,
+            JsonVersion::V2,
+            &context_pack::public_pack(&pack),
+        )
+        .unwrap();
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        assert_eq!(pack.receipt.measured_bytes, bytes.len());
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["meta"]["v"], 2);
+        assert_eq!(parsed["result"]["receipt"]["measured_bytes"], bytes.len());
+        let mut legacy = Vec::new();
+        crate::json_envelope::write_result(
+            &mut legacy,
+            JsonVersion::V1,
+            &context_pack::public_pack(&pack),
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        assert!(value.get("result").is_none());
+        assert!(bytes.len() > legacy.len());
+    }
+
+    fn v2_bytes(pack: &ContextPack) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        crate::json_envelope::write_result(
+            &mut bytes,
+            JsonVersion::V2,
+            &context_pack::public_pack(pack),
+        )
+        .unwrap();
+        bytes
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn whole_pinned_policy_units_paginate_with_exact_source_evidence() {
+        use forgeplan_core::constellation::federation::SourceSpec;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/corpus");
+        let temp = tempfile::TempDir::new().unwrap();
+        let documents = [
+            ("ws-a", "SPEC-002", "SPEC-002-retry-policy-table.md"),
+            ("ws-b", "SPEC-101", "SPEC-101-invoice-retry-pipeline.md"),
+        ];
+        let mut specs = Vec::new();
+        let mut originals = std::collections::BTreeMap::new();
+        for (workspace, key, filename) in documents {
+            let repository = temp.path().join(workspace);
+            let root = repository.join(".forgeplan");
+            std::fs::create_dir_all(root.join("specs")).unwrap();
+            let raw = std::fs::read_to_string(
+                fixture
+                    .join(workspace)
+                    .join(".forgeplan/specs")
+                    .join(filename),
+            )
+            .unwrap();
+            std::fs::write(root.join("specs").join(filename), &raw).unwrap();
+            git(&repository, &["init", "-q"]);
+            git(&repository, &["add", ".forgeplan"]);
+            git(
+                &repository,
+                &[
+                    "-c",
+                    "user.name=Eli Rum",
+                    "-c",
+                    "user.email=eval@forgeplan.local",
+                    "commit",
+                    "-qm",
+                    "fixture",
+                ],
+            );
+            specs.push(SourceSpec::new(root));
+            originals.insert(key, raw);
+        }
+        let snapshot = snap::capture_snapshot(&specs, None).unwrap();
+        assert_eq!(snapshot.sources.len(), 2);
+        assert!(snapshot.skipped.is_empty());
+        // The pinned source must remain unchanged when the checkout is edited.
+        std::fs::write(
+            specs[0].path.join("specs").join(documents[0].2),
+            "external edit\n",
+        )
+        .unwrap();
+        let measure = |pack: &ContextPack| measure_pack(pack, Some(JsonVersion::V2));
+        let mut options = context_pack::PackOptions {
+            budget_tokens: 100_000,
+            byte_cap: 1_000_000,
+            seeds: vec!["SPEC-002".into(), "SPEC-101".into()],
+            presentation: "cli-json-v2".into(),
+            request_context: snapshot.snapshot_id.clone(),
+            ..Default::default()
+        };
+        let task = "retry policy";
+        let full = context_pack::pack_snapshot(&snapshot, task, &options, &measure).unwrap();
+        assert_eq!(full.units.len(), 2);
+        assert!(full.delivery_complete);
+        assert!(full.receipt.measured_bytes > 128);
+        options.byte_cap = full.receipt.measured_bytes - 128;
+        let mut found = std::collections::BTreeMap::new();
+        let mut cursors = std::collections::BTreeSet::new();
+        let mut saw_continuation = false;
+        loop {
+            let page = context_pack::pack_snapshot(&snapshot, task, &options, &measure).unwrap();
+            let bytes = v2_bytes(&page);
+            assert_eq!(bytes.last(), Some(&b'\n'));
+            assert_eq!(bytes.len(), page.receipt.measured_bytes);
+            assert_eq!(page.receipt.used_tokens, bytes.len().div_ceil(4));
+            assert!(bytes.len() <= options.byte_cap);
+            assert!(!page.units.is_empty());
+            for unit in &page.units {
+                let raw = &originals[unit.canonical_key.as_str()];
+                let body = raw
+                    .split_once("\n---\n")
+                    .unwrap()
+                    .1
+                    .trim_start_matches('\n');
+                assert_eq!(unit.span.coordinate_basis, "artifact_body_utf8_bytes");
+                assert_eq!((unit.span.byte_start, unit.span.byte_end), (0, body.len()));
+                assert_eq!(unit.excerpt, body);
+                assert_eq!(
+                    unit.source_digest,
+                    forgeplan_core::artifact::identity_repair::sha256_hex(raw.as_bytes())
+                );
+                let entry = snapshot
+                    .sources
+                    .iter()
+                    .find(|entry| entry.source_path == unit.source.path)
+                    .unwrap();
+                let expected_id = forgeplan_core::artifact::identity_repair::sha256_hex(
+                    format!("{}@{}", entry.checkout_root, entry.git_oid).as_bytes(),
+                );
+                assert_eq!(unit.source.source_id, format!("src:{}", &expected_id[..16]));
+                assert_eq!(
+                    unit.source.version_key,
+                    format!(
+                        "{}:{}:{}",
+                        entry.git_oid, entry.tree_oid, entry.bytes_digest
+                    )
+                );
+                assert!(
+                    found
+                        .insert(unit.canonical_key.clone(), unit.excerpt.clone())
+                        .is_none()
+                );
+            }
+            match page.next_cursor {
+                Some(cursor) => {
+                    assert!(!page.delivery_complete);
+                    assert!(cursors.insert(cursor.clone()), "cursor must advance");
+                    saw_continuation = true;
+                    options.cursor = Some(cursor);
+                }
+                None => {
+                    assert!(page.delivery_complete);
+                    break;
+                }
+            }
+        }
+        assert!(saw_continuation);
+        assert_eq!(found.len(), 2);
+        let drain = &found["SPEC-002"];
+        for rule in [
+            "250ms × 2^n",
+            "at most 5 attempts, jitter ±20%",
+            "Poison failures (deserialization, schema mismatch): dead-letter\n  immediately — no retry budget",
+            "After the 5th transient failure",
+            "failure class recorded; operator replay is manual",
+            "failure without a code is treated as transient",
+        ] {
+            assert!(drain.contains(rule), "missing drain rule {rule}");
+        }
+        let billing = &found["SPEC-101"];
+        for rule in [
+            "3 attempts — fixed backoff 1s, 5s, 30s",
+            "last failure code recorded",
+            "4xx from the gateway is never retried",
+            "before retrying, the worker must\n  reconcile",
+            "inv:<invoice_id>",
+            "key travels on every attempt unchanged",
+            "gateway shows no charge",
+            "Replays reuse the same key",
+        ] {
+            assert!(billing.contains(rule), "missing billing rule {rule}");
+        }
+        // A bare link cannot resolve into the other source just because it has this key.
+        assert!(
+            full.graph
+                .edges
+                .iter()
+                .any(|edge| edge.target == "SPEC-101" && edge.to.is_none())
+        );
+        assert!(
+            full.traversal_limits
+                .iter()
+                .any(|limit| limit == "unresolved_declared_relation")
+        );
+    }
+
+    #[tokio::test]
+    async fn low_cap_returns_progress_then_typed_whole_unit_refusal() {
+        use forgeplan_core::constellation::{
+            ConstellationError,
+            federation::{QueryMode, SourceSpec},
+        };
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join(".forgeplan");
+        std::fs::create_dir_all(root.join("specs")).unwrap();
+        std::fs::write(root.join("specs/SPEC-001-small.md"),
+            "---\nid: SPEC-001\nkind: spec\nstatus: active\ntitle: Small\n---\nSmall requirement.\n").unwrap();
+        let long_body = format!(
+            "{}Late exception: never replay without confirming no charge.\n",
+            "Long requirement. ".repeat(1200)
+        );
+        std::fs::write(
+            root.join("specs/SPEC-002-long.md"),
+            format!("---\nid: SPEC-002\nkind: spec\nstatus: active\ntitle: Long\n---\n{long_body}"),
+        )
+        .unwrap();
+        let specs = [SourceSpec::new(root)];
+        let measurements = std::sync::Mutex::new(Vec::new());
+        let measure = |pack: &ContextPack| {
+            let size = measure_pack(pack, Some(JsonVersion::V2))?;
+            measurements.lock().unwrap().push(size);
+            Ok(size)
+        };
+        let mut options = context_pack::PackOptions {
+            budget_tokens: 100_000,
+            byte_cap: 4000,
+            seeds: vec!["SPEC-001".into(), "SPEC-002".into()],
+            presentation: "cli-json-v2".into(),
+            request_context: "low-cap-fixture".into(),
+            ..Default::default()
+        };
+        let task = "unmatched task";
+        let first = context_pack::pack_live(&specs, task, &options, QueryMode::Strict, &measure)
+            .await
+            .unwrap();
+        assert_eq!(first.units.len(), 1);
+        assert_eq!(first.units[0].canonical_key, "SPEC-001");
+        assert_eq!(first.units[0].excerpt, "Small requirement.\n");
+        let bytes = v2_bytes(&first);
+        assert_eq!(bytes.len(), first.receipt.measured_bytes);
+        assert!(bytes.len() <= options.byte_cap);
+        assert!(!first.delivery_complete);
+        let cursor = first.next_cursor.expect("the first page must advance");
+        options.cursor = Some(cursor.clone());
+        let stale = context_pack::pack_live(
+            &specs,
+            "changed task",
+            &options,
+            QueryMode::Strict,
+            &measure,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            stale,
+            ConstellationError::IndexGenerationUnavailable { .. }
+        ));
+        assert_eq!(
+            json_v2_failure(&public_pack_error(stale), "pack")
+                .unwrap()
+                .0,
+            "invalid_cursor"
+        );
+        let mut different_version = options.clone();
+        different_version.presentation = "cli-json".into();
+        let stale = context_pack::pack_live(
+            &specs,
+            task,
+            &different_version,
+            QueryMode::Strict,
+            &measure,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            stale,
+            ConstellationError::IndexGenerationUnavailable { .. }
+        ));
+        assert_eq!(
+            json_v2_failure(&public_pack_error(stale), "pack")
+                .unwrap()
+                .0,
+            "invalid_cursor"
+        );
+        measurements.lock().unwrap().clear();
+        let error = context_pack::pack_live(&specs, task, &options, QueryMode::Strict, &measure)
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        let required = measurements
+            .lock()
+            .unwrap()
+            .last()
+            .copied()
+            .unwrap()
+            .div_ceil(4);
+        assert!(matches!(&error, ConstellationError::InsufficientBudget {
+            budget_tokens, smallest_unit_tokens
+        } if *budget_tokens == options.budget_tokens && *smallest_unit_tokens == required));
+        assert!(required * 4 > options.byte_cap);
+        assert!(message.contains("insufficient_budget"));
+        assert!(message.contains("increase --budget and --byte-cap"));
+        let public = public_pack_error(error);
+        let (code, details) = json_v2_failure(&public, "pack").unwrap();
+        assert_eq!(code, "insufficient_budget");
+        assert_eq!(details["budget_tokens"], options.budget_tokens);
+        assert_eq!(details["smallest_unit_tokens"], required);
+    }
 }

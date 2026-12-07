@@ -61,12 +61,12 @@ impl SourceRole {
 pub struct RegistrySource {
     /// Canonical absolute path to the `.forgeplan` directory.
     pub path: String,
-    /// When the source was added (RFC 3339). Informational — identity is
-    /// the path, not the timestamp.
+    /// Physical root identity sampled from the opened directory descriptor.
+    /// Missing on legacy entries, which must be explicitly rebound.
+    #[serde(default)]
+    pub root_binding: Option<String>,
+    /// When the source was added (RFC 3339). Informational.
     pub added_at: String,
-    /// Required or optional under the strict-query contract. Defaults to
-    /// `required` so a registry written before roles existed keeps its
-    /// meaning: every declared source was implicitly load-bearing.
     #[serde(default)]
     pub role: SourceRole,
 }
@@ -109,7 +109,24 @@ pub fn default_registry_path() -> Result<PathBuf, ConstellationError> {
     let home = dirs::home_dir().ok_or_else(|| ConstellationError::Io {
         detail: "cannot locate the user home directory for the registry".to_string(),
     })?;
-    Ok(registry_path(&home))
+    checked_registry_path(&home)
+}
+
+fn checked_registry_path(home: &Path) -> Result<PathBuf, ConstellationError> {
+    if !home.is_absolute() {
+        return Err(ConstellationError::Io {
+            detail: "user home directory must be absolute".to_string(),
+        });
+    }
+    let metadata = std::fs::metadata(home).map_err(|error| ConstellationError::Io {
+        detail: format!("cannot access user home directory: {error}"),
+    })?;
+    if !metadata.is_dir() {
+        return Err(ConstellationError::Io {
+            detail: "user home is not a directory".to_string(),
+        });
+    }
+    Ok(registry_path(home))
 }
 
 /// Load the registry, tolerating "not there yet" as an empty one.
@@ -262,6 +279,15 @@ fn canonical_source_root(spelled_path: &Path) -> Result<String, ConstellationErr
     Ok(canonical.display().to_string())
 }
 
+fn opened_root_binding(path: &str) -> Result<String, ConstellationError> {
+    let mut budget = super::capture::CaptureBudget::default();
+    let root = super::source_root::OpenedSourceRoot::open_registered(Path::new(path), &mut budget)?;
+    root.persistent_identity()
+        .map_err(|error| ConstellationError::SourceUnavailable {
+            detail: format!("cannot identify registered source root: {error}"),
+        })
+}
+
 /// Validate and add a source to a constellation.
 ///
 /// The path must resolve to a real `.forgeplan` workspace (artifact dirs
@@ -288,6 +314,7 @@ pub fn add_source(
             detail: format!("no constellation named {constellation:?}"),
         })?;
     let canonical_string = canonical_source_root(spelled_path)?;
+    let root_binding = opened_root_binding(&canonical_string)?;
     if def.sources.iter().any(|s| s.path == canonical_string) {
         return Err(ConstellationError::Io {
             detail: format!("{canonical_string} is already a source of {constellation:?}"),
@@ -295,6 +322,7 @@ pub fn add_source(
     }
     def.sources.push(RegistrySource {
         path: canonical_string.clone(),
+        root_binding: Some(root_binding),
         added_at: now_rfc3339(),
         role,
     });
@@ -344,6 +372,23 @@ pub struct RebindOutcome {
     pub old_source_id: String,
     /// `src:` id derived from `new_path`.
     pub new_source_id: String,
+    pub(super) new_root_binding: String,
+}
+
+impl RebindOutcome {
+    /// Retain the physical authorization sampled when preparing the registry update.
+    pub(super) fn open_target(
+        &self,
+        budget: &mut super::capture::CaptureBudget,
+    ) -> Result<super::source_root::OpenedSourceRoot, ConstellationError> {
+        let spec = super::federation::SourceSpec::new(Path::new(&self.new_path))
+            .with_expected_root_binding(Some(self.new_root_binding.clone()));
+        super::federation::open_source_root(&spec, budget)
+            .map(|(_, root)| root)
+            .map_err(|failure| ConstellationError::SourceUnavailable {
+                detail: failure.reason,
+            })
+    }
 }
 
 /// The `src:` identity a *stored* path reports.
@@ -421,16 +466,14 @@ fn find_source(
 /// Rebind a source to a new path — the moved-checkout verb.
 ///
 /// Source identity is path-derived, so a checkout that moved is a new
-/// source: this rewrites the one registry field that carries that identity
-/// and leaves `added_at` alone — it records when the workspace first
-/// joined the constellation, which stays true across the move.
+/// source: this rewrites the path and physical binding but leaves
+/// `added_at` alone — it records when the workspace first joined the set.
 ///
 /// `selector` is resolved by [`find_source`]; `new_path` is validated under
 /// exactly the rules [`add_source`] applies (no symlink, canonicalized,
 /// forgeplan-shaped). A `new_path` already claimed by a *different* source
 /// is refused; rebinding to the path the source already holds is allowed —
-/// it is how a caller adopts a foreign index's marker without moving
-/// anything.
+/// it is how a caller recovers a stale index claim without moving anything.
 ///
 /// The registry is mutated in memory; persisting it is the caller's
 /// `save`, exactly as with [`add_source`] — a caller that refuses the
@@ -449,6 +492,7 @@ pub fn rebind_source(
         })?;
     let index = find_source(def, constellation, selector)?;
     let canonical = canonical_source_root(new_path)?;
+    let root_binding = opened_root_binding(&canonical)?;
     if def
         .sources
         .iter()
@@ -459,12 +503,15 @@ pub fn rebind_source(
             detail: format!("{canonical} is already a source of {constellation:?}"),
         });
     }
-    let old_path = std::mem::replace(&mut def.sources[index].path, canonical.clone());
+    let source = &mut def.sources[index];
+    let old_path = std::mem::replace(&mut source.path, canonical.clone());
+    source.root_binding = Some(root_binding.clone());
     Ok(RebindOutcome {
         old_source_id: stored_source_id(&old_path),
         new_source_id: stored_source_id(&canonical),
         old_path,
         new_path: canonical,
+        new_root_binding: root_binding,
     })
 }
 
@@ -488,9 +535,23 @@ pub fn named_sources(
     registry.constellations.get(name).map(|def| {
         def.sources
             .iter()
-            .map(|s| super::federation::SourceSpec::new(PathBuf::from(&s.path)).with_role(s.role))
+            .map(|s| {
+                super::federation::SourceSpec::new(PathBuf::from(&s.path))
+                    .with_role(s.role)
+                    .with_expected_root_binding(s.root_binding.clone())
+            })
             .collect()
     })
+}
+
+/// Open the actual source roots selected by this registry entry.
+pub fn bind_named_sources(
+    registry: &ConstellationRegistry,
+    name: &str,
+    budget: &mut super::capture::CaptureBudget,
+) -> Option<super::federation::RegisteredSources> {
+    named_sources(registry, name)
+        .map(|specs| super::federation::bind_registered_sources(specs, budget))
 }
 
 // -- Doctor ---------------------------------------------------------------------
@@ -568,6 +629,19 @@ mod tests {
     use crate::workspace::ARTIFACT_DIRS;
     use tempfile::TempDir;
 
+    #[test]
+    fn checked_registry_path_rejects_relative_and_missing_home() {
+        let temp = TempDir::new().unwrap();
+        let missing = temp.path().join("missing");
+        assert!(checked_registry_path(Path::new("relative-home")).is_err());
+        assert!(checked_registry_path(&missing).is_err());
+        assert!(!missing.exists());
+        assert_eq!(
+            checked_registry_path(temp.path()).unwrap(),
+            registry_path(temp.path())
+        );
+    }
+
     fn workspace() -> TempDir {
         let tmp = TempDir::new().unwrap();
         for dir in ARTIFACT_DIRS {
@@ -626,7 +700,11 @@ mod tests {
         create(&mut registry, "alpha").unwrap();
         let canonical =
             add_source(&mut registry, "alpha", tmp.path(), SourceRole::Required).unwrap();
-        assert_eq!(registry.constellations["alpha"].sources.len(), 1);
+        assert!(
+            registry.constellations["alpha"].sources[0]
+                .root_binding
+                .is_some()
+        );
         assert!(Path::new(&canonical).is_absolute());
 
         // The first constellation becomes current without an explicit use.
@@ -634,6 +712,10 @@ mod tests {
         let specs = current_sources(&registry).unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].path, PathBuf::from(&canonical));
+        assert_eq!(
+            specs[0].expected_root_binding,
+            registry.constellations["alpha"].sources[0].root_binding
+        );
 
         // Re-adding the same canonical path is refused.
         assert!(add_source(&mut registry, "alpha", tmp.path(), SourceRole::Required).is_err());
@@ -649,6 +731,123 @@ mod tests {
             canonical
         );
         assert!(registry.constellations["alpha"].sources.is_empty());
+    }
+    #[tokio::test]
+    async fn replaced_registered_root_is_unreadable_until_explicit_rebind() {
+        let holder = TempDir::new().unwrap();
+        let source = holder.path().join("source");
+        let saved = holder.path().join("saved");
+        let replacement = holder.path().join("replacement");
+        for root in [&source, &replacement] {
+            for dir in ARTIFACT_DIRS {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+        }
+        std::fs::write(
+            source.join("specs/SPEC-001-original.md"),
+            "---\nid: SPEC-001\nkind: spec\nstatus: draft\ntitle: Original\n---\n\noriginal-needle\n",
+        ).unwrap();
+        std::fs::write(
+            replacement.join("specs/SPEC-001-replacement.md"),
+            "---\nid: SPEC-001\nkind: spec\nstatus: draft\ntitle: Replacement\n---\n\nreplacement-needle\n",
+        ).unwrap();
+
+        let mut registry = ConstellationRegistry::default();
+        create(&mut registry, "c").unwrap();
+        let registered_path =
+            add_source(&mut registry, "c", &source, SourceRole::Required).unwrap();
+        let original_binding = registry.constellations["c"].sources[0]
+            .root_binding
+            .clone()
+            .unwrap();
+        assert!(original_binding.starts_with("v1:"));
+        let registry_file = holder.path().join("constellations.yaml");
+        save(&registry_file, &registry).unwrap();
+        registry = load(&registry_file).unwrap();
+        assert_eq!(
+            registry.constellations["c"].sources[0]
+                .root_binding
+                .as_deref(),
+            Some(original_binding.as_str()),
+            "saved registry must retain the physical binding",
+        );
+
+        std::fs::rename(&source, &saved).unwrap();
+        std::fs::rename(&replacement, &source).unwrap();
+        registry = load(&registry_file).unwrap();
+        let selected = bind_named_sources(
+            &registry,
+            "c",
+            &mut super::super::capture::CaptureBudget::default(),
+        )
+        .unwrap();
+        let denied = super::super::federation::search_registered(
+            &selected,
+            "replacement-needle",
+            10,
+            super::super::federation::QueryMode::AllowPartial,
+            &mut super::super::capture::CaptureBudget::default(),
+        )
+        .await
+        .unwrap();
+        assert!(denied.hits.is_empty());
+        assert_eq!(denied.failures.len(), 1);
+        assert!(denied.failures[0].reason.contains("explicitly rebind"));
+
+        rebind_source(&mut registry, "c", &registered_path, &source).unwrap();
+        save(&registry_file, &registry).unwrap();
+        registry = load(&registry_file).unwrap();
+        let rebound = bind_named_sources(
+            &registry,
+            "c",
+            &mut super::super::capture::CaptureBudget::default(),
+        )
+        .unwrap();
+        let visible = super::super::federation::search_registered(
+            &rebound,
+            "replacement-needle",
+            10,
+            super::super::federation::QueryMode::Strict,
+            &mut super::super::capture::CaptureBudget::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(visible.hits.len(), 1);
+        assert_eq!(visible.hits[0].canonical_key, "SPEC-001");
+        assert_eq!(visible.hits[0].title, "Replacement");
+        assert_ne!(
+            registry.constellations["c"].sources[0]
+                .root_binding
+                .as_deref(),
+            Some(original_binding.as_str())
+        );
+    }
+
+    #[test]
+    fn legacy_registry_source_is_unbound_until_explicit_rebind() {
+        let temp = TempDir::new().unwrap();
+        let source = workspace();
+        let source_path = source.path().canonicalize().unwrap();
+        let path = registry_path(temp.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "version: 1\ncurrent: c\nconstellations:\n  c:\n    created_at: \"2026-01-01T00:00:00Z\"\n    sources:\n      - path: {:?}\n        added_at: \"2026-01-01T00:00:00Z\"\n",
+                source_path,
+            ),
+        )
+        .unwrap();
+        let registry = load(&path).unwrap();
+        assert_eq!(registry.constellations["c"].sources[0].root_binding, None);
+        let selected = bind_named_sources(
+            &registry,
+            "c",
+            &mut super::super::capture::CaptureBudget::default(),
+        )
+        .unwrap();
+        let failure = selected.bindings[0].root.as_ref().unwrap_err();
+        assert!(failure.reason.contains("explicitly rebind"));
     }
 
     #[test]
@@ -840,10 +1039,10 @@ mod tests {
             .sources
             .push(RegistrySource {
                 path: "/definitely/missing".into(),
+                root_binding: None,
                 added_at: now_rfc3339(),
                 role: SourceRole::Required,
             });
-
         let rows = doctor(&registry);
         assert_eq!(rows.len(), 3);
         assert!(rows[0].1.readable && rows[0].1.indexed);

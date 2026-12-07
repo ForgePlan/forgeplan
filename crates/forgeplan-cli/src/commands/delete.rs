@@ -162,7 +162,13 @@ Fix: forgeplan list",
         // Lock released before reconcile — the pass re-acquires it per storage
         // commit, and a held guard would turn the capture into a 30 s timeout.
         drop(lock);
-        common::reconcile_after_file_mutation(&ws).await;
+        common::reconcile_after_file_mutation(&ws)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error).context(format!(
+                    "deletion of {id} committed; restore receipt {receipt_id}"
+                ))
+            })?;
     } else {
         drop(store);
         drop(lock);

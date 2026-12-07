@@ -263,7 +263,13 @@ async fn run_file_first(
     common::note_constellation_owns_index();
     // Lock released before reconcile — see `common::reconcile_after_file_mutation`.
     drop(lock);
-    let published = common::reconcile_after_file_mutation(&ws).await;
+    common::reconcile_after_file_mutation(&ws)
+        .await
+        .map_err(|error| {
+            anyhow::Error::new(error).context(format!(
+                "activation of {display_id} ({canonical}) committed"
+            ))
+        })?;
 
     println!("  Activated {display_id} ({old_status} → active)");
     if result.forced {
@@ -287,10 +293,6 @@ async fn run_file_first(
         None => vec![hints::reconcile_parents_hint()],
     };
     print!("{}", hints::render_next_action_line(&next_hints));
-
-    if !published.is_published() {
-        println!("  ! derived index not yet updated");
-    }
 
     common::advance_session(forgeplan_core::session::Phase::Idle, None);
     Ok(())

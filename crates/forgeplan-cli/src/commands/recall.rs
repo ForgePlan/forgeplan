@@ -1,7 +1,6 @@
 use anyhow::Result;
 use console::style;
 
-use forgeplan_core::db::store::ArtifactFilter;
 use forgeplan_core::hints::{self, Hint};
 
 use crate::commands::common;
@@ -12,24 +11,14 @@ pub async fn run(
     limit: usize,
     json: bool,
 ) -> Result<()> {
-    let (_workspace, source, _read_guard) = common::open_read_source().await?;
+    let (_workspace, source, _read_guard) = common::open_read_source(&[]).await?;
 
-    let filter = ArtifactFilter {
-        kind: Some("memory".to_string()),
-        status: None,
-    };
-    let stored;
-    let mut records: Vec<_> = match &source {
-        common::ReadSource::Legacy(store) => {
-            stored = store.list_records(&_read_guard, Some(&filter)).await?;
-            stored.iter().collect()
-        }
-        common::ReadSource::Captured(read) => read
-            .records()
-            .iter()
-            .filter(|record| record.kind == "memory")
-            .collect(),
-    };
+    let common::ReadSource::Captured(read) = &source;
+    let mut records: Vec<_> = read
+        .records()
+        .iter()
+        .filter(|record| record.kind == "memory")
+        .collect();
 
     // Filter by query (case-insensitive substring in title or body)
     if let Some(q) = query {
@@ -43,7 +32,9 @@ pub async fn run(
     if let Some(cat) = category {
         let cat_lower = cat.to_lowercase();
         records.retain(|r| {
-            common::extract_frontmatter_field(&r.body, "category")
+            read.captured_frontmatter(&r.canonical_key)
+                .and_then(|fm| fm.get("category"))
+                .and_then(|value| value.as_str())
                 .map(|c| c.to_lowercase() == cat_lower)
                 .unwrap_or(false)
         });
@@ -70,7 +61,7 @@ pub async fn run(
                 "memories": [],
                 "_next_action": hints::primary_action(&hints_vec),
             });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            crate::json_envelope::emit_result(&payload)?;
         } else {
             println!("  No memories found.");
             print!("{}", hints::render_next_action_line(&hints_vec));
@@ -90,8 +81,11 @@ pub async fn run(
         let json_data: Vec<_> = records
             .iter()
             .map(|r| {
-                let category = common::extract_frontmatter_field(&r.body, "category")
-                    .unwrap_or_else(|| "fact".to_string());
+                let category = read
+                    .captured_frontmatter(&r.canonical_key)
+                    .and_then(|fm| fm.get("category"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("fact");
                 let plain = common::extract_plain_text(&r.body);
                 serde_json::json!({
                     "id": r.id,
@@ -110,13 +104,16 @@ pub async fn run(
             "memories": json_data,
             "_next_action": hints::primary_action(&hints_vec),
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 
     for r in &records {
-        let category = common::extract_frontmatter_field(&r.body, "category")
-            .unwrap_or_else(|| "fact".to_string());
+        let category = read
+            .captured_frontmatter(&r.canonical_key)
+            .and_then(|fm| fm.get("category"))
+            .and_then(|value| value.as_str())
+            .unwrap_or("fact");
         let date: String = r.created_at.chars().take(10).collect();
         let plain = common::extract_plain_text(&r.body);
         let truncated: String = plain.chars().take(80).collect();
@@ -132,8 +129,7 @@ pub async fn run(
             .unwrap_or_else(|| common::AUTHOR_MISSING.to_string());
         // The row names the memory by the id a reader knows AND by the key
         // that names it exactly — two memories never share a key.
-        let key =
-            common::extract_frontmatter_field(&r.body, "slug").unwrap_or_else(|| r.id.clone());
+        let key = &r.canonical_key;
         println!(
             "{}  {}  {}  {}  {}  {}",
             style(&r.id).bold(),

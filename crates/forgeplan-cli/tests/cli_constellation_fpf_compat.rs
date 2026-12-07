@@ -13,35 +13,54 @@ use forgeplan_core::fpf::ext::rules::{Condition, NumericExpr, Rule, ValueMatch};
 use tempfile::TempDir;
 
 struct Fixture {
-    root: TempDir,
+    temp: TempDir,
+    root: PathBuf,
 }
 
 impl Fixture {
+    fn base() -> Self {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("project");
+        for path in [
+            &root,
+            &temp.path().join("home"),
+            &temp.path().join("models"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        Self { temp, root }
+    }
+
     fn new() -> Self {
-        let fixture = Self {
-            root: TempDir::new().unwrap(),
-        };
-        std::fs::create_dir_all(fixture.root.path().join("home")).unwrap();
+        let fixture = Self::base();
         fixture.ok(&["init", "-y"]);
         fixture
     }
 
+    fn source_only() -> Self {
+        let fixture = Self::base();
+        forgeplan_core::workspace::init_workspace(&fixture.root, "fpf-source-contract")
+            .expect("initialize canonical Markdown fixture without legacy tables");
+        fixture
+    }
+
     fn workspace(&self) -> PathBuf {
-        self.root.path().join(".forgeplan")
+        self.root.join(".forgeplan")
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        let home = self.temp.path().join("home");
         Command::cargo_bin("forgeplan")
             .unwrap()
-            .current_dir(self.root.path())
-            .env("HOME", self.root.path().join("home"))
+            .current_dir(&self.root)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", &home)
             .env("NO_COLOR", "1")
             .env("CLICOLOR_FORCE", "0")
             .env("HF_HUB_OFFLINE", "1")
-            .env(
-                "FORGEPLAN_MODEL_CACHE",
-                self.root.path().join("model-cache"),
-            )
+            .env("FORGEPLAN_MODEL_CACHE", self.temp.path().join("models"))
             .args(args)
             .output()
             .unwrap()
@@ -64,6 +83,7 @@ impl Fixture {
         })
     }
 
+    #[cfg(not(windows))]
     fn migrate(&self) {
         self.ok(&["index"]);
         assert!(self.workspace().join("lance/CURRENT.json").is_file());
@@ -112,7 +132,6 @@ impl Fixture {
              status: draft\ndepth: standard\ncreated_at: 2026-01-01T00:00:00Z\n---\n\n\
              ## Decision\n\nAn unlinked decision.\n",
         );
-        self.project_legacy_files();
     }
 
     fn configure_rules(&self) {
@@ -211,6 +230,12 @@ struct ReadState {
 
 fn read_state(workspace: &Path) -> ReadState {
     let lance = workspace.join("lance");
+    if !lance.exists() {
+        return ReadState {
+            entries: Vec::new(),
+            current: None,
+        };
+    }
     let mut entries: Vec<String> = std::fs::read_dir(&lance)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_str().unwrap().to_string())
@@ -248,7 +273,7 @@ fn manifest_bytes(versions: &Path) -> Vec<(String, Vec<u8>)> {
     files
 }
 
-/// Every path below `root`, with its kind and size.
+/// Every path below `root`, including its kind and size.
 fn tree(root: &Path) -> Vec<String> {
     let mut entries = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -270,9 +295,15 @@ fn tree(root: &Path) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn list_and_existing_auxiliary_commands_preserve_real_sections_after_migration() {
-    let fixture = Fixture::new();
+async fn list_and_existing_auxiliary_commands_preserve_real_sections_across_layouts() {
+    let fixture = if cfg!(windows) {
+        Fixture::source_only()
+    } else {
+        Fixture::new()
+    };
     fixture.seed_graph();
+    #[cfg(not(windows))]
+    fixture.project_legacy_files();
     fixture.seed_knowledge().await;
     let commands: &[&[&str]] = &[
         &["fpf", "list"],
@@ -292,30 +323,39 @@ async fn list_and_existing_auxiliary_commands_preserve_real_sections_after_migra
     assert!(legacy[3].contains("Contexts follow actual graph links."));
     assert!(legacy[4].contains("2 sections, 34 total lines"));
 
-    fixture.migrate();
-    let before = read_state(&fixture.workspace());
-    let expected = [
-        ["Trust calculus", "Bounded contexts"],
-        ["B.3", "Trust requires explicit evidence."],
-        ["Trust requires explicit evidence.", "Done."],
-        ["Contexts follow actual graph links.", ""],
-        ["2 sections, 34 total lines", ""],
-    ];
-    for (index, args) in commands.iter().enumerate() {
-        let output = fixture.ok(args);
-        for marker in expected[index] {
-            if !marker.is_empty() {
-                assert!(output.contains(marker), "forgeplan {args:?}: {output}");
+    #[cfg(not(windows))]
+    {
+        fixture.migrate();
+        let before = read_state(&fixture.workspace());
+        let expected = [
+            ["Trust calculus", "Bounded contexts"],
+            ["B.3", "Trust requires explicit evidence."],
+            ["Trust requires explicit evidence.", "Done."],
+            ["Contexts follow actual graph links.", ""],
+            ["2 sections, 34 total lines", ""],
+        ];
+        for (index, args) in commands.iter().enumerate() {
+            let output = fixture.ok(args);
+            for marker in expected[index] {
+                if !marker.is_empty() {
+                    assert!(output.contains(marker), "forgeplan {args:?}: {output}");
+                }
             }
+            assert_eq!(read_state(&fixture.workspace()), before);
         }
-        assert_eq!(read_state(&fixture.workspace()), before);
     }
 }
 
 #[test]
 fn dashboard_check_and_rules_preserve_custom_graph_policy_and_real_identity() {
-    let fixture = Fixture::new();
+    let fixture = if cfg!(windows) {
+        Fixture::source_only()
+    } else {
+        Fixture::new()
+    };
     fixture.seed_graph();
+    #[cfg(not(windows))]
+    fixture.project_legacy_files();
     fixture.configure_rules();
     let dashboard = fixture.ok(&["fpf", "dashboard"]);
     assert!(dashboard.contains("=== FPF Dashboard (3 artifacts) ==="));
@@ -337,39 +377,56 @@ fn dashboard_check_and_rules_preserve_custom_graph_policy_and_real_identity() {
     let rules = fixture.json(&["fpf", "rules", "--json"]);
     assert_eq!(rules["count"], 3);
     assert_eq!(rules["rules"][0]["name"], "linked-draft");
-    fixture.migrate();
-    let before = read_state(&fixture.workspace());
-    let migrated_check = fixture.json(&["fpf", "check", "PRD-014", "--json"]);
-    assert_eq!(migrated_check["artifact_id"], "prd-auth-boundary");
-    assert_eq!(migrated_check["kind"], "prd");
-    assert_eq!(migrated_check["status"], "draft");
-    assert_eq!(migrated_check["winning"]["name"], "linked-draft");
-    assert_eq!(migrated_check["winning"]["priority"], 7);
-    assert_eq!(migrated_check["winning"]["action"], "INVESTIGATE");
-    assert_eq!(migrated_check["matched"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        migrated_check["unmatched"],
-        serde_json::json!(["active-policy", "unlinked-draft"])
-    );
-    let migrated_dashboard = fixture.ok(&["fpf", "dashboard"]);
-    assert!(
-        migrated_dashboard.contains("[Context-1 (RFC)] 2 members, cohesion 100%: PRD-014, RFC-008")
-    );
-    assert!(migrated_dashboard.contains("[Unlinked] 1 members, cohesion 0%: ADR-009"));
-    assert!(migrated_dashboard.contains("3 artifacts total: 1 active, 2 draft"));
-    assert_eq!(read_state(&fixture.workspace()), before);
+    #[cfg(not(windows))]
+    {
+        fixture.migrate();
+        let before = read_state(&fixture.workspace());
+        let migrated_check = fixture.json(&["fpf", "check", "PRD-014", "--json"]);
+        assert_eq!(migrated_check["artifact_id"], "prd-auth-boundary");
+        assert_eq!(migrated_check["kind"], "prd");
+        assert_eq!(migrated_check["status"], "draft");
+        assert_eq!(migrated_check["winning"]["name"], "linked-draft");
+        assert_eq!(migrated_check["winning"]["priority"], 7);
+        assert_eq!(migrated_check["winning"]["action"], "INVESTIGATE");
+        assert_eq!(migrated_check["matched"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            migrated_check["unmatched"],
+            serde_json::json!(["active-policy", "unlinked-draft"])
+        );
+        let migrated_dashboard = fixture.ok(&["fpf", "dashboard"]);
+        assert!(
+            migrated_dashboard
+                .contains("[Context-1 (RFC)] 2 members, cohesion 100%: PRD-014, RFC-008")
+        );
+        assert!(migrated_dashboard.contains("[Unlinked] 1 members, cohesion 0%: ADR-009"));
+        assert!(migrated_dashboard.contains("3 artifacts total: 1 active, 2 draft"));
+        assert_eq!(read_state(&fixture.workspace()), before);
+    }
 }
 
 #[test]
 fn absent_knowledge_base_does_not_create_tables_or_block_artifact_policy() {
-    let fixture = Fixture::new();
+    let fixture = if cfg!(windows) {
+        Fixture::source_only()
+    } else {
+        Fixture::new()
+    };
     fixture.seed_graph();
-    std::fs::rename(
-        fixture.workspace().join("lance/fpf_spec.lance"),
-        fixture.root.path().join("saved-fpf-spec.lance"),
-    )
-    .unwrap();
-    fixture.ok(&["fpf", "list"]);
+    #[cfg(not(windows))]
+    {
+        fixture.project_legacy_files();
+        std::fs::rename(
+            fixture.workspace().join("lance/fpf_spec.lance"),
+            fixture.root.join("saved-fpf-spec.lance"),
+        )
+        .unwrap();
+    }
+    assert!(!fixture.workspace().join("lance/fpf_spec.lance").exists());
+    assert!(
+        fixture
+            .ok(&["fpf", "list"])
+            .contains("No FPF sections loaded.")
+    );
     let status = fixture.ok(&["fpf", "status"]);
     assert!(status.contains("Ingested:  not initialized"));
     let search_error = failure(&fixture.run(&["fpf", "search", "trust"]));
@@ -381,39 +438,47 @@ fn absent_knowledge_base_does_not_create_tables_or_block_artifact_policy() {
     let check = fixture.json(&["fpf", "check", "PRD-014", "--json"]);
     let rules = fixture.json(&["fpf", "rules", "--json"]);
     assert_eq!(rules["source"], "Default");
-
-    fixture.migrate();
-    let before = read_state(&fixture.workspace());
-    assert!(
-        fixture
-            .ok(&["fpf", "list"])
-            .contains("No FPF sections loaded.")
-    );
-    assert!(
-        fixture
-            .ok(&["fpf", "status"])
-            .contains("Ingested:  not initialized")
-    );
-    assert!(
-        failure(&fixture.run(&["fpf", "search", "trust"]))
-            .contains("FPF knowledge base not initialized")
-    );
-    assert!(
-        failure(&fixture.run(&["fpf", "section", "B.3"]))
-            .contains("FPF knowledge base not initialized")
-    );
-    assert!(fixture.ok(&["fpf", "dashboard"]).contains("FPF Dashboard"));
-    let migrated_check = fixture.json(&["fpf", "check", "PRD-014", "--json"]);
-    assert_eq!(migrated_check["winning"]["name"], check["winning"]["name"]);
-    let migrated_rules = fixture.json(&["fpf", "rules", "--json"]);
-    assert_eq!(migrated_rules["source"], "Default");
-    assert_eq!(read_state(&fixture.workspace()), before);
     assert!(!fixture.workspace().join("lance/fpf_spec.lance").exists());
+
+    #[cfg(not(windows))]
+    {
+        fixture.migrate();
+        let before = read_state(&fixture.workspace());
+        assert!(
+            fixture
+                .ok(&["fpf", "list"])
+                .contains("No FPF sections loaded.")
+        );
+        assert!(
+            fixture
+                .ok(&["fpf", "status"])
+                .contains("Ingested:  not initialized")
+        );
+        assert!(
+            failure(&fixture.run(&["fpf", "search", "trust"]))
+                .contains("FPF knowledge base not initialized")
+        );
+        assert!(
+            failure(&fixture.run(&["fpf", "section", "B.3"]))
+                .contains("FPF knowledge base not initialized")
+        );
+        assert!(fixture.ok(&["fpf", "dashboard"]).contains("FPF Dashboard"));
+        let migrated_check = fixture.json(&["fpf", "check", "PRD-014", "--json"]);
+        assert_eq!(migrated_check["winning"]["name"], check["winning"]["name"]);
+        let migrated_rules = fixture.json(&["fpf", "rules", "--json"]);
+        assert_eq!(migrated_rules["source"], "Default");
+        assert_eq!(read_state(&fixture.workspace()), before);
+        assert!(!fixture.workspace().join("lance/fpf_spec.lance").exists());
+    }
 }
 
 #[test]
 fn empty_workspaces_preserve_default_policy_and_not_found_exit() {
-    let fixture = Fixture::new();
+    let fixture = if cfg!(windows) {
+        Fixture::source_only()
+    } else {
+        Fixture::new()
+    };
     let dashboard = fixture.ok(&["fpf", "dashboard"]);
     assert!(dashboard.contains("FPF Dashboard (0 artifacts)"));
     assert!(dashboard.contains("0 artifacts total: 0 active, 0 draft"));
@@ -423,23 +488,33 @@ fn empty_workspaces_preserve_default_policy_and_not_found_exit() {
     let out = fixture.run(&["fpf", "check", "PRD-404"]);
     assert_eq!(out.status.code(), Some(3));
 
-    fixture.migrate();
-    let before = read_state(&fixture.workspace());
-    let migrated_dashboard = fixture.ok(&["fpf", "dashboard"]);
-    assert!(migrated_dashboard.contains("FPF Dashboard (0 artifacts)"));
-    assert!(migrated_dashboard.contains("0 artifacts total: 0 active, 0 draft"));
-    let migrated_rules = fixture.json(&["fpf", "rules", "--json"]);
-    assert_eq!(migrated_rules["source"], "Default");
-    assert_eq!(migrated_rules["count"], rules["count"]);
-    let missing = fixture.run(&["fpf", "check", "PRD-404"]);
-    assert_eq!(missing.status.code(), Some(3));
-    assert_eq!(read_state(&fixture.workspace()), before);
+    #[cfg(not(windows))]
+    {
+        fixture.migrate();
+        let before = read_state(&fixture.workspace());
+        let migrated_dashboard = fixture.ok(&["fpf", "dashboard"]);
+        assert!(migrated_dashboard.contains("FPF Dashboard (0 artifacts)"));
+        assert!(migrated_dashboard.contains("0 artifacts total: 0 active, 0 draft"));
+        let migrated_rules = fixture.json(&["fpf", "rules", "--json"]);
+        assert_eq!(migrated_rules["source"], "Default");
+        assert_eq!(migrated_rules["count"], rules["count"]);
+        let missing = fixture.run(&["fpf", "check", "PRD-404"]);
+        assert_eq!(missing.status.code(), Some(3));
+        assert_eq!(read_state(&fixture.workspace()), before);
+    }
 }
 
 #[test]
 fn incomplete_capture_fails_artifact_reports_instead_of_returning_empty_success() {
-    let fixture = Fixture::new();
+    let fixture = if cfg!(windows) {
+        Fixture::source_only()
+    } else {
+        Fixture::new()
+    };
     fixture.seed_graph();
+    #[cfg(not(windows))]
+    fixture.project_legacy_files();
+    #[cfg(not(windows))]
     fixture.migrate();
     fixture.write("prds/broken.md", "---\nid: [unclosed\n\nUnusable source.\n");
     let before = read_state(&fixture.workspace());
@@ -460,15 +535,27 @@ fn incomplete_capture_fails_artifact_reports_instead_of_returning_empty_success(
     assert_eq!(read_state(&fixture.workspace()), before);
 }
 
-#[test]
-fn corrupt_existing_knowledge_base_is_not_reported_as_missing_or_empty() {
-    for migrated in [false, true] {
-        let fixture = Fixture::new();
+#[tokio::test]
+async fn corrupt_existing_knowledge_base_is_not_reported_as_missing_or_empty() {
+    #[cfg(windows)]
+    let layouts = [false];
+    #[cfg(not(windows))]
+    let layouts = [false, true];
+    for migrated in layouts {
+        let fixture = if cfg!(windows) {
+            Fixture::source_only()
+        } else {
+            Fixture::new()
+        };
+        fixture.seed_knowledge().await;
+        #[cfg(not(windows))]
         if migrated {
             fixture.migrate();
         }
+        #[cfg(windows)]
+        let _ = migrated;
         let table = fixture.workspace().join("lance/fpf_spec.lance");
-        std::fs::rename(&table, fixture.root.path().join("saved-fpf-spec.lance")).unwrap();
+        std::fs::rename(&table, fixture.root.join("saved-fpf-spec.lance")).unwrap();
         std::fs::create_dir_all(&table).unwrap();
         std::fs::write(table.join("unreadable-table"), "not a Lance dataset").unwrap();
         let before = read_state(&fixture.workspace());
@@ -502,11 +589,22 @@ fn corrupt_existing_knowledge_base_is_not_reported_as_missing_or_empty() {
 /// panic instead of a reportable error.
 #[tokio::test]
 async fn corrupt_knowledge_base_manifests_are_refused_without_a_panic() {
-    for migrated in [false, true] {
-        let fixture = Fixture::new();
+    #[cfg(windows)]
+    let layouts = [false];
+    #[cfg(not(windows))]
+    let layouts = [false, true];
+    for migrated in layouts {
+        let fixture = if cfg!(windows) {
+            Fixture::source_only()
+        } else {
+            Fixture::new()
+        };
+        #[cfg(not(windows))]
         if migrated {
             fixture.migrate();
         }
+        #[cfg(windows)]
+        let _ = migrated;
         fixture.seed_knowledge().await;
 
         // The intact knowledge base still answers.
@@ -567,25 +665,126 @@ async fn corrupt_knowledge_base_manifests_are_refused_without_a_panic() {
     }
 }
 
+#[cfg(windows)]
 #[test]
-fn captured_reports_follow_file_edits_without_republishing_or_opening_shadow_tables() {
+fn native_index_refusal_preserves_source_fpf_and_selector_reads() {
+    let fixture = Fixture::source_only();
+    fixture.seed_graph();
+    fixture.configure_rules();
+    let workspace = fixture.workspace();
+    assert!(!workspace.join("lance").exists());
+    let prd_path = workspace.join("prds/PRD-014-auth-boundary.md");
+    let rfc_path = workspace.join("rfcs/RFC-008-session-store.md");
+    let prd_before = std::fs::read(&prd_path).unwrap();
+    let rfc_before = std::fs::read(&rfc_path).unwrap();
+    let before_index = tree(&workspace);
+    let index = fixture.run(&["index"]);
+    let error = failure(&index);
+    assert_eq!(index.status.code(), Some(1), "{error}");
+    assert!(
+        error.contains("durable handle-relative Windows namespace operations are unavailable"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&prd_path).unwrap(), prd_before);
+    assert_eq!(std::fs::read(&rfc_path).unwrap(), rfc_before);
+    assert_eq!(tree(&workspace), before_index);
+    assert!(!workspace.join("lance/CURRENT.json").exists());
+
+    let report = fixture.json(&["fpf", "check", "PRD-014", "--json"]);
+    assert_eq!(report["artifact_id"], "prd-auth-boundary");
+    assert_eq!(report["winning"]["name"], "linked-draft");
+    assert_eq!(report["winning"]["action"], "INVESTIGATE");
+    let dashboard = fixture.ok(&["fpf", "dashboard"]);
+    assert!(dashboard.contains("3 artifacts total: 1 active, 2 draft"));
+
+    fixture.write(
+        "prds/PRD-020-alpha.md",
+        "---\nid: PRD-020\nkind: prd\nstatus: draft\ntitle: Alpha\nslug: prd-contested\n---\nAlpha\n",
+    );
+    fixture.write(
+        "prds/PRD-021-beta.md",
+        "---\nid: PRD-021\nkind: prd\nstatus: draft\ntitle: Beta\nslug: prd-contested\n---\nBeta\n",
+    );
+    let alpha_path = workspace.join("prds/PRD-020-alpha.md");
+    let beta_path = workspace.join("prds/PRD-021-beta.md");
+    let alpha_before = std::fs::read(&alpha_path).unwrap();
+    let beta_before = std::fs::read(&beta_path).unwrap();
+    let before_reads = tree(&workspace);
+    for command in ["phase", "validate"] {
+        let ambiguous = fixture.run(&[command, "PRD-020"]);
+        assert_eq!(
+            ambiguous.status.code(),
+            Some(4),
+            "{command}: {}",
+            String::from_utf8_lossy(&ambiguous.stderr)
+        );
+        let diagnostic = String::from_utf8_lossy(&ambiguous.stderr);
+        assert!(
+            diagnostic.contains("Alpha") && diagnostic.contains("Beta"),
+            "{diagnostic}"
+        );
+    }
+    let selected = fixture.json(&["phase", "rfc-session-store", "--json"]);
+    assert_eq!(selected["canonical_key"], "rfc-session-store");
+    let document = fixture.json(&["get", "rfc-session-store", "--json"]);
+    assert!(
+        document["body"]
+            .as_str()
+            .unwrap()
+            .contains("Persist sessions")
+    );
+    assert_eq!(tree(&workspace), before_reads);
+    assert_eq!(std::fs::read(&prd_path).unwrap(), prd_before);
+    assert_eq!(std::fs::read(&rfc_path).unwrap(), rfc_before);
+    assert_eq!(std::fs::read(&alpha_path).unwrap(), alpha_before);
+    assert_eq!(std::fs::read(&beta_path).unwrap(), beta_before);
+    assert!(!workspace.join("lance").exists());
+    assert!(!workspace.join("state/PRD-020.yaml").exists());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn captured_reports_publish_only_edited_source_without_opening_shadow_tables() {
+    use forgeplan_core::artifact::identity_repair::sha256_hex;
+    use forgeplan_core::constellation::storage;
+
+    const PRD_PATH: &str = "prds/PRD-014-auth-boundary.md";
     let fixture = Fixture::new();
     fixture.seed_graph();
     fixture.configure_rules();
     fixture.migrate();
-    let shadow = fixture.workspace().join("lance/artifacts.lance");
+    let workspace = fixture.workspace();
+    let index = workspace.join("lance");
+    let shadow = index.join("artifacts.lance");
+    let witness = shadow.join("must-not-be-opened");
     std::fs::create_dir_all(&shadow).unwrap();
-    std::fs::write(shadow.join("must-not-be-opened"), "not a legacy table").unwrap();
-    let before = read_state(&fixture.workspace());
+    std::fs::write(&witness, "not a legacy table").unwrap();
+    let shadow_before = tree(&shadow);
+    let published_sources = || {
+        let current = storage::read_current(&index).unwrap().unwrap();
+        let manifest = storage::read_manifest(&index, &current).unwrap();
+        assert_eq!(manifest.generation_id, current.generation_id);
+        manifest
+            .source_entries
+            .into_iter()
+            .map(|entry| (entry.relative_path, entry.source_digest))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = read_state(&workspace);
     let original = fixture.json(&["fpf", "check", "PRD-014", "--json"]);
     assert_eq!(original["winning"]["name"], "linked-draft");
+    assert_eq!(read_state(&workspace), before);
 
-    fixture.write(
-        "prds/PRD-014-auth-boundary.md",
-        "---\nid: PRD-014\nslug: prd-auth-boundary\nkind: prd\ntitle: Auth boundary\n\
-         status: active\ndepth: standard\ncreated_at: 2026-01-01T00:00:00Z\n---\n\n\
-         ## Problem\n\nThe source is now active and no longer linked.\n",
-    );
+    let mut expected_sources = published_sources();
+    let edited = "---\nid: PRD-014\nslug: prd-auth-boundary\nkind: prd\ntitle: Auth boundary\n\
+                  status: active\ndepth: standard\ncreated_at: 2026-01-01T00:00:00Z\n---\n\n\
+                  ## Problem\n\nThe source is now active and no longer linked.\n";
+    let edited_digest = sha256_hex(edited.as_bytes());
+    let previous_digest = expected_sources
+        .insert(PRD_PATH.to_owned(), edited_digest.clone())
+        .expect("the original generation contains the PRD");
+    assert_ne!(previous_digest, edited_digest);
+    fixture.write(PRD_PATH, edited);
     let changed = fixture.json(&["fpf", "check", "PRD-014", "--json"]);
     assert_eq!(changed["status"], "active");
     assert_eq!(changed["winning"]["name"], "active-policy");
@@ -595,33 +794,38 @@ fn captured_reports_follow_file_edits_without_republishing_or_opening_shadow_tab
         changed["unmatched"],
         serde_json::json!(["linked-draft", "unlinked-draft"])
     );
+    let published = read_state(&workspace);
+    assert_ne!(
+        published.current, before.current,
+        "fpf check returned changed data without publishing it"
+    );
+    assert_eq!(published.entries, before.entries);
+    assert_eq!(published_sources(), expected_sources);
     let dashboard = fixture.ok(&["fpf", "dashboard"]);
     assert!(dashboard.contains("[Unlinked] 3 members, cohesion 0%: ADR-009, PRD-014, RFC-008"));
     assert!(dashboard.contains("3 artifacts total: 2 active, 1 draft"));
     let rules = fixture.json(&["fpf", "rules", "--json"]);
     assert_eq!(rules["count"], 3);
-    // RFC-021 lazy-sync: the reads above republished the edited markdown
-    // into a fresh generation — CURRENT.json changes by design. What must
-    // hold: no legacy shadow table was opened, and none was created.
-    let after = read_state(&fixture.workspace());
-    assert_ne!(
-        after.current, before.current,
-        "reads did not republish the edited markdown"
+    assert_eq!(read_state(&workspace), published);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(PRD_PATH)).unwrap(),
+        edited
     );
-    for entry in &after.entries {
-        assert!(
-            !entry.starts_with("artifacts.lance") && !entry.starts_with("relations.lance"),
-            "read created a legacy table {entry}"
-        );
-    }
-    // The reconcile may reap the planted legacy shadow directory — either way
-    // the read must not have opened it as a table (checked via entries above).
+    assert_eq!(tree(&shadow), shadow_before);
+    assert_eq!(std::fs::read(&witness).unwrap(), b"not a legacy table");
 }
 
 #[test]
-fn migrated_get_resolves_collision_inventory_without_listing_it() {
-    let fixture = Fixture::new();
+fn source_and_migrated_get_resolve_collision_inventory_without_listing_it() {
+    let fixture = if cfg!(windows) {
+        Fixture::source_only()
+    } else {
+        Fixture::new()
+    };
     fixture.seed_graph();
+    #[cfg(not(windows))]
+    fixture.project_legacy_files();
+    #[cfg(not(windows))]
     fixture.migrate();
     fixture.write("prds/PRD-020-alpha.md", "---\nid: PRD-020\nkind: prd\nstatus: draft\ntitle: Alpha\nslug: prd-contested\n---\nAlpha body\n");
     fixture.write("prds/PRD-021-beta.md", "---\nid: PRD-021\nkind: prd\nstatus: draft\ntitle: Beta\nslug: prd-contested\n---\nBeta body\n");
@@ -656,12 +860,14 @@ fn migrated_get_resolves_collision_inventory_without_listing_it() {
 }
 
 #[test]
-fn migrated_get_rejects_corrupt_managed_index_for_unique_and_missing_selectors() {
+#[cfg(not(windows))]
+fn migrated_get_rejects_corruption_before_selector_resolution() {
     use forgeplan_core::constellation::{manifest::TABLE_ARTIFACTS_V1, storage};
     for collision in [false, true] {
         for damage in ["current", "manifest", "table"] {
             let fixture = Fixture::new();
             fixture.seed_graph();
+            fixture.project_legacy_files();
             fixture.migrate();
             if collision {
                 fixture.write("prds/PRD-020-alpha.md", "---\nid: PRD-020\nkind: prd\nstatus: draft\ntitle: Alpha\nslug: prd-contested\n---\nAlpha\n");
@@ -687,32 +893,36 @@ fn migrated_get_rejects_corrupt_managed_index_for_unique_and_missing_selectors()
                 }
                 _ => unreachable!(),
             }
-            for selector in ["rfc-session-store", "PRD-999"] {
-                let result = fixture.run(&["get", selector]);
-                assert!(
-                    !result.status.success(),
-                    "{damage}, collision={collision}, {selector}"
-                );
-                assert_ne!(
-                    result.status.code(),
-                    Some(3),
-                    "{damage}, collision={collision}, {selector}"
-                );
-            }
+            let damaged = read_state(&fixture.workspace());
+            let mut selectors = vec!["rfc-session-store", "PRD-999"];
             if collision {
-                let result = fixture.run(&["get", "PRD-020"]);
-                assert_eq!(result.status.code(), Some(4));
-                let error = String::from_utf8_lossy(&result.stderr);
-                assert!(error.contains("Alpha") && error.contains("Beta"), "{error}");
+                selectors.extend(["PRD-020", "prd-contested"]);
             }
+            for selector in selectors {
+                let result = fixture.run(&["get", selector]);
+                let error = failure(&result);
+                assert!(result.stdout.is_empty(), "{damage}, {selector}");
+                assert!(
+                    error.contains("index_generation_unavailable"),
+                    "{damage}, collision={collision}, {selector}: {error}"
+                );
+            }
+            assert_eq!(read_state(&fixture.workspace()), damaged);
         }
     }
 }
 
 #[test]
 fn scoped_read_routes_keep_collision_diagnostics_and_unique_payloads() {
-    let fixture = Fixture::new();
+    let fixture = if cfg!(windows) {
+        Fixture::source_only()
+    } else {
+        Fixture::new()
+    };
     fixture.seed_graph();
+    #[cfg(not(windows))]
+    fixture.project_legacy_files();
+    #[cfg(not(windows))]
     fixture.migrate();
     fixture.write("prds/PRD-020-alpha.md", "---\nid: PRD-020\nkind: prd\nstatus: draft\ntitle: Alpha\nslug: prd-contested\n---\nAlpha\n");
     fixture.write(
@@ -771,8 +981,15 @@ fn scoped_read_routes_keep_collision_diagnostics_and_unique_payloads() {
 
 #[test]
 fn selected_phase_and_validate_reject_invalid_integrity_config() {
-    let fixture = Fixture::new();
+    let fixture = if cfg!(windows) {
+        Fixture::source_only()
+    } else {
+        Fixture::new()
+    };
     fixture.seed_graph();
+    #[cfg(not(windows))]
+    fixture.project_legacy_files();
+    #[cfg(not(windows))]
     fixture.migrate();
     let workspace = fixture.workspace();
     let mut config = forgeplan_core::workspace::load_config(&workspace).unwrap();
@@ -797,6 +1014,7 @@ fn selected_phase_and_validate_reject_invalid_integrity_config() {
 }
 
 #[test]
+#[cfg(not(windows))]
 fn phase_and_validate_selector_integrity_and_refusals_do_not_write_sidecars() {
     use forgeplan_core::constellation::{manifest::TABLE_ARTIFACTS_V1, storage};
     for damage in ["current", "manifest", "table"] {

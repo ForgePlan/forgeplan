@@ -1,12 +1,9 @@
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{NaiveDate, Utc};
 use console::style;
 
-use forgeplan_core::artifact::frontmatter::Frontmatter;
 use forgeplan_core::artifact::types::{ArtifactKind, Mode};
-use forgeplan_core::db::store::{ArtifactRecord, frontmatter_map_with_links_from};
 use forgeplan_core::hints::{self, Hint};
 use forgeplan_core::scoring::fgr;
 use forgeplan_core::scoring::reff;
@@ -17,17 +14,14 @@ use crate::commands::common;
 use crate::ui;
 
 pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
-    let (workspace, source, _read_guard) = common::open_read_source().await?;
+    let (workspace, source, _read_guard) = common::open_read_source(&[id]).await?;
 
     let (canonical, _) = common::resolve_required_identity(&source, &workspace, id).await?;
     let id = canonical.as_str();
-    let record: Cow<'_, ArtifactRecord> = match &source {
-        common::ReadSource::Legacy(store) => {
-            store.get_record(&_read_guard, id).await?.map(Cow::Owned)
-        }
-        common::ReadSource::Captured(read) => read.get_record(id).map(Cow::Borrowed),
-    }
-    .ok_or_else(|| anyhow::anyhow!("Artifact '{}' not found", id))?;
+    let common::ReadSource::Captured(read) = &source;
+    let record = read
+        .get_record(id)
+        .ok_or_else(|| anyhow::anyhow!("Artifact '{}' not found", id))?;
 
     // 2. Parse kind and depth
     let kind: ArtifactKind = record.kind.parse().unwrap_or_else(|_| {
@@ -46,15 +40,7 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
     });
 
     // 3. Relations — outgoing and incoming
-    let (outgoing, incoming) = match &source {
-        common::ReadSource::Legacy(store) => (
-            store.get_relations(&_read_guard, id).await?,
-            store.get_incoming_relations(&_read_guard, id).await?,
-        ),
-        common::ReadSource::Captured(read) => {
-            (read.get_relations(id), read.get_incoming_relations(id))
-        }
-    };
+    let (outgoing, incoming) = (read.get_relations(id), read.get_incoming_relations(id));
 
     // Categorize relations into graph structure
     let parent = record.parent_epic.clone().filter(|s| !s.is_empty());
@@ -64,14 +50,7 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
     let mut dependents: Vec<String> = Vec::new();
     let mut related: Vec<String> = Vec::new();
 
-    // Every record, in both layouts: the display map below names the endpoint
-    // of every relation, not only of the evidence ones.
-    let all_records: Cow<'_, [ArtifactRecord]> = match &source {
-        common::ReadSource::Legacy(store) => {
-            Cow::Owned(store.list_records(&_read_guard, None).await?)
-        }
-        common::ReadSource::Captured(read) => Cow::Borrowed(read.records()),
-    };
+    let all_records = read.records();
     let all_evidence = || {
         all_records
             .iter()
@@ -129,24 +108,21 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
 
     // 4. R_eff via recursive scoring
     let mut visited = HashSet::new();
-    let report = match &source {
-        common::ReadSource::Legacy(store) => {
-            reff::r_eff_recursive(id, store, &_read_guard, &mut visited).await?
-        }
-        common::ReadSource::Captured(read) => {
-            reff::r_eff_recursive_captured(id, read, &mut visited).await?
-        }
-    };
+    let report = reff::r_eff_recursive_captured(id, read, &mut visited).await?;
 
     // 5. Validation (catch errors, don't propagate)
-    let fm = frontmatter_map_with_links_from(&record, &outgoing);
+    let fm = read.frontmatter_map_with_links(record);
     let val_result = validation::validate(&record.id, &record.body, &fm, &kind, &depth);
     let must_errors = val_result.error_count();
     let should_warnings = val_result.warning_count();
     let validation_passed = val_result.passed();
 
     // 6. F-G-R computation
-    let frontmatter = Frontmatter::new();
+    let frontmatter = read
+        .captured_frontmatter(&record.canonical_key)
+        .ok_or_else(|| {
+            anyhow::anyhow!("captured frontmatter missing for {}", record.canonical_key)
+        })?;
     let is_stale = record
         .valid_until
         .as_deref()
@@ -160,10 +136,7 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
         .map(|d| Utc::now().date_naive() > d)
         .unwrap_or(false);
 
-    let all_relations = match &source {
-        common::ReadSource::Legacy(store) => store.get_all_relations(&_read_guard).await?,
-        common::ReadSource::Captured(read) => read.get_all_relations(),
-    };
+    let all_relations = read.get_all_relations();
     let link_count = all_relations
         .iter()
         // The relation endpoints are canonical keys (ADR-030); the display id
@@ -178,7 +151,7 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
     let fgr_score = fgr::compute(
         id,
         &record.body,
-        &frontmatter,
+        frontmatter,
         &kind,
         &depth,
         report.r_eff,
@@ -218,8 +191,7 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
     // > otherwise score.
     // PROB-060 / SPEC-005 / ADR-012 (W1.B, CD-5) — emit slug pre-merge and
     // display id post-merge so commit `Refs:` lines stay canonical.
-    let ref_form =
-        forgeplan_core::artifact::frontmatter::refs_form_from_body(&record.body, &record.id);
+    let ref_form = forgeplan_core::artifact::frontmatter::refs_form(frontmatter, &record.id);
     let mut hint_list: Vec<Hint> = Vec::new();
     if must_errors > 0 {
         hint_list.push(
@@ -290,7 +262,7 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
             "_next_action": hints::primary_action(&hint_list),
             "hints": hint_list,
         });
-        println!("{}", serde_json::to_string_pretty(&json_data)?);
+        crate::json_envelope::emit_result(&json_data)?;
         return Ok(());
     }
 

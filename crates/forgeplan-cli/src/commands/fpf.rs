@@ -16,13 +16,11 @@ use super::common::{self, ReadSource};
 
 /// FPF Dashboard (original command, now `forgeplan fpf dashboard`)
 pub async fn run_dashboard() -> anyhow::Result<()> {
-    let (ws, source, _read_guard) = common::open_read_source().await?;
+    let (ws, source, _read_guard) = common::open_read_source(&[]).await?;
     let config = workspace::load_config(&ws).map_err(|e| anyhow::anyhow!("Config error: {e}"))?;
     let fpf_config = config.fpf.as_ref();
-    let dashboard = match &source {
-        ReadSource::Legacy(store) => fpf::dashboard(store, &_read_guard, fpf_config).await?,
-        ReadSource::Captured(read) => fpf::dashboard_captured(read, fpf_config).await?,
-    };
+    let ReadSource::Captured(read) = &source;
+    let dashboard = fpf::dashboard_captured(read, fpf_config).await?;
     print!("{dashboard}");
 
     // PRD-071 contract: dashboard view → likely next is to drill into rules
@@ -483,7 +481,7 @@ fn style_action(action: &str) -> String {
 
 /// `forgeplan fpf rules [--flat] [--json]`
 pub async fn run_rules(flat: bool, json: bool) -> anyhow::Result<()> {
-    let (ws, read_source, _read_guard) = common::open_read_source().await?;
+    let (ws, read_source, _read_guard) = common::open_read_source(&[]).await?;
     let config = workspace::load_config(&ws).map_err(|e| anyhow::anyhow!("Config error: {e}"))?;
     let fpf_config = config.fpf.as_ref();
 
@@ -508,23 +506,23 @@ pub async fn run_rules(flat: bool, json: bool) -> anyhow::Result<()> {
         let dump: Vec<serde_json::Value> = rules
             .iter()
             .map(|r| {
-                serde_json::json!({
+                Ok(serde_json::json!({
                     "name": r.name,
                     "priority": r.priority,
                     "action": r.action.to_string(),
-                    "condition": serde_json::to_value(&r.condition).unwrap_or(serde_json::Value::Null),
+                    "condition": serde_json::to_value(&r.condition)?,
                     "condition_summary": r.condition.summarize(),
                     "message": r.message,
-                })
+                }))
             })
-            .collect();
+            .collect::<serde_json::Result<_>>()?;
         let out = serde_json::json!({
             "source": source_label,
             "count": rules.len(),
             "rules": dump,
             "_next_action": hints::primary_action(&hints_vec),
         });
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        crate::json_envelope::emit_result(&out)?;
         return Ok(());
     }
 
@@ -629,30 +627,12 @@ pub async fn run_rules(flat: bool, json: bool) -> anyhow::Result<()> {
 /// is empty so the hint stays runnable-shape.
 async fn pick_example_artifact_id(
     source: &ReadSource,
-    read_guard: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
+    _read_guard: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
 ) -> String {
+    let ReadSource::Captured(read) = source;
     for kind in ["prd", "rfc", "adr"] {
-        let id = match source {
-            ReadSource::Legacy(store) => {
-                let filter = forgeplan_core::db::store::ListFilter {
-                    kind: Some(kind.to_string()),
-                    status: None,
-                };
-                store
-                    .list_records(read_guard, Some(&filter))
-                    .await
-                    .ok()
-                    .and_then(|records| records.into_iter().next())
-                    .map(|record| record.canonical_key)
-            }
-            ReadSource::Captured(read) => read
-                .records()
-                .iter()
-                .find(|record| record.kind == kind)
-                .map(|record| record.canonical_key.clone()),
-        };
-        if let Some(id) = id {
-            return id;
+        if let Some(record) = read.records().iter().find(|record| record.kind == kind) {
+            return record.canonical_key.clone();
         }
     }
     "PRD-NNN".to_string()
@@ -673,22 +653,19 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// `forgeplan fpf check <id> [--verbose] [--json]`
 pub async fn run_check(id: &str, verbose: bool, json: bool) -> anyhow::Result<()> {
-    let (ws, source, _read_guard) = common::open_read_source().await?;
+    let (ws, source, _read_guard) = common::open_read_source(&[id]).await?;
     let config = workspace::load_config(&ws).map_err(|e| anyhow::anyhow!("Config error: {e}"))?;
     let fpf_config = config.fpf.as_ref();
     let (canonical, _) = common::resolve_required_identity(&source, &ws, id).await?;
     let id = canonical.as_str();
-    let checked = match &source {
-        ReadSource::Legacy(store) => {
-            fpf::check_artifact_against_rules(store, &_read_guard, id, fpf_config).await
-        }
-        ReadSource::Captured(read) => {
-            fpf::check_artifact_against_rules_captured(read, id, fpf_config).await
-        }
-    };
+    let ReadSource::Captured(read) = &source;
+    let checked = fpf::check_artifact_against_rules_captured(read, id, fpf_config).await;
     let result = match checked {
         Ok(Some(r)) => r,
         Ok(None) => {
+            if json {
+                anyhow::bail!("Artifact '{id}' not found");
+            }
             ui::error_hint(
                 &format!("Artifact '{id}' not found"),
                 "forgeplan list --type prd",
@@ -729,7 +706,7 @@ pub async fn run_check(id: &str, verbose: bool, json: bool) -> anyhow::Result<()
                 serde_json::to_value(hints::primary_action(&hints_vec))?,
             );
         }
-        println!("{}", serde_json::to_string_pretty(&val)?);
+        crate::json_envelope::emit_result(&val)?;
         return Ok(());
     }
 

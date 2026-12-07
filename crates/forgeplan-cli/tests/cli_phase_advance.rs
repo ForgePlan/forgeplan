@@ -10,34 +10,38 @@
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
+
+const PRD_KEY: &str = "prd-phase-test-k11111111111111111111111111111111";
 
 fn forgeplan() -> Command {
     Command::cargo_bin("forgeplan").unwrap()
 }
 
-fn init_workspace(tmp: &TempDir) {
-    forgeplan()
-        .args(["init", "-y"])
-        .current_dir(tmp.path())
-        .assert()
-        .success();
+fn phase_workspace(tmp: &TempDir) -> PathBuf {
+    let workspace = forgeplan_core::workspace::init_workspace(tmp.path(), "phase-contract")
+        .expect("initialize canonical fixture directories");
+    create_prd(&workspace, "PRD-001", PRD_KEY);
+    workspace
 }
 
-fn create_prd(tmp: &TempDir) {
-    forgeplan()
-        .args(["new", "prd", "Phase Advance Test"])
-        .current_dir(tmp.path())
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("PRD-001"));
+fn create_prd(workspace: &Path, id: &str, key: &str) {
+    std::fs::write(
+        workspace.join("prds").join(format!("{id}-{key}.md")),
+        format!(
+            "---\nid: {id}\nslug: {key}\nkind: prd\nstatus: draft\n\
+             title: Phase advance test\ndepth: standard\ncreated_at: 2026-01-01T00:00:00Z\n---\n\n\
+             Phase state belongs to this canonical document.\n"
+        ),
+    )
+    .expect("write fixture document");
 }
 
 #[test]
 fn advance_to_shape_then_code_records_history() {
     let tmp = TempDir::new().unwrap();
-    init_workspace(&tmp);
-    create_prd(&tmp);
+    let workspace = phase_workspace(&tmp);
 
     // First advance: shape.
     forgeplan()
@@ -82,13 +86,13 @@ fn advance_to_shape_then_code_records_history() {
     let last = &history[history.len() - 1];
     assert_eq!(last["to"], "code");
     assert_eq!(last["reason"], "skipping forward");
+    assert!(!workspace.join("lance").exists());
 }
 
 #[test]
 fn advance_json_emits_suggested_next() {
     let tmp = TempDir::new().unwrap();
-    init_workspace(&tmp);
-    create_prd(&tmp);
+    phase_workspace(&tmp);
 
     let output = forgeplan()
         .args(["phase-advance", "PRD-001", "--to", "validate", "--json"])
@@ -107,8 +111,7 @@ fn advance_json_emits_suggested_next() {
 #[test]
 fn advance_to_done_is_terminal() {
     let tmp = TempDir::new().unwrap();
-    init_workspace(&tmp);
-    create_prd(&tmp);
+    let workspace = phase_workspace(&tmp);
 
     forgeplan()
         .args(["phase-advance", "PRD-001", "--to", "done"])
@@ -117,20 +120,20 @@ fn advance_to_done_is_terminal() {
         .success()
         .stdout(predicate::str::contains("done"))
         .stdout(predicate::str::contains("terminal"));
+    assert!(!workspace.join("lance").exists());
 }
 
 #[test]
 fn advance_rejects_invalid_phase_value() {
     let tmp = TempDir::new().unwrap();
-    init_workspace(&tmp);
-    create_prd(&tmp);
-
     // clap value_enum should reject an unknown variant before our code runs.
     forgeplan()
         .args(["phase-advance", "PRD-001", "--to", "bogus"])
         .current_dir(tmp.path())
         .assert()
-        .failure();
+        .code(2)
+        .stderr(predicate::str::contains("bogus"));
+    assert!(!tmp.path().join(".forgeplan").exists());
 }
 
 #[test]
@@ -149,49 +152,15 @@ fn advance_without_workspace_errors_clearly() {
 
 #[test]
 fn phase_by_key_refuses_normalized_ambiguous_legacy_state() {
-    use forgeplan_core::db::store::{LanceStore, NewArtifact};
-
     let tmp = TempDir::new().unwrap();
-    init_workspace(&tmp);
-    let workspace = tmp.path().join(".forgeplan");
+    let workspace = forgeplan_core::workspace::init_workspace(tmp.path(), "phase-aliases").unwrap();
     let docs = [
         ("prd-alpha-k11111111111111111111111111111111", "PRD-001"),
         ("prd-beta-k22222222222222222222222222222222", "PRD-1"),
     ];
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let guard = forgeplan_core::workspace::acquire_workspace_lock(&workspace)
-                .await
-                .unwrap();
-            let store = LanceStore::open(&workspace).await.unwrap();
-            for (key, id) in docs {
-                let record = NewArtifact {
-                    canonical_key: key.to_string(),
-                    id: id.to_string(),
-                    kind: "prd".to_string(),
-                    status: "draft".to_string(),
-                    title: key.to_string(),
-                    body: "Phase alias regression.".to_string(),
-                    depth: "standard".to_string(),
-                    ..Default::default()
-                };
-                store
-                    .create_artifact_for_test(&guard, &record)
-                    .await
-                    .unwrap();
-                let stored = store.get_record(&guard, key).await.unwrap().unwrap();
-                forgeplan_core::projection::render_projection_record_with_body(
-                    &workspace,
-                    &stored,
-                    &[],
-                )
-                .await
-                .unwrap();
-            }
-        });
+    for (key, id) in docs {
+        create_prd(&workspace, id, key);
+    }
     let state = workspace.join("state");
     std::fs::create_dir_all(&state).unwrap();
     let legacy = state.join("PRD-001.yaml");
@@ -234,5 +203,7 @@ fn phase_by_key_refuses_normalized_ambiguous_legacy_state() {
     let keyed_after: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(&keyed).unwrap()).unwrap();
     assert_eq!(keyed_after["current_phase"].as_str(), Some("code"));
+    assert_eq!(keyed_after["history"].as_sequence().unwrap().len(), 1);
     assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+    assert!(!workspace.join("lance").exists());
 }

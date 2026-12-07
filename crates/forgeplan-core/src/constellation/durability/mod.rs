@@ -43,6 +43,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+pub(crate) mod rooted;
 pub mod store;
 
 #[cfg(not(windows))]
@@ -53,6 +54,8 @@ mod windows;
 mod windows_provider;
 
 pub use store::DurabilityTrackingStore;
+#[cfg(windows)]
+pub(crate) use windows::verify_local_ntfs_handle;
 #[cfg(windows)]
 pub(crate) use windows::{open_directory_no_reparse, read_mutable_file, replace_mutable_file};
 #[cfg(windows)]

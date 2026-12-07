@@ -406,13 +406,19 @@ impl VectorStorage for LanceDriver {
     async fn vector_search(
         &self,
         permit: &dyn WorkspaceReadPermit,
+        authorized: &crate::constellation::authority::AuthorizedWorkspace,
         query: &str,
         limit: usize,
+        deadline: std::time::Instant,
     ) -> anyhow::Result<Vec<VectorSearchHit>> {
-        self.read_store(permit)
-            .await?
-            .vector_search(permit, query, limit)
-            .await
+        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
+            let store = self.read_store(permit).await?;
+            store
+                .vector_search(authorized, query, limit, deadline)
+                .await
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("vector search deadline exceeded"))?
     }
 }
 
@@ -520,5 +526,117 @@ mod tests {
         let dyn_ref: &dyn StorageDriver = &driver;
         let artifacts = dyn_ref.list_artifacts(&permit, None).await.unwrap();
         assert!(artifacts.is_empty());
+    }
+    #[cfg(feature = "semantic-search")]
+    #[tokio::test]
+    async fn vector_storage_requires_read_permit_and_workspace_grant_and_honors_deadline() {
+        async fn authorized_workspace(
+            base: &std::path::Path,
+            name: &str,
+        ) -> (
+            std::path::PathBuf,
+            crate::constellation::authority::AuthorizedWorkspace,
+        ) {
+            let workspace = base.join(name).join(".forgeplan");
+            std::fs::create_dir_all(&workspace).unwrap();
+            for dir in crate::workspace::ARTIFACT_DIRS {
+                std::fs::create_dir_all(workspace.join(dir)).unwrap();
+            }
+            std::fs::write(
+                workspace.join("config.yaml"),
+                b"embedding:\n  model: bge-m3\n  chunk_size: 2000\n",
+            )
+            .unwrap();
+            let authorized = crate::constellation::runtime::setup_semantic_authority(
+                &workspace,
+                base,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+            (workspace, authorized)
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let (workspace, authorized) = authorized_workspace(temp.path(), "workspace").await;
+        let (foreign_workspace, foreign_authorized) =
+            authorized_workspace(temp.path(), "foreign-workspace").await;
+        let driver = LanceDriver::init(&workspace).await.unwrap();
+        assert!(driver.supports_vectors());
+        let permit = crate::workspace::lock::acquire_workspace_read_lock(&workspace)
+            .await
+            .unwrap();
+        let vector_storage: &dyn VectorStorage = &driver;
+
+        let foreign = vector_storage
+            .vector_search(
+                &permit,
+                &foreign_authorized,
+                "query",
+                1,
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            foreign
+                .to_string()
+                .contains("does not match the held workspace"),
+            "a foreign grant must be rejected before any profile lookup: {foreign}"
+        );
+        // The foreign fixture has a grant but no storage driver to initialize its lock.
+        drop(
+            crate::workspace::lock::acquire_workspace_lock(&foreign_workspace)
+                .await
+                .unwrap(),
+        );
+        let foreign_permit =
+            crate::workspace::lock::acquire_workspace_read_lock(&foreign_workspace)
+                .await
+                .unwrap();
+        let read_refusal = vector_storage
+            .vector_search(
+                &foreign_permit,
+                &authorized,
+                "query",
+                1,
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            read_refusal
+                .to_string()
+                .contains("read permit belongs to another workspace"),
+            "the driver must retain its ordinary read admission: {read_refusal}"
+        );
+
+        let deadline = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let expired = vector_storage
+            .vector_search(&permit, &authorized, "query", 1, deadline)
+            .await
+            .unwrap_err();
+        assert!(
+            expired.to_string().contains("deadline exceeded"),
+            "the caller's absolute deadline must reach the driver query: {expired}"
+        );
+
+        let unsupported = crate::driver::in_memory::InMemoryStore::new();
+        let unsupported: &dyn VectorStorage = &unsupported;
+        let error = unsupported
+            .vector_search(
+                &permit,
+                &authorized,
+                "query",
+                1,
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not support profile-bound vector search")
+        );
     }
 }

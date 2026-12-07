@@ -59,7 +59,7 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
             "_next_action": hints::primary_action(&hint_list),
             "hints": hint_list,
         });
-        println!("{}", serde_json::to_string_pretty(&body)?);
+        crate::json_envelope::emit_result(&body)?;
         return Ok(());
     }
 

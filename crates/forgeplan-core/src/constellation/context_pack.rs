@@ -13,16 +13,14 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
 
-use super::capture::parse_artifact_file;
+use super::capture::parse_canonical_captured_artifact;
 use super::federation::{
     QueryMode, SourceChannel, SourceRef, SourceSpec, failure_is_fatal, source_unavailable,
 };
-use super::jobs::DEFAULT_BODY_PREFIX_CHARS;
 use super::snapshot::ConstellationSnapshot;
 use super::{ConstellationError, sha256_hex};
 
@@ -131,6 +129,21 @@ pub struct ContextPack {
     pub mermaid_navigation: Option<String>,
 }
 
+/// Project a pack for public output without changing its internal source bindings.
+pub fn public_pack(pack: &ContextPack) -> ContextPack {
+    let mut public = pack.clone();
+    for source in &mut public.sources {
+        *source = super::federation::public_source(source);
+    }
+    for unit in &mut public.units {
+        unit.source = super::federation::public_source(&unit.source);
+    }
+    for failure in &mut public.failures {
+        *failure = super::federation::public_failure(failure);
+    }
+    public
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TraversalBounds {
     pub max_depth: usize,
@@ -222,52 +235,18 @@ fn terms_of(task: &str) -> Vec<String> {
     terms
 }
 
-type Packable = Arc<super::capture::ParsedArtifact>;
-
-/// Read every artifact in one live source via its markdown channel.
-async fn collect_live(
-    spec: &SourceSpec,
-) -> Result<(SourceRef, Vec<Packable>), super::federation::SourceFailure> {
-    let canonical = super::federation::resolve_source(spec)?;
-    let captured = super::capture::capture_canonical_census(
-        &super::capture::CaptureRequest::new(&canonical),
-        super::capture::CaptureLimits::default(),
-    )
-    .await
-    .map_err(|e| super::federation::SourceFailure {
-        path: spec.path.display().to_string(),
-        reason: format!("{e}"),
-    })?;
-    if !captured.is_complete() {
-        return Err(super::federation::SourceFailure {
-            path: spec.path.display().to_string(),
-            reason: format!(
-                "canonical source capture is incomplete: {:?}",
-                captured.diagnostics
-            ),
-        });
-    }
-    let source = SourceRef {
-        source_id: format!(
-            "src:{}",
-            &sha256_hex(canonical.to_string_lossy().as_bytes())[..16]
-        ),
-        path: canonical.display().to_string(),
-        channel: SourceChannel::Markdown,
-        version_key: captured.source_set_digest.clone(),
-        source_set_digest: Some(captured.source_set_digest.clone()),
-    };
-    let docs = captured.artifacts;
-    Ok((source, docs))
-}
+type Packable = Arc<super::capture::CanonicalArtifact>;
 
 /// Every artifact in a snapshot source, parsed from pinned git objects.
 fn collect_snapshot(
     entry: &super::snapshot::SnapshotSourceEntry,
+    operation: &mut super::capture::CaptureBudget,
 ) -> Result<(SourceRef, Vec<Packable>), String> {
-    let repo = PathBuf::from(&entry.checkout_root);
-    let names =
-        super::snapshot::list_files_at(&repo, &entry.git_oid).map_err(|e| format!("{e}"))?;
+    let root =
+        super::snapshot::open_snapshot_source(entry, operation).map_err(|e| format!("{e}"))?;
+    let mut budget = operation.snapshot_source();
+    let names = super::snapshot::list_files_at(&root, &mut budget, &entry.git_oid)
+        .map_err(|e| format!("{e}"))?;
     let source = SourceRef {
         source_id: format!(
             "src:{}",
@@ -282,12 +261,20 @@ fn collect_snapshot(
         source_set_digest: None,
     };
     let mut docs = Vec::new();
+    let mut digest = super::snapshot::SnapshotDigest::new();
     let mut canonical_keys = HashSet::new();
     for rel in names {
-        let bytes = super::snapshot::read_file_at(&repo, &entry.git_oid, &rel)
+        let bytes = super::snapshot::read_file_at(&root, &mut budget, &entry.git_oid, &rel)
             .map_err(|e| format!("{e}"))?;
-        let p = parse_artifact_file(&rel, Arc::from(&bytes[..]), DEFAULT_BODY_PREFIX_CHARS)
+        digest.observe(&rel, &bytes);
+        let p = parse_canonical_captured_artifact(&rel, bytes)
             .map_err(|error| format!("artifact {rel} could not be parsed: {error}"))?;
+        if !p.diagnostics.is_empty() {
+            return Err(format!(
+                "artifact {rel} has diagnostics: {:?}",
+                p.diagnostics
+            ));
+        }
         if !canonical_keys.insert(p.canonical_key.clone()) {
             return Err(format!(
                 "snapshot contains conflicting canonical key `{}`",
@@ -296,6 +283,8 @@ fn collect_snapshot(
         }
         docs.push(Arc::new(p));
     }
+    digest.verify(entry).map_err(|e| format!("{e}"))?;
+    budget.finish().map_err(|e| format!("{e}"))?;
     Ok((source, docs))
 }
 
@@ -938,26 +927,55 @@ pub async fn pack_live(
     mode: QueryMode,
     measure: &(dyn Fn(&ContextPack) -> Result<usize, String> + Send + Sync),
 ) -> Result<ContextPack, ConstellationError> {
+    let mut budget = super::capture::CaptureBudget::default();
+    let selected = super::federation::bind_ad_hoc_sources(specs, &mut budget);
+    pack_registered(&selected, task, options, mode, measure, &mut budget).await
+}
+
+/// Pack canonical bytes captured beneath registry-bound roots.
+pub async fn pack_registered(
+    selected: &super::federation::RegisteredSources,
+    task: &str,
+    options: &PackOptions,
+    mode: QueryMode,
+    measure: &(dyn Fn(&ContextPack) -> Result<usize, String> + Send + Sync),
+    budget: &mut super::capture::CaptureBudget,
+) -> Result<ContextPack, ConstellationError> {
     validate_options(options)?;
     if task.len() > 32768 {
         return Err(pack_error("task exceeds 32768 UTF-8 bytes"));
     }
     let mut sources = Vec::new();
     let mut failures = Vec::new();
-    for spec in specs {
-        match collect_live(spec).await {
+    for binding in &selected.bindings {
+        let result = match super::federation::select_registered_source(binding, budget).await {
+            Ok(basis) if basis.census().is_complete() => {
+                let source = super::federation::registered_source_ref(binding, &basis);
+                Ok((source, basis.census().artifacts().to_vec()))
+            }
+            Ok(_) => Err(super::federation::SourceFailure {
+                path: binding.spec.path.display().to_string(),
+                reason: "canonical source capture is incomplete".into(),
+            }),
+            Err(failure) => Err(failure),
+        };
+        match result {
             Ok(pair) => sources.push(pair),
-            Err(f) => {
-                if failure_is_fatal(spec, mode) {
-                    return Err(source_unavailable(&f));
+            Err(failure) => {
+                if failure_is_fatal(&binding.spec, mode) {
+                    return Err(source_unavailable(&failure));
                 }
-                failures.push(f);
+                failures.push(failure);
             }
         }
     }
     let basis_context = format!(
         "{mode:?}:{:?}",
-        specs.iter().map(|s| (&s.path, s.role)).collect::<Vec<_>>()
+        selected
+            .bindings
+            .iter()
+            .map(|binding| (&binding.spec.path, binding.spec.role))
+            .collect::<Vec<_>>()
     );
     build_pack(task, options, sources, failures, &basis_context, measure)
 }
@@ -982,8 +1000,9 @@ pub fn pack_snapshot(
             reason: format!("source was not pinned: {}", s.reason),
         })
         .collect();
+    let mut operation = super::capture::CaptureBudget::default();
     for entry in &snapshot.sources {
-        match collect_snapshot(entry) {
+        match collect_snapshot(entry, &mut operation) {
             Ok(pair) => sources.push(pair),
             Err(reason) => failures.push(super::federation::SourceFailure {
                 path: entry.source_path.clone(),
@@ -1108,6 +1127,37 @@ Fonts, colors and spacing. No backend concerns here.
     }
 
     #[tokio::test]
+    async fn public_pack_keeps_identity_without_disclosing_checkout_path() {
+        let ws = ws_root();
+        let pack = pack_live(
+            &[SourceSpec::new(ws.path().join(".forgeplan"))],
+            "auth",
+            10_000,
+            QueryMode::Strict,
+        )
+        .await
+        .unwrap();
+        let public = public_pack(&pack);
+        assert!(!public.units.is_empty());
+        assert_eq!(public.sources[0].path, ".");
+        assert_eq!(public.units[0].source.path, ".");
+        assert_eq!(
+            public.units[0].source.source_id,
+            pack.units[0].source.source_id
+        );
+        assert_eq!(
+            public.units[0].source.version_key,
+            pack.units[0].source.version_key
+        );
+        assert!(
+            !serde_json::to_string(&public)
+                .unwrap()
+                .contains(ws.path().to_str().unwrap())
+        );
+        assert_ne!(pack.sources[0].path, ".");
+    }
+
+    #[tokio::test]
     async fn unit_preserves_complete_unicode_body_and_span() {
         let ws = ws_root();
         let content = format!(
@@ -1212,7 +1262,6 @@ Fonts, colors and spacing. No backend concerns here.
             .unwrap();
         assert_eq!(partial.failures.len(), 1);
         assert_eq!(partial.failures[0].path, bad_root.display().to_string());
-        assert!(partial.failures[0].reason.contains("adrs/BROKEN.md"));
         assert_eq!(partial.sources.len(), 1);
         assert!(
             partial
@@ -1258,7 +1307,6 @@ Fonts, colors and spacing. No backend concerns here.
             .unwrap();
         assert_eq!(partial.failures.len(), 1);
         assert_eq!(partial.failures[0].path, bad_root.display().to_string());
-        assert!(partial.failures[0].reason.contains("IdentityCollision"));
         assert_eq!(partial.sources.len(), 1);
         assert!(
             partial

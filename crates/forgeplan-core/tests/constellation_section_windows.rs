@@ -33,7 +33,7 @@ fn artifact(body: &str) -> ParsedArtifact {
         kind: "prd".to_string(),
         status: "draft".to_string(),
         title: "Auth".to_string(),
-        body: std::sync::Arc::from(body),
+        body: forgeplan_core::constellation::capture::CapturedText::try_copy_from(body).unwrap(),
         depth: Some("standard".to_string()),
         author: None,
         parent_epic: None,
@@ -45,7 +45,10 @@ fn artifact(body: &str) -> ParsedArtifact {
         frontmatter: Default::default(),
         relative_path: "prds/PRD-001-auth.md".to_string(),
         outgoing: Default::default(),
-        raw_bytes: std::sync::Arc::from(body.as_bytes()),
+        raw_bytes: forgeplan_core::constellation::capture::CapturedBytes::try_copy_from(
+            body.as_bytes(),
+        )
+        .unwrap(),
         source_digest: "sd".to_string(),
         input_digest: "id".to_string(),
         profile_id: None,
@@ -502,6 +505,7 @@ fn view_with(resolution: &LayoutResolution, sections: Vec<CapturedSection>) -> C
         evaluated_at: "2026-10-21T00:00:00.000Z".to_string(),
         source_set_digest: "srcset".to_string(),
         config_digest: "cfg".to_string(),
+        config_disposition: forgeplan_core::constellation::capture::ConfigDisposition::Present,
         layout: resolution.layout(),
         tokenizer: resolution.tokenizer().cloned(),
         body_prefix_chars: 2000,

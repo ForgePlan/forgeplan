@@ -595,6 +595,16 @@ pub async fn run(args: MigrateDryRunArgs) -> anyhow::Result<i32> {
     let forgeplan_dir = match resolve_forgeplan_dir(args.workspace.as_deref()) {
         Ok(p) => p,
         Err(e) => {
+            if args.json {
+                let message = format!("{e:#}");
+                let legacy = serde_json::json!({"ok": false, "error": message});
+                crate::json_envelope::emit_failure(
+                    &legacy,
+                    "workspace_unavailable",
+                    &message,
+                    &serde_json::Map::new(),
+                )?;
+            }
             eprintln!("Error: {e}");
             return Ok(2);
         }
@@ -603,6 +613,16 @@ pub async fn run(args: MigrateDryRunArgs) -> anyhow::Result<i32> {
     let (records, scan_errors) = match discover_artifacts(&forgeplan_dir) {
         Ok(v) => v,
         Err(e) => {
+            if args.json {
+                let message = format!("{e:#}");
+                let legacy = serde_json::json!({"ok": false, "error": message});
+                crate::json_envelope::emit_failure(
+                    &legacy,
+                    "artifact_discovery_failed",
+                    &message,
+                    &serde_json::Map::new(),
+                )?;
+            }
             eprintln!("Error: {e}");
             return Ok(2);
         }
@@ -610,13 +630,6 @@ pub async fn run(args: MigrateDryRunArgs) -> anyhow::Result<i32> {
 
     let report = build_report(forgeplan_dir, records, scan_errors);
     let json = render_json(&report, args.auto_suffix);
-
-    if args.json {
-        let s = serde_json::to_string_pretty(&json)?;
-        println!("{s}");
-    } else {
-        println!("{}", render_human_summary(&report));
-    }
 
     if let Some(out_path) = args.output.as_deref() {
         let s = serde_json::to_string_pretty(&json)?;
@@ -627,6 +640,12 @@ pub async fn run(args: MigrateDryRunArgs) -> anyhow::Result<i32> {
         }
         fs::write(out_path, s)?;
         eprintln!("Wrote JSON report to {}", out_path.display());
+    }
+
+    if args.json {
+        crate::json_envelope::emit_result(&json)?;
+    } else {
+        println!("{}", render_human_summary(&report));
     }
 
     let exit_code = if report.has_collisions() { 1 } else { 0 };

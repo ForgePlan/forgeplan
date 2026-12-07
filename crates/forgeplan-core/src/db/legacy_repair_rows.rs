@@ -1,14 +1,17 @@
 //! Pure preparation of legacy identity-repair rows. Publication belongs to the
 //! guarded recovery transaction, not this module.
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use arrow_array::{Array, LargeStringArray, RecordBatch, StringArray};
 
 use super::{convert, migrate, schema, store};
+#[cfg(test)]
+use crate::artifact::identity_repair::ValidatedLegacyRepair;
 use crate::artifact::identity_repair::{
-    JournalStatus, LegacyIdentityMapping, ValidatedLegacyRepair,
+    JournalStatus, LegacyIdentityMapping, RootedValidatedLegacyRepair,
 };
 use migrate::{IdentityV5Document, IdentityV5Marker, IdentityV5SemanticProtocol, IdentityV5Source};
 
@@ -438,8 +441,96 @@ fn attributed_pairs(
     }
 }
 
+trait RepairSourceProof: Sync {
+    fn revalidate_source(&self) -> Result<()>;
+    fn source_at(
+        &self,
+        operation_time: &str,
+    ) -> impl Future<Output = Result<IdentityV5Source>> + Send;
+    fn has_embedding_config(&self) -> impl Future<Output = Result<bool>> + Send;
+    fn mappings(&self) -> Result<(JournalStatus, Vec<LegacyIdentityMapping>)>;
+    fn predecessor_mappings(&self) -> Result<Option<Vec<LegacyIdentityMapping>>>;
+}
+
+#[cfg(test)]
+impl RepairSourceProof for ValidatedLegacyRepair<'_> {
+    fn revalidate_source(&self) -> Result<()> {
+        self.revalidate(self.workspace())
+    }
+    async fn source_at(&self, operation_time: &str) -> Result<IdentityV5Source> {
+        migrate::read_identity_v5_source_at(self.workspace(), operation_time).await
+    }
+    async fn has_embedding_config(&self) -> Result<bool> {
+        Ok(crate::workspace::load_config(self.workspace())?
+            .embedding
+            .is_some())
+    }
+    fn mappings(&self) -> Result<(JournalStatus, Vec<LegacyIdentityMapping>)> {
+        self.identity_mappings()
+    }
+    fn predecessor_mappings(&self) -> Result<Option<Vec<LegacyIdentityMapping>>> {
+        self.linked_predecessor_postimage_mappings()
+    }
+}
+
+impl RepairSourceProof for RootedValidatedLegacyRepair<'_, '_> {
+    fn revalidate_source(&self) -> Result<()> {
+        self.revalidate()
+    }
+    async fn source_at(&self, operation_time: &str) -> Result<IdentityV5Source> {
+        let (capture, _) = migrate::capture_identity_v5_source_rooted(
+            self.root(),
+            self.workspace(),
+            &mut crate::constellation::capture::CaptureBudget::until(self.deadline()),
+        )
+        .await?;
+        migrate::identity_v5_source_from_capture_at(&capture, operation_time)
+    }
+    async fn has_embedding_config(&self) -> Result<bool> {
+        let (capture, _) = migrate::capture_identity_v5_source_rooted(
+            self.root(),
+            self.workspace(),
+            &mut crate::constellation::capture::CaptureBudget::until(self.deadline()),
+        )
+        .await?;
+        let bytes = capture
+            .config_bytes()
+            .ok_or_else(|| anyhow::anyhow!("workspace config is missing"))?;
+        Ok(crate::workspace::init::decode_config(bytes)?
+            .embedding
+            .is_some())
+    }
+    fn mappings(&self) -> Result<(JournalStatus, Vec<LegacyIdentityMapping>)> {
+        self.identity_mappings()
+    }
+    fn predecessor_mappings(&self) -> Result<Option<Vec<LegacyIdentityMapping>>> {
+        self.linked_predecessor_postimage_mappings()
+    }
+}
+
+pub(crate) async fn prepare_rooted(
+    proof: &RootedValidatedLegacyRepair<'_, '_>,
+    old_rows: &[Vec<RecordBatch>; 3],
+    marker: Option<&IdentityV5Marker>,
+    source: &IdentityV5Source,
+    operation_time: &str,
+) -> Result<PreparedRepairRows> {
+    prepare_with_proof(proof, old_rows, marker, source, operation_time).await
+}
+
+#[cfg(test)]
 pub(crate) async fn prepare(
     proof: &ValidatedLegacyRepair<'_>,
+    old_rows: &[Vec<RecordBatch>; 3],
+    marker: Option<&IdentityV5Marker>,
+    source: &IdentityV5Source,
+    operation_time: &str,
+) -> Result<PreparedRepairRows> {
+    prepare_with_proof(proof, old_rows, marker, source, operation_time).await
+}
+
+async fn prepare_with_proof(
+    proof: &impl RepairSourceProof,
     old_rows: &[Vec<RecordBatch>; 3],
     marker: Option<&IdentityV5Marker>,
     source: &IdentityV5Source,
@@ -448,8 +539,8 @@ pub(crate) async fn prepare(
     if operation_time.is_empty() {
         bail!("repair operation timestamp is empty");
     }
-    proof.revalidate(proof.workspace())?;
-    let actual = migrate::read_identity_v5_source_at(proof.workspace(), operation_time).await?;
+    proof.revalidate_source()?;
+    let actual = proof.source_at(operation_time).await?;
     if actual.source_digest != source.source_digest
         || actual.documents.len() != source.documents.len()
         || actual
@@ -474,9 +565,7 @@ pub(crate) async fn prepare(
             .is_some_and(|column| (0..row.num_rows()).any(|i| !column.is_null(i)))
     });
     if has_old_vector
-        && crate::workspace::load_config(proof.workspace())?
-            .embedding
-            .is_none()
+        && !proof.has_embedding_config().await?
         && marker.and_then(|value| value.embeddings.as_ref()).is_none()
     {
         bail!(
@@ -484,7 +573,7 @@ pub(crate) async fn prepare(
         );
     }
     let v5 = marker.is_some();
-    let (status, mappings) = proof.identity_mappings()?;
+    let (status, mappings) = proof.mappings()?;
     let applying = match status {
         JournalStatus::CanonicalCommittedIndexPending => true,
         JournalStatus::RolledBackIndexPending => false,
@@ -514,7 +603,7 @@ pub(crate) async fn prepare(
     // A reviewed successor may encounter rows from its exact linked
     // predecessor even though rollback restored the source preimages.
     let predecessor_mappings = if applying && v5 {
-        proof.linked_predecessor_postimage_mappings()?
+        proof.predecessor_mappings()?
     } else {
         None
     };
@@ -760,8 +849,8 @@ pub(crate) async fn prepare(
         embeddings: marker.and_then(|old| old.embeddings.clone()),
         semantic,
     };
-    proof.revalidate(proof.workspace())?;
-    let after = migrate::read_identity_v5_source_at(proof.workspace(), operation_time).await?;
+    proof.revalidate_source()?;
+    let after = proof.source_at(operation_time).await?;
     if after.source_digest != source.source_digest {
         bail!("identity source changed during row preparation");
     }
@@ -936,8 +1025,7 @@ mod tests {
             };
             let outcome = identity_repair::apply_repair_plan(&ws, &plan).unwrap();
             let saved = std::fs::read(&child_file).unwrap();
-            let result =
-                store::LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id).await;
+            let result = store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id).await;
             if wrong_indexed_parent {
                 assert!(result.is_err());
                 assert_eq!(

@@ -8,6 +8,8 @@
 use chrono::Duration;
 use console::style;
 use forgeplan_core::activity::query::{QueryFilter, query};
+use forgeplan_core::activity::{FederationIdentity, LogScope};
+use forgeplan_core::constellation::registry;
 use forgeplan_core::hints::{self, Hint};
 use forgeplan_core::workspace;
 
@@ -22,10 +24,38 @@ pub async fn run(
     status: Option<&str>,
     limit: u32,
     json: bool,
+    constellation: Option<&str>,
+    server: bool,
 ) -> anyhow::Result<()> {
-    let cwd = std::env::current_dir()?;
-    let ws = workspace::find_workspace(&cwd)
-        .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?;
+    let ws =
+        if constellation.is_none() && !server {
+            let cwd = std::env::current_dir()?;
+            Some(workspace::find_workspace(&cwd).ok_or_else(|| {
+                anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first.")
+            })?)
+        } else {
+            None
+        };
+    if server && constellation.is_some() {
+        anyhow::bail!("--server and --constellation are mutually exclusive");
+    }
+    let registry_identity = if constellation.is_some() {
+        Some(FederationIdentity::new(&registry::default_registry_path()?)?)
+    } else {
+        None
+    };
+    let scope = match (ws.as_deref(), registry_identity.as_ref(), constellation) {
+        (Some(ws), _, _) => LogScope::Project(ws),
+        (_, Some(identity), Some(name)) => LogScope::Constellation {
+            registry: identity.as_path(),
+            name,
+        },
+        _ => LogScope::Server,
+    };
+    if let Some(ws) = ws.as_deref() {
+        workspace::ensure_project_workspace_dir(ws)?;
+        workspace::load_config(ws)?;
+    }
 
     let since = since_hours.clamp(1, 720);
     let limit = limit.clamp(1, 5000) as usize;
@@ -51,7 +81,8 @@ pub async fn run(
         limit: Some(limit),
     };
 
-    let result = query(&ws, &filter).await?;
+    let home = forgeplan_core::activity::LogHome::for_current_user()?;
+    let result = query(&home, scope, &filter).await?;
 
     // Build hints — actionable next step depending on whether results are present.
     //
@@ -86,7 +117,7 @@ pub async fn run(
             "_next_action": hints::primary_action(&hint_list),
             "hints": hint_list,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

@@ -8,6 +8,7 @@
 //! to the real user profile.
 
 use assert_cmd::Command;
+use forgeplan_core::constellation::federation::{SourceSpec, spec_source_id};
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -216,48 +217,46 @@ fn constellation_doctor_reports_health() {
     let a = workspace();
     let b = workspace();
 
-    cmd(&home, a.path(), &["constellation", "create", "mine"]);
-    cmd(
-        &home,
-        a.path(),
-        &[
-            "constellation",
-            "add",
-            a.path().join(".forgeplan").to_str().unwrap(),
-        ],
-    );
-    cmd(
-        &home,
-        a.path(),
-        &[
-            "constellation",
-            "add",
-            b.path().join(".forgeplan").to_str().unwrap(),
-        ],
-    );
+    let (ok, _, err) = cmd(&home, a.path(), &["constellation", "create", "mine"]);
+    assert!(ok, "create: {err}");
+    let mut ids = Vec::new();
+    for source in [&a, &b] {
+        let path = source.path().join(".forgeplan");
+        ids.push(spec_source_id(&SourceSpec::new(&path)).unwrap());
+        let (ok, _, err) = cmd(
+            &home,
+            a.path(),
+            &["constellation", "add", path.to_str().unwrap()],
+        );
+        assert!(ok, "add: {err}");
+    }
 
     let (ok, out, err) = cmd(&home, a.path(), &["constellation", "doctor"]);
     assert!(ok, "doctor: {err}");
-    assert!(
-        out.contains("ok")
-            || out.contains("reachable")
-            || out.contains("✓")
-            || out.contains("healthy"),
-        "doctor must report a healthy source; got:\n{out}"
-    );
+    for id in &ids {
+        assert!(
+            out.lines()
+                .any(|line| line.starts_with(&format!("healthy [mine] {id} @ "))),
+            "doctor must report {id} as healthy; got:\n{out}"
+        );
+    }
 
-    // Delete B and re-doctor — the unreachable path must surface.
-    let b_path = b.path().join(".forgeplan").to_str().unwrap().to_string();
+    // The vanished source's ID must survive the outage, without printing its path.
+    let b_path = b.path().canonicalize().unwrap();
     drop(b);
-    let (_ok, out, _) = cmd(&home, a.path(), &["constellation", "doctor"]);
+    let (ok, out, err) = cmd(&home, a.path(), &["constellation", "doctor"]);
+    assert!(ok, "doctor: {err}");
     assert!(
-        out.contains(&b_path)
-            && (out.contains("unreachable")
-                || out.contains("missing")
-                || out.contains("error")
-                || out.contains("✗")),
+        out.lines()
+            .any(|line| line == format!("unavailable [mine] {} @ unknown", ids[1])),
         "doctor must flag the deleted source; got:\n{out}"
     );
+    assert!(
+        out.lines()
+            .any(|line| line.starts_with(&format!("healthy [mine] {} @ ", ids[0]))),
+        "doctor must still report the readable source; got:\n{out}"
+    );
+    assert!(!out.contains(b_path.to_str().unwrap()), "{out}");
 }
 
 // ── cross-source identity ─────────────────────────────────────────────────
@@ -373,6 +372,36 @@ fn constellation_graph_qualifies_nodes_by_source() {
     );
     cmd(&home, a.path(), &["index"]);
     cmd(&home, b.path(), &["index"]);
+    let fp = a.path().join(".forgeplan");
+    for (path, contents) in [
+        (
+            "adrs/ADR-911-first.md",
+            "---\nid: ADR-911\nslug: adr-edge-first\nkind: adr\nstatus: active\ntitle: First candidate\n---\n\nFirst.\n",
+        ),
+        (
+            "adrs/ADR-911-second.md",
+            "---\nid: ADR-911\nslug: adr-edge-second\nkind: adr\nstatus: active\ntitle: Second candidate\n---\n\nSecond.\n",
+        ),
+        (
+            "prds/PRD-911-edge.md",
+            "---\nid: PRD-911\nslug: prd-edge-source\nkind: prd\nstatus: draft\ntitle: Edge source\nlinks:\n  - target: ADR-911\n    relation: based_on\n---\n\nSource.\n",
+        ),
+    ] {
+        std::fs::write(fp.join(path), contents).unwrap();
+    }
+
+    let (ok, graph_json, err) = cmd(&home, a.path(), &["constellation", "graph", "--json"]);
+    assert!(ok, "graph JSON: {err}");
+    let graph: serde_json::Value = serde_json::from_str(&graph_json).unwrap();
+    let edges = graph["edges"].as_array().unwrap();
+    let edge = edges
+        .iter()
+        .find(|edge| edge["from"] == "prd-edge-source")
+        .unwrap();
+    assert_eq!(edge["target"], "ADR-911");
+    assert!(edge["resolved"].is_null(), "{graph}");
+    assert!(edge["resolved_source_id"].is_null(), "{graph}");
+    assert_eq!(edge["unresolved_reason"], "missing_or_ambiguous");
 
     let (ok, out, err) = cmd(&home, a.path(), &["constellation", "graph"]);
     assert!(ok, "graph: {err}");

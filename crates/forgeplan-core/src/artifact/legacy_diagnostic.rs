@@ -82,6 +82,7 @@ impl VerifiedLegacyDiagnostic<'_> {
 
     /// A verified diagnostic is issued only after detecting a collision in
     /// the complete recursive source inventory.
+    #[cfg(test)]
     pub fn has_identity_collisions(&self) -> bool {
         true
     }
@@ -486,6 +487,196 @@ async fn capture(proof: &ValidatedLegacyRepair<'_>) -> Result<Snapshot> {
     })
 }
 
+fn capture_rooted(
+    proof: &crate::artifact::identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+) -> Result<Snapshot> {
+    use crate::artifact::identity_repair::{census_workspace_rooted, rooted_required_file};
+    proof.revalidate()?;
+    let census = census_workspace_rooted(proof.root(), proof.deadline())?;
+    ensure!(
+        census.inventory_digest == proof.source_digest(),
+        "workspace inventory changed"
+    );
+    let mut files = BTreeMap::new();
+    let mut parsed = Vec::new();
+    let evaluated_at = chrono::Utc::now().to_rfc3339();
+    for document in &census.documents {
+        let bytes = rooted_required_file(proof.root().dir(), &document.relative_path)?;
+        ensure!(
+            sha256_hex(&bytes) == document.hashes.file_sha256,
+            "source changed during diagnostic"
+        );
+        let text = std::str::from_utf8(&bytes)?;
+        let item = crate::db::migrate::parse_identity_v5_document(
+            &document.relative_path,
+            text,
+            &evaluated_at,
+        )
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "invalid diagnostic document {}: {error}",
+                document.relative_path
+            )
+        })?;
+        ensure!(
+            files
+                .insert(document.relative_path.clone(), bytes)
+                .is_none(),
+            "duplicate source path"
+        );
+        parsed.push(item);
+    }
+    let candidates: Vec<_> = parsed
+        .iter()
+        .map(|d| ArtifactCandidate {
+            canonical_key: d.canonical_key.clone(),
+            display_id: d.display_id.clone(),
+            title: d.title.clone(),
+            relative_path: PathBuf::from(&d.relative_path),
+        })
+        .collect();
+    let mut groups = BTreeMap::<&str, usize>::new();
+    for candidate in &candidates {
+        *groups.entry(&candidate.canonical_key).or_default() += 1;
+    }
+    ensure!(
+        groups.values().any(|count| *count > 1),
+        "diagnostic requires duplicate canonical keys"
+    );
+    let by_path: BTreeMap<_, _> = parsed
+        .iter()
+        .map(|item| (item.relative_path.as_str(), item))
+        .collect();
+    ensure!(
+        by_path.len() == files.len(),
+        "diagnostic source paths are ambiguous"
+    );
+    let mut digest = Sha256::new();
+    let mut documents = BTreeMap::new();
+    for (path, bytes) in &files {
+        let item = by_path
+            .get(path.as_str())
+            .context("source missing from v5 inventory")?;
+        let text = std::str::from_utf8(bytes)?;
+        let links = link_entries(text)?;
+        let parent = parent_epic_target(text)?;
+        ensure!(
+            links
+                .iter()
+                .map(|link| (link.target.as_str(), link.relation.as_str()))
+                .eq(item
+                    .links
+                    .iter()
+                    .map(|(target, relation)| (target.as_str(), relation.as_str())))
+                && parent == item.parent_epic,
+            "source reference parsers disagree: {path}"
+        );
+        let mut references = Vec::new();
+        for link in &links {
+            references.push(occurrence(
+                "links",
+                link.occurrence,
+                &link.target,
+                &link.relation,
+                &candidates,
+            )?);
+        }
+        if let Some(parent) = parent {
+            references.push(occurrence("parent_epic", 0, &parent, "", &candidates)?);
+        }
+        digest.update(path.as_bytes());
+        digest.update([0u8]);
+        digest.update(Sha256::digest(bytes));
+        documents.insert(
+            path.clone(),
+            Document {
+                canonical_key: item.canonical_key.clone(),
+                display_id: item.display_id.clone(),
+                title: item.title.clone(),
+                sha256: sha256_hex(bytes),
+                references,
+            },
+        );
+    }
+    let source_digest = crate::constellation::hex_encode(&digest.finalize());
+    let mut sidecars = BTreeMap::new();
+    for sidecar in &census.sidecars {
+        let path = &sidecar.relative_path;
+        let bytes = rooted_required_file(proof.root().dir(), path)?;
+        ensure!(
+            sha256_hex(&bytes) == sidecar.file_sha256,
+            "sidecar changed during diagnostic"
+        );
+        let value = if path.ends_with(".md") {
+            serde_yaml::to_value(effective_frontmatter(std::str::from_utf8(&bytes)?)?)?
+        } else {
+            serde_yaml::from_slice(&bytes)?
+        };
+        if path.starts_with("claims/") || path.starts_with("state/") {
+            let mapping = value
+                .as_mapping()
+                .with_context(|| format!("sidecar {path} is not a mapping"))?;
+            let identity_field = if path.starts_with("claims/") {
+                "id"
+            } else {
+                "artifact_id"
+            };
+            ensure!(
+                mapping
+                    .get(serde_yaml::Value::String(identity_field.to_owned()))
+                    .and_then(serde_yaml::Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "sidecar {path} has invalid {identity_field}"
+            );
+            if let Some(key) = mapping.get(serde_yaml::Value::String("canonical_key".into())) {
+                ensure!(
+                    key.is_null() || key.as_str().is_some_and(|s| !s.trim().is_empty()),
+                    "sidecar {path} has invalid canonical_key"
+                );
+            }
+        }
+        let mut occurrences = Vec::new();
+        let stem = Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("invalid sidecar filename")?;
+        sidecar_values(
+            &serde_yaml::Value::String(stem.to_owned()),
+            "$filename",
+            &candidates,
+            &mut occurrences,
+        )?;
+        sidecar_values(&value, "", &candidates, &mut occurrences)?;
+        ensure!(
+            sidecars
+                .insert(
+                    path.clone(),
+                    Sidecar {
+                        sha256: sha256_hex(&bytes),
+                        occurrences
+                    }
+                )
+                .is_none(),
+            "duplicate sidecar path"
+        );
+    }
+    ensure!(
+        documents.keys().all(|path| !sidecars.contains_key(path)),
+        "overlapping inventory paths"
+    );
+    proof.revalidate()?;
+    Ok(Snapshot {
+        version: 1,
+        workspace: proof.workspace().to_path_buf(),
+        transaction: proof.journal_id().to_owned(),
+        journal_digest: proof.journal_digest().to_owned(),
+        inventory_digest: census.inventory_digest,
+        source_digest,
+        documents,
+        sidecars,
+    })
+}
+
 fn read_regular(path: &Path) -> Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
@@ -505,6 +696,7 @@ fn sync_dirs(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn publish(dir: &Path, bytes: &[u8]) -> Result<()> {
     let target = dir.join(SNAPSHOT_NAME);
     let mut staging = tempfile::NamedTempFile::new_in(dir)?;
@@ -532,27 +724,23 @@ fn publish(dir: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn verified<'g>(
+async fn verify_snapshot<'g>(
     proof: &'g ValidatedLegacyRepair<'_>,
-    write: bool,
+    dir: &Path,
+    expected: Snapshot,
+    bytes: &[u8],
 ) -> Result<VerifiedLegacyDiagnostic<'g>> {
-    let dir = transaction_dir(proof.workspace(), proof.journal_id())?;
-    let expected = capture(proof).await?;
-    let bytes = serde_json::to_vec(&expected)?;
-    if write {
-        publish(&dir, &bytes)?;
-    }
     let actual = read_regular(&dir.join(SNAPSHOT_NAME))?;
     let decoded: Snapshot =
         serde_json::from_slice(&actual).context("invalid diagnostic snapshot")?;
     ensure!(
-        decoded == expected && actual == bytes,
+        decoded == expected && actual.as_slice() == bytes,
         "diagnostic snapshot does not match current transaction and source"
     );
     // A crash may have occurred after publication but before its directory
     // sync. Re-establish durability even when this is a read-only retry.
     File::open(dir.join(SNAPSHOT_NAME))?.sync_all()?;
-    sync_dirs(&dir)?;
+    sync_dirs(dir)?;
     // Recheck after I/O; no proof escapes if the source or journal changed.
     ensure!(
         capture(proof).await? == expected,
@@ -568,7 +756,91 @@ async fn verified<'g>(
     })
 }
 
+/// Proof of an exactly recaptured, durably published collision diagnostic.
+pub(crate) struct RootedVerifiedDiagnostic<'g> {
+    journal_digest: String,
+    inventory_digest: String,
+    snapshot_digest: String,
+    _guard: PhantomData<&'g ()>,
+}
+
+impl RootedVerifiedDiagnostic<'_> {
+    pub(crate) fn snapshot_digest(&self) -> &str {
+        &self.snapshot_digest
+    }
+    pub(crate) fn matches_repair(
+        &self,
+        proof: &crate::artifact::identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+    ) -> bool {
+        self.journal_digest == proof.journal_digest()
+            && self.inventory_digest == proof.source_digest()
+    }
+}
+
+pub(crate) fn write_legacy_diagnostic_rooted<'g>(
+    proof: &'g crate::artifact::identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+) -> Result<RootedVerifiedDiagnostic<'g>> {
+    use std::ffi::OsStr;
+    proof.revalidate()?;
+    let expected = capture_rooted(proof)?;
+    let bytes = serde_json::to_vec(&expected)?;
+    let workspace = proof.root().write_dir()?;
+    let journals = workspace
+        .open_dir(OsStr::new("identity-repair"))?
+        .context("repair journal root missing")?;
+    let dir = journals
+        .open_dir(OsStr::new(proof.journal_id()))?
+        .context("repair journal missing")?;
+    let gate = crate::constellation::source_root::deadline_gate(proof.deadline());
+    if dir
+        .open_publication_read(OsStr::new(SNAPSHOT_NAME), false, &gate)?
+        .is_absent()
+    {
+        let name = format!(".diagnostic-{:016x}.tmp", rand::random::<u64>());
+        let mut file = dir.create_file_new(OsStr::new(&name))?;
+        let result = (|| -> Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            proof.revalidate()?;
+            dir.rename_to(OsStr::new(&name), &dir, OsStr::new(SNAPSHOT_NAME), false)?;
+            dir.sync()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = dir.remove_file(OsStr::new(&name));
+        }
+        result?;
+    }
+    // A legitimate pre-existing snapshot — single-link or a proven documented
+    // two-name remnant — is only read, revalidated and synced here; its inode
+    // is never written and no duplicate snapshot is created.
+    let mut file = dir
+        .open_publication_read(OsStr::new(SNAPSHOT_NAME), true, &gate)?
+        .into_file()
+        .context("diagnostic snapshot disappeared")?;
+    let actual = crate::constellation::source_root::read_gated(&mut file, &gate)?;
+    ensure!(
+        actual == bytes,
+        "diagnostic snapshot differs from held source"
+    );
+    file.sync_all()?;
+    dir.sync()?;
+    journals.sync()?;
+    workspace.sync()?;
+    ensure!(
+        capture_rooted(proof)? == expected,
+        "workspace changed during diagnostic verification"
+    );
+    Ok(RootedVerifiedDiagnostic {
+        journal_digest: proof.journal_digest().to_owned(),
+        inventory_digest: proof.source_digest().to_owned(),
+        snapshot_digest: sha256_hex(&actual),
+        _guard: PhantomData,
+    })
+}
+
 /// Check platform admission before acquiring any repair lock or proof.
+#[cfg(test)]
 pub fn ensure_legacy_diagnostic_write_supported() -> Result<()> {
     #[cfg(not(unix))]
     {
@@ -583,18 +855,26 @@ pub fn ensure_legacy_diagnostic_write_supported() -> Result<()> {
 }
 
 /// Publish without replacing any existing target, or verify an identical retry.
+#[cfg(test)]
 pub async fn write_legacy_diagnostic<'g>(
     proof: &'g ValidatedLegacyRepair<'_>,
 ) -> Result<VerifiedLegacyDiagnostic<'g>> {
     ensure_legacy_diagnostic_write_supported()?;
-    verified(proof, true).await
+    let dir = transaction_dir(proof.workspace(), proof.journal_id())?;
+    let expected = capture(proof).await?;
+    let bytes = serde_json::to_vec(&expected)?;
+    publish(&dir, &bytes)?;
+    verify_snapshot(proof, &dir, expected, &bytes).await
 }
 
 /// Revalidate an existing diagnostic against its guarded journal and all sources.
 pub async fn read_legacy_diagnostic<'g>(
     proof: &'g ValidatedLegacyRepair<'_>,
 ) -> Result<VerifiedLegacyDiagnostic<'g>> {
-    verified(proof, false).await
+    let dir = transaction_dir(proof.workspace(), proof.journal_id())?;
+    let expected = capture(proof).await?;
+    let bytes = serde_json::to_vec(&expected)?;
+    verify_snapshot(proof, &dir, expected, &bytes).await
 }
 
 /// Verify a previously bound receipt after its successor changed the corpus.
@@ -631,6 +911,73 @@ pub(crate) fn verify_stored_snapshot_integrity(
     );
     File::open(dir.join(SNAPSHOT_NAME))?.sync_all()?;
     sync_dirs(&dir)?;
+    Ok(())
+}
+
+/// Verify a stored diagnostic through the exact held workspace and journal.
+/// This is a repair-journal integrity check, not authority to alter Markdown.
+pub(crate) fn verify_stored_snapshot_integrity_rooted(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    workspace: &Path,
+    transaction: &str,
+    snapshot_digest: &str,
+    journal_digest: &str,
+    inventory_digest: &str,
+) -> Result<()> {
+    use crate::constellation::source_root::opened_file_identity;
+    use std::ffi::OsStr;
+    safe_relative(transaction)?;
+    ensure!(
+        Path::new(transaction).components().count() == 1,
+        "invalid transaction id"
+    );
+    ensure!(
+        root.matches_request(workspace),
+        "held workspace does not match diagnostic binding"
+    );
+    let workspace_dir = root.write_dir()?;
+    let journals = workspace_dir
+        .open_dir(OsStr::new("identity-repair"))?
+        .context("repair journal root is missing")?;
+    let dir = journals
+        .open_dir(OsStr::new(transaction))?
+        .context("repair journal transaction is missing")?;
+    let gate = || Ok::<(), std::io::Error>(());
+    let mut file = dir
+        .open_publication_read(OsStr::new(SNAPSHOT_NAME), true, &gate)?
+        .into_file()
+        .context("stored diagnostic snapshot is missing")?;
+    let file_id = opened_file_identity(&file)?;
+    let bytes = crate::constellation::source_root::read_gated(&mut file, &gate)?;
+    ensure!(
+        sha256_hex(&bytes) == snapshot_digest,
+        "stored diagnostic digest mismatch"
+    );
+    let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+    ensure!(
+        serde_json::to_vec(&snapshot)? == bytes,
+        "noncanonical diagnostic encoding"
+    );
+    ensure!(
+        snapshot.version == 1
+            && snapshot.workspace == workspace
+            && snapshot.transaction == transaction
+            && snapshot.journal_digest == journal_digest
+            && snapshot.inventory_digest == inventory_digest,
+        "stored diagnostic bindings mismatch"
+    );
+    let named = dir
+        .open_publication_read(OsStr::new(SNAPSHOT_NAME), true, &gate)?
+        .into_file()
+        .context("stored diagnostic snapshot disappeared")?;
+    ensure!(
+        opened_file_identity(&named)? == file_id,
+        "stored diagnostic snapshot was replaced"
+    );
+    file.sync_all()?;
+    dir.sync()?;
+    journals.sync()?;
+    workspace_dir.sync()?;
     Ok(())
 }
 
@@ -723,6 +1070,31 @@ mod tests {
         );
         let snapshot: Snapshot =
             serde_json::from_slice(&read_regular(&dir.join(SNAPSHOT_NAME)).unwrap()).unwrap();
+        let root = crate::constellation::source_root::OpenedSourceRoot::open_registered(
+            &workspace,
+            &mut crate::constellation::capture::CaptureBudget::default(),
+        )
+        .unwrap();
+        verify_stored_snapshot_integrity_rooted(
+            &root,
+            &workspace,
+            &applied.transaction_id,
+            &digest,
+            &snapshot.journal_digest,
+            &snapshot.inventory_digest,
+        )
+        .unwrap();
+        assert!(
+            verify_stored_snapshot_integrity_rooted(
+                &root,
+                &workspace,
+                &applied.transaction_id,
+                &"0".repeat(64),
+                &snapshot.journal_digest,
+                &snapshot.inventory_digest,
+            )
+            .is_err()
+        );
         assert_eq!(snapshot.documents.len(), 2);
         assert_eq!(
             snapshot.documents["prds/one.md"].canonical_key,
@@ -745,6 +1117,95 @@ mod tests {
                 .snapshot_digest(),
             digest
         );
+        drop(verified);
+        drop(proof);
+        drop(guard);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let capability = crate::constellation::facade::MaintainCapability::from_opened_root(
+            &workspace,
+            root.clone(),
+        )
+        .unwrap();
+        let authority = crate::db::store::LanceStore::semantic_authority_for_legacy_repair(
+            &capability,
+            &applied.transaction_id,
+            None,
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert!(
+            authority.is_none(),
+            "collision diagnostic must not require a semantic grant"
+        );
+        let owner = crate::constellation::publisher::RootedIndexPublisher::acquire(
+            &root,
+            &workspace,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let admission = crate::workspace::lock::begin_rooted_repair_index_admission(
+            &owner,
+            &applied.transaction_id,
+            deadline,
+        )
+        .await
+        .unwrap();
+        let guard =
+            crate::workspace::lock::acquire_rooted_repair_workspace_lock(&admission, deadline)
+                .await
+                .unwrap();
+        let rooted = crate::artifact::identity_repair::validate_legacy_repair_rooted(
+            &root,
+            &guard,
+            &applied.transaction_id,
+            deadline,
+        )
+        .unwrap();
+        let rooted_snapshot = write_legacy_diagnostic_rooted(&rooted).unwrap();
+        assert_eq!(rooted_snapshot.snapshot_digest(), digest);
+        // A shipped two-name diagnostic publication (tempfile hard-link
+        // fallback crash) reads back identically: no duplicate snapshot, no
+        // rewritten inode, and the temporary name keeps its link.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let snapshot_path = dir.join(SNAPSHOT_NAME);
+            let remnant = dir.join(".tmpRmn01x");
+            std::fs::hard_link(&snapshot_path, &remnant).unwrap();
+            let inode = std::fs::metadata(&snapshot_path).unwrap().ino();
+            let again = write_legacy_diagnostic_rooted(&rooted).unwrap();
+            assert_eq!(again.snapshot_digest(), digest);
+            verify_stored_snapshot_integrity_rooted(
+                &root,
+                &workspace,
+                &applied.transaction_id,
+                &digest,
+                &snapshot.journal_digest,
+                &snapshot.inventory_digest,
+            )
+            .unwrap();
+            let after = std::fs::metadata(&snapshot_path).unwrap();
+            assert_eq!(
+                after.ino(),
+                inode,
+                "the pre-existing snapshot was rewritten"
+            );
+            assert_eq!(after.nlink(), 2);
+            assert_eq!(
+                std::fs::metadata(&remnant).unwrap().ino(),
+                inode,
+                "the documented temporary name must keep the same file"
+            );
+            assert_eq!(
+                std::fs::read(&remnant).unwrap(),
+                std::fs::read(&snapshot_path).unwrap()
+            );
+            std::fs::remove_file(&remnant).unwrap();
+        }
+        fs::write(workspace.join("prds/one.md"), format!("{first}changed")).unwrap();
+        assert!(write_legacy_diagnostic_rooted(&rooted).is_err());
     }
 
     #[test]

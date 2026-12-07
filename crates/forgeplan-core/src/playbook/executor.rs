@@ -30,7 +30,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use super::dispatch::{Dispatcher, validate_command_delegate_security};
+use super::dispatch::{
+    DispatchError, Dispatcher, SkillRequest, validate_command_delegate_security,
+};
 use super::journal::{Journal, JournalEntry, JournalEntryKind, RunId};
 use super::loader::LoaderError;
 use super::types::{OnError, Playbook, Step};
@@ -80,6 +82,9 @@ pub struct StepReport {
     /// Stderr / error message captured for diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Skill request awaiting execution by the machine client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_request: Option<SkillRequest>,
 }
 
 /// Terminal state of a single step in a run.
@@ -99,6 +104,8 @@ pub enum StepStatus {
     /// failed, or because its `requires:` predecessors were all skipped /
     /// failed.
     Skipped,
+    /// Skill activation was requested but has not executed.
+    Handoff,
 }
 
 /// Aggregate outcome of `Executor::run`. Counts plus per-step detail.
@@ -112,6 +119,9 @@ pub struct ExecutionReport {
     pub failed: usize,
     /// Number of steps not executed (downstream of an `Abort` failure).
     pub skipped: usize,
+    /// Skill requests awaiting a machine client's action.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub handoffs: usize,
     /// Per-step detail in execution order.
     pub per_step: Vec<StepReport>,
 }
@@ -119,8 +129,12 @@ pub struct ExecutionReport {
 impl ExecutionReport {
     /// `true` if no step failed and none were skipped due to upstream errors.
     pub fn ok(&self) -> bool {
-        self.failed == 0 && self.skipped == 0
+        self.failed == 0 && self.skipped == 0 && self.handoffs == 0
     }
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 /// Executor errors raised before any step runs (validation / setup) or
@@ -139,6 +153,14 @@ pub enum ExecutorError {
     /// (resumable runs) depends on a complete journal.
     #[error("journal write failed: {0}")]
     Journal(#[from] std::io::Error),
+    /// Journal failed after the run began; retain observed step results and
+    /// the steps that were not reached instead of implying rollback.
+    #[error("journal write failed after partial execution ({kind:?})")]
+    JournalProgress {
+        kind: std::io::ErrorKind,
+        report: Box<ExecutionReport>,
+        pending_steps: Vec<String>,
+    },
     /// `ExecutorConfig::start_step` is `Some(0)` or exceeds the total
     /// number of steps in the (topologically ordered) playbook (HIGH-S5,
     /// Audit Round 1).
@@ -248,9 +270,15 @@ impl<D: Dispatcher> Executor<D> {
                         "skipped via --step {}",
                         start_index + 1 // user-facing 1-indexed value
                     )),
+                    skill_request: None,
                 };
-                self.write_step_pair(run_id, &playbook.name, &report, true)
-                    .await?;
+                if let Err(error) = self
+                    .write_step_pair(run_id, &playbook.name, &report, true)
+                    .await
+                {
+                    per_step.push(report);
+                    return Err(journal_progress(error, run_id, per_step, &order));
+                }
                 state.insert(step.id.as_str(), StepStatus::Skipped);
                 per_step.push(report);
                 continue;
@@ -275,16 +303,23 @@ impl<D: Dispatcher> Executor<D> {
                     } else {
                         "skipped: predecessor not successful".into()
                     }),
+                    skill_request: None,
                 };
-                self.write_step_pair(run_id, &playbook.name, &report, true)
-                    .await?;
+                if let Err(error) = self
+                    .write_step_pair(run_id, &playbook.name, &report, true)
+                    .await
+                {
+                    per_step.push(report);
+                    return Err(journal_progress(error, run_id, per_step, &order));
+                }
                 state.insert(step.id.as_str(), StepStatus::Skipped);
                 per_step.push(report);
                 continue;
             }
 
             // StepStart entry.
-            self.journal
+            if let Err(error) = self
+                .journal
                 .append(&JournalEntry {
                     ts: chrono::Utc::now(),
                     run_id,
@@ -295,7 +330,10 @@ impl<D: Dispatcher> Executor<D> {
                         "delegate_kind": delegate_kind_label(step),
                     }),
                 })
-                .await?;
+                .await
+            {
+                return Err(journal_progress(error, run_id, per_step, &order));
+            }
             info!(step = %step.id, "step start");
 
             // Security gate (Command without --allow-shell).
@@ -310,9 +348,15 @@ impl<D: Dispatcher> Executor<D> {
                     status: StepStatus::Failed,
                     output_path: None,
                     message: Some(sec_err.to_string()),
+                    skill_request: None,
                 };
-                self.write_step_pair(run_id, &playbook.name, &report, false)
-                    .await?;
+                if let Err(error) = self
+                    .write_step_pair(run_id, &playbook.name, &report, false)
+                    .await
+                {
+                    per_step.push(report);
+                    return Err(journal_progress(error, run_id, per_step, &order));
+                }
                 state.insert(step.id.as_str(), StepStatus::Failed);
                 per_step.push(report);
                 if step.on_error == OnError::Abort {
@@ -329,6 +373,7 @@ impl<D: Dispatcher> Executor<D> {
                     status: StepStatus::Success,
                     output_path: outcome.output_path,
                     message: outcome.stderr,
+                    skill_request: None,
                 },
                 Ok(outcome) => StepReport {
                     step_id: step.id.clone(),
@@ -337,20 +382,34 @@ impl<D: Dispatcher> Executor<D> {
                     message: outcome
                         .stderr
                         .or_else(|| Some("dispatcher reported failure".into())),
+                    skill_request: None,
+                },
+                Err(DispatchError::SkillHandoff(request)) => StepReport {
+                    step_id: step.id.clone(),
+                    status: StepStatus::Handoff,
+                    output_path: None,
+                    message: None,
+                    skill_request: Some(request),
                 },
                 Err(err) => StepReport {
                     step_id: step.id.clone(),
                     status: StepStatus::Failed,
                     output_path: None,
                     message: Some(err.to_string()),
+                    skill_request: None,
                 },
             };
 
             let success = report.status == StepStatus::Success;
-            self.write_step_pair(run_id, &playbook.name, &report, success)
-                .await?;
+            if let Err(error) = self
+                .write_step_pair(run_id, &playbook.name, &report, success)
+                .await
+            {
+                per_step.push(report);
+                return Err(journal_progress(error, run_id, per_step, &order));
+            }
             state.insert(step.id.as_str(), report.status);
-            if !success {
+            if !success && report.status != StepStatus::Handoff {
                 if step.on_error == OnError::Abort {
                     warn!(step = %step.id, "step failed with on_error: abort — halting run");
                     abort_after_failure = true;
@@ -361,8 +420,9 @@ impl<D: Dispatcher> Executor<D> {
             per_step.push(report);
         }
 
-        let (success, failed, skipped) = tally(&per_step);
-        self.journal
+        let (success, failed, skipped, handoffs) = tally(&per_step);
+        if let Err(error) = self
+            .journal
             .append(&JournalEntry {
                 ts: chrono::Utc::now(),
                 run_id,
@@ -373,10 +433,16 @@ impl<D: Dispatcher> Executor<D> {
                     "success": success,
                     "failed": failed,
                     "skipped": skipped,
+                    "handoffs": handoffs,
                 }),
             })
-            .await?;
-        self.journal.flush().await?;
+            .await
+        {
+            return Err(journal_progress(error, run_id, per_step, &order));
+        }
+        if let Err(error) = self.journal.flush().await {
+            return Err(journal_progress(error, run_id, per_step, &order));
+        }
         info!(
             run_id = %run_id,
             success,
@@ -390,6 +456,7 @@ impl<D: Dispatcher> Executor<D> {
             success,
             failed,
             skipped,
+            handoffs,
             per_step,
         })
     }
@@ -411,6 +478,15 @@ impl<D: Dispatcher> Executor<D> {
         report: &StepReport,
         success: bool,
     ) -> std::io::Result<()> {
+        let mut payload = serde_json::json!({
+            "status": report.status,
+            "success": success,
+            "output_path": report.output_path,
+            "message": report.message,
+        });
+        if report.skill_request.is_some() {
+            payload["skill_handoff"] = serde_json::json!(true);
+        }
         self.journal
             .append(&JournalEntry {
                 ts: chrono::Utc::now(),
@@ -418,12 +494,7 @@ impl<D: Dispatcher> Executor<D> {
                 playbook_name: playbook_name.to_string(),
                 step_id: Some(report.step_id.clone()),
                 kind: JournalEntryKind::StepEnd,
-                payload: serde_json::json!({
-                    "status": report.status,
-                    "success": success,
-                    "output_path": report.output_path,
-                    "message": report.message,
-                }),
+                payload,
             })
             .await?;
         // NEW-S-H2: flush on every StepEnd so resumable runs trust the tail.
@@ -433,6 +504,37 @@ impl<D: Dispatcher> Executor<D> {
 
 // =====================================================================
 // Helpers
+fn journal_progress(
+    source: std::io::Error,
+    run_id: RunId,
+    mut per_step: Vec<StepReport>,
+    order: &[String],
+) -> ExecutorError {
+    for step in &mut per_step {
+        step.message = None;
+        step.output_path = None;
+        if let Some(request) = &mut step.skill_request {
+            request.input_withheld = request.input_yaml.take().is_some();
+            request.produces_at = None;
+        }
+    }
+    // Reports are appended in topological order and always form a prefix.
+    let pending_steps = order.iter().skip(per_step.len()).cloned().collect();
+    let (success, failed, skipped, handoffs) = tally(&per_step);
+    ExecutorError::JournalProgress {
+        kind: source.kind(),
+        report: Box::new(ExecutionReport {
+            run_id,
+            success,
+            failed,
+            skipped,
+            handoffs,
+            per_step,
+        }),
+        pending_steps,
+    }
+}
+
 // =====================================================================
 
 /// Re-runs the structural checks loader performed (empty steps / unknown
@@ -540,19 +642,21 @@ fn delegate_kind_label(step: &Step) -> &'static str {
     }
 }
 
-/// Count step statuses into `(success, failed, skipped)`.
-fn tally(per_step: &[StepReport]) -> (usize, usize, usize) {
+/// Count completed, failed, skipped and externally requested steps.
+fn tally(per_step: &[StepReport]) -> (usize, usize, usize, usize) {
     let mut s = 0usize;
     let mut f = 0usize;
     let mut k = 0usize;
+    let mut h = 0usize;
     for r in per_step {
         match r.status {
             StepStatus::Success => s += 1,
             StepStatus::Failed => f += 1,
             StepStatus::Skipped => k += 1,
+            StepStatus::Handoff => h += 1,
         }
     }
-    (s, f, k)
+    (s, f, k, h)
 }
 
 // =====================================================================
@@ -575,6 +679,114 @@ mod tests {
         let path = dir.path().join("journal.jsonl");
         std::mem::forget(dir);
         Journal::open_at(path).expect("journal")
+    }
+
+    #[tokio::test]
+    async fn machine_skill_handoff_is_not_success_and_blocks_dependents() {
+        let dir = tempdir().unwrap();
+        let journal = Journal::open_at(dir.path().join("journal.jsonl")).unwrap();
+        let dispatcher =
+            crate::playbook::dispatch::RoutingDispatcher::for_machine(dir.path().to_path_buf());
+        let pb = load_playbook(
+            r#"
+schema_version: "1.0"
+name: skill-handoff
+title: Skill handoff
+steps:
+  - id: first
+    delegate_to: { type: skill, name: first-skill, pack: sample }
+    input: { token: sentinel-private-value }
+  - id: dependent
+    delegate_to: { type: skill, name: must-not-run }
+    requires: [first]
+  - id: independent
+    delegate_to: { type: skill, name: second-skill }
+"#,
+        )
+        .unwrap();
+        let mut executor = Executor::new(dispatcher, journal, ExecutorConfig::default());
+        let report = executor.run(&pb).await.unwrap();
+        assert_eq!(
+            (
+                report.success,
+                report.failed,
+                report.skipped,
+                report.handoffs
+            ),
+            (0, 0, 1, 2)
+        );
+        assert!(!report.ok());
+        let first = report
+            .per_step
+            .iter()
+            .find(|step| step.step_id == "first")
+            .unwrap();
+        assert_eq!(first.status, StepStatus::Handoff);
+        assert_eq!(first.skill_request.as_ref().unwrap().name, "first-skill");
+        assert!(
+            serde_json::to_string(&report)
+                .unwrap()
+                .contains("sentinel-private-value")
+        );
+        let dependent = report
+            .per_step
+            .iter()
+            .find(|step| step.step_id == "dependent")
+            .unwrap();
+        assert_eq!(dependent.status, StepStatus::Skipped);
+        assert!(dependent.skill_request.is_none());
+        let independent = report
+            .per_step
+            .iter()
+            .find(|step| step.step_id == "independent")
+            .unwrap();
+        assert_eq!(
+            independent.skill_request.as_ref().unwrap().name,
+            "second-skill"
+        );
+        let journal = std::fs::read_to_string(dir.path().join("journal.jsonl")).unwrap();
+        assert!(journal.contains("\"skill_handoff\":true"));
+        let order = vec![
+            "first".to_owned(),
+            "dependent".to_owned(),
+            "independent".to_owned(),
+            "not-reached".to_owned(),
+        ];
+        let error = journal_progress(
+            std::io::Error::other("sentinel-private-value"),
+            report.run_id,
+            report.per_step,
+            &order,
+        );
+        assert!(!error.to_string().contains("sentinel-private-value"));
+        let ExecutorError::JournalProgress {
+            report,
+            pending_steps,
+            ..
+        } = error
+        else {
+            panic!("expected partial journal error")
+        };
+        assert_eq!(pending_steps, ["not-reached"]);
+        let request = report
+            .per_step
+            .iter()
+            .find(|step| step.step_id == "first")
+            .unwrap()
+            .skill_request
+            .as_ref()
+            .unwrap();
+        assert_eq!(request.name, "first-skill");
+        assert_eq!(request.pack.as_deref(), Some("sample"));
+        assert!(request.input_withheld);
+        assert!(request.input_yaml.is_none());
+        let failure = serde_json::json!({
+            "error": "journal write failed after partial execution",
+            "report": report,
+            "pending_steps": pending_steps,
+            "journal_state": "unconfirmed",
+        });
+        assert!(!failure.to_string().contains("sentinel-private-value"));
     }
 
     /// 3-step happy path: all steps succeed, report counts match.
@@ -779,27 +991,31 @@ steps:
                 status: StepStatus::Success,
                 output_path: None,
                 message: None,
+                skill_request: None,
             },
             StepReport {
                 step_id: "b".into(),
                 status: StepStatus::Failed,
                 output_path: None,
                 message: None,
+                skill_request: None,
             },
             StepReport {
                 step_id: "c".into(),
                 status: StepStatus::Skipped,
                 output_path: None,
                 message: None,
+                skill_request: None,
             },
             StepReport {
                 step_id: "d".into(),
                 status: StepStatus::Success,
                 output_path: None,
                 message: None,
+                skill_request: None,
             },
         ];
-        assert_eq!(tally(&per_step), (2, 1, 1));
+        assert_eq!(tally(&per_step), (2, 1, 1, 0));
     }
 
     /// HIGH-S5 (Audit Round 1): `start_step = Some(3)` skips steps 1 and 2,
@@ -967,6 +1183,7 @@ steps:
             success: 2,
             failed: 0,
             skipped: 0,
+            handoffs: 0,
             per_step: vec![],
         };
         assert!(report.ok());
@@ -976,6 +1193,7 @@ steps:
             success: 1,
             failed: 0,
             skipped: 1,
+            handoffs: 0,
             per_step: vec![],
         };
         assert!(!bad.ok());

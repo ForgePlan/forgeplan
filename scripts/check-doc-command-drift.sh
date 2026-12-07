@@ -158,10 +158,11 @@ echo "Scanning emitted hints (Next:/Fix:/with_action)…"
 # happens to contain the word "forgeplan" pulls in prose from comments
 # ("the forgeplan binary built by cargo test") and reports it as a missing
 # command — a checker that cries wolf gets muted, and then catches nothing.
+# Integration tests quote expected output, not actions emitted by the binary.
 {
-  grep -rhoE 'with_action\(\s*(format!\()?"[^"]+"' crates/ --include="*.rs" 2>/dev/null \
-    | sed 's/.*"\(.*\)"*/\1/' | tr -d '"'
-  grep -rhoE '"(Next|Fix|Or): forgeplan [^"]*"' crates/ --include="*.rs" 2>/dev/null \
+  grep -rhoE 'with_action\([[:space:]]*(format!\()?"[^"]+"' crates/*/src --include="*.rs" 2>/dev/null \
+    | sed 's/^[^"]*"\([^"]*\)"$/\1/'
+  grep -rhoE '"(Next|Fix|Or): forgeplan [^"]*"' crates/*/src --include="*.rs" 2>/dev/null \
     | tr -d '"' | sed 's/^[A-Za-z]*: //'
 } \
   | grep -E '^forgeplan ' \

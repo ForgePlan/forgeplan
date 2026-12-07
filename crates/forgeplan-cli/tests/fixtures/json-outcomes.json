@@ -1,0 +1,26 @@
+{
+  "status":"proposed; branch-completeness requires independent source review before implementation",
+  "declaration_inventory":"local://release0391-json-inventory.json",
+  "transport_schema":"local://release0391-json-envelope-v2.schema.json",
+  "default_rule":"Every declared leaf gets a seeded successful result, handled runtime failure, and parser-failure case in each version. Preserve its actual existing payload and exit; never infer success from exit or inner field names. Each leaf also receives every applicable specialized fixture below.",
+  "specialized_fixtures":[
+    {"leaves":["list"],"success":"empty and populated bare array v1, array inside v2 result","negative":"open/read failure; exact one response"},
+    {"leaves":["status"],"success":"top-level total/by_kind/by_status and project/workspace","negative":"workspace/config failure"},
+    {"leaves":["score"],"success":"single report; all report results/errors, per-item failure remains ok true exit 0","negative":"selector refusal and storage failure"},
+    {"leaves":["estimate"],"success":"preserve v1 result member, v2 result.result","negative":"resolution and provider failure"},
+    {"leaves":["export"],"success":"bundle without output; with output separately inspect bundle file and confirmation object","negative":"file permission/write failure and reported partial state"},
+    {"leaves":["claim","release"],"success":"mutation confirmation and actual persisted claim state","negative":"claim already_held retains id/agent_id/expires_at/hints/next, release not_held_by_requester retains id/held_by/next/alternative; exit 1"},
+    {"leaves":["validate","health","plugins doctor"],"success":"findings report retained inside result even when gate exit nonzero; plugins doctor inner ok remains array","negative":"pre-report runtime failure"},
+    {"leaves":["plugins info"],"success":"existing plugin report","negative":"unknown plugin refusal exit 2 with original message and next action"},
+    {"leaves":["playbook list","playbook show","playbook validate","playbook run"],"success":"existing result/report; run failed steps retains report with exit 1","negative":"target/loader/refusal errors preserve target, source, limits, actual, hints; run confirmation refusal exit 2 before execution"},
+    {"leaves":["ingest"],"success":"report preserves drafts, skipped, errors, written, skipped_existing, write_errors, next; partial writes and failures exit 1","negative":"preflight mapping/source/parse failures are refusal exit 2, preserve error/fix and loader metadata"},
+    {"leaves":["reason"],"success":"fpf and analysis progress on stderr; after optional save/link emit exactly once, v1 original payload; verify note and link","negative":"provider, save and link failures emit exactly one error carrying known committed note/link/drain state"},
+    {"leaves":["session","coverage"],"success":"normal status/report maintained","negative":"reset/backfill plus machine selection refuse before writes unless explicitly approved positive contract"},
+    {"leaves":["constellation get"],"success":"found/not_found/ambiguous full-capture domain outcome exit 0","negative":"resolver 3/4/5 with input/candidates; incomplete capture refusal not false not_found"},
+    {"leaves":["constellation search"],"success":"hits, sources, failures, truncated, partial retained; @ in query remains literal query text","negative":"required-source strict outage or --limit 0; qualifier resolution is not a search feature"},
+    {"leaves":["constellation pack"],"success":"v1/v2 receipt measured against exact emitted bytes including newline, versioned continuation; pages may differ","negative":"require-complete incomplete_pack, insufficient_budget, cross-version cursor and cap boundary"},
+    {"leaves":["migrate-dry-run","migrate-secrets","reconcile-ids","ci-assign-id"],"success":"existing report shapes and documented per-command code; explicit file/workspace mutation proof for apply","negative":"collision, scan failure, invalid options, forbidden/failed write and nonzero gate"},
+    {"leaves":["activity","activity-stats","restore","undo-last","graph","search","stale","progress","claims","decay","context","get","gaps","fgr","dispatch","drift","blocked","blindspots","orphans","contradictions","anomalies","journal","tree","order","phase","phase-advance","log","recall","fpf rules","fpf check","plugins list","constellation graph","constellation impact"],"success":"seeded nonempty and applicable empty existing result; preserve full v1 JSON value inside v2 result","negative":"representative selector, parser, I/O or source refusal according to command; preserve typed fields and existing exit"}
+  ],
+  "cross_cutting":"Run real binary with FORGEPLAN_JSON absent for independent v1 assertions; v2 version-only separated and equals syntax, precedence, invalid env/version and unsupported leaf before mutation, duplicate options, argv after --, help/version, direct exits, full stdout parsed once, stderr-only progress. JSONL and SCIP-shaped streams are separate non--json formats, not standard SCIP guarantees."
+}

@@ -318,15 +318,21 @@ pub async fn detect_anomalies_with_journal(
 
     // One-time data load — reused by every detector below.
     let all_records = store.list_records(permit, None).await?;
-    let all_relations = store.get_all_relations(permit).await?;
-    let (health_report, phase_mismatches) =
-        crate::health::health_report_with_phase(store, permit, workspace).await?;
+    let (all_relations, resolved_relations) = store.relation_views(permit).await?;
+    let (health_report, phase_mismatches) = crate::health::health_with_phase_from_loaded(
+        permit,
+        workspace,
+        &all_records,
+        &all_relations,
+    )
+    .await?;
 
     let now = Utc::now();
     let now_str = now.to_rfc3339();
     let report = detect_anomalies_from_records(
         &all_records,
         &all_relations,
+        &resolved_relations,
         &health_report,
         &phase_mismatches,
         &mut journal,
@@ -377,6 +383,7 @@ pub async fn detect_anomalies_captured_with_journal(
 
     let all_records = read.records();
     let all_relations = read.get_all_relations();
+    let resolved_relations = read.get_resolved_relations();
     let (health_report, phase_mismatches) =
         crate::health::health_report_with_phase_captured(read, workspace).await?;
 
@@ -385,6 +392,7 @@ pub async fn detect_anomalies_captured_with_journal(
     let report = detect_anomalies_from_records(
         all_records,
         &all_relations,
+        &resolved_relations,
         &health_report,
         &phase_mismatches,
         &mut journal,
@@ -430,6 +438,7 @@ pub async fn persist_anomaly_journal(
 fn detect_anomalies_from_records(
     all_records: &[ArtifactRecord],
     all_relations: &[(String, String, String)],
+    resolved_relations: &[(String, String, String)],
     health_report: &crate::health::HealthReport,
     phase_mismatches: &[crate::health::PhaseMismatch],
     journal: &mut HashMap<String, String>,
@@ -1101,7 +1110,7 @@ fn detect_anomalies_from_records(
     ));
     anomalies.extend(crate::brownfield::orphans_as_anomalies(
         all_records,
-        all_relations,
+        resolved_relations,
         now_str,
     ));
 
@@ -3405,6 +3414,173 @@ mod captured_read_tests {
             .unwrap();
         persist_anomaly_journal(ws, &scan.journal).await.unwrap();
         scan.report
+    }
+
+    #[tokio::test]
+    async fn captured_orphan_journal_keeps_unique_alias_timestamp_and_separates_duplicates() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join(".forgeplan");
+        for dir in crate::workspace::ARTIFACT_DIRS {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+        }
+        std::fs::write(
+            ws.join("use_cases/unique.md"),
+            "---\nid: UC-002\nkind: use_case\ntitle: Unique\nslug: uc-unique\n---\n\nUnique.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("use_cases/legacy.md"),
+            "---\nid: UC-001\nkind: use_case\ntitle: Legacy\n---\n\nLegacy.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("use_cases/slug.md"),
+            "---\nid: UC-001\nkind: use_case\ntitle: Slug\nslug: uc-slug\n---\n\nSlug.\n",
+        )
+        .unwrap();
+        let mut journal = HashMap::new();
+        journal.insert(
+            "anom-uc-uncovered-uc-002".to_string(),
+            "2020-01-01T00:00:00+00:00".to_string(),
+        );
+        persist_anomaly_journal(&ws, &journal).await.unwrap();
+        let read = open_read(&ws).await;
+        let scan = detect_anomalies_captured_with_journal(&read, &ws, &AnomalyFilter::default())
+            .await
+            .unwrap();
+        let uncovered: Vec<_> = scan
+            .report
+            .anomalies
+            .iter()
+            .filter(|a| a.kind == AnomalyKind::UncoveredUseCase)
+            .collect();
+        assert_eq!(uncovered.len(), 3);
+        let unique = uncovered
+            .iter()
+            .find(|a| a.id == "anom-uc-uncovered-uc-002")
+            .unwrap();
+        assert_eq!(unique.observed_at, "2020-01-01T00:00:00+00:00");
+        assert_eq!(unique.evidence["id"], "UC-002");
+        assert_eq!(
+            unique
+                .suggested_resolution
+                .as_ref()
+                .unwrap()
+                .target
+                .as_deref(),
+            Some("uc-unique")
+        );
+        let duplicate_ids: HashSet<_> = uncovered
+            .iter()
+            .filter(|a| a.evidence["id"] == "UC-001")
+            .map(|a| &a.id)
+            .collect();
+        assert_eq!(duplicate_ids.len(), 2);
+        let filter = AnomalyFilter {
+            since: Some(
+                DateTime::parse_from_rfc3339("2021-01-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+            ..Default::default()
+        };
+        persist_anomaly_journal(&ws, &scan.journal).await.unwrap();
+        let recent = detect_anomalies_captured(&read, &ws, &filter)
+            .await
+            .unwrap();
+        assert!(
+            !recent
+                .anomalies
+                .iter()
+                .any(|a| a.id == "anom-uc-uncovered-uc-002")
+        );
+    }
+
+    #[tokio::test]
+    async fn case_distinct_orphans_keep_separate_persisted_ids_and_since() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join(".forgeplan");
+        for dir in crate::workspace::ARTIFACT_DIRS {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+        }
+        for (dir, filename, id, kind) in [
+            ("use_cases", "upper.md", "UC-001", "use_case"),
+            ("use_cases", "lower.md", "uc-001", "use_case"),
+            ("invariants", "upper.md", "INV-001", "invariant"),
+            ("invariants", "lower.md", "inv-001", "invariant"),
+            ("scenarios", "scenario.md", "SCEN-001", "scenario"),
+        ] {
+            std::fs::write(
+                ws.join(dir).join(filename),
+                format!("---\nid: {id}\nkind: {kind}\ntitle: {id}\n---\n\nBody.\n"),
+            )
+            .unwrap();
+        }
+        let read = open_read(&ws).await;
+        let scan = detect_anomalies_captured_with_journal(&read, &ws, &AnomalyFilter::default())
+            .await
+            .unwrap();
+        let relevant: Vec<_> = scan
+            .report
+            .anomalies
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.kind,
+                    AnomalyKind::UncoveredUseCase | AnomalyKind::UnverifiedInvariant
+                )
+            })
+            .collect();
+        assert_eq!(relevant.len(), 4);
+        let ids: HashSet<_> = relevant.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(ids.len(), 4);
+        let mut journal = scan.journal;
+        for id in &ids {
+            journal.insert(id.clone(), "2020-01-01T00:00:00+00:00".into());
+        }
+        persist_anomaly_journal(&ws, &journal).await.unwrap();
+        for (dir, kind, id) in [
+            ("use_cases", "use_case", "UC-001"),
+            ("invariants", "invariant", "INV-001"),
+        ] {
+            std::fs::write(ws.join(dir).join("upper.md"), format!("---\nid: {id}\nkind: {kind}\ntitle: {id}\nlinks:\n  - target: SCEN-001\n    relation: covers\n---\n\nBody.\n")).unwrap();
+        }
+        let reread = open_read(&ws).await;
+        let scan = detect_anomalies_captured_with_journal(&reread, &ws, &AnomalyFilter::default())
+            .await
+            .unwrap();
+        let remaining: Vec<_> = scan
+            .report
+            .anomalies
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.kind,
+                    AnomalyKind::UncoveredUseCase | AnomalyKind::UnverifiedInvariant
+                )
+            })
+            .collect();
+        assert_eq!(remaining.len(), 2);
+        for anomaly in remaining {
+            assert!(ids.contains(&anomaly.id));
+            assert_eq!(anomaly.observed_at, "2020-01-01T00:00:00+00:00");
+        }
+        persist_anomaly_journal(&ws, &scan.journal).await.unwrap();
+        let filter = AnomalyFilter {
+            since: Some(
+                DateTime::parse_from_rfc3339("2021-01-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+            ..Default::default()
+        };
+        let recent = detect_anomalies_captured(&reread, &ws, &filter)
+            .await
+            .unwrap();
+        assert!(!recent.anomalies.iter().any(|a| matches!(
+            a.kind,
+            AnomalyKind::UncoveredUseCase | AnomalyKind::UnverifiedInvariant
+        )));
     }
 
     #[tokio::test]

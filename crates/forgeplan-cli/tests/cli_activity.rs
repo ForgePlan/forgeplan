@@ -13,7 +13,14 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 fn forgeplan() -> Command {
-    Command::cargo_bin("forgeplan").unwrap()
+    static HOME: std::sync::LazyLock<TempDir> =
+        std::sync::LazyLock::new(|| TempDir::new().unwrap());
+    let home = &*HOME;
+    let mut command = Command::cargo_bin("forgeplan").unwrap();
+    command
+        .env("HOME", home.path())
+        .env_remove("FORGEPLAN_WORKSPACE");
+    command
 }
 
 /// Initialize a workspace in `tmp` and return the workspace dir path
@@ -142,4 +149,74 @@ fn activity_status_filter_selects_errors() {
     let v: serde_json::Value = serde_json::from_str(&s).unwrap();
     assert_eq!(v["returned"], 1);
     assert_eq!(v["entries"][0]["status"], "tool_err");
+}
+
+#[test]
+fn activity_global_selectors_need_no_project_and_conflict() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    for selector in [vec!["--server"], vec!["--constellation", "../named"]] {
+        let mut command = forgeplan();
+        command
+            .args(["activity", "--json"])
+            .args(&selector)
+            .env("HOME", home.path())
+            .env_remove("FORGEPLAN_WORKSPACE")
+            .current_dir(cwd.path());
+        let output = command.assert().success().get_output().stdout.clone();
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert!(value["entries"].is_array());
+    }
+    forgeplan()
+        .args(["activity", "--server", "--constellation", "named"])
+        .env("HOME", home.path())
+        .env_remove("FORGEPLAN_WORKSPACE")
+        .current_dir(cwd.path())
+        .assert()
+        .failure();
+    assert!(!cwd.path().join(".forgeplan").exists());
+}
+
+#[test]
+fn activity_rejects_nearest_project_with_missing_config() {
+    let home = TempDir::new().unwrap();
+    let parent = TempDir::new().unwrap();
+    forgeplan()
+        .args(["init", "-y"])
+        .env("HOME", home.path())
+        .current_dir(parent.path())
+        .assert()
+        .success();
+    let nested = parent.path().join("nested");
+    std::fs::create_dir_all(nested.join(".forgeplan")).unwrap();
+    forgeplan()
+        .args(["activity", "--json"])
+        .env("HOME", home.path())
+        .current_dir(&nested)
+        .assert()
+        .failure();
+    assert!(!nested.join(".forgeplan/logs").exists());
+}
+
+#[test]
+fn activity_does_not_treat_global_home_config_as_a_project() {
+    let home = TempDir::new().unwrap();
+    let global = home.path().join(".forgeplan");
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(global.join("config.yaml"), "project_name: global\n").unwrap();
+    let before = std::fs::read(global.join("config.yaml")).unwrap();
+    forgeplan()
+        .args(["activity", "--json"])
+        .env("HOME", home.path())
+        .current_dir(home.path())
+        .assert()
+        .failure();
+    forgeplan()
+        .args(["activity", "--server", "--json"])
+        .env("HOME", home.path())
+        .current_dir(home.path())
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(global.join("config.yaml")).unwrap(), before);
+    assert!(!global.join("lance").exists());
 }

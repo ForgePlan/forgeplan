@@ -1,0 +1,5574 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:forgeplan:release0391:leaves-b:proposal",
+  "title": "ForgePlan 0.39.1 group B branch payload schemas",
+  "description": "Select the branch schema using x-branch-catalog. All v2 branches apply a closed internal envelope plus their own result or error schema. Source and decisions are design-only; source-revision pinned.",
+  "x-source-revision": "71c310d83150ee7c0fe19811a3a11387b72989ce",
+  "x-envelope-schema": "local://release0391-json-envelope-v2.schema.json",
+  "x-outcome-contract": "local://release0391-json-completion-contract.md#typed-outcome-branch-contract",
+  "x-shared-branches": [
+    {"condition":"Selected machine output and clap rejects an argument before dispatch; help and version remain text exit 0", "source":"crates/forgeplan-cli/src/main.rs:1217-1230; local://release0391-json-completion-contract.md:59-62,80-82", "frozen_v1":{"stdout":"no JSON document","exit":2,"side_effects":"handler not invoked"}, "target_v1":{"schema":{"$ref":"#/$defs/V1ReturnedError"},"exit":2,"side_effects":"handler not invoked; no mutation"}, "v2_schema":{"$ref":"#/$defs/V2InvalidArguments"}, "v2_exit":2},
+    {"condition":"No valid version can be selected, including invalid or missing explicit version and invalid environment when not overridden", "source":"local://release0391-json-completion-contract.md:21-23,80-82", "v1_stdout":"not applicable", "v2_schema":{"$ref":"#/$defs/VersionNeutralSelectionError"}, "v2_exit":2},
+    {"condition":"Unsupported selected machine operation is refused before handler and mutation", "source":"local://release0391-json-completion-contract.md:23,38,80", "target_v1":{"schema":{"$ref":"#/$defs/V1UnsupportedOperation"},"exit":2,"side_effects":"handler not invoked; no mutation"}, "v2_schema":{"$ref":"#/$defs/V2UnsupportedOperation"}, "v2_exit":2}
+  ],
+  "$defs": {
+    "V1UnsupportedOperation": {"type":"object","properties":{"ok":{"const":false},"error":{"type":"string","pattern":"^unsupported_json_operation: "}},"required":["ok","error"],"additionalProperties":false},
+    "ClosedEnvelopeShape": {
+      "type": "object",
+      "properties": {
+        "ok": {"type": "boolean"},
+        "result": true,
+        "error": true,
+        "meta": {"type":"object","properties":{"v":{"const":2}},"required":["v"],"additionalProperties":false}
+      },
+      "required": ["ok", "meta"],
+      "oneOf": [{"properties":{"ok":{"const":true},"error":false},"required":["result"]},{"properties":{"ok":{"const":false},"result":false},"required":["error"]}],
+      "additionalProperties": false,
+      "$comment": "Structural helper only; every branch must additionally constrain result or error. Never validate this definition alone."
+    },
+    "V2InvalidArguments": {
+      "allOf": [
+        {"$ref":"#/$defs/ClosedEnvelopeShape"},
+        {"type":"object","properties":{"ok":{"const":false},"error":{"type":"object","properties":{"code":{"const":"invalid_arguments"},"message":{"type":"string"},"details":{"$ref":"#/$defs/EmptyDetails"}},"required":["code","message","details"],"additionalProperties":false}},"required":["ok","error"]}
+      ]
+    },
+    "VersionNeutralSelectionError": {
+      "type":"object",
+      "properties":{"ok":{"const":false},"error":{"type":"string","pattern":"^invalid_json_selection:"}},
+      "required":["ok","error"],
+      "additionalProperties":false
+    },
+    "V2UnsupportedOperation": {
+      "allOf": [
+        {"$ref":"#/$defs/ClosedEnvelopeShape"},
+        {"type":"object","properties":{"ok":{"const":false},"error":{"type":"object","properties":{"code":{"const":"unsupported_json_operation"},"message":{"type":"string"},"details":{"$ref":"#/$defs/EmptyDetails"}},"required":["code","message","details"],"additionalProperties":false}},"required":["ok","error"]}
+      ]
+    },
+    "Hint": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "enum": [
+            "warning",
+            "info",
+            "suggestion"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "level",
+        "message"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-core/src/hints.rs:10-24"
+    },
+    "CodeModule": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "file_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "line_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "decisions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "path",
+        "file_count",
+        "line_count",
+        "decisions"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-core/src/coverage/mod.rs:12-29"
+    },
+    "BlockedItem": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "canonical_key": {
+          "type": "string"
+        },
+        "blocked_by": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "canonical_blocked_by": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "canonical_key",
+        "blocked_by",
+        "canonical_blocked_by"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-cli/src/commands/blocked.rs:7-116"
+    },
+    "OrphansReport": {
+      "type": "object",
+      "properties": {
+        "uncovered_use_cases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unverified_invariants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "orphan_terms": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "untriangulated_hypotheses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "uncovered_use_cases",
+        "unverified_invariants",
+        "orphan_terms",
+        "untriangulated_hypotheses"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-core/src/brownfield.rs:675-688"
+    },
+    "Contradiction": {
+      "type": "object",
+      "properties": {
+        "left_artifact": {
+          "type": "string"
+        },
+        "right_artifact": {
+          "type": "string"
+        },
+        "kind_of_contradiction": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string"
+        },
+        "suggested_resolution": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "left_artifact",
+        "right_artifact",
+        "kind_of_contradiction",
+        "severity",
+        "suggested_resolution"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-core/src/brownfield.rs:537-553"
+    },
+    "SuggestedResolution": {
+      "type": "object",
+      "properties": {
+        "tier": {
+          "enum": [
+            "auto",
+            "adi",
+            "user"
+          ]
+        },
+        "action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rationale": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tier",
+        "action",
+        "target",
+        "rationale"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-core/src/anomalies.rs:174-203"
+    },
+    "Anomaly": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "severity": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "tier": {
+          "enum": [
+            "auto",
+            "adi",
+            "user"
+          ]
+        },
+        "affected": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "observed_at": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "evidence": {
+          "$comment": "serde_json::Value; source permits arbitrary JSON, CORE/anomalies.rs:236-255"
+        },
+        "suggested_resolution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SuggestedResolution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "severity",
+        "tier",
+        "affected",
+        "observed_at",
+        "description",
+        "evidence",
+        "suggested_resolution"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-core/src/anomalies.rs:56-82,174-203,236-255"
+    },
+    "ExportArtifact": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "canonical_key": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "depth": {
+          "type": "string"
+        },
+        "author": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parent_epic": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "r_eff_score": {
+          "type": "number"
+        },
+        "valid_until": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "updated_at": {
+          "type": "string"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "canonical_key",
+        "kind",
+        "status",
+        "title",
+        "body",
+        "depth",
+        "author",
+        "parent_epic",
+        "r_eff_score",
+        "valid_until",
+        "created_at",
+        "updated_at",
+        "tags"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-core/src/db/store.rs:167-194; crates/forgeplan-cli/src/commands/export.rs:5-133"
+    },
+    "ExportRelation": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "relation": {
+          "type": "string"
+        },
+        "source_key": {
+          "type": "string"
+        },
+        "target_key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "target",
+        "relation",
+        "source_key",
+        "target_key"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-cli/src/commands/export.rs:5-133"
+    },
+    "TreeNode": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "canonical_key": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "r_eff": {
+          "type": "number"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TreeNode"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "canonical_key",
+        "title",
+        "kind",
+        "status",
+        "r_eff",
+        "children"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-cli/src/commands/tree.rs:403-483"
+    },
+    "PhaseTransitionOutput": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "to": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "from",
+        "to",
+        "at",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-cli/src/commands/phase.rs:20-69; crates/forgeplan-core/src/phase/mod.rs:167-207 CLI constructs history explicitly; nullable options are emitted even though the underlying serde type has omission attributes."
+    },
+    "ChangeLogEntry": {
+      "type": "object",
+      "properties": {
+        "timestamp": {
+          "type": "string"
+        },
+        "artifact_id": {
+          "type": "string"
+        },
+        "canonical_key": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "old_value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "new_value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "commit_hash": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "timestamp",
+        "artifact_id",
+        "action",
+        "field",
+        "old_value",
+        "new_value",
+        "source",
+        "commit_hash"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-core/src/changelog/mod.rs:5-33"
+    },
+    "PhaseMismatch": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "current_phase": {
+          "type": "string"
+        },
+        "advisory": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "status",
+        "current_phase",
+        "advisory"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-core/src/health/mod.rs:340-360,383-438,490-538"
+    },
+    "CiAssignment": {
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "predicted_number": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "assigned_number": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_in_base": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "slug",
+        "kind",
+        "path",
+        "predicted_number",
+        "assigned_number",
+        "max_in_base",
+        "action"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-cli/src/commands/ci_assign_id.rs:145-208 Numbers are u32; action is open string, observed values assigned, renamed, renamed_and_assigned, skipped_already_assigned, would_assign."
+    },
+    "CiCollision": {
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "conflicts_with_base_path": {
+          "type": "string"
+        },
+        "suggested_resolution": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "slug",
+        "kind",
+        "path",
+        "conflicts_with_base_path",
+        "suggested_resolution"
+      ],
+      "additionalProperties": false,
+      "$comment": "Source: crates/forgeplan-cli/src/commands/ci_assign_id.rs:145-208"
+    },
+    "V1ReturnedError": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    "ResolverCandidate": {
+      "type": "object",
+      "properties": {
+        "canonical_key": {
+          "type": "string"
+        },
+        "display_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "relative_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "canonical_key",
+        "display_id",
+        "title",
+        "relative_path"
+      ],
+      "additionalProperties": false,
+      "$comment": "Proposed structured representation of artifact::canonical_key::ArtifactCandidate; crates/forgeplan-core/src/artifact/canonical_key.rs:77-85; requires upgrading common resolver error to preserve fields."
+    },
+    "EmptyDetails": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "ResolverDetails": {
+      "type": "object",
+      "properties": {
+        "input": {
+          "type": "string"
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ResolverCandidate"
+          }
+        }
+      },
+      "required": [
+        "input",
+        "candidates"
+      ],
+      "additionalProperties": false
+    },
+    "ReleaseRefusalDetails": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "held_by": {
+          "type": "string"
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "_alternative_action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "held_by",
+        "_next_action",
+        "_alternative_action"
+      ],
+      "additionalProperties": false
+    },
+    "CiRefErrorDetails": {
+      "type": "object",
+      "properties": {
+        "ref_kind": {
+          "enum": [
+            "base",
+            "head"
+          ]
+        },
+        "ref_value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref_kind",
+        "ref_value"
+      ],
+      "additionalProperties": false
+    },
+    "MutationFailureDetails": {
+      "type": "object",
+      "properties": {
+        "committed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "committed_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "semantic_backlog_pending": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "V2ErrorObject": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EmptyDetails"
+            },
+            {
+              "$ref": "#/$defs/ResolverDetails"
+            },
+            {
+              "$ref": "#/$defs/ReleaseRefusalDetails"
+            },
+            {
+              "$ref": "#/$defs/CiRefErrorDetails"
+            },
+            {
+              "$ref": "#/$defs/MutationFailureDetails"
+            }
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "details"
+      ],
+      "additionalProperties": false
+    },
+    "V2ReturnedError": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/ClosedEnvelopeShape"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "const": false
+            },
+            "error": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "message": {
+                  "type": "string"
+                },
+                "details": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/EmptyDetails"
+                    },
+                    {
+                      "$ref": "#/$defs/ResolverDetails"
+                    },
+                    {
+                      "$ref": "#/$defs/ReleaseRefusalDetails"
+                    },
+                    {
+                      "$ref": "#/$defs/CiRefErrorDetails"
+                    },
+                    {
+                      "$ref": "#/$defs/MutationFailureDetails"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "details"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "ok",
+            "error"
+          ]
+        }
+      ]
+    },
+    "V2IdentityRefusal": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/ClosedEnvelopeShape"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "const": false
+            },
+            "error": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "enum": ["not_found", "ambiguous", "conflicting_canonical_key", "invalid_selector", "incomplete_capture"]
+                },
+                "message": {
+                  "type": "string"
+                },
+                "details": {
+                  "$ref": "#/$defs/ResolverDetails"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "details"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "ok",
+            "error"
+          ]
+        }
+      ]
+    },
+    "V2ReleaseNotHeld": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/ClosedEnvelopeShape"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "const": false
+            },
+            "error": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "const": "not_held_by_requester"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "details": {
+                  "$ref": "#/$defs/ReleaseRefusalDetails"
+                }
+              },
+              "required": [
+                "code",
+                "message",
+                "details"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "ok",
+            "error"
+          ]
+        }
+      ]
+    },
+    "release_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "released": {
+          "const": true
+        },
+        "force": {
+          "type": "boolean"
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "released",
+        "force",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "release_branch_2_v1": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "const": "not_held_by_requester"
+        },
+        "id": {
+          "type": "string"
+        },
+        "held_by": {
+          "type": "string"
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "_alternative_action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "error",
+        "id",
+        "held_by",
+        "_next_action",
+        "_alternative_action"
+      ],
+      "additionalProperties": false
+    },
+    "gaps_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "artifact_id": {
+                "type": "string"
+              },
+              "artifact_title": {
+                "type": "string"
+              },
+              "severity": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "artifact_id",
+              "artifact_title",
+              "severity",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "must": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "should": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "could": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "_next_action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "gaps",
+        "total",
+        "must",
+        "should",
+        "could",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "fgr_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "formality": {
+                "type": "number"
+              },
+              "granularity": {
+                "type": "number"
+              },
+              "reliability": {
+                "type": "number"
+              },
+              "overall": {
+                "type": "number"
+              },
+              "grade": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "formality",
+              "granularity",
+              "reliability",
+              "overall",
+              "grade"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Hint"
+          }
+        }
+      },
+      "required": [
+        "results",
+        "_next_action",
+        "hints"
+      ],
+      "additionalProperties": false
+    },
+    "coverage_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "total_modules": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "covered_modules": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "uncovered_modules": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "coverage_percent": {
+          "type": "number"
+        },
+        "modules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodeModule"
+          }
+        },
+        "_next_action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "total_modules",
+        "covered_modules",
+        "uncovered_modules",
+        "coverage_percent",
+        "modules",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "coverage_branch_2_v1": {"$ref":"#/$defs/V1UnsupportedOperation"},
+    "coverage_branch_3_v1": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    "dispatch_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "buckets": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "canonical_buckets": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "serial_queue": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "canonical_key": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "canonical_key",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "reasoning": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "generated_at": {
+          "type": "string"
+        },
+        "agent_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "overlap_threshold": {
+          "type": "number"
+        },
+        "candidate_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "claimed_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped_parse_errors": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "blocked_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Hint"
+          }
+        }
+      },
+      "required": [
+        "buckets",
+        "canonical_buckets",
+        "serial_queue",
+        "reasoning",
+        "generated_at",
+        "agent_count",
+        "overlap_threshold",
+        "candidate_count",
+        "claimed_count",
+        "skipped_parse_errors",
+        "blocked_count",
+        "_next_action",
+        "hints"
+      ],
+      "additionalProperties": false
+    },
+    "drift_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "reports": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "is_stale": {
+                "type": "boolean"
+              },
+              "created_at": {
+                "type": "string"
+              },
+              "changed_files": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "last_modified": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "last_modified"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "is_stale",
+              "created_at",
+              "changed_files"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Hint"
+          }
+        }
+      },
+      "required": [
+        "reports",
+        "_next_action",
+        "hints"
+      ],
+      "additionalProperties": false
+    },
+    "blocked_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "canonical_key": {
+          "type": "string"
+        },
+        "blocked": {
+          "type": "boolean"
+        },
+        "blocked_by": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "canonical_blocked_by": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Hint"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "canonical_key",
+        "blocked",
+        "blocked_by",
+        "canonical_blocked_by",
+        "_next_action",
+        "hints"
+      ],
+      "additionalProperties": false
+    },
+    "blocked_branch_2_v1": {
+      "type": "object",
+      "properties": {
+        "cycles": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "canonical_cycles": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "blocked": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BlockedItem"
+          }
+        },
+        "ready": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "canonical_ready": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ready_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "blocked_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Hint"
+          }
+        }
+      },
+      "required": [
+        "cycles",
+        "canonical_cycles",
+        "blocked",
+        "ready",
+        "canonical_ready",
+        "ready_count",
+        "blocked_count",
+        "_next_action",
+        "hints"
+      ],
+      "additionalProperties": false
+    },
+    "blindspots_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "blind_spots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "issue"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "orphans": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "total_blind_spots": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_orphans": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "_next_action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "blind_spots",
+        "orphans",
+        "total_blind_spots",
+        "total_orphans",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "orphans_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "uncovered_use_cases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unverified_invariants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "orphan_terms": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "untriangulated_hypotheses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "_next_action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "uncovered_use_cases",
+        "unverified_invariants",
+        "orphan_terms",
+        "untriangulated_hypotheses",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "contradictions_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "contradictions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Contradiction"
+          }
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "_next_action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "contradictions",
+        "limitations",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "anomalies_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "anomalies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Anomaly"
+          }
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "by_severity": {
+          "type": "object",
+          "properties": {
+            "low": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "medium": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "high": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "additionalProperties": false
+        },
+        "by_tier": {
+          "type": "object",
+          "properties": {
+            "auto": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "adi": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "user": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "auto",
+            "adi",
+            "user"
+          ],
+          "additionalProperties": false
+        },
+        "_next_action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "anomalies",
+        "total",
+        "by_severity",
+        "by_tier",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "journal_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "created_at": {
+                "type": "string"
+              },
+              "r_eff": {
+                "type": "number"
+              },
+              "evidence_count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "has_stale_evidence": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "kind",
+              "created_at",
+              "r_eff",
+              "evidence_count",
+              "has_stale_evidence"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "_next_action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "entries",
+        "total",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "health_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "verdict": {
+          "type": "string"
+        },
+        "verdict_summary": {
+          "type": "string"
+        },
+        "by_kind": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "kind",
+              "count"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "by_status": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "status",
+              "count"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "by_derived_status": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "status",
+              "count"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "at_risk": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "blind_spots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "issue"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "stale_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "orphans": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "next_actions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "possible_duplicates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id_a": {
+                "type": "string"
+              },
+              "id_b": {
+                "type": "string"
+              },
+              "similarity": {
+                "type": "number"
+              },
+              "title_a": {
+                "type": "string"
+              },
+              "title_b": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id_a",
+              "id_b",
+              "similarity",
+              "title_a",
+              "title_b",
+              "kind"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "active_stubs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "markers_found": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "title",
+              "markers_found",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "phase_mismatches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PhaseMismatch"
+          }
+        },
+        "advisory_phase_mismatches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PhaseMismatch"
+          }
+        },
+        "phase_read_errors": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "gitignore_drift": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "stale_drafts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "age_hours": {
+                "type": "number"
+              },
+              "verdict_set": {
+                "type": "boolean"
+              },
+              "has_links": {
+                "type": "boolean"
+              },
+              "recommendation": {
+                "enum": [
+                  "ready_to_activate",
+                  "incomplete_or_orphan"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "age_hours",
+              "verdict_set",
+              "has_links",
+              "recommendation"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "project": {
+          "type": "string"
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "total",
+        "verdict",
+        "verdict_summary",
+        "by_kind",
+        "by_status",
+        "by_derived_status",
+        "at_risk",
+        "blind_spots",
+        "stale_count",
+        "orphans",
+        "next_actions",
+        "possible_duplicates",
+        "active_stubs",
+        "phase_mismatches",
+        "advisory_phase_mismatches",
+        "phase_read_errors",
+        "gitignore_drift",
+        "stale_drafts",
+        "project",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "health_branch_2_v1": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "verdict": {
+          "type": "string"
+        },
+        "verdict_summary": {
+          "type": "string"
+        },
+        "by_kind": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "kind",
+              "count"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "by_status": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "status",
+              "count"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "by_derived_status": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "status",
+              "count"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "at_risk": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "blind_spots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "issue"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "stale_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "orphans": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "next_actions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "possible_duplicates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id_a": {
+                "type": "string"
+              },
+              "id_b": {
+                "type": "string"
+              },
+              "similarity": {
+                "type": "number"
+              },
+              "title_a": {
+                "type": "string"
+              },
+              "title_b": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id_a",
+              "id_b",
+              "similarity",
+              "title_a",
+              "title_b",
+              "kind"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "active_stubs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "markers_found": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "title",
+              "markers_found",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "phase_mismatches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PhaseMismatch"
+          }
+        },
+        "advisory_phase_mismatches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PhaseMismatch"
+          }
+        },
+        "phase_read_errors": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "gitignore_drift": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "stale_drafts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "age_hours": {
+                "type": "number"
+              },
+              "verdict_set": {
+                "type": "boolean"
+              },
+              "has_links": {
+                "type": "boolean"
+              },
+              "recommendation": {
+                "enum": [
+                  "ready_to_activate",
+                  "incomplete_or_orphan"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "age_hours",
+              "verdict_set",
+              "has_links",
+              "recommendation"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "project": {
+          "type": "string"
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exit_code": {
+          "const": 1
+        }
+      },
+      "required": [
+        "total",
+        "verdict",
+        "verdict_summary",
+        "by_kind",
+        "by_status",
+        "by_derived_status",
+        "at_risk",
+        "blind_spots",
+        "stale_count",
+        "orphans",
+        "next_actions",
+        "possible_duplicates",
+        "active_stubs",
+        "phase_mismatches",
+        "advisory_phase_mismatches",
+        "phase_read_errors",
+        "gitignore_drift",
+        "stale_drafts",
+        "project",
+        "_next_action",
+        "exit_code"
+      ],
+      "additionalProperties": false
+    },
+    "health_branch_3_v1": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "verdict": {
+          "type": "string"
+        },
+        "verdict_summary": {
+          "type": "string"
+        },
+        "by_kind": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "kind",
+              "count"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "by_status": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "status",
+              "count"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "by_derived_status": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "status",
+              "count"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "at_risk": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "blind_spots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "issue"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "stale_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "orphans": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "next_actions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "possible_duplicates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id_a": {
+                "type": "string"
+              },
+              "id_b": {
+                "type": "string"
+              },
+              "similarity": {
+                "type": "number"
+              },
+              "title_a": {
+                "type": "string"
+              },
+              "title_b": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id_a",
+              "id_b",
+              "similarity",
+              "title_a",
+              "title_b",
+              "kind"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "active_stubs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "markers_found": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "title",
+              "markers_found",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "phase_mismatches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PhaseMismatch"
+          }
+        },
+        "advisory_phase_mismatches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PhaseMismatch"
+          }
+        },
+        "phase_read_errors": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "gitignore_drift": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "stale_drafts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "age_hours": {
+                "type": "number"
+              },
+              "verdict_set": {
+                "type": "boolean"
+              },
+              "has_links": {
+                "type": "boolean"
+              },
+              "recommendation": {
+                "enum": [
+                  "ready_to_activate",
+                  "incomplete_or_orphan"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "age_hours",
+              "verdict_set",
+              "has_links",
+              "recommendation"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "project": {
+          "type": "string"
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exit_code": {
+          "const": 0
+        }
+      },
+      "required": [
+        "total",
+        "verdict",
+        "verdict_summary",
+        "by_kind",
+        "by_status",
+        "by_derived_status",
+        "at_risk",
+        "blind_spots",
+        "stale_count",
+        "orphans",
+        "next_actions",
+        "possible_duplicates",
+        "active_stubs",
+        "phase_mismatches",
+        "advisory_phase_mismatches",
+        "phase_read_errors",
+        "gitignore_drift",
+        "stale_drafts",
+        "project",
+        "_next_action",
+        "exit_code"
+      ],
+      "additionalProperties": false
+    },
+    "health_branch_4_v1": false,
+    "export_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExportArtifact"
+          }
+        },
+        "relations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExportRelation"
+          }
+        },
+        "_next_action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "artifacts",
+        "relations",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "export_branch_2_v1": {
+      "type": "object",
+      "properties": {
+        "artifacts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "relations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "written_to": {
+          "type": "string"
+        },
+        "_next_action": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifacts",
+        "relations",
+        "written_to",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "tree_branch_1_v1": {
+      "$ref": "#/$defs/TreeNode"
+    },
+    "tree_branch_2_v1": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/TreeNode"
+      }
+    },
+    "order_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "order": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "canonical_order": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cycles": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "canonical_cycles": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "blocked": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BlockedItem"
+          }
+        },
+        "ready": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "canonical_ready": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "order",
+        "canonical_order",
+        "cycles",
+        "canonical_cycles",
+        "blocked",
+        "ready",
+        "canonical_ready",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "phase_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "artifact_id": {
+          "type": "string"
+        },
+        "canonical_key": {
+          "type": "string"
+        },
+        "workflow_type": {
+          "const": "greenfield"
+        },
+        "current_phase": {
+          "type": "string"
+        },
+        "advanced_at": {
+          "type": "string"
+        },
+        "schema_version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "history": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PhaseTransitionOutput"
+          }
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "artifact_id",
+        "canonical_key",
+        "workflow_type",
+        "current_phase",
+        "advanced_at",
+        "schema_version",
+        "history",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "phase_branch_2_v1": {
+      "type": "object",
+      "properties": {
+        "artifact_id": {
+          "type": "string"
+        },
+        "canonical_key": {
+          "type": "string"
+        },
+        "current_phase": {
+          "const": "unknown"
+        },
+        "workflow_type": {
+          "const": "greenfield"
+        },
+        "history": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "message": {
+          "const": "No phase state file on disk -- advisory only, never an error"
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "artifact_id",
+        "canonical_key",
+        "current_phase",
+        "workflow_type",
+        "history",
+        "message",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "phase_advance_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "artifact_id": {
+          "type": "string"
+        },
+        "canonical_key": {
+          "type": "string"
+        },
+        "current_phase": {
+          "type": "string"
+        },
+        "workflow_type": {
+          "const": "greenfield"
+        },
+        "advanced_at": {
+          "type": "string"
+        },
+        "history_entries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "suggested_next": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "artifact_id",
+        "canonical_key",
+        "current_phase",
+        "workflow_type",
+        "advanced_at",
+        "history_entries",
+        "reason",
+        "suggested_next",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "ci_assign_id_branch_1_v1": {"$ref":"#/$defs/V1ReturnedError"},
+    "ci_assign_id_branch_2_v1": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "ran_at": {
+          "type": "string"
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "repo": {
+          "type": "string"
+        },
+        "base": {
+          "type": "string"
+        },
+        "head": {
+          "type": "string"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "assignments": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "collisions": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "summary": {
+          "type": "object",
+          "properties": {
+            "total_candidates": {
+              "const": 0
+            },
+            "assigned": {
+              "const": 0
+            },
+            "skipped_already_assigned": {
+              "const": 0
+            },
+            "collisions": {
+              "const": 0
+            },
+            "exit_code": {
+              "const": 2
+            }
+          },
+          "required": [
+            "total_candidates",
+            "assigned",
+            "skipped_already_assigned",
+            "collisions",
+            "exit_code"
+          ],
+          "additionalProperties": false
+        },
+        "commit_message_suggested": {
+          "const": ""
+        }
+      },
+      "required": [
+        "schema_version",
+        "ran_at",
+        "pr",
+        "repo",
+        "base",
+        "head",
+        "dry_run",
+        "assignments",
+        "collisions",
+        "summary",
+        "commit_message_suggested"
+      ],
+      "additionalProperties": false
+    },
+    "ci_assign_id_branch_3_v1": {"$ref":"#/$defs/V1ReturnedError"},
+    "ci_assign_id_branch_4_v1": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "ran_at": {
+          "type": "string"
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "repo": {
+          "type": "string"
+        },
+        "base": {
+          "type": "string"
+        },
+        "head": {
+          "type": "string"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "assignments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CiAssignment"
+          }
+        },
+        "collisions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CiCollision"
+          }
+        },
+        "summary": {
+          "type": "object",
+          "properties": {
+            "total_candidates": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "assigned": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "skipped_already_assigned": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "collisions": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "exit_code": {
+              "const": 1
+            }
+          },
+          "required": [
+            "total_candidates",
+            "assigned",
+            "skipped_already_assigned",
+            "collisions",
+            "exit_code"
+          ],
+          "additionalProperties": false
+        },
+        "commit_message_suggested": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ran_at",
+        "pr",
+        "repo",
+        "base",
+        "head",
+        "dry_run",
+        "assignments",
+        "collisions",
+        "summary",
+        "commit_message_suggested"
+      ],
+      "additionalProperties": false
+    },
+    "ci_assign_id_branch_5_v1": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "ran_at": {
+          "type": "string"
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "repo": {
+          "type": "string"
+        },
+        "base": {
+          "type": "string"
+        },
+        "head": {
+          "type": "string"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "assignments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CiAssignment"
+          }
+        },
+        "collisions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CiCollision"
+          }
+        },
+        "summary": {
+          "type": "object",
+          "properties": {
+            "total_candidates": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "assigned": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "skipped_already_assigned": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "collisions": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "exit_code": {
+              "const": 0
+            }
+          },
+          "required": [
+            "total_candidates",
+            "assigned",
+            "skipped_already_assigned",
+            "collisions",
+            "exit_code"
+          ],
+          "additionalProperties": false
+        },
+        "commit_message_suggested": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ran_at",
+        "pr",
+        "repo",
+        "base",
+        "head",
+        "dry_run",
+        "assignments",
+        "collisions",
+        "summary",
+        "commit_message_suggested"
+      ],
+      "additionalProperties": false
+    },
+    "log_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChangeLogEntry"
+          }
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "entries",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    },
+    "recall_branch_1_v1": {
+      "type": "object",
+      "properties": {
+        "memories": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "category": {
+                "type": "string"
+              },
+              "author": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "created_at": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "category",
+              "author",
+              "created_at",
+              "text"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "_next_action": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "memories",
+        "_next_action"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "x-branch-catalog": [
+    {
+      "command": "release",
+      "source": "crates/forgeplan-cli/src/commands/release.rs:18-143",
+      "conditions": [
+        "Missing workspace fails; a not-found selector is retained verbatim, other identity failures refuse.",
+        "Agent is trimmed nonblank --agent, otherwise empty with --force, otherwise default_agent().",
+        "Re-resolve under exclusive lock; changed identity fails with release selector changed while acquiring workspace lock. Ordinary mutation gate applies.",
+        "Other claim errors return release failed: {e} through shared error."
+      ],
+      "branches": [
+        {
+          "condition": "Release succeeds, including missing-claim no-op",
+          "source": "crates/forgeplan-cli/src/commands/release.rs:18-143",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/release_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/release_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        },
+        {
+          "condition": "Claim belongs to another requester; explicit exit",
+          "source": "crates/forgeplan-cli/src/commands/release.rs:18-143",
+          "exit": 1,
+          "v1_schema": {
+            "$ref": "#/$defs/release_branch_2_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "$ref": "#/$defs/V2ReleaseNotHeld"
+          }
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error and applicable identity_refusal"
+      },
+      "identity_refusal": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2IdentityRefusal"
+        },
+        "exits": {
+          "not_found": 3,
+          "conflicting_canonical_key": 4,
+          "ambiguous": 5,
+          "invalid_selector": 1, "incomplete_capture": 1
+        }
+      }
+    },
+    {
+      "command": "gaps",
+      "source": "crates/forgeplan-cli/src/commands/gaps.rs:9-68",
+      "conditions": [],
+      "branches": [
+        {
+          "condition": "Report including zero gaps or MUST gaps; next action prioritizes MUST, SHOULD, first gap, otherwise no gaps",
+          "source": "crates/forgeplan-cli/src/commands/gaps.rs:9-68",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/gaps_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/gaps_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error"
+      }
+    },
+    {
+      "command": "fgr",
+      "source": "crates/forgeplan-cli/src/commands/fgr.rs:35-151",
+      "conditions": [
+        "ID requires identity resolution; missing record after resolution errors.",
+        "Malformed kind/depth default to Note/Standard and malformed frontmatter to defaults; valid_until supports date/datetime, unparseable is not stale.",
+        "Hint targets lowest overall score."
+      ],
+      "branches": [
+        {
+          "condition": "Empty or populated workspace, regardless of score or grade",
+          "source": "crates/forgeplan-cli/src/commands/fgr.rs:61-151",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/fgr_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/fgr_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error and identity_refusal"
+      },
+      "identity_refusal": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2IdentityRefusal"
+        },
+        "exits": {
+          "not_found": 3,
+          "conflicting_canonical_key": 4,
+          "ambiguous": 5,
+          "invalid_selector": 1, "incomplete_capture": 1
+        }
+      }
+    },
+    {
+      "command": "coverage",
+      "source": "crates/forgeplan-cli/src/commands/coverage.rs:68-115,173-239; crates/forgeplan-cli/src/main.rs:1439-1445",
+      "conditions": [],
+      "branches": [
+        {
+          "condition": "Without --backfill; empty, all-covered, or uncovered modules change only next action",
+          "source": "crates/forgeplan-cli/src/commands/coverage.rs:68-115",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/coverage_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/coverage_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed coverage report."
+        },
+        {
+          "condition": "--backfill succeeds; json is not passed and stdout is text. Migrated updates may individually fail and warn on stderr while other updates proceed and command exits successfully.",
+          "source": "crates/forgeplan-cli/src/commands/coverage.rs:173-239; crates/forgeplan-cli/src/main.rs:1439-1445",
+          "frozen_exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/coverage_branch_2_v1"
+          },
+          "frozen_v1": {"stdout":"text, not JSON","exit":0,"side_effects":"backfill may mutate, and per-artifact failures may be warned and skipped"},
+          "target_v1": {"schema":{"$ref":"#/$defs/V1UnsupportedOperation"},"exit":2,"side_effects":"refuse before backfill handler; no writes"},
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": false
+                  },
+                  "error": {
+                    "type": "object",
+                    "properties": {
+                      "code": {
+                        "const": "unsupported_json_operation"
+                      },
+                      "message": {
+                        "type": "string"
+                      },
+                      "details": {
+                        "$ref": "#/$defs/EmptyDetails"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "message",
+                      "details"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "ok",
+                  "error"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Proposed refusal before mutation for machine backfill; owner approval pending; exit 2.",
+          "target_v2_exit": 2,
+          "target_v2_side_effects": "refuse before backfill handler; no writes"
+        },
+        {
+          "condition": "--backfill returns workspace, legacy update, or semantic drain error, potentially after partial mutation",
+          "source": "crates/forgeplan-cli/src/commands/coverage.rs:173-218",
+          "frozen_exit": 1,
+          "v1_schema": {
+            "$ref": "#/$defs/V1UnsupportedOperation"
+          },
+          "frozen_v1": {"stdout":"JSON returned-error envelope when --json is literal","exit":1,"side_effects":"backfill may already have partially mutated canonical files"},
+          "target_v1": {"schema":{"$ref":"#/$defs/V1UnsupportedOperation"},"exit":2,"side_effects":"refuse before backfill handler; no writes"},
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": false
+                  },
+                  "error": {
+                    "type": "object",
+                    "properties": {
+                      "code": {
+                        "const": "unsupported_json_operation"
+                      },
+                      "message": {
+                        "type": "string"
+                      },
+                      "details": {
+                        "$ref": "#/$defs/EmptyDetails"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "message",
+                      "details"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "ok",
+                  "error"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Proposed refusal before mutation for machine backfill; owner approval pending; exit 2.",
+          "target_v2_exit": 2,
+          "target_v2_side_effects": "refuse before backfill handler; no writes"
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error for scan, store, capture, serialization"
+      }
+    },
+    {
+      "command": "dispatch",
+      "source": "crates/forgeplan-cli/src/commands/dispatch.rs:22-235,281-321; crates/forgeplan-core/src/dispatch/mod.rs:310-320",
+      "conditions": [
+        "Agent count must be 1..64; threshold in [0,1], including rejection of NaN.",
+        "Default status draft; any disables status filtering; kind filter exact.",
+        "Epic and parent epics require identity resolution; parse failures counted and skipped; dependency-blocked candidates go to serial queue.",
+        "Not-found active claim selectors are ignored; ambiguous/conflicting claims and duplicate legacy canonical keys refuse.",
+        "candidate_count precedes claim exclusion; claimed_count is active-map size."
+      ],
+      "branches": [
+        {
+          "condition": "Plan succeeds including empty plan",
+          "source": "crates/forgeplan-cli/src/commands/dispatch.rs:22-235,281-321",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/dispatch_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/dispatch_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error and identity_refusal"
+      },
+      "identity_refusal": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2IdentityRefusal"
+        },
+        "exits": {
+          "not_found": 3,
+          "conflicting_canonical_key": 4,
+          "ambiguous": 5,
+          "invalid_selector": 1, "incomplete_capture": 1
+        }
+      }
+    },
+    {
+      "command": "drift",
+      "source": "crates/forgeplan-cli/src/commands/drift.rs:6-63",
+      "conditions": [],
+      "branches": [
+        {
+          "condition": "Report succeeds even when stale; hint prioritizes first stale, then backfill if no reports, else health",
+          "source": "crates/forgeplan-cli/src/commands/drift.rs:6-63",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/drift_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/drift_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error including missing workspace parent"
+      }
+    },
+    {
+      "command": "blocked",
+      "source": "crates/forgeplan-cli/src/commands/blocked.rs:7-116",
+      "conditions": [
+        "Resolved statuses active, deprecated, superseded; no-ID output is graph-derived rather than a complete listing."
+      ],
+      "branches": [
+        {
+          "condition": "ID provided and resolved, regardless of blocked state",
+          "source": "crates/forgeplan-cli/src/commands/blocked.rs:7-116",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/blocked_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/blocked_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        },
+        {
+          "condition": "No ID, including blockers and cycles",
+          "source": "crates/forgeplan-cli/src/commands/blocked.rs:7-116",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/blocked_branch_2_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/blocked_branch_2_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error and identity_refusal"
+      },
+      "identity_refusal": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2IdentityRefusal"
+        },
+        "exits": {
+          "not_found": 3,
+          "conflicting_canonical_key": 4,
+          "ambiguous": 5,
+          "invalid_selector": 1, "incomplete_capture": 1
+        }
+      }
+    },
+    {
+      "command": "blindspots",
+      "source": "crates/forgeplan-cli/src/commands/blindspots.rs:7-44",
+      "conditions": [],
+      "branches": [
+        {
+          "condition": "Success; next action prioritizes blind spot, orphan, then healthy",
+          "source": "crates/forgeplan-cli/src/commands/blindspots.rs:7-44",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/blindspots_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/blindspots_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error"
+      }
+    },
+    {
+      "command": "orphans",
+      "source": "crates/forgeplan-cli/src/commands/orphans.rs:7-48; crates/forgeplan-core/src/brownfield.rs:675-688",
+      "conditions": [],
+      "branches": [
+        {
+          "condition": "Report succeeds, total affects next-action text",
+          "source": "crates/forgeplan-cli/src/commands/orphans.rs:7-48",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/orphans_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/orphans_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error"
+      }
+    },
+    {
+      "command": "contradictions",
+      "source": "crates/forgeplan-cli/src/commands/contradictions.rs:9-44; crates/forgeplan-core/src/brownfield.rs:537-559",
+      "conditions": [],
+      "branches": [
+        {
+          "condition": "Report succeeds; v1 checks hypothesis-title duplicates and lists three semantic detector limitations",
+          "source": "crates/forgeplan-cli/src/commands/contradictions.rs:9-44",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/contradictions_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/contradictions_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error"
+      }
+    },
+    {
+      "command": "anomalies",
+      "source": "crates/forgeplan-cli/src/commands/anomalies.rs:8-126",
+      "conditions": [
+        "Invalid kind/severity or non-RFC3339 --since returns error.",
+        "Journal is written even for JSON; persist failure warns on stderr but report succeeds.",
+        "Since uses first-observed time >= cutoff, unparseable stored timestamps pass; filters precede counts."
+      ],
+      "branches": [
+        {
+          "condition": "Report succeeds regardless of findings and even if journal persistence warns",
+          "source": "crates/forgeplan-cli/src/commands/anomalies.rs:74-126",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/anomalies_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/anomalies_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error"
+      },
+      "known_evidence_shapes": [
+        {
+          "condition": "stuck draft",
+          "source": "crates/forgeplan-core/src/anomalies.rs:500-503",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "age_hours": {
+                "type": "number"
+              },
+              "r_eff": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "age_hours",
+              "r_eff"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "orphan link",
+          "source": "crates/forgeplan-core/src/anomalies.rs:530-534",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "relation": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "relation"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "mistyped based_on",
+          "source": "crates/forgeplan-core/src/anomalies.rs:574-578",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              },
+              "current_relation": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "target",
+              "current_relation"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "displaced evidence",
+          "source": "crates/forgeplan-core/src/anomalies.rs:660-664",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "verdict": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "informed_targets": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "verdict",
+              "status",
+              "informed_targets"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "expired evidence",
+          "source": "crates/forgeplan-core/src/anomalies.rs:732-735",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "valid_until": {
+                "type": "string"
+              },
+              "parents": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "valid_until",
+              "parents"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "circular dependency",
+          "source": "crates/forgeplan-core/src/anomalies.rs:772-774",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "cycle": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "cycle"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "phase mismatch",
+          "source": "crates/forgeplan-core/src/anomalies.rs:798-801",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "current_phase": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "current_phase",
+              "status"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "duplicate artifact",
+          "source": "crates/forgeplan-core/src/anomalies.rs:830-833",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "other_id": {
+                "type": "string"
+              },
+              "similarity_score": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "other_id",
+              "similarity_score"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "missing MUST section or stub",
+          "source": "crates/forgeplan-core/src/anomalies.rs:867-871",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "markers_found": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "markers_found",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "weakest link",
+          "source": "crates/forgeplan-core/src/anomalies.rs:1068-1074",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "r_eff_cached": {
+                "type": "number"
+              },
+              "weakest_link": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "chain_depth": {
+                "type": "number"
+              },
+              "walk_hit_depth_cap": {
+                "type": "boolean"
+              },
+              "walk_hit_revisit": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "r_eff_cached",
+              "weakest_link",
+              "chain_depth",
+              "walk_hit_depth_cap",
+              "walk_hit_revisit"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "hypothesis duplicate",
+          "source": "crates/forgeplan-core/src/brownfield.rs:969-976",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "other_id": {
+                "type": "string"
+              },
+              "kind_of_contradiction": {
+                "type": "string"
+              },
+              "jaccard_score": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "other_id",
+              "kind_of_contradiction",
+              "jaccard_score"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "hypothesis detector cap",
+          "source": "crates/forgeplan-core/src/brownfield.rs:923-938",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "limitation": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "limitation"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "uncovered use case",
+          "source": "crates/forgeplan-core/src/brownfield.rs:1018",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "unverified invariant",
+          "source": "crates/forgeplan-core/src/brownfield.rs:1037",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "orphan term",
+          "source": "crates/forgeplan-core/src/brownfield.rs:1078",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "term": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "term"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "condition": "untriangulated hypothesis",
+          "source": "crates/forgeplan-core/src/brownfield.rs:1095-1113",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "evidence_count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "id",
+              "evidence_count"
+            ],
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "command": "journal",
+      "source": "crates/forgeplan-cli/src/commands/journal.rs:7-67",
+      "conditions": [],
+      "branches": [
+        {
+          "condition": "Empty, at-risk or healthy report; at-risk means stale evidence or r_eff < 0.5",
+          "source": "crates/forgeplan-cli/src/commands/journal.rs:7-67",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/journal_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/journal_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error"
+      }
+    },
+    {
+      "command": "health",
+      "source": "crates/forgeplan-cli/src/commands/health.rs:46-166; crates/forgeplan-core/src/health/mod.rs:1140-1287",
+      "conditions": [
+        "JSON helper sanitizes user-facing title, message, reason, issue and advisory strings."
+      ],
+      "branches": [
+        {
+          "condition": "JSON without strict; --ci and --fail-on bypassed by early return; exit_code omitted",
+          "source": "crates/forgeplan-cli/src/commands/health.rs:143-166",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/health_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/health_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed report is ok:true regardless of nonzero status."
+        },
+        {
+          "condition": "JSON strict and orphan, blind spot, active stub, at-risk item, NeedsAttention or Unhealthy verdict exists; exit_code is 1",
+          "source": "crates/forgeplan-cli/src/commands/health.rs:46-58,143-166",
+          "exit": 1,
+          "v1_schema": {
+            "$ref": "#/$defs/health_branch_2_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/health_branch_2_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed report is ok:true regardless of nonzero status."
+        },
+        {
+          "condition": "JSON strict and none of those conditions; exit_code is 0",
+          "source": "crates/forgeplan-cli/src/commands/health.rs:46-58,143-166",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/health_branch_3_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/health_branch_3_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed report is ok:true regardless of nonzero status."
+        },
+        {
+          "condition": "Non-JSON CI thresholds use strict greater-than; defaults orphans/blind spots 0 and stale/at-risk usize::MAX; malformed fragments ignored; strict then applied",
+          "source": "crates/forgeplan-cli/src/commands/health.rs:10-22,458-511",
+          "exit": "0 or 1 according to thresholds and strict",
+          "v1_schema": {
+            "$ref": "#/$defs/health_branch_4_v1"
+          },
+          "v1_stdout": "absent_or_non_json",
+          "v2_schema": false,
+          "v2_condition": "Non-JSON invocation; not a v2 branch."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error"
+      }
+    },
+    {
+      "command": "export",
+      "source": "crates/forgeplan-cli/src/commands/export.rs:5-133",
+      "conditions": [
+        "Relative output resolves against cwd; creates directories; without JSON writes requested path or .forgeplan/export.json; excludes body_hash and embedding."
+      ],
+      "branches": [
+        {
+          "condition": "--json without --output",
+          "source": "crates/forgeplan-cli/src/commands/export.rs:5-133",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/export_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/export_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        },
+        {
+          "condition": "--json --output PATH; file contains bare version/artifacts/relations bundle; stdout is confirmation",
+          "source": "crates/forgeplan-cli/src/commands/export.rs:5-133",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/export_branch_2_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/export_branch_2_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error for directory, write or serialization failure"
+      }
+    },
+    {
+      "command": "tree",
+      "source": "crates/forgeplan-cli/src/commands/tree.rs:12-90,403-483",
+      "conditions": [
+        "No stdout envelope or next action; Next is stderr.",
+        "Children emitted only while current_depth < max_depth; roots sorted and parented nodes excluded from roots.",
+        "Unresolved parent may remain raw string; ambiguous/conflicting/incomplete resolution refuses. Missing-record synthetic node uses empty title/kind, status unknown and r_eff 0."
+      ],
+      "branches": [
+        {
+          "condition": "ID provided and resolved",
+          "source": "crates/forgeplan-cli/src/commands/tree.rs:12-90,403-483",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/tree_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/tree_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        },
+        {
+          "condition": "No ID; empty tree is []",
+          "source": "crates/forgeplan-cli/src/commands/tree.rs:12-90,403-483",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/tree_branch_2_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/tree_branch_2_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error and identity_refusal"
+      },
+      "identity_refusal": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2IdentityRefusal"
+        },
+        "exits": {
+          "not_found": 3,
+          "conflicting_canonical_key": 4,
+          "ambiguous": 5,
+          "invalid_selector": 1, "incomplete_capture": 1
+        }
+      }
+    },
+    {
+      "command": "order",
+      "source": "crates/forgeplan-cli/src/commands/order.rs:9-95",
+      "conditions": [
+        "Resolved statuses active, deprecated, superseded."
+      ],
+      "branches": [
+        {
+          "condition": "Report succeeds including cycles; hint priority cycle, nonactive ready artifact, first ordered artifact",
+          "source": "crates/forgeplan-cli/src/commands/order.rs:9-95",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/order_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/order_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error and identity_refusal"
+      },
+      "identity_refusal": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2IdentityRefusal"
+        },
+        "exits": {
+          "not_found": 3,
+          "conflicting_canonical_key": 4,
+          "ambiguous": 5,
+          "invalid_selector": 1, "incomplete_capture": 1
+        }
+      }
+    },
+    {
+      "command": "phase",
+      "source": "crates/forgeplan-cli/src/commands/phase.rs:20-69,128-150; crates/forgeplan-core/src/phase/mod.rs:167-207",
+      "conditions": [
+        "Serialization uses unwrap_or_default rather than propagating serialization failure."
+      ],
+      "branches": [
+        {
+          "condition": "Existing phase state",
+          "source": "crates/forgeplan-cli/src/commands/phase.rs:20-69",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/phase_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/phase_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        },
+        {
+          "condition": "No phase state file; advisory, not error; advanced_at and schema_version absent",
+          "source": "crates/forgeplan-cli/src/commands/phase.rs:20-69",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/phase_branch_2_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/phase_branch_2_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error and identity_refusal for reads and state parsing"
+      },
+      "identity_refusal": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2IdentityRefusal"
+        },
+        "exits": {
+          "not_found": 3,
+          "conflicting_canonical_key": 4,
+          "ambiguous": 5,
+          "invalid_selector": 1, "incomplete_capture": 1
+        }
+      }
+    },
+    {
+      "command": "phase-advance",
+      "source": "crates/forgeplan-cli/src/commands/phase_advance.rs:51-120; crates/forgeplan-core/src/phase/mod.rs:98-107",
+      "conditions": [
+        "Reject reason above 4096 bytes before lock; identity and ordinary mutation gate required.",
+        "Migrates legacy state under lock then unchecked advance permits both forward and backward movement.",
+        "Phase vocabulary unknown, shape, validate, adi, code, test, audit, evidence, done. Serialization uses unwrap_or_default."
+      ],
+      "branches": [
+        {
+          "condition": "Advance succeeds",
+          "source": "crates/forgeplan-cli/src/commands/phase_advance.rs:51-120",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/phase_advance_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/phase_advance_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error and identity_refusal"
+      },
+      "identity_refusal": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2IdentityRefusal"
+        },
+        "exits": {
+          "not_found": 3,
+          "conflicting_canonical_key": 4,
+          "ambiguous": 5,
+          "invalid_selector": 1, "incomplete_capture": 1
+        }
+      }
+    },
+    {
+      "command": "ci-assign-id",
+      "source": "crates/forgeplan-cli/src/commands/ci_assign_id.rs:145-208,233-393,1293-1295; crates/forgeplan-cli/src/main.rs:1550-1575",
+      "conditions": [
+        "Other discovery/planning/apply/lock/semantic-drain errors use shared returned-error envelope; non-dry-run applies mutation gate and can fail after partial canonical commit.",
+        "summary.assigned counts assigned and would_assign, not renamed_and_assigned; pr is u64."
+      ],
+      "branches": [
+        {
+          "condition": "Invalid base/head ref; stderr only",
+          "source": "crates/forgeplan-cli/src/commands/ci_assign_id.rs:233-393",
+          "frozen_exit": 3,
+          "v1_schema": {
+            "$ref": "#/$defs/ci_assign_id_branch_1_v1"
+          },
+          "frozen_v1": {"stdout":"no JSON document; diagnostic on stderr","exit":3,"side_effects":"ref validation precedes discovery and writes"},
+          "target_v1": {"schema":{"$ref":"#/$defs/V1ReturnedError"},"exit":3,"side_effects":"ref validation precedes discovery and writes"},
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": false
+                  },
+                  "error": {
+                    "type": "object",
+                    "properties": {
+                      "code": {
+                        "const": "invalid_git_ref"
+                      },
+                      "message": {
+                        "type": "string"
+                      },
+                      "details": {
+                        "$ref": "#/$defs/CiRefErrorDetails"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "message",
+                      "details"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "ok",
+                  "error"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Typed v2 error replaces v1 stderr-only outcome; preserve diagnostic message and original exit."
+        },
+        {
+          "condition": "No candidates; empty arrays, zero counters, empty commit message, summary.exit_code=2",
+          "source": "crates/forgeplan-cli/src/commands/ci_assign_id.rs:233-393",
+          "exit": 2,
+          "v1_schema": {
+            "$ref": "#/$defs/ci_assign_id_branch_2_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/ci_assign_id_branch_2_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed report is ok:true regardless of nonzero status."
+        },
+        {
+          "condition": "Planning error contains CRIT-2 invariant violation; stderr only",
+          "source": "crates/forgeplan-cli/src/commands/ci_assign_id.rs:233-393",
+          "frozen_exit": 4,
+          "v1_schema": {
+            "$ref": "#/$defs/ci_assign_id_branch_3_v1"
+          },
+          "frozen_v1": {"stdout":"no JSON document; diagnostic on stderr","exit":4,"side_effects":"plan invariant failure precedes apply"},
+          "target_v1": {"schema":{"$ref":"#/$defs/V1ReturnedError"},"exit":4,"side_effects":"plan invariant failure precedes apply; no apply writes"},
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": false
+                  },
+                  "error": {
+                    "type": "object",
+                    "properties": {
+                      "code": {
+                        "const": "invariant_violation"
+                      },
+                      "message": {
+                        "type": "string"
+                      },
+                      "details": {
+                        "$ref": "#/$defs/EmptyDetails"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "message",
+                      "details"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "ok",
+                  "error"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Typed v2 error replaces v1 stderr-only outcome; preserve diagnostic message and original exit."
+        },
+        {
+          "condition": "Collisions; summary.exit_code=1",
+          "source": "crates/forgeplan-cli/src/commands/ci_assign_id.rs:233-393",
+          "exit": 1,
+          "v1_schema": {
+            "$ref": "#/$defs/ci_assign_id_branch_4_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/ci_assign_id_branch_4_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed report is ok:true regardless of nonzero status."
+        },
+        {
+          "condition": "Otherwise successful; summary.exit_code=0",
+          "source": "crates/forgeplan-cli/src/commands/ci_assign_id.rs:233-393",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/ci_assign_id_branch_5_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/ci_assign_id_branch_5_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed report is ok:true regardless of nonzero status."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error for non-special returned errors"
+      }
+    },
+    {
+      "command": "log",
+      "source": "crates/forgeplan-cli/src/commands/log_cmd.rs:8-45; crates/forgeplan-core/src/changelog/mod.rs:5-33",
+      "conditions": [
+        "Optional artifact selector uses document candidates and history selection; without selector source and limit pass directly to history query.",
+        "Empty JSON next action is null; text bootstrap hint is not added."
+      ],
+      "branches": [
+        {
+          "condition": "History succeeds including empty history",
+          "source": "crates/forgeplan-cli/src/commands/log_cmd.rs:8-45",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/log_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/log_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error and identity_refusal for history selection"
+      },
+      "identity_refusal": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2IdentityRefusal"
+        },
+        "exits": {
+          "not_found": 3,
+          "conflicting_canonical_key": 4,
+          "ambiguous": 5,
+          "invalid_selector": 1, "incomplete_capture": 1
+        }
+      }
+    },
+    {
+      "command": "recall",
+      "source": "crates/forgeplan-cli/src/commands/recall.rs:9-114",
+      "conditions": [
+        "Only kind memory; query case-insensitive substring in title/body; category case-insensitive exact frontmatter match.",
+        "Sort descending stored created_at, truncate limit; missing category becomes fact; author display nullable, missing creation timestamp remains empty.",
+        "Empty result emits recall hint; populated suggests promotion of first result."
+      ],
+      "branches": [
+        {
+          "condition": "Recall succeeds including no matches",
+          "source": "crates/forgeplan-cli/src/commands/recall.rs:9-114",
+          "exit": 0,
+          "v1_schema": {
+            "$ref": "#/$defs/recall_branch_1_v1"
+          },
+          "v1_stdout": "json",
+          "v2_schema": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/ClosedEnvelopeShape"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ok": {
+                    "const": true
+                  },
+                  "result": {
+                    "$ref": "#/$defs/recall_branch_1_v1"
+                  }
+                },
+                "required": [
+                  "ok",
+                  "result"
+                ]
+              }
+            ]
+          },
+          "v2_condition": "Completed result."
+        }
+      ],
+      "shared_failure": {
+        "v1": {
+          "$ref": "#/$defs/V1ReturnedError"
+        },
+        "v2": {
+          "$ref": "#/$defs/V2ReturnedError"
+        },
+        "source": [
+          "crates/forgeplan-cli/src/main.rs:1217-1230",
+          "crates/forgeplan-cli/src/json_envelope.rs:19-42",
+          "crates/forgeplan-cli/src/commands/common.rs:1452-1486",
+          "crates/forgeplan-cli/src/main.rs:1439-1550",
+          "crates/forgeplan-cli/src/main.rs:1627-1653"
+        ],
+        "description": "$shared.returned_error including capture failures"
+      }
+    }
+  ]
+}

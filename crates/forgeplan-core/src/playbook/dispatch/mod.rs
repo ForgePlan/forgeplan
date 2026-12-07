@@ -57,6 +57,27 @@ use super::types::{Delegation, Step};
 // Outcomes & errors
 // =====================================================================
 
+/// A request for an external agent harness to activate a skill.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SkillRequest {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack: Option<String>,
+    /// Original step input encoded as YAML for the external skill client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_yaml: Option<String>,
+    /// Input was deliberately withheld from an error response.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub input_withheld: bool,
+    /// Requested output location, not an assertion that it already exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub produces_at: Option<PathBuf>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Result of a single step dispatch.
 ///
 /// Matches the contract Wave 3 real dispatchers will satisfy: the trait
@@ -104,6 +125,10 @@ impl DispatchOutcome {
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum DispatchError {
+    /// Skill activation requires a machine client's external handoff.
+    #[error("skill activation requires external handoff")]
+    SkillHandoff(SkillRequest),
+
     /// Delegate type isn't installed on this host (e.g. plugin missing).
     /// Wave 3 plugin engine populates this with the install hint copied
     /// from `Step::fallback_hint`.

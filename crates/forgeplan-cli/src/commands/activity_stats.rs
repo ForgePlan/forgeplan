@@ -8,15 +8,48 @@
 use chrono::Duration;
 use console::style;
 use forgeplan_core::activity::query::{QueryFilter, compute_stats, query};
+use forgeplan_core::activity::{FederationIdentity, LogScope};
+use forgeplan_core::constellation::registry;
 use forgeplan_core::hints::{self, Hint};
 use forgeplan_core::workspace;
 
 /// Run the stats query. Mirrors `ActivityStatsParams`:
 /// - `since_hours` clamped 1..=720 (default 24).
-pub async fn run(since_hours: u32, json: bool) -> anyhow::Result<()> {
-    let cwd = std::env::current_dir()?;
-    let ws = workspace::find_workspace(&cwd)
-        .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?;
+pub async fn run(
+    since_hours: u32,
+    json: bool,
+    constellation: Option<&str>,
+    server: bool,
+) -> anyhow::Result<()> {
+    if server && constellation.is_some() {
+        anyhow::bail!("--server and --constellation are mutually exclusive");
+    }
+    let ws =
+        if !server && constellation.is_none() {
+            let cwd = std::env::current_dir()?;
+            Some(workspace::find_workspace(&cwd).ok_or_else(|| {
+                anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first.")
+            })?)
+        } else {
+            None
+        };
+    let registry_identity = if constellation.is_some() {
+        Some(FederationIdentity::new(&registry::default_registry_path()?)?)
+    } else {
+        None
+    };
+    let scope = match (ws.as_deref(), registry_identity.as_ref(), constellation) {
+        (Some(ws), _, _) => LogScope::Project(ws),
+        (_, Some(identity), Some(name)) => LogScope::Constellation {
+            registry: identity.as_path(),
+            name,
+        },
+        _ => LogScope::Server,
+    };
+    if let Some(ws) = ws.as_deref() {
+        workspace::ensure_project_workspace_dir(ws)?;
+        workspace::load_config(ws)?;
+    }
 
     let since = since_hours.clamp(1, 720);
     let filter = QueryFilter {
@@ -26,7 +59,8 @@ pub async fn run(since_hours: u32, json: bool) -> anyhow::Result<()> {
         limit: None,
     };
 
-    let result = query(&ws, &filter).await?;
+    let home = forgeplan_core::activity::LogHome::for_current_user()?;
+    let result = query(&home, scope, &filter).await?;
     let stats = compute_stats(&result.entries);
     let total_calls: usize = stats.iter().map(|s| s.count).sum();
     let total_errors: usize = stats.iter().map(|s| s.err_count).sum();
@@ -62,7 +96,7 @@ pub async fn run(since_hours: u32, json: bool) -> anyhow::Result<()> {
             "_next_action": hints::primary_action(&hint_list),
             "hints": hint_list,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

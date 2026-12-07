@@ -41,7 +41,7 @@ pub async fn run(
             "entries": entries,
             "_next_action": hints::primary_action(&hints_vec),
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

@@ -39,11 +39,9 @@ pub async fn run(
     workspace::find_workspace(&cwd)
         .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?;
 
-    let (ws, source, _read_guard) = common::open_read_source().await?;
-    let resolution = match &source {
-        common::ReadSource::Legacy(_) => common::resolve_against_workspace(&ws, id).await?,
-        common::ReadSource::Captured(read) => common::resolve_against_capture(read, id),
-    };
+    let (ws, source, _read_guard) = common::open_read_source(&[id]).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let resolution = common::resolve_against_capture(read, id);
     let (selector, ref_form) = match &resolution.outcome {
         forgeplan_mcp::convert::Resolution::NotFound => (id.to_string(), id.to_string()),
         _ => common::require_found_identity(id, &resolution)?,
@@ -81,10 +79,8 @@ pub async fn run(
     drop(_read_guard);
     let _lock = workspace::lock::acquire_workspace_lock(&ws).await?;
     let locked_source = common::read_source_for(&ws, &_lock).await?;
-    let locked_resolution = match &locked_source {
-        common::ReadSource::Legacy(_) => common::resolve_against_workspace(&ws, id).await?,
-        common::ReadSource::Captured(read) => common::resolve_against_capture(read, id),
-    };
+    let common::ReadSource::Captured(read) = &locked_source;
+    let locked_resolution = common::resolve_against_capture(read, id);
     let locked_identity = match &locked_resolution.outcome {
         forgeplan_mcp::convert::Resolution::NotFound => (id.to_string(), id.to_string()),
         _ => common::require_found_identity(id, &locked_resolution)?,
@@ -127,7 +123,7 @@ pub async fn run(
                     "_next_action": hints::primary_action(&hint_list),
                     "hints": hint_list,
                 });
-                println!("{}", serde_json::to_string_pretty(&body)?);
+                crate::json_envelope::emit_result(&body)?;
             } else {
                 println!("Claimed {} for {}", claim.id, claim.agent_id);
                 // The key is the identity the claim is filed under; the alias
@@ -172,7 +168,14 @@ pub async fn run(
                     "_next_action": hints::primary_action(&hint_list),
                     "hints": hint_list,
                 });
-                println!("{}", serde_json::to_string_pretty(&body)?);
+                let mut details = body
+                    .as_object()
+                    .expect("claim refusal is an object")
+                    .clone();
+                details.remove("error");
+                let message =
+                    format!("Claim for {id} already held by {agent_id} (expires {expires_at})");
+                crate::json_envelope::emit_failure(&body, "already_held", &message, &details)?;
             } else {
                 eprintln!("Claim for {id} already held by {agent_id} (expires {expires_at})");
                 eprintln!("Fix: forgeplan release {ref_form} --force");
@@ -183,7 +186,21 @@ pub async fn run(
             }
             std::process::exit(1);
         }
-        Err(e) => anyhow::bail!("claim failed: {e}\nFix: forgeplan claims"),
+        Err(e) => {
+            let message = format!("claim failed: {e}\nFix: forgeplan claims");
+            if json {
+                let legacy = serde_json::json!({"ok": false, "error": message});
+                crate::json_envelope::emit_failure(
+                    &legacy,
+                    "claim_failed",
+                    &message,
+                    &serde_json::Map::new(),
+                )?;
+                eprintln!("{message}");
+                std::process::exit(1);
+            }
+            anyhow::bail!("{message}")
+        }
     }
 }
 

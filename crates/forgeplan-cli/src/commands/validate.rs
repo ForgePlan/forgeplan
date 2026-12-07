@@ -11,23 +11,18 @@ pub async fn run(id: Option<&str>, json: bool, adversarial: bool, ci: bool) -> a
         All(common::ReadSource),
         One(common::SelectedReadSource),
     }
-    let (_ws, source, _read_guard, all_records) = if let Some(target) = id {
-        let (ws, selected, key, _, guard) = common::open_selected_source(target).await?;
-        let record = match &selected {
-            common::SelectedReadSource::Legacy(store) => store
-                .get_record(&guard, &key)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("Artifact '{target}' missing after resolution"))?,
-            common::SelectedReadSource::Captured(read) => read.record().clone(),
-        };
-        (ws, ValidationSource::One(selected), guard, vec![record])
+    let (_ws, source, _read_guard) = if let Some(target) = id {
+        let (ws, selected, _key, _, guard) = common::open_selected_source(target).await?;
+        (ws, ValidationSource::One(selected), guard)
     } else {
-        let (ws, source, guard) = common::open_read_source().await?;
-        let records = match &source {
-            common::ReadSource::Legacy(store) => store.list_records(&guard, None).await?,
-            common::ReadSource::Captured(read) => read.records().to_vec(),
-        };
-        (ws, ValidationSource::All(source), guard, records)
+        let (ws, source, guard) = common::open_read_source(&[]).await?;
+        (ws, ValidationSource::All(source), guard)
+    };
+    let all_records = match &source {
+        ValidationSource::All(common::ReadSource::Captured(read)) => read.records(),
+        ValidationSource::One(common::SelectedReadSource::Captured(read)) => {
+            std::slice::from_ref(read.record())
+        }
     };
     if all_records.is_empty() && !json {
         println!("No artifacts found.");
@@ -59,12 +54,6 @@ Fix: forgeplan list",
         // #446 — the link-less reconstruction made body-links-drift compare
         // against an empty set and warn on correctly linked artifacts.
         let fm = match &source {
-            ValidationSource::All(common::ReadSource::Legacy(store))
-            | ValidationSource::One(common::SelectedReadSource::Legacy(store)) => {
-                store
-                    .frontmatter_map_with_links(&_read_guard, record)
-                    .await?
-            }
             ValidationSource::All(common::ReadSource::Captured(read)) => {
                 read.frontmatter_map_with_links(record)
             }
@@ -163,7 +152,7 @@ Fix: forgeplan list",
             "results": json_results,
             "_next_action": hints::primary_action(&next_hints),
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
     } else if to_validate.len() > 1 {
         println!();
         println!(

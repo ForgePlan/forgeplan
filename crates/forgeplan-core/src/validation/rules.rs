@@ -2,6 +2,8 @@ use crate::artifact::frontmatter::Frontmatter;
 use crate::artifact::types::{ArtifactKind, Mode};
 use crate::validation::Severity;
 use crate::validation::checks;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::ops::Range;
 use std::sync::LazyLock;
 
 /// Module-level compiled regex for `{placeholder}` detection in [`check_stub`].
@@ -9,6 +11,269 @@ static PLACEHOLDER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?:^|[^{])\{([a-zA-Z_][a-zA-Z0-9_ \-]*)\}(?:[^}]|$)")
         .expect("valid placeholder regex")
 });
+
+static EVENT_CELL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\{[A-Za-z_][A-Za-z0-9_]*\}$",
+    )
+    .expect("valid event signature regex")
+});
+static SLOT_CELL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^\{[A-Za-z_][A-Za-z0-9_ \-]*\}$").expect("valid slot regex")
+});
+static REQUEST_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?:^|[^!#$%&'*+\-.^_`|~A-Za-z0-9])(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE)[ \t]+(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*(?:\{[A-Za-z_][A-Za-z0-9_]*\}[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)*)")
+        .expect("valid request regex")
+});
+
+// `(literals, inline_paths, scaffold_entries)` — the three span lists one
+// Markdown walk yields, in this order.
+type MarkdownSpans = (Vec<Range<usize>>, Vec<Range<usize>>, Vec<Range<usize>>);
+
+// One Markdown walk provides visible table cells, inline request spans and
+// endpoint boundaries. Scratch buffers are reused across cells and rows.
+fn markdown_context(body: &str, request_locations: &mut regex::CaptureLocations) -> MarkdownSpans {
+    let mut literals = Vec::new();
+    let mut inline_paths = Vec::new();
+    let mut scaffold_entries = Vec::new();
+    let mut row_spans = Vec::new();
+    let mut cell_spans = Vec::new();
+    let mut cell_text = String::new();
+    let mut paragraph_code = Vec::<Range<usize>>::new();
+    let mut in_row = false;
+    let mut in_cell = false;
+    let mut table_cell: Option<Range<usize>> = None;
+    let mut populated = 0;
+    let mut scaffold = false;
+    let mut endpoint: Option<(usize, usize, bool)> = None;
+    let mut paragraph: Option<Range<usize>> = None;
+
+    for (event, range) in Parser::new_ext(body, Options::ENABLE_TABLES).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading { .. }) => {
+                if let Some((start, heading_end, description)) = endpoint.take()
+                    && (description || body[heading_end..range.start].trim() == "...")
+                {
+                    scaffold_entries.push(start..range.start);
+                }
+                if body[range.clone()]
+                    .trim_start()
+                    .starts_with("### Endpoint:")
+                {
+                    endpoint = Some((range.start, range.end, false));
+                }
+            }
+            Event::Start(Tag::Paragraph) if endpoint.is_some() => {
+                paragraph = Some(range);
+                paragraph_code.clear();
+            }
+            Event::End(TagEnd::Paragraph) => {
+                if let Some(paragraph_range) = paragraph.take() {
+                    let mut pos = paragraph_range.start;
+                    let mut code_index = 0;
+                    for line in body[paragraph_range].split_inclusive('\n') {
+                        let end = pos + line.len();
+                        while code_index < paragraph_code.len()
+                            && paragraph_code[code_index].end <= pos
+                        {
+                            code_index += 1;
+                        }
+                        let in_code = paragraph_code
+                            .get(code_index)
+                            .is_some_and(|code| code.start < end && code.end > pos);
+                        if !in_code
+                            && line
+                                .trim()
+                                .strip_prefix("**Description**:")
+                                .is_some_and(|value| value.trim() == "...")
+                            && let Some((_, _, description)) = endpoint.as_mut()
+                        {
+                            *description = true;
+                        }
+                        pos = end;
+                    }
+                }
+            }
+            Event::Start(Tag::TableRow) => {
+                in_row = true;
+                populated = 0;
+                scaffold = false;
+                row_spans.clear();
+            }
+            Event::End(TagEnd::TableRow) => {
+                if populated >= 2 && !scaffold {
+                    literals.extend(row_spans.iter().cloned());
+                }
+                in_row = false;
+            }
+            Event::Start(Tag::TableCell) => {
+                let raw = &body[range.clone()];
+                let trimmed = raw.trim_start();
+                let start = range.start + raw.len() - trimmed.len();
+                if REQUEST_RE
+                    .captures_read_at(request_locations, trimmed, 0)
+                    .is_some_and(|found| found.start() == 0)
+                    && let Some((path_start, path_end)) = request_locations.get(1)
+                {
+                    inline_paths.push(start + path_start..start + path_end);
+                }
+                table_cell = Some(range);
+                if in_row {
+                    in_cell = true;
+                    cell_text.clear();
+                    cell_spans.clear();
+                }
+            }
+            Event::End(TagEnd::TableCell) => {
+                table_cell = None;
+                if in_cell {
+                    let value = cell_text.trim();
+                    if !value.is_empty() {
+                        populated += 1;
+                        scaffold |= value == "..." || SLOT_CELL_RE.is_match(value);
+                        if EVENT_CELL_RE.is_match(value) {
+                            row_spans.extend(cell_spans.iter().cloned());
+                        }
+                    }
+                    in_cell = false;
+                }
+            }
+            Event::Text(text) if in_cell => {
+                cell_text.push_str(&text);
+                cell_spans.push(range);
+            }
+            Event::Code(text) => {
+                if paragraph.is_some() {
+                    paragraph_code.push(range.clone());
+                }
+                if in_cell {
+                    cell_text.push_str(&text);
+                    cell_spans.push(range.clone());
+                }
+                let raw = &body[range.clone()];
+                let ticks = raw.bytes().take_while(|b| *b == b'`').count();
+                let starts_at_cell = table_cell
+                    .as_ref()
+                    .is_some_and(|cell| cell.start == range.start);
+                let token_prefix = !starts_at_cell
+                    && range.start.checked_sub(1).is_some_and(|pos| {
+                        let b = body.as_bytes()[pos];
+                        b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+                    });
+                if !token_prefix
+                    && ticks > 0
+                    && raw.len() >= 2 * ticks
+                    && raw.as_bytes()[raw.len() - ticks..]
+                        .iter()
+                        .all(|b| *b == b'`')
+                {
+                    let start = range.start + ticks;
+                    let content = &body[start..range.end - ticks];
+                    let mut cursor = 0;
+                    while let Some(found) =
+                        REQUEST_RE.captures_read_at(request_locations, content, cursor)
+                    {
+                        cursor = found.end();
+                        if let Some((path_start, path_end)) = request_locations.get(1) {
+                            inline_paths.push(start + path_start..start + path_end);
+                        }
+                    }
+                }
+            }
+            Event::SoftBreak | Event::HardBreak if in_cell => cell_text.push(' '),
+            _ => {}
+        }
+    }
+    if let Some((start, heading_end, description)) = endpoint
+        && (description || body[heading_end..].trim() == "...")
+    {
+        scaffold_entries.push(start..body.len());
+    }
+    (literals, inline_paths, scaffold_entries)
+}
+
+// Advance by the complete old regex match, including its boundary bytes.
+fn next_placeholder(
+    body: &str,
+    locations: &mut regex::CaptureLocations,
+    cursor: &mut usize,
+) -> Option<(usize, usize)> {
+    let whole = PLACEHOLDER_RE.captures_read_at(locations, body, *cursor)?;
+    *cursor = whole.end();
+    locations.get(1)
+}
+
+// Classify only the brace occurrence, not its line, row or fenced block.
+fn scaffold_brace_count(body: &str) -> usize {
+    let mut placeholder_locations = PLACEHOLDER_RE.capture_locations();
+    let mut request_locations = REQUEST_RE.capture_locations();
+    let mut cursor = 0;
+    let mut next = next_placeholder(body, &mut placeholder_locations, &mut cursor);
+    if next.is_none() {
+        return 0;
+    }
+    let (literals, inline_paths, scaffold_entries) = markdown_context(body, &mut request_locations);
+    let mut literal_index = 0;
+    let mut inline_index = 0;
+    let mut entry_index = 0;
+    let mut offset = 0;
+    let mut count = 0;
+    for line_with_end in body.split_inclusive('\n') {
+        let line = line_with_end.trim_end_matches('\n');
+        let mut request_cursor = 0;
+        let mut request = None;
+        let mut requests_done = false;
+        let end = offset + line_with_end.len();
+        while let Some((field_start, field_end)) = next {
+            let brace = field_start - 1;
+            if brace >= end {
+                break;
+            }
+            let local = brace.saturating_sub(offset);
+            while literal_index < literals.len() && literals[literal_index].end <= brace {
+                literal_index += 1;
+            }
+            while inline_index < inline_paths.len() && inline_paths[inline_index].end <= brace {
+                inline_index += 1;
+            }
+            while entry_index < scaffold_entries.len() && scaffold_entries[entry_index].end <= brace
+            {
+                entry_index += 1;
+            }
+            while !requests_done && request.is_none_or(|(_, end)| end <= local) {
+                if let Some(found) =
+                    REQUEST_RE.captures_read_at(&mut request_locations, line, request_cursor)
+                {
+                    request_cursor = found.end();
+                    request = request_locations.get(1);
+                } else {
+                    requests_done = true;
+                    request = None;
+                }
+            }
+            let event_literal = literals
+                .get(literal_index)
+                .is_some_and(|r| r.contains(&brace));
+            let endpoint_scaffold = scaffold_entries
+                .get(entry_index)
+                .is_some_and(|r| r.contains(&brace));
+            let path_literal = !endpoint_scaffold
+                && body[field_start..field_end]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && (request.is_some_and(|(start, end)| start < local && field_end - offset < end)
+                    || inline_paths
+                        .get(inline_index)
+                        .is_some_and(|r| r.start < brace && field_end < r.end));
+            if !event_literal && !path_literal {
+                count += 1;
+            }
+            next = next_placeholder(body, &mut placeholder_locations, &mut cursor);
+        }
+        offset = end;
+    }
+    count
+}
 
 /// Typed result of a stub detection check.
 #[derive(Debug, Clone)]
@@ -191,7 +456,7 @@ pub fn check_stub_detailed(body: &str, _fm: &Frontmatter) -> Option<StubReport> 
     // measured and rejected — the untouched template has 25 non-empty lines
     // under `## API Contracts`, because placeholder JSON is still lines.
     const MANY_PLACEHOLDERS: usize = 8;
-    let placeholder_count = PLACEHOLDER_RE.find_iter(body).count();
+    let placeholder_count = scaffold_brace_count(body);
     if placeholder_count > 0 {
         count += 1;
     }
@@ -2226,6 +2491,190 @@ mod tests {
     }
 
     // ─── no-stub-content (PRD-043 FR-003) ──────────────────────────────────
+    #[test]
+    fn contract_event_cells_and_request_paths_are_literals() {
+        let events = [
+            ("run_terminal", "exit_code"),
+            ("patch_generated", "diff_ref"),
+            ("snapshot_created", "ref"),
+            ("job_queued", "job_id"),
+            ("job_started", "started_at"),
+            ("job_cancelled", "reason"),
+            ("log_flushed", "byte_count"),
+            ("result.published", "result_url"),
+        ];
+        for ticks in ["", "`", "``"] {
+            for (left, right) in [("| ", " |"), ("", "")] {
+                let mut body = format!(
+                    "{left}Signature | Type | Condition{right}\n{left}--- | --- | ---{right}\n"
+                );
+                for (event, field) in events {
+                    body.push_str(&format!("{left}{ticks}{event}{{{field}}}{ticks} | string | Emitted on transition.{right}\n"));
+                }
+                assert_eq!(scaffold_brace_count(&body), 0, "{body}");
+                assert!(check_stub(&body, &Frontmatter::new()).is_none());
+            }
+        }
+        for wrapper in ["plain", "inline", "fenced"] {
+            let mut body = String::new();
+            for method in [
+                "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE",
+            ] {
+                let request = format!("{method} /v1/jobs/{{job_id}}");
+                match wrapper {
+                    "inline" => body.push_str(&format!("`{request}`\n")),
+                    "fenced" => body.push_str(&format!("```http\n{request}\n```\n")),
+                    _ => body.push_str(&format!("{request}\n")),
+                }
+            }
+            assert_eq!(scaffold_brace_count(&body), 0, "{wrapper}: {body}");
+        }
+        for ticks in ["`", "``"] {
+            let routes = (0..8)
+                .map(|i| format!("{ticks}GET /v1/jobs/{{job_id{i}}}{ticks}\n"))
+                .collect::<String>();
+            assert_eq!(scaffold_brace_count(&routes), 0, "{ticks}");
+            assert!(check_stub(&routes, &Frontmatter::new()).is_none());
+        }
+        for ticks in ["", "`", "``"] {
+            for spacing in ["", " "] {
+                let mut table = String::from("| Route | Meaning |\n| --- | --- |\n");
+                for i in 0..8 {
+                    table.push_str(&format!("|{spacing}{ticks}GET /v1/jobs/{{job_id{i}}}{ticks}{spacing}|Read the selected job.|\n"));
+                }
+                assert_eq!(scaffold_brace_count(&table), 0, "{ticks:?} {spacing:?}");
+                assert!(check_stub(&table, &Frontmatter::new()).is_none());
+            }
+        }
+        let mixed_paths = (0..8)
+            .map(|i| format!("GET /v1/reports/report-{{report_id{i}}}.json\n"))
+            .collect::<String>();
+        assert_eq!(scaffold_brace_count(&mixed_paths), 0);
+        assert!(check_stub(&mixed_paths, &Frontmatter::new()).is_none());
+        for separator in [
+            "-", ".", "+", "!", "#", "$", "%", "&", "'", "*", "^", "_", "`", "|", "~",
+        ] {
+            let fake_methods = (0..8)
+                .map(|i| format!("DRAFT{separator}GET /v1/{{resource{i}}}\n"))
+                .collect::<String>();
+            assert_eq!(scaffold_brace_count(&fake_methods), 8, "{separator}");
+            assert!(check_stub(&fake_methods, &Frontmatter::new()).is_some());
+        }
+        let mut gfm =
+            String::from("| Signature | Type | Condition |\n| :-: | - | -: |\n| short |\n");
+        for i in 0..8 {
+            gfm.push_str(&format!(
+                "| event{i}{{field}} | string | escaped \\| pipe | ignored |\n"
+            ));
+        }
+        assert_eq!(scaffold_brace_count(&gfm), 0);
+        assert!(check_stub(&gfm, &Frontmatter::new()).is_none());
+        let mut truncated = String::from("| Signature | Type |\n| - | - |\n");
+        for i in 0..8 {
+            truncated.push_str(&format!(
+                "| event{i}{{field}} | string | {{unfilled{i}}} |\n"
+            ));
+        }
+        assert_eq!(scaffold_brace_count(&truncated), 8);
+        assert!(check_stub(&truncated, &Frontmatter::new()).is_some());
+        for header in [
+            "",
+            "| Signature | Type | Condition |\n| --- | --- | --- |\n",
+        ] {
+            let rows = (0..8)
+                .map(|i| format!("| event{i}{{field}} | string | unfinished |\n"))
+                .collect::<String>();
+            let fenced = format!("```text\n{header}{rows}```\n");
+            assert_eq!(scaffold_brace_count(&fenced), 8);
+            assert!(check_stub(&fenced, &Frontmatter::new()).is_some());
+        }
+        let no_table = (0..8)
+            .map(|i| format!("| event{i}{{field}} | string | unfinished |\n"))
+            .collect::<String>();
+        assert!(check_stub(&no_table, &Frontmatter::new()).is_some());
+        assert_eq!(scaffold_brace_count("GET /v1/{parent}/{child}\n"), 0);
+        assert_eq!(scaffold_brace_count("FORGET /v1/{resource}\n"), 1);
+        assert_eq!(scaffold_brace_count("{METHOD} /v1/{resource}\n"), 2);
+    }
+
+    #[test]
+    fn scaffold_slots_remain_local_and_keep_thresholds() {
+        let literals = "| Signature | Type | Condition |\n| --- | --- | --- |\n| `job_started{started_at}` | timestamp | Worker acquired a lease. |\nGET /v1/jobs/{job_id} — {operation_description}\n";
+        assert_eq!(scaffold_brace_count(literals), 1);
+        let mixed = format!("[Actor] can [capability]\n<Actor> can <capability>\n{literals}");
+        assert!(check_stub(&mixed, &Frontmatter::new()).is_some());
+        let clean = mixed.replace(" — {operation_description}", "");
+        assert!(check_stub(&clean, &Frontmatter::new()).is_none());
+
+        let seven = (0..7)
+            .map(|i| format!("slot {{slot{i}}}\n"))
+            .collect::<String>();
+        assert_eq!(scaffold_brace_count(&seven), 7);
+        assert!(check_stub(&seven, &Frontmatter::new()).is_none());
+        let eight = format!("{seven}slot {{slot7}}\n");
+        assert_eq!(scaffold_brace_count(&eight), 8);
+        assert!(check_stub(&eight, &Frontmatter::new()).is_some());
+
+        let nonstock = "## Summary\nA complete description of the contract and its intended consumers.\n\
+## API Contracts\n```typescript\ninterface {EntityName}\ntype {ResponseType}\nlet x: {ModelType};\nlet y: {PayloadType};\n```\n\
+{METHOD} /v1/{resource}\nowner {owner}\nrevision `{revision}`\n";
+        assert!(check_stub(nonstock, &Frontmatter::new()).is_some());
+        let partial_events = format!(
+            "| Signature | Type | Condition |\n| --- | --- | --- |\n{}",
+            (0..8)
+                .map(|i| format!("| event{i}{{field}} | {{payload_type}} | ... |\n"))
+                .collect::<String>()
+        );
+        assert_eq!(scaffold_brace_count(&partial_events), 16);
+        assert!(check_stub(&partial_events, &Frontmatter::new()).is_some());
+        let emphasized = format!(
+            "| Signature | Type | Condition |\n| --- | --- | --- |\n{}",
+            (0..4)
+                .map(|i| format!("| event{i}{{field}} | **{{payload_type}}** | **...** |\n"))
+                .collect::<String>()
+        );
+        assert_eq!(scaffold_brace_count(&emphasized), 8);
+        assert!(check_stub(&emphasized, &Frontmatter::new()).is_some());
+        let partial_endpoints = (0..8)
+            .map(|i| format!("### Endpoint: `GET /v1/jobs/{{id{i}}}`\n\n**Description**: ...\n"))
+            .collect::<String>();
+        assert!(check_stub(&partial_endpoints, &Frontmatter::new()).is_some());
+        let fenced_comments = (0..8).map(|i| format!("### Endpoint: `GET /v1/jobs/{{id{i}}}`\n\n```sh\n# sample request\n```\n\n**Description**: ...\n\n")).collect::<String>();
+        assert_eq!(scaffold_brace_count(&fenced_comments), 8);
+        assert!(check_stub(&fenced_comments, &Frontmatter::new()).is_some());
+        let fenced_descriptions = (0..8).map(|i| format!("### Endpoint: `GET /v1/jobs/{{id{i}}}`\n\n```text\n**Description**: ...\nGET /v1/jobs/{{example{i}}}\n```\n\n**Description**: Retrieves the selected job.\n\n")).collect::<String>();
+        assert_eq!(scaffold_brace_count(&fenced_descriptions), 0);
+        assert!(check_stub(&fenced_descriptions, &Frontmatter::new()).is_none());
+        let inline_descriptions = (0..8).map(|i| format!("### Endpoint: `GET /v1/jobs/{{id{i}}}`\n\n**Description**: Retrieves the selected job.\n\nExample: ``sample\n**Description**: ...\nend``\n\n")).collect::<String>();
+        assert_eq!(scaffold_brace_count(&inline_descriptions), 0);
+        assert!(check_stub(&inline_descriptions, &Frontmatter::new()).is_none());
+        let inline_then_unfilled = (0..8).map(|i| format!("### Endpoint: `GET /v1/jobs/{{id{i}}}`\n\nExample: ``sample\n**Description**: ...\nend``\n\n**Description**: ...\n\n")).collect::<String>();
+        assert_eq!(scaffold_brace_count(&inline_then_unfilled), 8);
+        assert!(check_stub(&inline_then_unfilled, &Frontmatter::new()).is_some());
+        let mixed_warning = format!("{eight}\nTODO complete the documentation.\n");
+        let fm = make_fm("SPEC-001", "draft");
+        let result = validate(
+            "SPEC-001",
+            &mixed_warning,
+            &fm,
+            &ArtifactKind::Spec,
+            &Mode::Standard,
+        );
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "no-placeholders")
+        );
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "no-stub-content")
+        );
+        assert!(check_stub("TODO complete the documentation.", &fm).is_none());
+    }
+
     /// PROB-105. An untouched SPEC template used to score exactly 1 against a
     /// threshold of 3 and validate with zero findings — the twelve phrase
     /// markers are PRD prose, and the placeholder signal was capped at +1 no

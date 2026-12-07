@@ -48,6 +48,17 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
+fn opened_maintenance_capability(workspace: &Path, deadline: Instant) -> MaintainCapability {
+    let canonical = workspace.canonicalize().expect("canonical workspace");
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .expect("open child source root");
+    MaintainCapability::from_opened_root(canonical, root).expect("bind child source root")
+}
+
 const BOUND: Duration = Duration::from_secs(90);
 static NEXT_BARRIER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const CHILD_MODE: &str = "FORGEPLAN_S14_CHILD_MODE";
@@ -538,16 +549,9 @@ async fn fault_process_child() {
     let workspace = PathBuf::from(std::env::var_os(CHILD_WORKSPACE).expect("workspace env"));
     let result = match mode.as_str() {
         "publish" => {
-            let capability = MaintainCapability::for_strict_maintenance(
-                workspace.canonicalize().expect("canonical workspace"),
-            );
-            match maintain_index(
-                &capability,
-                CaptureLimits::default(),
-                Instant::now() + BOUND,
-            )
-            .await
-            {
+            let deadline = Instant::now() + BOUND;
+            let capability = opened_maintenance_capability(&workspace, deadline);
+            match maintain_index(&capability, CaptureLimits::default(), deadline).await {
                 Ok(_) => json!({"result":"published"}),
                 Err(error) => {
                     json!({"result":"error", "code":error.code().as_str(), "detail":error.to_string()})
@@ -603,13 +607,12 @@ async fn fault_process_child() {
                     .await
                     .expect("admission capture");
             let profile = admission_profile(&captured);
-            let capability = MaintainCapability::for_strict_maintenance(
-                workspace.canonicalize().expect("canonical workspace"),
-            );
+            let deadline = Instant::now() + BOUND;
+            let capability = opened_maintenance_capability(&workspace, deadline);
             let batch = forgeplan_core::constellation::facade::prepare_embedding_batch(
                 &capability,
                 &profile,
-                Instant::now() + BOUND,
+                deadline,
             )
             .await
             .expect("durable admission");

@@ -119,12 +119,18 @@ async fn run_add_file_first(
     // from the bytes that were just written, not from a pre-mutation view.
     let after = current_tags(&path).await?;
     let added = after.len().saturating_sub(before.len());
+
+    drop(lock);
+    if after != before {
+        common::note_constellation_owns_index();
+        common::reconcile_after_file_mutation(&ws)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error).context(format!("tag update for {display_id} committed"))
+            })?;
+    }
     println!("  ✓ Added {} tag(s) to {}", added, display_id);
     print_current_tags(&after);
-
-    common::note_constellation_owns_index();
-    drop(lock);
-    common::reconcile_after_file_mutation(&ws).await;
 
     print_tag_added_hint(tags);
     Ok(())
@@ -213,6 +219,7 @@ async fn run_remove_file_first(
     if tags.is_empty() {
         anyhow::bail!("No tags provided. Usage: forgeplan untag <id> <tag>...");
     }
+    let before = current_tags(&path).await?;
 
     common::ensure_ordinary_mutation_allowed(&ws)?;
     projection::remove_tags_with_projection(
@@ -224,12 +231,18 @@ async fn run_remove_file_first(
     .with_context(|| format!("Failed to remove tags from {}", id))?;
 
     let after = current_tags(&path).await?;
+
+    drop(lock);
+    if after != before {
+        common::note_constellation_owns_index();
+        common::reconcile_after_file_mutation(&ws)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error).context(format!("tag removal for {display_id} committed"))
+            })?;
+    }
     println!("  ✓ Removed {} tag(s) from {}", tags.len(), display_id);
     print_current_tags(&after);
-
-    common::note_constellation_owns_index();
-    drop(lock);
-    common::reconcile_after_file_mutation(&ws).await;
 
     let next_hints: Vec<Hint> = vec![
         Hint::info("Tags removed — verify artifact").with_action(format!("forgeplan get {}", id)),

@@ -175,6 +175,29 @@ impl ArtifactKind {
             Self::DomainModel => "domain_models",
         }
     }
+    /// Resolve a canonical artifact directory to its kind and stable source name.
+    pub fn from_dir_name(directory: &str) -> Option<(Self, &'static str)> {
+        match directory {
+            "prds" => Some((Self::Prd, "prd")),
+            "epics" => Some((Self::Epic, "epic")),
+            "specs" => Some((Self::Spec, "spec")),
+            "rfcs" => Some((Self::Rfc, "rfc")),
+            "adrs" => Some((Self::Adr, "adr")),
+            "problems" => Some((Self::ProblemCard, "problem")),
+            "solutions" => Some((Self::SolutionPortfolio, "solution")),
+            "evidence" => Some((Self::EvidencePack, "evidence")),
+            "notes" => Some((Self::Note, "note")),
+            "refresh" => Some((Self::RefreshReport, "refresh")),
+            "memory" => Some((Self::Memory, "memory")),
+            "use_cases" => Some((Self::UseCase, "use_case")),
+            "glossary" => Some((Self::Glossary, "glossary")),
+            "invariants" => Some((Self::Invariant, "invariant")),
+            "scenarios" => Some((Self::Scenario, "scenario")),
+            "hypotheses" => Some((Self::Hypothesis, "hypothesis")),
+            "domain_models" => Some((Self::DomainModel, "domain_model")),
+            _ => None,
+        }
+    }
 
     /// Returns the template lookup key for this kind.
     pub fn template_key(&self) -> &'static str {
@@ -739,6 +762,33 @@ mod tests {
         assert_eq!(ArtifactKind::Note.dir_name(), "notes");
         assert_eq!(ArtifactKind::ProblemCard.dir_name(), "problems");
         assert_eq!(ArtifactKind::EvidencePack.dir_name(), "evidence");
+    }
+
+    #[test]
+    fn directory_kind_mapping_covers_every_canonical_directory() {
+        for kind in [
+            ArtifactKind::Prd,
+            ArtifactKind::Epic,
+            ArtifactKind::Spec,
+            ArtifactKind::Rfc,
+            ArtifactKind::Adr,
+            ArtifactKind::ProblemCard,
+            ArtifactKind::SolutionPortfolio,
+            ArtifactKind::EvidencePack,
+            ArtifactKind::Note,
+            ArtifactKind::RefreshReport,
+            ArtifactKind::Memory,
+            ArtifactKind::UseCase,
+            ArtifactKind::Glossary,
+            ArtifactKind::Invariant,
+            ArtifactKind::Scenario,
+            ArtifactKind::Hypothesis,
+            ArtifactKind::DomainModel,
+        ] {
+            let (parsed, _) = ArtifactKind::from_dir_name(kind.dir_name()).unwrap();
+            assert_eq!(parsed, kind);
+        }
+        assert_eq!(ArtifactKind::from_dir_name("unknown"), None);
     }
 
     #[test]

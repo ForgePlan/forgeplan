@@ -53,7 +53,13 @@ fn deadline() -> std::time::Instant {
 }
 
 fn capability(root: &Path) -> MaintainCapability {
-    MaintainCapability::for_strict_maintenance(root.canonicalize().expect("canonical root"))
+    let workspace = root.canonicalize().expect("canonical root");
+    let opened = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &workspace,
+        &mut forgeplan_core::constellation::capture::CaptureBudget::default(),
+    )
+    .expect("open maintenance source root");
+    MaintainCapability::from_opened_root(workspace, opened).expect("bind opened root")
 }
 
 /// The canonical body of a file, with its frontmatter stripped — what a user
@@ -536,12 +542,9 @@ async fn the_host_maintains_the_capabilitys_workspace() {
     // differs from the assertion's by exactly that symlink — a difference in
     // spelling, not in the workspace being maintained.
     let canonical_target = target.path().canonicalize().expect("canonical target");
-    let host = MaintenanceHost::start(
-        MaintainCapability::for_strict_maintenance(canonical_target.clone()),
-        ReportSink::Foreground,
-    )
-    .await
-    .expect("a workspace with artifact directories can be maintained");
+    let host = MaintenanceHost::start(capability(&canonical_target), ReportSink::Foreground)
+        .await
+        .expect("a workspace with artifact directories can be maintained");
 
     assert_eq!(
         host.workspace(),
@@ -581,11 +584,7 @@ async fn a_workspace_with_no_artifact_directories_refuses_to_start_a_host() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     // Pattern-match rather than `expect_err`: a `Debug` bound on
     // `MaintenanceHost` would exist only to satisfy this assertion.
-    let Err(err) = MaintenanceHost::start(
-        MaintainCapability::for_strict_maintenance(tmp.path().to_path_buf()),
-        ReportSink::Foreground,
-    )
-    .await
+    let Err(err) = MaintenanceHost::start(capability(tmp.path()), ReportSink::Foreground).await
     else {
         panic!("a workspace with no artifact directories must refuse to start a host");
     };
@@ -720,15 +719,20 @@ async fn the_served_view_keeps_its_own_pin() {
         read.is_persisted(),
         "a migrated workspace with a published generation is served from it"
     );
-    let pin = read.view().pin().expect("a persisted view holds its pin");
+    let pin = read
+        .view()
+        .expect("legacy view")
+        .pin()
+        .expect("a persisted view holds its pin");
     assert_eq!(
         pin.generation_id(),
-        read.view().snapshot_id(),
+        read.view().expect("legacy view").snapshot_id(),
         "the pin and the view must name one generation"
     );
     assert_eq!(
         pin.descriptor().manifest_sha256,
         read.view()
+            .expect("legacy view")
             .descriptor()
             .expect("descriptor")
             .manifest_sha256,
@@ -974,12 +978,21 @@ async fn migration_cannot_retire_legacy_tables_while_a_canonical_writer_holds_th
         &prd("PRD-001", "Auth", "draft", "Body.\n"),
     );
     let legacy = root.join("lance/artifacts.lance");
+    let archive = lance.join("artifacts.legacy-backup.lance");
     assert!(legacy.exists());
     let guard = forgeplan_core::workspace::acquire_workspace_lock(root)
         .await
         .expect("hold the canonical writer lock");
-    let capability = capability(root);
-    let publication = maintain_index(&capability, CaptureLimits::default(), deadline());
+    let deadline = deadline();
+    let canonical = root.canonicalize().expect("canonical root");
+    let opened = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut forgeplan_core::constellation::capture::CaptureBudget::until(deadline),
+    )
+    .expect("open maintenance source root");
+    let capability = MaintainCapability::from_opened_root_for_legacy_handoff(&canonical, opened)
+        .expect("bind explicit legacy handoff to opened root");
+    let publication = maintain_index(&capability, CaptureLimits::default(), deadline);
     tokio::pin!(publication);
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(200), &mut publication)
@@ -992,6 +1005,10 @@ async fn migration_cannot_retire_legacy_tables_while_a_canonical_writer_holds_th
         "the legacy sink must remain in place until the writer releases it"
     );
     assert!(
+        !archive.exists(),
+        "the legacy table must not be archived yet"
+    );
+    assert!(
         !workspace_is_migrated(root),
         "ownership cannot change underneath the writer"
     );
@@ -1002,6 +1019,10 @@ async fn migration_cannot_retire_legacy_tables_while_a_canonical_writer_holds_th
         .expect("publish after the writer releases its lock");
     assert!(workspace_is_migrated(root));
     assert!(!legacy.exists());
+    assert!(
+        archive.is_dir(),
+        "the legacy table must survive in the archive"
+    );
     assert_eq!(
         read_current(&root.join("lance"))
             .unwrap()

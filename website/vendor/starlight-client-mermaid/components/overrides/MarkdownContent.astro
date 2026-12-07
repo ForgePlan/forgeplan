@@ -1,0 +1,74 @@
+---
+import Default from "@astrojs/starlight/components/MarkdownContent.astro";
+// Extract config object exposed as virtual vite module
+import config from "virtual:@pasqal-io/starlight-client-mermaid";
+const { className } = config;
+// Use the window object to expose global config values from server to client
+declare global {
+  interface Window {
+    __mermaidClassName: string;
+  }
+}
+---
+
+<Default>
+  <slot />
+  <script define:vars={{ className }} is:inline>
+    window.__mermaidClassName = className;
+  </script>
+  <!-- We can't use define:vars directly on this script, because it would be inlined
+  and async loading of the Mermaid package wouldn't work -->
+  <script>
+    const graphs = document.getElementsByClassName(window.__mermaidClassName);
+    let requested = 0;
+    let rendering = false;
+    let nextId = 0;
+
+    async function render() {
+      requested += 1;
+      if (rendering || graphs.length === 0) return;
+
+      rendering = true;
+      try {
+        const { default: mermaid } = await import("mermaid");
+        while (graphs.length > 0) {
+          const revision = requested;
+          const theme =
+            document.documentElement.getAttribute("data-theme") === "dark"
+              ? "dark"
+              : "default";
+          // Mermaid has one configuration per page; do not reconfigure a render in flight.
+          mermaid.initialize({ startOnLoad: false, theme });
+
+          for (const graph of graphs) {
+            const content = graph.getAttribute("data-content");
+            if (!content) continue;
+            try {
+              const { svg } = await mermaid.render(`mermaid-${++nextId}`, content);
+              if (revision !== requested) break;
+              graph.innerHTML = svg;
+              graph.setAttribute("data-status", "rendered");
+            } catch (error: unknown) {
+              if (revision !== requested) break;
+              graph.textContent = error instanceof Error ? error.message : String(error);
+              graph.setAttribute("data-status", "error");
+            }
+          }
+          if (revision === requested) break;
+        }
+      } finally {
+        rendering = false;
+      }
+    }
+
+    render();
+
+    document.addEventListener("astro:after-swap", render);
+
+    const themeObserver = new MutationObserver(render);
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+  </script>
+</Default>

@@ -10,19 +10,10 @@ use crate::ui;
 
 /// `forgeplan tree [ID] [--depth N] [--json]` — ASCII tree view of artifact hierarchy.
 pub async fn run(id: Option<&str>, depth: usize, json: bool) -> anyhow::Result<()> {
-    let (workspace, source, _read_guard) = common::open_read_source().await?;
-    let relations = match &source {
-        common::ReadSource::Legacy(store) => store.get_all_relations(&_read_guard).await?,
-        common::ReadSource::Captured(read) => read.get_all_relations(),
-    };
-    let legacy_records;
-    let records = match &source {
-        common::ReadSource::Legacy(store) => {
-            legacy_records = store.list_records(&_read_guard, None).await?;
-            legacy_records.as_slice()
-        }
-        common::ReadSource::Captured(read) => read.records(),
-    };
+    let (workspace, source, _read_guard) = common::open_read_source(id.as_slice()).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let relations = read.get_all_relations();
+    let records = read.records();
     let root = match id {
         Some(selector) => Some(
             common::resolve_required_identity(&source, &workspace, selector)
@@ -32,6 +23,7 @@ pub async fn run(id: Option<&str>, depth: usize, json: bool) -> anyhow::Result<(
         None => None,
     };
     let id = root.as_deref();
+    let candidates = forgeplan_core::artifact::documents::capture_candidates(read);
     let mut parent_keys = BTreeMap::new();
     for record in records {
         if let Some(parent) = record.parent_epic.as_deref().filter(|p| !p.is_empty()) {
@@ -40,26 +32,13 @@ pub async fn run(id: Option<&str>, depth: usize, json: bool) -> anyhow::Result<(
                 parent_keys.insert(record.canonical_key.clone(), parent.to_string());
                 continue;
             }
-            let resolution = match &source {
-                common::ReadSource::Legacy(_) => {
-                    common::resolve_against_workspace(&workspace, parent).await?
-                }
-                common::ReadSource::Captured(read) => common::resolve_against_capture(read, parent),
-            };
+            let resolution = common::resolve_against_capture(read, parent);
             if matches!(
                 &resolution.outcome,
                 forgeplan_mcp::convert::Resolution::IncompleteCapture { .. }
             ) {
                 common::require_found_identity(parent, &resolution)?;
             }
-            let candidates = match &source {
-                common::ReadSource::Legacy(_) => {
-                    forgeplan_core::artifact::documents::workspace_candidates(&workspace).await?
-                }
-                common::ReadSource::Captured(read) => {
-                    forgeplan_core::artifact::documents::capture_candidates(read)
-                }
-            };
             let outcome: forgeplan_mcp::convert::Resolution =
                 forgeplan_core::artifact::canonical_key::resolve_structural_target(
                     parent,
@@ -417,7 +396,7 @@ fn render_json(
 
     if let Some(root_id) = id {
         let tree = build_json_node(root_id, children_map, records, 0, depth);
-        println!("{}", serde_json::to_string_pretty(&tree)?);
+        crate::json_envelope::emit_result(&tree)?;
     } else {
         let has_parent: HashSet<&str> = children_map
             .values()
@@ -436,7 +415,7 @@ fn render_json(
             .map(|root| build_json_node(root, children_map, records, 0, depth))
             .collect();
 
-        println!("{}", serde_json::to_string_pretty(&trees)?);
+        crate::json_envelope::emit_result(&trees)?;
     }
 
     if let Some(next) = next_action {

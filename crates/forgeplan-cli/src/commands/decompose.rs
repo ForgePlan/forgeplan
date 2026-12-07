@@ -4,7 +4,7 @@ use forgeplan_core::llm::decompose;
 use crate::commands::common;
 
 pub async fn run(prd_id: &str) -> anyhow::Result<()> {
-    let (ws, source, _read_guard) = common::open_read_source().await?;
+    let (ws, source, _read_guard) = common::open_read_source(&[prd_id]).await?;
     let (key, _) = common::resolve_required_identity(&source, &ws, prd_id).await?;
 
     // PRD-071 contract: emit `Fix:` when LLM unavailable so the agent has a
@@ -17,31 +17,13 @@ pub async fn run(prd_id: &str) -> anyhow::Result<()> {
             anyhow::bail!("LLM not configured");
         }
     };
-    // Decompose only READS the artifact — it prompts the model and prints a
-    // plan; nothing here mutates the workspace. That is why it never needed
-    // the store write lock, and why the capture answers it just as well.
-    let record = match &source {
-        common::ReadSource::Legacy(store) => {
-            let id = &key;
-            store.get_record(&_read_guard, id).await?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Artifact '{}' not found\n\
-                     Fix: forgeplan list --type prd",
-                    id
-                )
-            })?
-        }
-        common::ReadSource::Captured(read) => {
-            let id = &key;
-            read.get_record(id).cloned().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Artifact '{}' not found\n\
-                         Fix: forgeplan list --type prd",
-                    id
-                )
-            })?
-        }
-    };
+    let common::ReadSource::Captured(read) = &source;
+    let record = read.get_record(&key).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Artifact '{}' not found\nFix: forgeplan list --type prd",
+            key
+        )
+    })?;
 
     if record.kind != "prd" {
         eprintln!(
@@ -79,9 +61,13 @@ pub async fn run(prd_id: &str) -> anyhow::Result<()> {
     // defence-in-depth layer. This catches any future regression in the
     // slug grammar gate and aligns CLI hint emission with MCP server
     // (which has always sanitized).
-    let raw_ref =
-        forgeplan_core::artifact::frontmatter::refs_form_from_body(&record.body, &record.id);
-    let ref_form = forgeplan_core::artifact::sanitize::sanitize_for_hint(&raw_ref);
+    let fm = read
+        .captured_frontmatter(&record.canonical_key)
+        .ok_or_else(|| {
+            anyhow::anyhow!("captured frontmatter missing for {}", record.canonical_key)
+        })?;
+    let raw_ref = forgeplan_core::artifact::frontmatter::refs_form(fm, &record.id);
+    let ref_form = forgeplan_core::artifact::sanitize::sanitize_for_hint(raw_ref);
     let hint_list = vec![
         Hint::info(format!("Create RFC for {}", ref_form)).with_action(format!(
             "forgeplan new rfc \"<task title>\" && forgeplan link RFC-NNN {} --relation refines",

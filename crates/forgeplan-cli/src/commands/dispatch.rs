@@ -44,15 +44,9 @@ pub async fn run(
         anyhow::bail!("--overlap-threshold must be in [0.0, 1.0]");
     }
 
-    let (ws, source, _read_guard) = common::open_read_source().await?;
-    let legacy_records;
-    let records = match &source {
-        common::ReadSource::Legacy(store) => {
-            legacy_records = store.list_records(&_read_guard, None).await?;
-            legacy_records.as_slice()
-        }
-        common::ReadSource::Captured(read) => read.records(),
-    };
+    let (ws, source, _read_guard) = common::open_read_source(epic.as_slice()).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let records = read.records();
     let epic_key = match epic {
         Some(selector) => Some(
             common::resolve_required_identity(&source, &ws, selector)
@@ -72,10 +66,7 @@ pub async fn run(
 
     // Compute blocked set so dependency-blocked artifacts never land in a
     // parallel bucket (FR-003).
-    let relations = match &source {
-        common::ReadSource::Legacy(store) => store.get_all_relations(&_read_guard).await?,
-        common::ReadSource::Captured(read) => read.get_all_relations(),
-    };
+    let relations = read.get_all_relations();
     let resolved_ids: HashSet<String> = records
         .iter()
         .filter(|record| {
@@ -91,50 +82,16 @@ pub async fn run(
     let mut candidates = Vec::new();
     let mut skipped_parse_errors = 0usize;
     let mut skipped_blocked = Vec::<String>::new();
-    let legacy_documents = if matches!(&source, common::ReadSource::Legacy(_)) {
-        forgeplan_core::artifact::documents::workspace_candidates(&ws).await?
-    } else {
-        Vec::new()
-    };
-    let mut legacy_by_key = HashMap::new();
-    for document in &legacy_documents {
-        if legacy_by_key
-            .insert(document.canonical_key.as_str(), document)
-            .is_some()
-        {
-            let refusal =
-                common::resolve_in_document_set(&document.canonical_key, &legacy_documents);
-            return Err(common::refuse_resolution(
-                &document.canonical_key,
-                &refusal,
-                &legacy_documents,
-            ));
-        }
-    }
+    let captured_candidates = forgeplan_core::artifact::documents::capture_candidates(read);
     for summary in summaries {
-        let fields = match &source {
-            common::ReadSource::Legacy(_) => {
-                match legacy_by_key.get(summary.canonical_key.as_str()) {
-                    Some(document) => {
-                        read_dispatch_fm_fields(&ws.join(&document.relative_path)).await
-                    }
-                    None => DispatchFmFields {
-                        parse_failed: true,
-                        ..Default::default()
-                    },
-                }
-            }
-            common::ReadSource::Captured(read) => read
-                .captured()
-                .artifacts
-                .iter()
-                .find(|artifact| artifact.canonical_key == summary.canonical_key)
-                .map(|artifact| dispatch_fm_fields(&artifact.frontmatter, &artifact.body))
-                .unwrap_or(DispatchFmFields {
-                    parse_failed: true,
-                    ..Default::default()
-                }),
-        };
+        let fields = read
+            .captured_frontmatter(&summary.canonical_key)
+            .zip(read.get_record_by_key(&summary.canonical_key))
+            .map(|(frontmatter, record)| dispatch_fm_fields(frontmatter, &record.body))
+            .unwrap_or(DispatchFmFields {
+                parse_failed: true,
+                ..Default::default()
+            });
         if fields.parse_failed {
             skipped_parse_errors += 1;
             continue;
@@ -168,14 +125,7 @@ pub async fn run(
     let claimed_count = claimed_map.len();
     let mut claimed_set = HashSet::with_capacity(claimed_count);
     for input in claimed_map.into_keys() {
-        let resolution = match &source {
-            common::ReadSource::Legacy(_) => {
-                common::resolve_in_document_set(&input, &legacy_documents)
-            }
-            common::ReadSource::Captured(read) => {
-                forgeplan_mcp::convert::resolve_in_capture(read, &input)
-            }
-        };
+        let resolution = forgeplan_mcp::convert::resolve_in_capture(read, &input);
         match resolution {
             common::Resolution::Found(found) => {
                 claimed_set.insert(found.identity.canonical_key);
@@ -185,7 +135,7 @@ pub async fn run(
                 return Err(common::refuse_resolution(
                     &input,
                     &refusal,
-                    &legacy_documents,
+                    &captured_candidates,
                 ));
             }
         }
@@ -315,7 +265,7 @@ pub async fn run(
             "_next_action": hints::primary_action(&hint_list),
             "hints": hint_list,
         });
-        println!("{}", serde_json::to_string_pretty(&body)?);
+        crate::json_envelope::emit_result(&body)?;
         return Ok(());
     }
 
@@ -377,22 +327,7 @@ struct DispatchFmFields {
     parse_failed: bool,
 }
 
-/// Read dispatcher-relevant frontmatter fields from an artifact's markdown
-/// projection. Mirrors the MCP-side helper of the same name (kept private
-/// there) so CLI dispatch produces identical decisions.
-async fn read_dispatch_fm_fields(path: &std::path::Path) -> DispatchFmFields {
-    let content = match tokio::fs::read_to_string(path).await {
-        Ok(content) => content,
-        Err(_) => {
-            return DispatchFmFields {
-                parse_failed: true,
-                ..Default::default()
-            };
-        }
-    };
-    parse_dispatch_fm_fields(&content)
-}
-
+#[cfg(test)]
 /// Extract dispatch metadata from the same canonical bytes the read source saw.
 fn parse_dispatch_fm_fields(content: &str) -> DispatchFmFields {
     let (fm, body) = match forgeplan_core::artifact::frontmatter::parse_frontmatter(content) {

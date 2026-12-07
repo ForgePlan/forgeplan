@@ -7,19 +7,10 @@ use crate::commands::common;
 
 /// `forgeplan order` — show artifacts in topological order (dependency order).
 pub async fn run(json: bool) -> anyhow::Result<()> {
-    let (_, source, _read_guard) = common::open_read_source().await?;
-    let all_relations = match &source {
-        common::ReadSource::Legacy(store) => store.get_all_relations(&_read_guard).await?,
-        common::ReadSource::Captured(read) => read.get_all_relations(),
-    };
-    let legacy_records;
-    let all_records = match &source {
-        common::ReadSource::Legacy(store) => {
-            legacy_records = store.list_records(&_read_guard, None).await?;
-            legacy_records.as_slice()
-        }
-        common::ReadSource::Captured(read) => read.records(),
-    };
+    let (_, source, _read_guard) = common::open_read_source(&[]).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let all_relations = read.get_all_relations();
+    let all_records = read.records();
     // For display: which are active
     let active_ids: HashSet<String> = all_records
         .iter()
@@ -91,7 +82,7 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
             "canonical_ready": result.ready,
             "_next_action": hints::primary_action(&hints_vec),
         });
-        println!("{}", serde_json::to_string_pretty(&data)?);
+        crate::json_envelope::emit_result(&data)?;
         return Ok(());
     }
 

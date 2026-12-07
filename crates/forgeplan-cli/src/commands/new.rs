@@ -247,12 +247,21 @@ pub async fn run(kind_str: &str, title: &str, allow_duplicate: bool) -> Result<(
         // Lock must drop before reconcile — see
         // `common::reconcile_after_file_mutation`.
         drop(_lock);
-        common::reconcile_after_file_mutation(&workspace).await;
+        common::reconcile_after_file_mutation(&workspace)
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::new)
     } else {
         drop(store);
         drop(_lock);
-        common::drain_legacy_semantic_after_mutation(&workspace).await?;
+        common::drain_legacy_semantic_after_mutation(&workspace).await
     }
+    .with_context(|| {
+        format!(
+            "creation of {id} ({canonical_key}) committed at {}",
+            filepath.display()
+        )
+    })?;
 
     println!("  Created: {}", filepath.display());
     println!("  ID:      {}", id);

@@ -62,7 +62,7 @@ case "$BIN" in
   *)  ;;  # bare name on PATH — leave it for the shell to resolve
 esac
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/fpl-surface.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/fpl-surface.XXXXXX")" || exit 2
 LOG="$WORK/transcript.log"
 RESULTS="$WORK/results.tsv"
 : > "$RESULTS"
@@ -125,7 +125,22 @@ expect_external() {
   fi
 }
 
-cd "$WORK"
+cd "$WORK" || exit 2
+
+# Forgeplan walks up from the working directory. A temporary directory
+# inside an existing workspace is not an isolated fixture.
+ancestor="$(pwd -P)" || exit 2
+while :; do
+  if [ -e "$ancestor/.forgeplan" ] || [ -L "$ancestor/.forgeplan" ]; then
+    printf 'Refusing to exercise CLI inside an existing Forgeplan workspace: %s\n' "$ancestor" >&2
+    exit 2
+  fi
+  [ "$ancestor" != / ] || break
+  ancestor="${ancestor%/*}"
+  ancestor="${ancestor:-/}"
+done
+
+unset FORGEPLAN_WORKSPACE
 git init -q . 2>/dev/null || true
 git config user.email "harness@example.com" 2>/dev/null || true
 git config user.name "surface harness" 2>/dev/null || true
@@ -138,6 +153,10 @@ echo
 # 1. Workspace lifecycle
 # ---------------------------------------------------------------------------
 run init -y;                    expect init "Initialized"
+if [ "$LAST_STATUS" -ne 0 ] || [ ! -d .forgeplan ]; then
+  printf 'CLI exercise did not initialize its own workspace: %s\n' "$LOG" >&2
+  exit 1
+fi
 run status;                     expect status ""
 run migrate;                    expect_external migrate "no migration|already|up to date"
 run migrate-dry-run;            expect_external migrate-dry-run "collision|scanned|artifacts|no "

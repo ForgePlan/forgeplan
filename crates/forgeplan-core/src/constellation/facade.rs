@@ -38,11 +38,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::capture::{CaptureLimits, CaptureRequest, CapturedSourceView, capture_source};
+use super::capture::{
+    CaptureBudget, CaptureLimits, CaptureRequest, CapturedSourceView, capture_source,
+};
 use super::manifest::{CurrentDescriptor, GenerationManifest, PendingArtifactJobs};
 use super::storage::{self, IndexProtocolState};
 use super::view::ReadView;
 use super::{ConstellationError, checked_increment};
+
+/// Hold the real rooted owner lock for bounded contention tests.
+#[cfg(all(feature = "test-helpers", debug_assertions))]
+pub fn hold_owner_for_test(
+    root: &super::source_root::OpenedSourceRoot,
+    workspace: &Path,
+    timeout: std::time::Duration,
+) -> Result<impl Sized, ConstellationError> {
+    super::owner::acquire_owner_rooted(root, workspace, timeout)
+}
 
 /// Whether this process still admits maintenance.
 ///
@@ -65,12 +77,12 @@ pub enum ResolutionPolicy {
     Strict,
 }
 
-/// Proof that the caller came through the resolver's Strict branch and is
-/// allowed to maintain one physical index.
+/// Proof that the caller may maintain one physical index.
 ///
 /// Opaque on purpose: a caller cannot construct its way to a write by
 /// assembling a struct literal, and the token names the one index root it is
-/// good for. SoftFallback never receives one.
+/// good for. Ordinary construction does not admit legacy bootstrap; the
+/// explicit legacy-handoff constructor carries that operator intent.
 ///
 /// # Why it carries the workspace, not just the index root
 ///
@@ -84,11 +96,27 @@ pub enum ResolutionPolicy {
 /// So the relationship is **established here and nowhere else**: the root is
 /// *derived* from the workspace at construction, and neither field can be
 /// supplied independently. `maintain_index` never infers one from the other.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct MaintainCapability {
     workspace: PathBuf,
     index_root: PathBuf,
+    opened_root: Option<super::source_root::OpenedSourceRoot>,
+    explicit_legacy_handoff: bool,
 }
+
+impl PartialEq for MaintainCapability {
+    fn eq(&self, other: &Self) -> bool {
+        self.workspace == other.workspace
+            && self.index_root == other.index_root
+            && self.explicit_legacy_handoff == other.explicit_legacy_handoff
+            && match (&self.opened_root, &other.opened_root) {
+                (None, None) => true,
+                (Some(left), Some(right)) => left.same_binding(right),
+                _ => false,
+            }
+    }
+}
+impl Eq for MaintainCapability {}
 
 impl MaintainCapability {
     /// Directory name of the derived index, under a workspace's `.forgeplan`.
@@ -101,7 +129,58 @@ impl MaintainCapability {
         Self {
             workspace,
             index_root,
+            opened_root: None,
+            explicit_legacy_handoff: false,
         }
+    }
+
+    /// Attach an already-opened source capability to the exact workspace it names.
+    ///
+    /// This proves only which source was opened; local grant and writable
+    /// namespace admission remain separate requirements.
+    pub fn from_opened_root(
+        workspace: impl Into<PathBuf>,
+        opened_root: super::source_root::OpenedSourceRoot,
+    ) -> Result<Self, ConstellationError> {
+        Self::from_opened_root_with_handoff(workspace.into(), opened_root, false)
+    }
+
+    /// Attach an opened root for an explicit operator-requested legacy handoff.
+    ///
+    /// This differs from ordinary maintenance only in allowing bootstrap to
+    /// archive legacy-derived tables under the rooted publisher's owner.
+    pub fn from_opened_root_for_legacy_handoff(
+        workspace: impl Into<PathBuf>,
+        opened_root: super::source_root::OpenedSourceRoot,
+    ) -> Result<Self, ConstellationError> {
+        Self::from_opened_root_with_handoff(workspace.into(), opened_root, true)
+    }
+
+    fn from_opened_root_with_handoff(
+        workspace: PathBuf,
+        opened_root: super::source_root::OpenedSourceRoot,
+        explicit_legacy_handoff: bool,
+    ) -> Result<Self, ConstellationError> {
+        if !opened_root.matches_request(&workspace) {
+            return Err(ConstellationError::SourceUnavailable {
+                detail: "opened source capability does not match the requested workspace".into(),
+            });
+        }
+        Ok(Self {
+            index_root: workspace.join(Self::INDEX_DIR),
+            workspace,
+            opened_root: Some(opened_root),
+            explicit_legacy_handoff,
+        })
+    }
+
+    /// A path-only capability is not proof of a physical source binding.
+    pub fn opened_root(&self) -> Result<&super::source_root::OpenedSourceRoot, ConstellationError> {
+        self.opened_root
+            .as_ref()
+            .ok_or_else(|| ConstellationError::SourceUnavailable {
+                detail: "maintenance requires an explicitly opened source root".into(),
+            })
     }
 
     /// The workspace whose canonical markdown this capability may reconcile.
@@ -129,10 +208,113 @@ impl MaintainCapability {
 /// The caller holds the workspace guard. This function never acquires it
 /// again. Selector-specific resolution must happen first so its conflict
 /// candidates are not replaced by this corpus-wide admission error.
+pub(crate) fn ensure_workspace_config_valid(workspace: &Path) -> Result<(), ConstellationError> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| ConstellationError::Io {
+                        detail: format!("cannot start config admission: {error}"),
+                    })?;
+                runtime.block_on(async {
+                    let mut budget = super::capture::CaptureBudget::default();
+                    let root = super::source_root::OpenedSourceRoot::open_registered(
+                        workspace,
+                        &mut budget,
+                    )?;
+                    let census = super::capture::capture_canonical_census_at_with_budget(
+                        &CaptureRequest::new(workspace),
+                        CaptureLimits::default(),
+                        &mut budget,
+                        &root,
+                    )
+                    .await?;
+                    validate_captured_config(&census)
+                })
+            })
+            .join()
+            .map_err(|_| ConstellationError::Io {
+                detail: "config admission thread panicked".into(),
+            })?
+    })
+}
+
+pub(crate) fn ensure_workspace_config_valid_at(
+    workspace: &Path,
+    opened_root: &super::source_root::OpenedSourceRoot,
+) -> Result<(), ConstellationError> {
+    ensure_workspace_config_valid_at_using(workspace, opened_root, None)
+}
+
+pub(super) fn ensure_workspace_config_valid_at_using(
+    workspace: &Path,
+    opened_root: &super::source_root::OpenedSourceRoot,
+    budget: Option<&mut CaptureBudget>,
+) -> Result<(), ConstellationError> {
+    if !opened_root.matches_request(workspace) {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "config admission root does not match the workspace".into(),
+        });
+    }
+    let root = opened_root.clone();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| ConstellationError::Io {
+                        detail: format!("cannot start config admission: {error}"),
+                    })?;
+                runtime.block_on(async {
+                    let mut local_budget;
+                    let budget = match budget {
+                        Some(budget) => budget,
+                        None => {
+                            local_budget = CaptureBudget::default();
+                            &mut local_budget
+                        }
+                    };
+                    let census = super::capture::capture_canonical_census_at_with_budget(
+                        &CaptureRequest::new(workspace),
+                        CaptureLimits::default(),
+                        budget,
+                        &root,
+                    )
+                    .await?;
+                    validate_captured_config(&census)
+                })
+            })
+            .join()
+            .map_err(|_| ConstellationError::Io {
+                detail: "config admission thread panicked".into(),
+            })?
+    })
+}
+
+fn validate_captured_config(
+    census: &super::capture::CanonicalSourceCapture,
+) -> Result<(), ConstellationError> {
+    match census.config_disposition() {
+        super::capture::ConfigDisposition::Absent => Ok(()),
+        super::capture::ConfigDisposition::Present => {
+            super::read_selection::decode_captured_config(census)
+                .map(|_| ())
+                .map_err(|error| ConstellationError::SourceUnavailable {
+                    detail: format!(
+                        "invalid full config {}: {error}",
+                        census.workspace().join("config.yaml").display()
+                    ),
+                })
+        }
+    }
+}
+
+/// Refuse an ordinary mutation unless the complete canonical corpus is
+/// addressable, full config decodes, and any managed CURRENT is normal.
 pub fn ensure_ordinary_mutation_allowed(workspace: &Path) -> Result<(), ConstellationError> {
-    // Callers include synchronous handlers and async handlers holding their
-    // workspace guard. A separate thread owns its runtime, avoiding nested
-    // block_on and, critically, never reacquiring that non-reentrant guard.
     let captured = std::thread::scope(|scope| {
         scope
             .spawn(|| {
@@ -142,27 +324,33 @@ pub fn ensure_ordinary_mutation_allowed(workspace: &Path) -> Result<(), Constell
                     .map_err(|error| ConstellationError::Io {
                         detail: format!("cannot start mutation census: {error}"),
                     })?;
-                runtime.block_on(super::capture::capture_mutation_census(
-                    &CaptureRequest::new(workspace),
-                    CaptureLimits::default(),
-                ))
+                runtime.block_on(async {
+                    let mut budget = super::capture::CaptureBudget::default();
+                    let root = super::source_root::OpenedSourceRoot::open_registered(
+                        workspace,
+                        &mut budget,
+                    )?;
+                    let census = super::capture::capture_canonical_census_at_with_budget(
+                        &CaptureRequest::new(workspace),
+                        CaptureLimits::default(),
+                        &mut budget,
+                        &root,
+                    )
+                    .await?;
+                    validate_captured_config(&census)?;
+                    Ok(census)
+                })
             })
             .join()
-    })
-    .map_err(|_| ConstellationError::Io {
-        detail: "mutation census thread panicked".to_string(),
-    })??;
-    if !captured.is_complete() {
-        if let Some(inventory) = captured.diagnostic_inventory()
-            && let Some(first) = inventory.first()
-            && let Err(error) = resolve_diagnostic_artifact(&captured, &first.canonical_key)
-        {
-            return Err(ConstellationError::Resolve(error));
-        }
+            .map_err(|_| ConstellationError::Io {
+                detail: "mutation census thread panicked".into(),
+            })?
+    })?;
+    if !captured.coverage().is_complete() {
         return Err(ConstellationError::SourceUnavailable {
             detail: format!(
                 "ordinary mutation refused: incomplete canonical census: {:?}",
-                captured.diagnostics
+                captured.unusable()
             ),
         });
     }
@@ -201,24 +389,168 @@ pub fn resolve_diagnostic_artifact(
     Option<crate::artifact::canonical_key::ResolvedArtifact>,
     crate::artifact::canonical_key::ResolveError,
 > {
-    use crate::artifact::canonical_key::{ArtifactCandidate, ResolveError, resolve_artifact};
     if captured.diagnostic_inventory().is_none() {
-        return Err(ResolveError::IncompleteCapture {
-            message: "source is not a confirmed collision-only diagnostic census".to_string(),
-        });
+        return Err(
+            crate::artifact::canonical_key::ResolveError::IncompleteCapture {
+                message: "source is not a confirmed collision-only diagnostic census".to_string(),
+            },
+        );
     }
-    let candidates: Vec<_> = captured
-        .artifacts
-        .iter()
-        .chain(&captured.conflict_artifacts)
-        .map(|artifact| ArtifactCandidate {
-            canonical_key: artifact.canonical_key.clone(),
-            display_id: artifact.display_id.clone(),
-            title: artifact.title.clone(),
-            relative_path: std::path::PathBuf::from(&artifact.relative_path),
+    resolve_inventory(
+        input,
+        captured
+            .artifacts
+            .iter()
+            .chain(&captured.conflict_artifacts)
+            .map(|artifact| {
+                (
+                    &artifact.canonical_key,
+                    &artifact.display_id,
+                    &artifact.title,
+                    &artifact.relative_path,
+                )
+            }),
+    )
+}
+
+/// Resolve against a complete canonical capture, including collision claimants.
+/// An incomplete capture is accepted only when its complete collision inventory
+/// is available; successful resolution does not verify a managed generation.
+pub fn resolve_canonical_diagnostic_artifact(
+    captured: &super::capture::CanonicalSourceCapture,
+    input: &str,
+) -> Result<
+    Option<crate::artifact::canonical_key::ResolvedArtifact>,
+    crate::artifact::canonical_key::ResolveError,
+> {
+    if !captured.is_complete() && captured.diagnostic_inventory().is_none() {
+        return Err(
+            crate::artifact::canonical_key::ResolveError::IncompleteCapture {
+                message: "source is not a complete canonical or collision-only census".to_string(),
+            },
+        );
+    }
+    resolve_inventory(
+        input,
+        captured
+            .artifacts()
+            .iter()
+            .chain(captured.conflict_artifacts())
+            .map(|artifact| {
+                (
+                    &artifact.canonical_key,
+                    &artifact.display_id,
+                    &artifact.title,
+                    &artifact.relative_path,
+                )
+            }),
+    )
+}
+
+fn resolve_inventory<'a>(
+    input: &str,
+    inventory: impl Iterator<Item = (&'a String, &'a String, &'a String, &'a String)>,
+) -> Result<
+    Option<crate::artifact::canonical_key::ResolvedArtifact>,
+    crate::artifact::canonical_key::ResolveError,
+> {
+    use crate::artifact::canonical_key::{ArtifactCandidate, resolve_artifact};
+    let candidates: Vec<_> = inventory
+        .map(|(key, display, title, path)| ArtifactCandidate {
+            canonical_key: key.clone(),
+            display_id: display.clone(),
+            title: title.clone(),
+            relative_path: PathBuf::from(path),
         })
         .collect();
     resolve_artifact(input, &candidates)
+}
+
+/// Read a local workspace through one held source capability.
+///
+/// No index or canonical writes occur. Callers must expose `config_error()`
+/// separately rather than interpreting invalid full configuration as defaults.
+pub async fn open_rooted_canonical_read(
+    workspace: &Path,
+    limits: CaptureLimits,
+) -> Result<super::read_selection::SelectedSourceBasis, ConstellationError> {
+    let mut budget = super::capture::CaptureBudget::default();
+    budget.snapshot_source().check_read_admission()?;
+    let leaf = workspace
+        .file_name()
+        .ok_or_else(|| ConstellationError::SourceUnavailable {
+            detail: "workspace must name a source directory".into(),
+        })?;
+    let parent = workspace
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent =
+        std::fs::canonicalize(parent).map_err(|error| ConstellationError::SourceUnavailable {
+            detail: format!("cannot resolve workspace parent: {error}"),
+        })?;
+    budget.snapshot_source().check_read_admission()?;
+    let canonical = parent.join(leaf);
+    let root = super::source_root::OpenedSourceRoot::open_registered(&canonical, &mut budget)?;
+    let captured = Arc::new(
+        super::capture::capture_canonical_census_at_with_budget(
+            &CaptureRequest::new(&canonical),
+            limits,
+            &mut budget,
+            &root,
+        )
+        .await?,
+    );
+    if !captured.is_complete() && captured.diagnostic_inventory().is_none() {
+        return Err(ConstellationError::Resolve(
+            crate::artifact::canonical_key::ResolveError::IncompleteCapture {
+                message: super::workspace_read::incomplete_capture_message(
+                    captured.coverage(),
+                    captured.unusable(),
+                ),
+            },
+        ));
+    }
+    super::read_selection::select_source_basis_at(&root, captured, &mut budget).await
+}
+
+/// Refresh an already-managed local index and reattach the exact publication
+/// to the original census. Call only after the requesting surface has admitted
+/// the workspace and, if applicable, resolved its requested artifact.
+///
+/// The returned count is for reporting source additions, removals and edits.
+/// A matching or unmanaged read is a no-op, not an implicit migration.
+pub async fn refresh_stale_managed_read(
+    basis: super::read_selection::SelectedSourceBasis,
+    deadline: std::time::Instant,
+) -> Result<(super::read_selection::SelectedSourceBasis, usize), ConstellationError> {
+    let Some(previous) = basis.stale_managed_manifest() else {
+        return Ok((basis, 0));
+    };
+    let capability = MaintainCapability::from_opened_root(
+        basis.census().workspace().to_path_buf(),
+        basis.root().clone(),
+    )?;
+    let (published, _) = maintain_index(&capability, CaptureLimits::default(), deadline).await?;
+    let selected = basis
+        .repin_after_maintenance(&published.descriptor, deadline)
+        .await?;
+    let mut previous_sources =
+        std::collections::HashMap::with_capacity(previous.source_entries.len());
+    for entry in &previous.source_entries {
+        previous_sources.insert(entry.relative_path.as_str(), entry.source_digest.as_str());
+    }
+    let changed = published
+        .manifest
+        .source_entries
+        .iter()
+        .filter(|entry| {
+            previous_sources.remove(entry.relative_path.as_str())
+                != Some(entry.source_digest.as_str())
+        })
+        .count()
+        + previous_sources.len();
+    Ok((selected, changed))
 }
 
 /// Read-only capture for CLI and MCP handlers.
@@ -454,6 +786,7 @@ fn exact_edge_set(
     Ok(())
 }
 
+#[cfg(test)]
 async fn verify_captured_edges(
     reader: &super::lance_tables::OpenedTable,
     captured: &CapturedSourceView,
@@ -466,10 +799,16 @@ pub(super) fn verify_captured_edge_batches(
     batches: &[arrow_array::RecordBatch],
     captured: &CapturedSourceView,
 ) -> Result<(), ConstellationError> {
+    verify_artifact_edge_batches(batches, &captured.artifacts)
+}
+
+pub(super) fn verify_artifact_edge_batches(
+    batches: &[arrow_array::RecordBatch],
+    artifacts: &[Arc<super::capture::ParsedArtifact>],
+) -> Result<(), ConstellationError> {
     use arrow_array::{Array, StringArray, UInt64Array};
 
-    let expected = captured
-        .artifacts
+    let expected = artifacts
         .iter()
         .flat_map(|artifact| {
             artifact.outgoing.iter().map(move |edge| {
@@ -533,21 +872,7 @@ pub(super) fn verify_captured_edge_batches(
     exact_edge_set(&expected, rows)
 }
 
-async fn verify_captured_rows(
-    root: &Path,
-    marker: &super::manifest::ProtocolMarker,
-    descriptor: &CurrentDescriptor,
-    manifest: &GenerationManifest,
-    captured: &CapturedSourceView,
-) -> Result<(), ConstellationError> {
-    let versions = super::manifest::TableVersions::new(
-        descriptor.effective_artifacts_version(manifest)?,
-        descriptor.effective_relations_version(manifest)?,
-        descriptor.effective_sections_version(manifest)?,
-    );
-    verify_captured_rows_at_versions(root, marker, versions, captured).await
-}
-
+#[cfg(all(test, feature = "semantic-search"))]
 async fn verify_captured_rows_at_versions(
     root: &Path,
     marker: &super::manifest::ProtocolMarker,
@@ -1261,95 +1586,44 @@ pub struct EmbedPrecheck {
 pub async fn embedding_precheck(
     workspace: &Path,
 ) -> Result<Option<EmbedPrecheck>, ConstellationError> {
-    use super::jobs::DEFAULT_MODEL_REPO;
-    use super::lance_tables::open_active_tables_readonly;
-    use super::publisher::{IndexPublisher, capture_under_workspace_lock, identity_for};
-
-    let index_root = workspace.join("lance");
-
-    // The profile from the *cached* snapshot: checksums are file reads. A
-    // snapshot that is not cached abstains — the download-capable path is
-    // the caller's, not a precheck's. The chunk size is this workspace's,
-    // because a profile resolved for one `chunk_size` and published against
-    // another is two embedding spaces wearing one name.
-    let body_prefix_chars = crate::workspace::load_config(workspace)
-        .ok()
-        .and_then(|config| config.embedding.map(|embedding| embedding.chunk_size))
-        .unwrap_or(super::jobs::DEFAULT_BODY_PREFIX_CHARS);
-    let cache_dir = crate::embed::resolve_cache_dir();
-    let Ok(profile) = super::jobs::ResolvedProfile::open(
-        &cache_dir,
-        DEFAULT_MODEL_REPO,
+    let basis = open_rooted_canonical_read(workspace, CaptureLimits::default()).await?;
+    if !basis.is_persisted() {
+        return Ok(None);
+    }
+    let prefix = rooted_semantic_prefix(&basis)?;
+    let model = rooted_semantic_model(&basis)?;
+    let repo = rooted_semantic_repository(&model)?;
+    let Ok(resolved) = super::jobs::ResolvedProfile::open(
+        &crate::embed::resolve_cache_dir(),
+        repo,
         ENGINE_VERSION,
-        body_prefix_chars,
+        prefix,
     ) else {
         return Ok(None);
     };
-    let profile_id = profile.profile.profile_id();
-
-    // The owner briefly — the same acquire `prepare_embedding_batch` performs.
-    // A busy owner means another pass holds the index; abstain and let the
-    // real admission surface the contention properly.
-    let publisher = match IndexPublisher::acquire(&index_root, inner_store_for(&index_root)) {
-        Ok(publisher) => publisher,
-        Err(ConstellationError::IndexBusy { .. }) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-
-    // `CURRENT` is read under the owner, once, and the manifest it names is
-    // the capture's identity baseline. Reading it before acquiring would name
-    // a generation the owner may already have replaced; capturing without one
-    // would re-derive every identity from nothing and report the whole corpus
-    // stale — sending the caller into a migration nobody asked for.
-    let descriptor = match super::storage::read_current(&index_root)? {
-        Some(descriptor) => descriptor,
-        None => return Ok(None),
-    };
-    let published = Arc::new(super::storage::read_manifest(&index_root, &descriptor)?);
-    published.require_addressable()?;
-    let captured = capture_under_workspace_lock(
-        workspace,
-        super::capture::CaptureLimits::default(),
-        Some(Arc::clone(&published)),
-    )
-    .await?;
-    let identity = identity_for(&index_root).await;
-    let marker = super::manifest::ProtocolMarker {
-        protocol_version: super::FORMAT_VERSION,
-        state: super::manifest::BootstrapState::Active,
-        index_epoch: identity.index_epoch(),
-        checkout_id: identity.checkout_id().to_string(),
-        table_names: super::manifest::ProtocolMarker::active_table_names(),
-        storage_scheme: super::manifest::STORAGE_SCHEME_FILE_OBJECT_STORE.to_string(),
-        bootstrap_attempt: 1,
-    };
-    // Opened **read-only**, with no writer store and no creation: a precheck
-    // that can bring a table into existence is not a precheck. It holds no
-    // publisher whose closure barrier could sync a write, so a creation here
-    // would be a dataset nothing ever promised to be durable. On an index
-    // published before the sections table existed, `open_active_tables` would
-    // create it through the tracking store and this function would then drop
-    // the store without ever taking its closure.
-    //
-    // The read-only open treats that missing dataset as
-    // `index_generation_unavailable`, which is an honest abstention here: the
-    // caller proceeds to the model path, where
-    // [`prepare_embedding_batch`] does the creation properly under an owner
-    // whose barrier syncs it.
-    let tables = match open_active_tables_readonly(&index_root, &marker).await {
-        Ok(tables) => tables,
-        Err(ConstellationError::IndexGenerationUnavailable { .. }) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut eligibility = tables.artifacts_eligibility(&captured, &profile_id).await?;
-    eligibility.merge_from(&tables.sections_eligibility(&captured, &profile_id).await?);
-    drop(tables);
-    drop(publisher);
-
+    let profile_id = resolved.profile.profile_id();
+    if rooted_semantic_profile(&basis).is_some_and(|served| served != profile_id) {
+        return Err(ConstellationError::ProfileIncompatible {
+            detail: "cached model differs from the served semantic profile".into(),
+        });
+    }
+    let keys: std::collections::HashSet<&str> = basis
+        .census()
+        .artifacts()
+        .iter()
+        .map(|artifact| artifact.canonical_key.as_str())
+        .collect();
+    let expected = rooted_expected_semantic_rows(&basis, &keys)?;
+    let current = count_rooted_semantic(&basis, &profile_id).await?;
+    if current > expected {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "semantic cache has more current rows than captured inputs".into(),
+        });
+    }
     Ok(Some(EmbedPrecheck {
-        eligible: eligibility.eligible_keys().len(),
-        current: eligibility.current_keys().len(),
-        cannot_judge: eligibility.cannot_judge().len(),
+        eligible: expected - current,
+        current,
+        cannot_judge: 0,
     }))
 }
 
@@ -1412,21 +1686,25 @@ pub struct PublishedReadView {
 /// failure degrades to `None` in the outcome rather than failing the pass:
 /// the pinned scan answers the same queries, slower.
 fn rebind_lexical_index(
-    workspace: &Path,
+    publisher: &super::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
     manifest: &GenerationManifest,
-    entries: &[super::capture::SourceEntry],
+    captured: &CapturedSourceView,
+    deadline: std::time::Instant,
 ) -> Option<super::lexical_index::LexicalRebind> {
-    use super::lexical_index::{LexicalBinding, binding_for, rebuild_for_generation};
-    if binding_for(workspace, manifest) == LexicalBinding::Bound {
-        return None;
+    match super::lexical_index::rebuild_rooted_for_generation(
+        publisher, guard, manifest, captured, deadline,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::warn!(
+                generation_id = %manifest.generation_id,
+                error = %error,
+                "rooted lexical index rebuild failed; the pinned scan remains authoritative"
+            );
+            None
+        }
     }
-    rebuild_for_generation(
-        workspace,
-        &manifest.generation_id,
-        &manifest.source_set_digest,
-        entries,
-    )
-    .ok()
 }
 
 /// The manifest a pass treats as its baseline.
@@ -1443,7 +1721,7 @@ fn rebind_lexical_index(
 /// [`prepare_embedding_batch`] and [`complete_embedding_batch`] must all agree
 /// on what "the published state" is, or a pass that restores will restore to a
 /// different place than the one its neighbour published.
-fn published_baseline(
+pub(super) fn published_baseline(
     descriptor: &CurrentDescriptor,
     published: &GenerationManifest,
 ) -> Result<GenerationManifest, ConstellationError> {
@@ -1479,66 +1757,46 @@ fn published_baseline(
 ///
 /// [`ConstellationError::IndexGenerationUnavailable`] when a pinned version is
 /// gone. Explicitly unavailable, never a jump to latest.
-async fn restore_diverged_heads(
+pub(super) async fn restore_diverged_heads(
     tables: &super::lance_tables::IndexTables,
     baseline: &GenerationManifest,
-    workspace: &Path,
-    repair: Option<&RepairContext<'_>>,
+    publisher: &super::publisher::RootedIndexPublisher,
+    repair: Option<&crate::workspace::lock::RootedRepairIndexAdmission<'_>>,
+    deadline: std::time::Instant,
 ) -> Result<super::manifest::TableVersions, ConstellationError> {
-    use super::publisher::{HeadComparison, compare_heads};
-
-    match compare_heads(
-        Some(baseline),
-        tables.artifacts_version().await?,
-        tables.relations_version().await?,
-        tables.sections_version().await?,
-    ) {
-        HeadComparison::Matches => {}
-        HeadComparison::Diverged {
-            artifacts_diverged,
-            relations_diverged,
-            sections_diverged,
-        } => {
-            for (diverged, role, version) in [
-                (
-                    artifacts_diverged,
-                    "artifacts",
-                    baseline.table_versions.artifacts,
-                ),
-                (
-                    relations_diverged,
-                    "relations",
-                    baseline.table_versions.relations,
-                ),
-                (
-                    sections_diverged,
-                    "sections",
-                    baseline.table_versions.sections,
-                ),
-            ] {
-                if !diverged {
-                    continue;
-                }
-                if let Some(repair) = repair {
-                    tables
-                        .restore_for_repair(role, version, workspace, repair)
-                        .await?;
-                } else {
-                    match role {
-                        "artifacts" => tables.restore_artifacts_to(version, workspace).await?,
-                        "relations" => tables.restore_relations_to(version, workspace).await?,
-                        _ => tables.restore_sections_to(version, workspace).await?,
-                    };
-                }
-            }
+    let heads = tables.head_versions().await?;
+    for (role, head, pinned) in [
+        (
+            "artifacts",
+            heads.artifacts,
+            baseline.table_versions.artifacts,
+        ),
+        (
+            "relations",
+            heads.relations,
+            baseline.table_versions.relations,
+        ),
+        ("sections", heads.sections, baseline.table_versions.sections),
+    ] {
+        if head == pinned {
+            continue;
         }
-        HeadComparison::MissingPublishedVersion { role } => {
+        let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+        let (_, current) =
+            publisher
+                .current()?
+                .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                    detail: "cannot restore without the exact published baseline".into(),
+                })?;
+        if &current != baseline {
             return Err(ConstellationError::IndexGenerationUnavailable {
-                detail: format!(
-                    "the published {role} version is gone; there is no latest fallback"
-                ),
+                detail: "restore baseline differs from the owner-validated manifest".into(),
             });
         }
+        tables
+            .restore_rooted_role(role, pinned, publisher, &guard)
+            .await?;
+        drop(guard);
     }
     tables.head_versions().await
 }
@@ -1561,11 +1819,278 @@ pub(super) async fn acquire_index_workspace_lock(
     })
 }
 
+fn maintenance_budget(
+    deadline: std::time::Instant,
+) -> Result<std::time::Duration, ConstellationError> {
+    if !is_admitting() {
+        return Err(ConstellationError::IndexBusy {
+            detail: "maintenance admission is closed".into(),
+        });
+    }
+    deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| ConstellationError::IndexBusy {
+            detail: "maintenance deadline expired".into(),
+        })
+}
+
+async fn rooted_workspace_guard<'a>(
+    publisher: &'a super::publisher::RootedIndexPublisher,
+    repair: Option<&'a crate::workspace::lock::RootedRepairIndexAdmission<'_>>,
+    deadline: std::time::Instant,
+) -> Result<crate::workspace::lock::RootedIndexWorkspaceLock<'a>, ConstellationError> {
+    maintenance_budget(deadline)?;
+    let result = match repair {
+        Some(admission) => {
+            crate::workspace::lock::acquire_rooted_repair_workspace_lock(admission, deadline).await
+        }
+        None => crate::workspace::lock::acquire_rooted_workspace_lock(publisher, deadline).await,
+    };
+    let guard = result.map_err(|error| ConstellationError::Io {
+        detail: format!("cannot acquire rooted index workspace guard: {error}"),
+    })?;
+    guard
+        .validate_for(publisher)
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+    Ok(guard)
+}
+
+fn active_rooted_marker(
+    publisher: &super::publisher::RootedIndexPublisher,
+    descriptor: &CurrentDescriptor,
+) -> Result<super::manifest::ProtocolMarker, ConstellationError> {
+    let marker = match publisher.marker()? {
+        IndexProtocolState::Active(marker) => marker,
+        _ => {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "an active managed index is required".into(),
+            });
+        }
+    };
+    marker.check_identity(&path_bound_checkout_id(
+        &publisher.workspace().join("lance"),
+    ))?;
+    if marker.checkout_id != descriptor.checkout_id || marker.index_epoch != descriptor.index_epoch
+    {
+        return Err(ConstellationError::IndexIdentityMismatch {
+            detail: "marker and current generation identity differ".into(),
+        });
+    }
+    Ok(marker)
+}
+
+fn repair_member_pending(manifest: &GenerationManifest, key: &str) -> bool {
+    manifest
+        .vector_repair_v1
+        .as_ref()
+        .and_then(|record| record.members.get(key))
+        .is_some_and(|member| {
+            matches!(
+                member.state,
+                super::manifest::VectorRepairMemberState::Pending
+                    | super::manifest::VectorRepairMemberState::Unresolved
+            )
+        })
+}
+
+fn validate_captured_profile(
+    captured: &CapturedSourceView,
+    profile: &super::jobs::EmbeddingProfile,
+) -> Result<(), ConstellationError> {
+    if captured.body_prefix_chars != profile.body_prefix_chars
+        || captured.layout.fingerprint() != profile.section_layout_fingerprint
+    {
+        return Err(ConstellationError::ProfileIncompatible {
+            detail: "profile prefix or section layout differs from the captured full configuration"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+fn require_same_capture(
+    captured: &CapturedSourceView,
+    recheck: &CapturedSourceView,
+) -> Result<(), ConstellationError> {
+    if !captured.is_complete()
+        || !recheck.is_complete()
+        || captured.checkout_id != recheck.checkout_id
+        || captured.index_epoch != recheck.index_epoch
+        || captured.source_set_digest != recheck.source_set_digest
+        || captured.config_digest != recheck.config_digest
+        || captured.enumerated_paths != recheck.enumerated_paths
+    {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "complete canonical source or configuration moved during publication".into(),
+        });
+    }
+    Ok(())
+}
+
+async fn capture_rooted_for_index(
+    publisher: &super::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    marker: &super::manifest::ProtocolMarker,
+    previous: Option<Arc<GenerationManifest>>,
+    limits: CaptureLimits,
+    budget: &mut super::capture::CaptureBudget,
+) -> Result<Arc<CapturedSourceView>, ConstellationError> {
+    guard
+        .validate_for(publisher)
+        .map_err(|error| ConstellationError::Io {
+            detail: format!("invalid index workspace guard: {error}"),
+        })?;
+    let mut request = CaptureRequest::new(publisher.workspace());
+    if let Some(previous) = previous {
+        request = request.with_published_manifest(previous);
+    }
+    let capture = super::capture::capture_source_at_with_budget(
+        &request,
+        limits,
+        budget,
+        publisher.opened_root(),
+        &marker.checkout_id,
+        marker.index_epoch,
+        super::capture::FilesystemSupport::Supported,
+    )
+    .await?;
+    Ok(Arc::new(capture))
+}
+async fn open_rooted_pins(
+    publisher: &super::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    marker: &super::manifest::ProtocolMarker,
+    versions: super::manifest::TableVersions,
+    deadline: std::time::Instant,
+) -> Result<super::lance_tables::ConfinedReadTables, ConstellationError> {
+    use super::lance_tables::{ConfinedReadTables, open_table_at_version_confined};
+    use super::read_backend::{ConfinedReadBackend, ReadStage};
+    guard
+        .validate_for(publisher)
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+    let held_index =
+        guard
+            .index_dir()
+            .map_err(|error| ConstellationError::IndexGenerationUnavailable {
+                detail: error.to_string(),
+            })?;
+    let index = held_index.as_read_dir().map_err(|error| {
+        ConstellationError::IndexGenerationUnavailable {
+            detail: error.to_string(),
+        }
+    })?;
+    let backend = Arc::new(ConfinedReadBackend::from_index(
+        publisher.opened_root(),
+        publisher.workspace(),
+        &index,
+        Arc::new(ReadStage::new(deadline)),
+    )?);
+    let path = publisher.workspace().join("lance");
+    Ok(ConfinedReadTables {
+        artifacts: open_table_at_version_confined(
+            &path,
+            marker,
+            "artifacts",
+            versions.artifacts,
+            &backend,
+        )
+        .await?,
+        relations: open_table_at_version_confined(
+            &path,
+            marker,
+            "relations",
+            versions.relations,
+            &backend,
+        )
+        .await?,
+        sections: open_table_at_version_confined(
+            &path,
+            marker,
+            "sections",
+            versions.sections,
+            &backend,
+        )
+        .await?,
+    })
+}
+
+async fn verify_rooted_staging(
+    publisher: &super::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    marker: &super::manifest::ProtocolMarker,
+    versions: super::manifest::TableVersions,
+    captured: &CapturedSourceView,
+    deadline: std::time::Instant,
+) -> Result<super::publisher::VerificationReport, ConstellationError> {
+    use super::publisher::{SectionsExpectation, VerificationRequest, verify_confined_pins};
+    let tables = open_rooted_pins(publisher, guard, marker, versions, deadline).await?;
+    if tables
+        .artifacts
+        .count_rows_where("semantic_state = 'ready' AND embedding IS NULL")
+        .await?
+        != 0
+        || tables
+            .sections
+            .count_rows_where("semantic_state = 'ready' AND embedding IS NULL")
+            .await?
+            != 0
+    {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "an exact pinned ready row has no physical vector".into(),
+        });
+    }
+    let index_path = publisher.workspace().join("lance");
+    let expected: BTreeMap<String, String> = captured
+        .entries
+        .iter()
+        .map(|entry| (entry.canonical_key.clone(), entry.source_digest.clone()))
+        .collect();
+    let mut section_digests = BTreeMap::new();
+    for section in &captured.sections {
+        let digest = expected.get(&section.parent_key).ok_or_else(|| {
+            ConstellationError::SourceUnavailable {
+                detail: format!("section {} has no captured parent", section.canonical_key),
+            }
+        })?;
+        section_digests.insert(section.canonical_key.clone(), digest.clone());
+    }
+    let sections = SectionsExpectation {
+        version: versions.sections,
+        digests: section_digests,
+    };
+    let request = VerificationRequest {
+        index_root: &index_path,
+        marker,
+        expected_version: versions.artifacts,
+        expected: &expected,
+        expected_relations_version: versions.relations,
+        expected_edges: captured
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.outgoing.len())
+            .sum(),
+        expected_capture: Some(captured),
+        expected_sections: &sections,
+    };
+    verify_confined_pins(&request, &tables)
+        .await
+        .map_err(|error| ConstellationError::IndexGenerationUnavailable {
+            detail: format!("rooted staged verification failed: {error}"),
+        })
+}
+
 /// Run one steady-state maintenance pass.
 ///
-/// Reachable only with a [`MaintainCapability`], which only the resolver's
-/// Strict branch issues. [`ResolutionPolicy::SoftFallback`] never receives
-/// one, so a read cannot reach this and cannot cause a table write.
+/// Requires a [`MaintainCapability`]: ordinary callers receive one from the
+/// resolver's Strict branch, while the explicit index/watch handoff may use
+/// [`MaintainCapability::from_opened_root_for_legacy_handoff`].
+/// [`ResolutionPolicy::SoftFallback`] never receives one, so a read cannot
+/// reach this and cause a table write.
 ///
 /// # Guard discipline
 ///
@@ -1615,22 +2140,53 @@ pub async fn maintain_index(
             detail: "maintenance is not admitted or its deadline has expired".to_string(),
         });
     }
-    let index_root = capability.index_root();
-    let publisher =
-        super::publisher::IndexPublisher::acquire(index_root, inner_store_for(index_root))?;
-    maintain_index_owned(capability, capture_limits, deadline, &publisher, None).await
+    let workspace = capability.workspace();
+    // A malformed CURRENT has historically been the primary recovery error;
+    // preserve that precedence before decoding the workspace config.
+    super::storage::read_current(&workspace.join("lance"))?;
+    ensure_workspace_config_valid_at(workspace, capability.opened_root()?)?;
+    let publisher = super::publisher::RootedIndexPublisher::acquire_for_bootstrap(
+        capability.opened_root()?,
+        capability.workspace(),
+        maintenance_budget(deadline)?,
+    )?;
+    maintain_index_owned(
+        capture_limits,
+        deadline,
+        &publisher,
+        None,
+        capability.explicit_legacy_handoff,
+    )
+    .await
 }
 
 async fn maintain_index_owned(
-    capability: &MaintainCapability,
     capture_limits: super::capture::CaptureLimits,
     deadline: std::time::Instant,
-    publisher: &super::publisher::IndexPublisher,
-    repair: Option<&RepairContext<'_>>,
+    publisher: &super::publisher::RootedIndexPublisher,
+    repair: Option<&crate::workspace::lock::RootedRepairIndexAdmission<'_>>,
+    explicit_legacy_handoff: bool,
 ) -> Result<(PublishedReadView, ReconcileOutcome), ConstellationError> {
-    use super::publisher::{
-        artifacts_batch, capture_under_workspace_lock, plan_commits, stage_sequence,
-    };
+    maintain_index_owned_using(
+        capture_limits,
+        deadline,
+        publisher,
+        repair,
+        explicit_legacy_handoff,
+        None,
+    )
+    .await
+}
+
+async fn maintain_index_owned_using(
+    capture_limits: CaptureLimits,
+    deadline: std::time::Instant,
+    publisher: &super::publisher::RootedIndexPublisher,
+    repair: Option<&crate::workspace::lock::RootedRepairIndexAdmission<'_>>,
+    explicit_legacy_handoff: bool,
+    mut shared_capture: Option<&mut (CaptureBudget, std::time::Instant)>,
+) -> Result<(PublishedReadView, ReconcileOutcome), ConstellationError> {
+    use super::publisher::{artifacts_batch, plan_commits, stage_sequence};
 
     if !is_admitting() {
         return Err(ConstellationError::IndexBusy {
@@ -1646,60 +2202,59 @@ async fn maintain_index_owned(
 
     // Both paths come from the capability as fields. Nothing here infers one
     // from the other — that inference was unsound and is gone.
-    let index_root = capability.index_root().to_path_buf();
-    let workspace = capability.workspace().to_path_buf();
 
     // Bootstrap on a first run, or recover on a restart. Either leaves the
     // index with a published generation or an error.
-    let progress = match repair {
-        Some(repair) => {
-            super::publisher::bootstrap_or_recover_for_repair(
-                publisher,
-                &workspace,
-                capture_limits,
-                repair.admission,
-            )
-            .await?
+    let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+    if matches!(publisher.marker()?, IndexProtocolState::Uninitialized) {
+        let index = guard.index_dir().map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+        for name in index.entries().map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })? {
+            maintenance_budget(deadline)?;
+            let name = name.map_err(|error| ConstellationError::Io {
+                detail: error.to_string(),
+            })?;
+            let name = name.to_string_lossy();
+            if !explicit_legacy_handoff
+                && (name == crate::db::migrate::IDENTITY_V5_MARKER_FILE
+                    || super::manifest::LEGACY_TABLES
+                        .iter()
+                        .any(|legacy| name == *legacy || name == format!("{legacy}.lance")))
+            {
+                return Err(ConstellationError::IndexProtocolMismatch {
+                    detail: "legacy derived state appeared before bootstrap; use its independently authorized maintenance or migration route".into(),
+                });
+            }
         }
-        None => {
-            super::publisher::bootstrap_or_recover(publisher, &workspace, capture_limits).await?
-        }
-    };
-
-    let descriptor = super::storage::read_current(&index_root)?.ok_or_else(|| {
-        ConstellationError::IndexGenerationUnavailable {
-            detail: "maintenance finished without a published pointer".to_string(),
-        }
-    })?;
-    let published = Arc::new(super::storage::read_manifest(&index_root, &descriptor)?);
+    }
+    let progress = super::publisher::bootstrap_or_recover_rooted_using(
+        publisher,
+        &guard,
+        capture_limits,
+        deadline,
+        shared_capture.as_deref_mut(),
+    )
+    .await?;
+    let (descriptor, published) =
+        publisher
+            .current()?
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "maintenance finished without a published pointer".into(),
+            })?;
+    let published = Arc::new(published);
 
     // Recover the baseline. Matching heads restore nothing and commit
     // nothing — the rule that stops a pointless commit before every stage.
     let baseline = published_baseline(&descriptor, &published)?;
 
-    let marker = marker_for(&published);
-    let tables = match repair {
-        Some(repair) => {
-            super::lance_tables::open_active_tables_for_repair(
-                &index_root,
-                &marker,
-                Arc::clone(publisher.tracking_store()),
-                &workspace,
-                repair,
-            )
-            .await?
-        }
-        None => {
-            super::lance_tables::open_active_tables(
-                &index_root,
-                &marker,
-                Arc::clone(publisher.tracking_store()),
-                &workspace,
-            )
-            .await?
-        }
-    };
-    let head_versions = restore_diverged_heads(&tables, &baseline, &workspace, repair).await?;
+    let marker = active_rooted_marker(publisher, &descriptor)?;
+    let tables = publisher.open_tables(&guard, &marker).await?;
+    drop(guard);
+    let head_versions =
+        restore_diverged_heads(&tables, &baseline, publisher, repair, deadline).await?;
 
     // Capture under the workspace lock, released before the first commit.
     //
@@ -1709,21 +2264,32 @@ async fn maintain_index_owned(
     // re-derived them as `1`, and a byte-identical delete/recreate would
     // reproduce a retired row's identity — inheriting its vector and
     // satisfying an outstanding job bound to the deleted document.
-    let captured = match repair {
-        Some(repair) => {
-            super::publisher::capture_under_repair_lock(
-                &workspace,
-                capture_limits,
-                Some(Arc::clone(&published)),
-                repair.admission,
-            )
-            .await?
+    let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+    let mut local_budget;
+    let (budget, shared_pause) = match shared_capture {
+        Some((budget, paused_at)) => {
+            budget.resume_after_non_capture(*paused_at, deadline);
+            (budget, Some(paused_at))
         }
         None => {
-            capture_under_workspace_lock(&workspace, capture_limits, Some(Arc::clone(&published)))
-                .await?
+            let capture_deadline = std::time::Instant::now()
+                .checked_add(capture_limits.budget)
+                .map_or(deadline, |limit| deadline.min(limit));
+            local_budget = CaptureBudget::until(capture_deadline);
+            (&mut local_budget, None)
         }
     };
+    let captured = capture_rooted_for_index(
+        publisher,
+        &guard,
+        &marker,
+        Some(Arc::clone(&published)),
+        capture_limits,
+        budget,
+    )
+    .await?;
+    let capture_paused_at = std::time::Instant::now();
+    drop(guard);
     if !captured.coverage.is_complete() {
         return Err(ConstellationError::SourceUnavailable {
             detail: format!(
@@ -1884,7 +2450,7 @@ async fn maintain_index_owned(
 
         for op in &sequence.ops {
             // One lock per commit, released before the next. Never across two.
-            let guard = acquire_index_workspace_lock(&workspace, repair).await?;
+            let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
             match op {
                 super::publisher::CommitOp::MergeUpsert {
                     full_source_batch, ..
@@ -1971,67 +2537,19 @@ async fn maintain_index_owned(
         // do not carry the rows it claims.
         committed_versions = tables.head_versions().await?;
 
-        // Read back through a SEPARATE reader while the writers are still
-        // open. Two connections at once is presumed fine and is untested; the
-        // reader stays unwrapped so it cannot see in-flight writes.
-        let expected: std::collections::BTreeMap<String, String> = captured
-            .entries
-            .iter()
-            .map(|entry| (entry.canonical_key.clone(), entry.source_digest.clone()))
-            .collect();
-        let expected_edges: usize = captured
-            .artifacts
-            .iter()
-            .map(|artifact| artifact.outgoing.len())
-            .sum();
-        // The sections check is pinned to the committed head and proves every
-        // captured section row carries its parent's source digest. It always
-        // runs when a stage ran: this build owns a sections table, so the new
-        // manifest will pin `Some(_)` and the rows must actually exist.
-        let expected_sections_map: std::collections::BTreeMap<String, String> = captured
-            .sections
-            .iter()
-            .filter_map(|section| {
-                captured
-                    .entries
-                    .iter()
-                    .find(|entry| entry.canonical_key == section.parent_key)
-                    .map(|entry| (section.canonical_key.clone(), entry.source_digest.clone()))
-            })
-            .collect();
-        // Always checked, and always against the committed head. An empty
-        // captured set is verified as empty — that is how "this generation
-        // publishes no semantic sections" becomes a verified fact rather than
-        // a skipped check.
-        let sections_expectation = super::publisher::SectionsExpectation {
-            version: committed_versions.sections,
-            digests: expected_sections_map,
-        };
-        // A full-source artifact merge rewrites diagnostics from the parser;
-        // without one the existing value may be an operational model failure.
-        // Both modes still verify all durable identity and source payload.
-        let rewrote_artifacts = sequence
-            .ops
-            .iter()
-            .any(|op| matches!(op, super::publisher::CommitOp::MergeUpsert { .. }));
-        let request = super::publisher::VerificationRequest {
-            index_root: &index_root,
-            marker: &marker,
-            expected_version: committed_versions.artifacts,
-            expected: &expected,
-            expected_relations_version: committed_versions.relations,
-            expected_edges,
-            expected_capture: Some(&captured),
-            expected_sections: &sections_expectation,
-        };
-        let result = if rewrote_artifacts {
-            super::publisher::verify_staged(&request).await
-        } else {
-            super::publisher::verify_staged_with_operational_diagnostics(&request).await
-        };
-        verification = Some(result.map_err(|e| ConstellationError::Io {
-            detail: format!("post-commit verification failed: {e}"),
-        })?);
+        let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+        verification = Some(
+            verify_rooted_staging(
+                publisher,
+                &guard,
+                &marker,
+                committed_versions,
+                &captured,
+                deadline,
+            )
+            .await?,
+        );
+        drop(guard);
     }
 
     // A pass that committed nothing publishes nothing: the pointer, the
@@ -2044,7 +2562,33 @@ async fn maintain_index_owned(
         && captured.source_set_digest == published.source_set_digest
         && captured.config_digest == published.config_digest
     {
-        let lexical_index = rebind_lexical_index(&workspace, &published, &captured.entries);
+        let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+        verify_rooted_staging(
+            publisher,
+            &guard,
+            &marker,
+            head_versions,
+            &captured,
+            deadline,
+        )
+        .await?;
+        budget.resume_after_non_capture(capture_paused_at, deadline);
+        let recheck = capture_rooted_for_index(
+            publisher,
+            &guard,
+            &marker,
+            Some(Arc::clone(&published)),
+            capture_limits,
+            budget,
+        )
+        .await?;
+        if let Some(paused_at) = shared_pause {
+            *paused_at = std::time::Instant::now();
+        }
+        require_same_capture(&captured, &recheck)?;
+        maintenance_budget(deadline)?;
+        let lexical_index =
+            rebind_lexical_index(publisher, &guard, &published, &captured, deadline);
         return Ok((
             PublishedReadView {
                 descriptor,
@@ -2084,13 +2628,21 @@ async fn maintain_index_owned(
     // rows need it: identity is derived, and a recheck that derived it
     // differently would be comparing two unrelated observations rather than
     // asking whether the source moved.
-    let publish_guard = acquire_index_workspace_lock(&workspace, repair).await?;
-    let recheck = super::publisher::capture_while_locked(
-        &workspace,
+    let publish_guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+    budget.resume_after_non_capture(capture_paused_at, deadline);
+    let recheck = capture_rooted_for_index(
+        publisher,
+        &publish_guard,
+        &marker,
+        Some(Arc::clone(&published)),
         capture_limits,
-        Some(std::sync::Arc::clone(&published)),
+        budget,
     )
     .await?;
+    if let Some(paused_at) = shared_pause {
+        *paused_at = std::time::Instant::now();
+    }
+    require_same_capture(&captured, &recheck)?;
     if !recheck.coverage.is_complete() {
         return Err(ConstellationError::SourceUnavailable {
             detail: format!(
@@ -2169,6 +2721,7 @@ async fn maintain_index_owned(
         next.pending_jobs
             .retain(|_, group| !group.inputs.is_empty());
     }
+    super::reconciler::advance_vector_repair(&published, &mut next, &captured)?;
 
     // finish_writes → sync_written_set → write_generation_manifest →
     // descriptor_for(real owner epoch) → publish_current, in that order.
@@ -2180,7 +2733,10 @@ async fn maintain_index_owned(
     // pinned semantic reads querying a space the descriptor does not name.
     //
     // Surviving pending jobs retain their exact admission tokens.
-    publisher.publish(&next, descriptor.profile_id.as_deref())?;
+    maintenance_budget(deadline)?;
+    let new_descriptor =
+        publisher.publish(&publish_guard, &next, descriptor.profile_id.as_deref())?;
+    let lexical_index = rebind_lexical_index(publisher, &publish_guard, &next, &captured, deadline);
     // The lock is released before the post-publish reads below: they are
     // observation, not part of the switch, and nothing may block on them.
     drop(publish_guard);
@@ -2199,16 +2755,7 @@ async fn maintain_index_owned(
     // claiming every writer announces itself would send the next reader
     // looking for wiring that does not exist.
 
-    let new_descriptor =
-        super::storage::read_current(&index_root)?.ok_or_else(|| ConstellationError::Io {
-            detail: "publication left no pointer".to_string(),
-        })?;
-    let new_manifest = Arc::new(super::storage::read_manifest(&index_root, &new_descriptor)?);
-
-    // Rebuild + re-verify the trigram index against the bytes this
-    // generation pinned — post-publish, so a crash mid-build can at worst
-    // leave an untagged index, which every read treats as absent.
-    let lexical_index = rebind_lexical_index(&workspace, &new_manifest, &captured.entries);
+    let new_manifest = Arc::new(next);
 
     Ok((
         PublishedReadView {
@@ -2260,84 +2807,228 @@ pub fn path_bound_checkout_id(index_root: &Path) -> String {
     ))
 }
 
-/// Rebind a moved index to the path it now sits at.
-///
-/// The marker's `checkout_id` is path-derived, so a checkout that moved
-/// leaves an index claiming its old home — the next `maintain_index`
-/// refuses it with `index_identity_mismatch`, loudly and correctly. This
-/// is the explicit operator step that lifts the refusal: take the owner
-/// (the same discipline a publisher keeps — a rewrite must never race a
-/// live publish), read the marker, rewrite the identity, and put it back
-/// under the platform durability barrier.
-///
-/// Two deliberate choices:
-///
-/// * `index_epoch` is **bumped**, not preserved. Eligibility for pending
-///   embedding jobs is the tuple `(index_epoch, checkout_id, incarnation)`;
-///   keeping the epoch would let work queued under the old checkout still
-///   apply.
-/// * Already-published generations are **not** rewritten. `CURRENT` and
-///   its manifest keep the identity they were published under — they are
-///   the record of what was true then; the marker governs what the *next*
-///   publisher claims.
-///
-/// Returns `None` when there is nothing to rewrite: no marker at all (a
-/// fresh workspace — the next publish mints its own identity), or a marker
-/// already bound to this path (a re-run must not burn an epoch).
-///
-/// # Errors
-///
-/// [`ConstellationError::IndexBusy`] when another live process owns the
-/// index or this process is shutting down, and the marker-read / barrier
-/// errors a publisher would also report.
-pub fn rebind_index_identity(
-    index_root: &Path,
-) -> Result<Option<RebindReport>, ConstellationError> {
-    #[cfg(not(unix))]
-    return Err(ConstellationError::UnsupportedIndexFilesystem {
-        detail: "index rebind is unavailable on non-Unix platforms until namespace writes use pinned, no-reparse handles with durable barriers".to_string(),
-    });
-    if !is_admitting() {
-        return Err(ConstellationError::IndexBusy {
-            detail: "this process is shutting down and admits no new maintenance".to_string(),
-        });
-    }
-    let location = super::owner::IndexLocation::new(index_root);
-    // Owner first, before the marker is read or written: the rewrite is
-    // serialised against a live publisher exactly as a publish would be.
-    // `acquire_owner` verifies the canonical parent itself.
-    let _owner = super::owner::acquire_owner(
-        &location,
-        std::time::Duration::from_millis(super::owner::OWNER_ACQUIRE_BUDGET_MS),
-    )?;
-    let marker = match storage::read_marker(index_root)?.marker().cloned() {
-        Some(marker) => marker,
-        None => return Ok(None),
-    };
-    let new_checkout_id = super::owner::IndexIdentity::path_bound_checkout_id(&location);
-    if marker.checkout_id == new_checkout_id {
-        return Ok(None);
-    }
-    let (_support, platform, diagnostic) = super::durability::platform_barrier(index_root);
-    if let Some(diagnostic) = diagnostic {
+/// Result of an explicitly authorized rebind at the selected target.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RebindIndexOutcome {
+    NoMarker,
+    AlreadyBound,
+    Rebound(RebindReport),
+}
+
+/// Publish the target's canonical bytes under its newly bound checkout and
+/// epoch. Ordinary readers and maintainers cannot resume a mixed identity.
+pub async fn rebind_index_identity(
+    target: &super::registry::RebindOutcome,
+    force: bool,
+    deadline: std::time::Instant,
+) -> Result<RebindIndexOutcome, ConstellationError> {
+    rebind_index_identity_using(target, force, deadline, |stage| {
+        super::fault_barrier_if_selected(stage);
+        Ok(())
+    })
+    .await
+}
+
+async fn rebind_index_identity_using(
+    target: &super::registry::RebindOutcome,
+    force: bool,
+    deadline: std::time::Instant,
+    mut boundary: impl FnMut(&'static str) -> Result<(), ConstellationError>,
+) -> Result<RebindIndexOutcome, ConstellationError> {
+    use super::manifest::{BootstrapState, ProtocolMarker, VectorRepairState};
+    use super::publisher::{self, RootedIndexPublisher};
+
+    if !cfg!(unix) {
         return Err(ConstellationError::UnsupportedIndexFilesystem {
-            detail: diagnostic.detail,
+            detail: "index rebind requires a supported rooted write namespace".into(),
         });
     }
-    let platform = platform.ok_or_else(|| ConstellationError::UnsupportedIndexFilesystem {
-        detail: "the index root has no write barrier".to_string(),
-    })?;
-    let mut rewritten = marker.clone();
-    let old_epoch = rewritten.index_epoch;
-    rewritten.checkout_id = new_checkout_id.clone();
-    rewritten.index_epoch = checked_increment("index_epoch", old_epoch)?;
-    storage::write_marker(index_root, &rewritten, platform.as_ref())?;
-    Ok(Some(RebindReport {
-        old_checkout_id: marker.checkout_id,
-        new_checkout_id,
-        old_epoch,
-        new_epoch: rewritten.index_epoch,
+    let workspace = Path::new(&target.new_path);
+    let mut budget = super::capture::CaptureBudget::until(deadline);
+    let root = target.open_target(&mut budget)?;
+    if root
+        .dir()
+        .open_dir(std::ffi::OsStr::new("lance"))
+        .map_err(|error| ConstellationError::Io {
+            detail: format!("cannot open rebind index target: {error}"),
+        })?
+        .is_none()
+    {
+        return Ok(RebindIndexOutcome::NoMarker);
+    }
+    let new_checkout = path_bound_checkout_id(&workspace.join("lance"));
+    let old_checkout = path_bound_checkout_id(&Path::new(&target.old_path).join("lance"));
+    // Refuse definite foreign claims before updating any owner state. Repeat
+    // every admission check under the owner before changing the index.
+    let metadata = storage::RootedIndexStorage::open_existing(&root, workspace)?;
+    let initial_current = metadata.read_current()?;
+    let initial_marker = metadata.read_marker()?;
+    match (initial_marker.marker(), initial_current) {
+        (None, None) => return Ok(RebindIndexOutcome::NoMarker),
+        (Some(marker), Some(current))
+            if !force
+                && current.checkout_id != old_checkout
+                && !(current.checkout_id == new_checkout && marker.checkout_id == new_checkout) =>
+        {
+            return Err(foreign_rebind_error());
+        }
+        _ => {}
+    }
+    ensure_workspace_config_valid_at(workspace, &root)?;
+    let publisher = RootedIndexPublisher::acquire(
+        &root,
+        workspace,
+        maintenance_budget(deadline)?.min(std::time::Duration::from_millis(
+            super::owner::OWNER_ACQUIRE_BUDGET_MS,
+        )),
+    )?;
+    let guard = rooted_workspace_guard(&publisher, None, deadline).await?;
+    let marker_state = publisher.marker()?;
+    let current = publisher.current()?;
+    let (marker, (prior, previous)) = match (marker_state.marker(), current) {
+        (None, None) => return Ok(RebindIndexOutcome::NoMarker),
+        (Some(marker), Some(current)) => (marker, current),
+        _ => {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "rebind requires both the index marker and its published generation".into(),
+            });
+        }
+    };
+    if prior.index_epoch == 0 {
+        return Err(ConstellationError::IndexIdentityMismatch {
+            detail: "invalid predecessor epoch for index rebind".into(),
+        });
+    }
+    let paired = marker.checkout_id == prior.checkout_id && marker.index_epoch == prior.index_epoch;
+    if paired && marker.checkout_id == new_checkout {
+        if marker.state == BootstrapState::Active {
+            verify_rebind_pins(&publisher, &guard, marker, &previous, deadline).await?;
+        } else {
+            publisher::bootstrap_or_recover_rooted(
+                &publisher,
+                &guard,
+                CaptureLimits::default(),
+                deadline,
+            )
+            .await?;
+        }
+        publisher.finish_rebind(&guard, &prior.generation_id)?;
+        return Ok(RebindIndexOutcome::AlreadyBound);
+    }
+
+    if prior.checkout_id != old_checkout && !force {
+        return Err(foreign_rebind_error());
+    }
+    if prior.checkout_id == new_checkout {
+        return Err(ConstellationError::IndexIdentityMismatch {
+            detail: "invalid predecessor identity for index rebind".into(),
+        });
+    }
+    let next_epoch = checked_increment("index_epoch", prior.index_epoch)?;
+    let mut next_marker = ProtocolMarker::initializing(next_epoch, new_checkout, 1);
+    let witness = publisher.rebind_witness(&guard, &prior, &next_marker.checkout_id)?;
+    if !paired && (marker != &next_marker || !publisher.has_rebind_witness(&guard, &witness)?) {
+        return Err(ConstellationError::IndexIdentityMismatch {
+            detail: "index marker and CURRENT do not identify a recoverable rebind".into(),
+        });
+    }
+    if previous
+        .vector_repair_v1
+        .as_ref()
+        .is_some_and(|repair| repair.state != VectorRepairState::Completed)
+    {
+        return Err(ConstellationError::IndexProtocolMismatch {
+            detail: "finish the unresolved vector repair before rebinding the index".into(),
+        });
+    }
+
+    // On retry the on-disk initializer already claims the new epoch, but
+    // the old CURRENT still names the only rollback triple. Verify it as
+    // historical pins before touching a physical head.
+    let mut prior_marker = marker.clone();
+    prior_marker.checkout_id.clone_from(&prior.checkout_id);
+    prior_marker.index_epoch = prior.index_epoch;
+    verify_rebind_pins(&publisher, &guard, &prior_marker, &previous, deadline).await?;
+    let limits = CaptureLimits::default();
+    let captured =
+        capture_rooted_for_index(&publisher, &guard, &next_marker, None, limits, &mut budget)
+            .await?;
+    if !captured.is_complete() {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: format!(
+                "rebind requires a complete canonical capture: {:?}",
+                captured.diagnostics
+            ),
+        });
+    }
+    let generation_id =
+        RootedIndexPublisher::rebind_generation_id(&captured.evaluated_at, &witness);
+    // Retired jobs, vectors and any completed repair stay in the old generation.
+    maintenance_budget(deadline)?;
+    let tables = publisher.open_tables(&guard, marker).await?;
+    tables.restore_rooted_heads(&publisher, &guard).await?;
+    publisher::stage_complete_replacement(&tables, &captured).await?;
+    let versions = tables.head_versions().await?;
+    verify_rooted_staging(
+        &publisher,
+        &guard,
+        &next_marker,
+        versions,
+        &captured,
+        deadline,
+    )
+    .await?;
+    let recheck =
+        capture_rooted_for_index(&publisher, &guard, &next_marker, None, limits, &mut budget)
+            .await?;
+    require_same_capture(&captured, &recheck)?;
+    let next = publisher::first_generation(&captured, &generation_id, versions)?;
+    maintenance_budget(deadline)?;
+    publisher.publish_rebound(
+        &guard,
+        &prior,
+        marker,
+        &mut next_marker,
+        &next,
+        &mut boundary,
+    )?;
+    Ok(RebindIndexOutcome::Rebound(RebindReport {
+        old_checkout_id: prior.checkout_id,
+        new_checkout_id: next_marker.checkout_id,
+        old_epoch: prior.index_epoch,
+        new_epoch: next_marker.index_epoch,
     }))
+}
+
+fn foreign_rebind_error() -> ConstellationError {
+    ConstellationError::IndexIdentityMismatch {
+        detail: "refusing to rebind a foreign index; rerun with --force to claim it".into(),
+    }
+}
+
+async fn verify_rebind_pins(
+    publisher: &super::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    marker: &super::manifest::ProtocolMarker,
+    manifest: &GenerationManifest,
+    deadline: std::time::Instant,
+) -> Result<(), ConstellationError> {
+    if manifest.source_entries.iter().any(|entry| {
+        entry.checkout_id != manifest.checkout_id || entry.index_epoch != manifest.index_epoch
+    }) {
+        return Err(ConstellationError::IndexIdentityMismatch {
+            detail: "published source entries disagree with the rebind predecessor".into(),
+        });
+    }
+    let pinned =
+        open_rooted_pins(publisher, guard, marker, manifest.table_versions, deadline).await?;
+    super::publisher::verify_confined_generation(
+        &publisher.workspace().join("lance"),
+        marker,
+        manifest,
+        &pinned,
+    )
+    .await
 }
 
 /// What one embedding-queue drain did, as the caller reports it.
@@ -2438,62 +3129,119 @@ pub async fn adopt_embedding_profile(
     profile: &super::jobs::EmbeddingProfile,
     deadline: std::time::Instant,
 ) -> Result<bool, ConstellationError> {
-    use super::publisher::IndexPublisher;
+    set_embedding_profile(capability, profile, deadline, false).await
+}
 
-    if !is_admitting() {
-        return Err(ConstellationError::IndexBusy {
-            detail: "this process is shutting down and admits no new maintenance".to_string(),
-        });
-    }
-    if std::time::Instant::now() >= deadline {
-        return Err(ConstellationError::IndexBusy {
-            detail: "the adoption deadline had already expired; the served space is unchanged"
-                .to_string(),
-        });
-    }
-    let column_dimensions = embedding_column_dimensions()?;
-    if profile.dimensions != column_dimensions {
+/// Claim an initially absent served profile without replacing another one.
+///
+/// The owner and workspace guard cover the current-pointer check and switch.
+pub async fn claim_initial_embedding_profile(
+    capability: &MaintainCapability,
+    profile: &super::jobs::EmbeddingProfile,
+    deadline: std::time::Instant,
+) -> Result<bool, ConstellationError> {
+    set_embedding_profile(capability, profile, deadline, true).await
+}
+
+async fn set_embedding_profile(
+    capability: &MaintainCapability,
+    profile: &super::jobs::EmbeddingProfile,
+    deadline: std::time::Instant,
+    initial_only: bool,
+) -> Result<bool, ConstellationError> {
+    let publisher = super::publisher::RootedIndexPublisher::acquire(
+        capability.opened_root()?,
+        capability.workspace(),
+        maintenance_budget(deadline)?,
+    )?;
+    set_embedding_profile_owned(&publisher, None, profile, deadline, initial_only).await
+}
+
+async fn set_embedding_profile_owned(
+    publisher: &super::publisher::RootedIndexPublisher,
+    repair: Option<&crate::workspace::lock::RootedRepairIndexAdmission<'_>>,
+    profile: &super::jobs::EmbeddingProfile,
+    deadline: std::time::Instant,
+    initial_only: bool,
+) -> Result<bool, ConstellationError> {
+    maintenance_budget(deadline)?;
+    if profile.dimensions != embedding_column_dimensions()? {
         return Err(ConstellationError::ProfileIncompatible {
-            detail: format!(
-                "the resolved profile declares {} dimensions; this index's embedding column is \
-                 {} wide. Adopting it would point semantic reads at a space this index cannot \
-                 store.",
-                profile.dimensions, column_dimensions
-            ),
+            detail: "profile dimensions do not fit the managed embedding column".into(),
         });
     }
-
-    let index_root = capability.index_root().to_path_buf();
-    let workspace = capability.workspace().to_path_buf();
+    let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+    let (descriptor, published) =
+        publisher
+            .current()?
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "profile selection requires a published generation".into(),
+            })?;
+    published.require_addressable()?;
+    let baseline = published_baseline(&descriptor, &published)?;
+    let marker = active_rooted_marker(publisher, &descriptor)?;
+    let tables = publisher.open_tables(&guard, &marker).await?;
     let profile_id = profile.profile_id();
-
-    let publisher = IndexPublisher::acquire(&index_root, inner_store_for(&index_root))?;
-    let descriptor = super::storage::read_current(&index_root)?.ok_or_else(|| {
-        ConstellationError::IndexGenerationUnavailable {
-            detail: "no published generation; run index maintenance first".to_string(),
-        }
-    })?;
-    super::storage::read_manifest(&index_root, &descriptor)?.require_addressable()?;
-    // Read under the owner so the decision is made against the pointer that is
-    // actually current, and so no other publisher can move it between this
-    // read and the republish below.
-    if descriptor.profile_id.as_deref() == Some(profile_id.as_str()) {
+    if initial_only
+        && descriptor
+            .profile_id
+            .as_deref()
+            .is_some_and(|served| served != profile_id)
+    {
+        return Err(ConstellationError::ProfileIncompatible {
+            detail: "a different embedding profile is already served".into(),
+        });
+    }
+    drop(guard);
+    let heads = restore_diverged_heads(&tables, &baseline, publisher, repair, deadline).await?;
+    let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+    let published = Arc::new(published);
+    let mut budget = super::capture::CaptureBudget::until(deadline);
+    let captured = capture_rooted_for_index(
+        publisher,
+        &guard,
+        &marker,
+        Some(Arc::clone(&published)),
+        CaptureLimits::default(),
+        &mut budget,
+    )
+    .await?;
+    if !captured.is_complete()
+        || captured.source_set_digest != descriptor.source_set_digest
+        || captured.config_digest != descriptor.config_digest
+    {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "source or full configuration moved before profile selection".into(),
+        });
+    }
+    validate_captured_profile(&captured, profile)?;
+    let capture_paused_at = std::time::Instant::now();
+    verify_rooted_staging(publisher, &guard, &marker, heads, &captured, deadline).await?;
+    if descriptor.profile_id.as_deref() == Some(profile_id.as_str())
+        && heads == published.table_versions
+    {
         return Ok(false);
     }
-
-    let mut next = descriptor;
-    next.profile_id = Some(profile_id);
-    // Under the workspace lock, like every other pointer switch: a source
-    // mutation landing between the decision and the switch would otherwise be
-    // invisible to the descriptor this republish installs.
-    let guard = crate::workspace::acquire_workspace_lock(&workspace)
-        .await
-        .map_err(|e| ConstellationError::Io {
-            detail: format!("cannot take the workspace lock to adopt a profile: {e}"),
-        })?;
-    publisher.republish_current(&next)?;
-    drop(guard);
-    drop(publisher);
+    budget.resume_after_non_capture(capture_paused_at, deadline);
+    let recheck = capture_rooted_for_index(
+        publisher,
+        &guard,
+        &marker,
+        Some(Arc::clone(&published)),
+        CaptureLimits::default(),
+        &mut budget,
+    )
+    .await?;
+    require_same_capture(&captured, &recheck)?;
+    maintenance_budget(deadline)?;
+    let mut next = (*published).clone();
+    next.generation_id = format!(
+        "{}-profile-{:032x}",
+        super::publisher::generation_id_for(&super::publisher::now()),
+        rand::random::<u128>()
+    );
+    next.table_versions = heads;
+    publisher.publish(&guard, &next, Some(&profile_id))?;
     Ok(true)
 }
 
@@ -2588,21 +3336,22 @@ pub async fn prepare_embedding_batch(
     profile: &super::jobs::EmbeddingProfile,
     deadline: std::time::Instant,
 ) -> Result<super::jobs::PreparedEmbeddingBatch, ConstellationError> {
-    let root = capability.index_root();
-    let publisher = super::publisher::IndexPublisher::acquire(root, inner_store_for(root))?;
-    prepare_embedding_batch_owned(capability, profile, deadline, &publisher, None, false).await
+    let publisher = super::publisher::RootedIndexPublisher::acquire(
+        capability.opened_root()?,
+        capability.workspace(),
+        maintenance_budget(deadline)?,
+    )?;
+    prepare_embedding_batch_owned(profile, deadline, &publisher, None, false).await
 }
 
 async fn prepare_embedding_batch_owned(
-    capability: &MaintainCapability,
     profile: &super::jobs::EmbeddingProfile,
     deadline: std::time::Instant,
-    publisher: &super::publisher::IndexPublisher,
-    repair: Option<&RepairContext<'_>>,
+    publisher: &super::publisher::RootedIndexPublisher,
+    repair: Option<&crate::workspace::lock::RootedRepairIndexAdmission<'_>>,
     full_backlog: bool,
 ) -> Result<super::jobs::PreparedEmbeddingBatch, ConstellationError> {
     use super::jobs::{EmbeddingJob, PreparedEmbeddingBatch, PreparedEmbeddingInput};
-    use super::publisher::capture_under_workspace_lock;
 
     if !is_admitting() {
         return Err(ConstellationError::IndexBusy {
@@ -2625,8 +3374,6 @@ async fn prepare_embedding_batch_owned(
         });
     }
 
-    let index_root = capability.index_root().to_path_buf();
-    let workspace = capability.workspace().to_path_buf();
     let profile_id = profile.profile_id();
 
     // The owner comes **before** CURRENT. Every decision below — which
@@ -2639,12 +3386,13 @@ async fn prepare_embedding_batch_owned(
     // The queue never bootstraps: an index that is not yet publishable is
     // `maintain_index`'s job, and creating one here would hide the
     // distinction in exactly the wrong place.
-    let descriptor = super::storage::read_current(&index_root)?.ok_or_else(|| {
-        ConstellationError::IndexGenerationUnavailable {
-            detail: "no published generation; run index maintenance first".to_string(),
-        }
-    })?;
-    let published = Arc::new(super::storage::read_manifest(&index_root, &descriptor)?);
+    let (descriptor, published) =
+        publisher
+            .current()?
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "no published generation; run index maintenance first".into(),
+            })?;
+    let published = Arc::new(published);
     published.require_addressable()?;
     if !published.table_versions.is_publishable() {
         return Err(ConstellationError::IndexGenerationUnavailable {
@@ -2698,35 +3446,12 @@ async fn prepare_embedding_batch_owned(
         });
     }
 
-    let marker = marker_for(&published);
-    let tables = match repair {
-        Some(repair) => {
-            super::lance_tables::open_active_tables_for_repair(
-                &index_root,
-                &marker,
-                Arc::clone(publisher.tracking_store()),
-                &workspace,
-                repair,
-            )
-            .await?
-        }
-        None => {
-            super::lance_tables::open_active_tables(
-                &index_root,
-                &marker,
-                Arc::clone(publisher.tracking_store()),
-                &workspace,
-            )
-            .await?
-        }
-    };
-
-    // Recover the baseline before anything reads the tables for a decision,
-    // exactly as `maintain_index` does: a head an abandoned pass left behind is
-    // not the published state, and an admission that read it would record a
-    // job for bytes this index does not serve.
+    let marker = active_rooted_marker(publisher, &descriptor)?;
+    let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+    let tables = publisher.open_tables(&guard, &marker).await?;
     let baseline = published_baseline(&descriptor, &published)?;
-    restore_diverged_heads(&tables, &baseline, &workspace, repair).await?;
+    drop(guard);
+    restore_diverged_heads(&tables, &baseline, publisher, repair, deadline).await?;
 
     // Capture under the workspace lock; the lock is released before any write,
     // exactly as the merge stage does it.
@@ -2737,32 +3462,36 @@ async fn prepare_embedding_batch_owned(
     // same tuple. A capture without the baseline would derive `1` for a row
     // the table holds at any other revision, so every job would be born
     // matching nothing.
-    let captured = match repair {
-        Some(repair) => {
-            super::publisher::capture_under_repair_lock(
-                &workspace,
-                super::capture::CaptureLimits::default(),
-                Some(Arc::clone(&published)),
-                repair.admission,
-            )
-            .await?
-        }
-        None => {
-            capture_under_workspace_lock(
-                &workspace,
-                super::capture::CaptureLimits::default(),
-                Some(Arc::clone(&published)),
-            )
-            .await?
-        }
-    };
-    if full_backlog
-        && (!captured.is_complete() || captured.source_set_digest != published.source_set_digest)
+    let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+    let mut budget = CaptureBudget::until(deadline);
+    let captured = capture_rooted_for_index(
+        publisher,
+        &guard,
+        &marker,
+        Some(Arc::clone(&published)),
+        CaptureLimits::default(),
+        &mut budget,
+    )
+    .await?;
+    validate_captured_profile(&captured, profile)?;
+    let capture_paused_at = std::time::Instant::now();
+    verify_rooted_staging(
+        publisher,
+        &guard,
+        &marker,
+        tables.head_versions().await?,
+        &captured,
+        deadline,
+    )
+    .await?;
+    drop(guard);
+    if !captured.is_complete()
+        || captured.source_set_digest != published.source_set_digest
+        || captured.config_digest != published.config_digest
     {
         return Err(ConstellationError::SourceUnavailable {
-            detail:
-                "semantic admission requires a complete capture matching the published generation"
-                    .to_string(),
+            detail: "semantic admission requires a complete published source and configuration"
+                .into(),
         });
     }
 
@@ -2770,13 +3499,10 @@ async fn prepare_embedding_batch_owned(
     // argument: the `input_digest` in the binding was computed over exactly
     // that bound, and a different one would produce text whose digest the row
     // never recorded.
-    let body_prefix_chars = crate::workspace::init::load_config(&workspace)
-        .ok()
-        .and_then(|config| config.embedding.map(|embedding| embedding.chunk_size))
-        .unwrap_or(super::jobs::DEFAULT_BODY_PREFIX_CHARS);
+    let body_prefix_chars = captured.body_prefix_chars;
 
     let mut eligibility = tables.artifacts_eligibility(&captured, &profile_id).await?;
-    eligibility.merge_from(&tables.sections_eligibility(&captured, &profile_id).await?);
+    eligibility.merge_unique(&tables.sections_eligibility(&captured, &profile_id).await?)?;
     if full_backlog {
         let expected: std::collections::BTreeSet<&str> = captured
             .entries
@@ -2873,6 +3599,9 @@ async fn prepare_embedding_batch_owned(
     }
 
     for key in eligibility.eligible_keys() {
+        if repair_member_pending(&published, key) {
+            continue;
+        }
         if !full_backlog && inputs.len() == MAX_PREPARED_BATCH {
             break;
         }
@@ -2914,7 +3643,7 @@ async fn prepare_embedding_batch_owned(
 
         // One workspace lock per admission write, released before the next —
         // the same one-lock-per-commit rule the merge stage follows.
-        let guard = acquire_index_workspace_lock(&workspace, repair).await?;
+        let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
         let admitted = match job.row_role() {
             super::jobs::EmbeddingRowRole::Artifact => {
                 tables.admit_embedding_into_artifacts(&binding).await?
@@ -2960,7 +3689,9 @@ async fn prepare_embedding_batch_owned(
     // `gc_generations` must reason about, bought for nothing. When nothing
     // moved, the batch still names the generation the pending jobs are
     // recorded under, which is the one `CURRENT` already serves.
-    let admission_generation = if jobs != published.pending_jobs {
+    let admission_generation = if jobs != published.pending_jobs
+        || tables.head_versions().await? != published.table_versions
+    {
         let next = next_manifest_with_pending(
             &published,
             &admission_generation,
@@ -2972,24 +3703,28 @@ async fn prepare_embedding_batch_owned(
         // own lock, and a workspace mutation landing between them and this
         // publish would be invisible to the generation that names the pending
         // set. Nothing is written inside — the manifest is already assembled.
-        let guard = acquire_index_workspace_lock(&workspace, repair).await?;
-        if full_backlog {
-            let recheck = super::publisher::capture_while_locked(
-                &workspace,
-                super::capture::CaptureLimits::default(),
-                Some(Arc::clone(&published)),
-            )
-            .await?;
-            if !recheck.is_complete()
-                || recheck.source_set_digest != captured.source_set_digest
-                || recheck.config_digest != captured.config_digest
-            {
-                return Err(ConstellationError::SourceUnavailable {
-                    detail: "canonical source changed during semantic backlog admission"
-                        .to_string(),
-                });
-            }
-        }
+        let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+        budget.resume_after_non_capture(capture_paused_at, deadline);
+        let recheck = capture_rooted_for_index(
+            publisher,
+            &guard,
+            &marker,
+            Some(Arc::clone(&published)),
+            CaptureLimits::default(),
+            &mut budget,
+        )
+        .await?;
+        require_same_capture(&captured, &recheck)?;
+        verify_rooted_staging(
+            publisher,
+            &guard,
+            &marker,
+            next.table_versions,
+            &captured,
+            deadline,
+        )
+        .await?;
+        maintenance_budget(deadline)?;
         // Fault-injection seam (test-helpers only, no-op in production
         // builds): every eligible row is admitted and every job is recorded
         // in the pending set, but no generation names them yet. A SIGKILL
@@ -2997,7 +3732,11 @@ async fn prepare_embedding_batch_owned(
         // and the next owner must restore the diverged head and republish —
         // never a partial current generation with half the chunk rows.
         super::fault_barrier_if_selected("before_pending_publish");
-        publisher.publish(&next, Some(&profile_id))?;
+        publisher.publish(
+            &guard,
+            &next,
+            descriptor.profile_id.as_deref().or(Some(&profile_id)),
+        )?;
         drop(guard);
         admission_generation
     } else {
@@ -3047,144 +3786,399 @@ pub enum RepairReconcileOutcome {
 /// physical index owner first, then takes transaction-scoped workspace locks.
 /// Failures before journal finalization leave it pending and do not roll back
 /// canonical files. Inspect the journal if its final write fails.
-pub async fn reconcile_identity_repair(
+async fn begin_rooted_repair<'a>(
+    publisher: &'a super::publisher::RootedIndexPublisher,
+    transaction: &str,
+    deadline: std::time::Instant,
+) -> Result<crate::workspace::lock::RootedRepairIndexAdmission<'a>, ConstellationError> {
+    crate::workspace::lock::begin_rooted_repair_index_admission(publisher, transaction, deadline)
+        .await
+        .map_err(|error| ConstellationError::Io {
+            detail: format!("repair admission failed: {error}"),
+        })
+}
+
+/// Route an explicit transaction using its held physical owner, not a path probe.
+pub async fn repair_uses_managed_index(
     capability: &MaintainCapability,
     transaction_id: &str,
     deadline: std::time::Instant,
-) -> Result<RepairReconcileOutcome, ConstellationError> {
-    let workspace = capability.workspace();
-    let root = capability.index_root();
-    let publisher = super::publisher::IndexPublisher::acquire(root, inner_store_for(root))?;
-    let admission =
-        crate::workspace::lock::begin_repair_index_admission(workspace, transaction_id, &publisher)
-            .await
-            .map_err(|error| ConstellationError::Io {
-                detail: format!("repair admission failed: {error}"),
+) -> Result<bool, ConstellationError> {
+    let publisher = super::publisher::RootedIndexPublisher::acquire(
+        capability.opened_root()?,
+        capability.workspace(),
+        maintenance_budget(deadline)?,
+    )?;
+    let admission = begin_rooted_repair(&publisher, transaction_id, deadline).await?;
+    let guard = rooted_workspace_guard(&publisher, Some(&admission), deadline).await?;
+    match publisher.marker()? {
+        IndexProtocolState::Active(marker) | IndexProtocolState::Initializing(marker) => {
+            marker.check_identity(&path_bound_checkout_id(
+                &publisher.workspace().join("lance"),
+            ))?;
+            let (descriptor, _) = publisher.current()?.ok_or_else(|| {
+                ConstellationError::IndexGenerationUnavailable {
+                    detail: "managed repair routing requires an existing valid CURRENT".into(),
+                }
             })?;
-    let repair = RepairContext {
-        admission: &admission,
-    };
-    let guard = acquire_index_workspace_lock(workspace, Some(&repair)).await?;
-    let status = crate::artifact::identity_repair::pending_recovery_status(
-        workspace,
-        transaction_id,
-        &guard,
-    )
-    .map_err(|error| ConstellationError::Io {
-        detail: format!("cannot inspect repair status: {error}"),
-    })?;
-    drop(guard);
-    if status == crate::artifact::identity_repair::JournalStatus::RolledBackIndexPending {
-        super::publisher::bootstrap_or_recover_for_repair(
-            &publisher,
-            workspace,
-            super::capture::CaptureLimits::default(),
-            &admission,
-        )
-        .await?;
-        let descriptor = super::storage::read_current(root)?.ok_or_else(|| {
-            ConstellationError::IndexGenerationUnavailable {
-                detail: "rollback has no published baseline".to_string(),
+            if marker.checkout_id != descriptor.checkout_id
+                || marker.index_epoch != descriptor.index_epoch
+            {
+                return Err(ConstellationError::IndexIdentityMismatch {
+                    detail: "repair marker and published manifest identities differ".into(),
+                });
             }
+            return Ok(true);
+        }
+        IndexProtocolState::Uninitialized => {}
+    }
+    let index = guard.index_dir().map_err(|error| ConstellationError::Io {
+        detail: error.to_string(),
+    })?;
+    for entry in index.entries().map_err(|error| ConstellationError::Io {
+        detail: error.to_string(),
+    })? {
+        maintenance_budget(deadline)?;
+        let name = entry.map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
         })?;
-        let baseline = Arc::new(super::storage::read_manifest(root, &descriptor)?);
-        let captured = super::publisher::capture_under_repair_lock(
-            workspace,
-            super::capture::CaptureLimits::default(),
-            Some(Arc::clone(&baseline)),
-            &admission,
-        )
-        .await?;
-        if let Some(conflicts) = captured.diagnostic_inventory() {
-            return reconcile_rollback_diagnostic(RollbackDiagnosticRequest {
-                capability,
-                transaction_id,
-                deadline,
-                publisher: &publisher,
-                repair: &repair,
-                descriptor: &descriptor,
-                published: &baseline,
-                captured: &captured,
-                conflicts,
+        let name = name.to_string_lossy();
+        if name == super::storage::CURRENT_FILE_NAME
+            || name.ends_with(".legacy-backup")
+            || name.ends_with(".legacy-backup.lance")
+            || name.strip_suffix(".lance").is_some_and(|table| {
+                table == super::manifest::TABLE_SECTIONS_V1
+                    || super::storage::ACTIVE_TABLES
+                        .iter()
+                        .any(|(_, active)| *active == table)
             })
-            .await;
+        {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "managed physical state has no valid protocol marker; legacy repair is not a fallback".into(),
+            });
         }
     }
-    maintain_index_owned(
-        capability,
-        super::capture::CaptureLimits::default(),
-        deadline,
-        &publisher,
-        Some(&repair),
-    )
-    .await?;
-    verify_repair_projection(capability, &repair).await?;
-    let config =
-        crate::workspace::load_config(workspace).map_err(|error| ConstellationError::Io {
-            detail: format!("cannot read embedding configuration for repair: {error}"),
-        })?;
-    let profile_id: Option<String> = match config.embedding {
-        Some(embedding) => {
-            #[cfg(feature = "semantic-search")]
+    if let Some(generations) = index
+        .open_dir(std::ffi::OsStr::new(super::storage::GENERATIONS_DIR))
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?
+    {
+        for entry in generations
+            .entries()
+            .map_err(|error| ConstellationError::Io {
+                detail: error.to_string(),
+            })?
+        {
+            maintenance_budget(deadline)?;
+            let name = entry.map_err(|error| ConstellationError::Io {
+                detail: error.to_string(),
+            })?;
+            if Path::new(&name)
+                .extension()
+                .is_some_and(|extension| extension == "json")
             {
-                let repo = crate::embed::resolve_repo(&embedding.model).ok_or_else(|| {
-                    ConstellationError::ModelUnavailable {
-                        detail: format!("unsupported embedding model {}", embedding.model),
-                    }
-                })?;
-                let resolved = super::jobs::ResolvedProfile::open(
-                    &crate::embed::resolve_cache_dir(),
-                    repo,
-                    ENGINE_VERSION,
-                    embedding.chunk_size,
-                )
-                .map_err(|error| ConstellationError::ModelUnavailable {
-                    detail: error.to_string(),
-                })?;
-                prepare_embedding_batch_owned(
-                    capability,
-                    &resolved.profile,
-                    deadline,
-                    &publisher,
-                    Some(&repair),
-                    true,
-                )
-                .await?;
-                let mut worker =
-                    super::runtime::InferenceWorker::spawn_resolved(&embedding.model, &resolved)?;
-                let result = drain_repair_embeddings(
-                    capability,
-                    &resolved.profile,
-                    &mut worker,
-                    deadline,
-                    &publisher,
-                    &repair,
-                )
-                .await;
-                let shutdown = worker.shutdown();
-                result?;
-                if !matches!(shutdown?, super::runtime::ShutdownOutcome::Joined) {
-                    return Err(ConstellationError::ModelUnavailable {
-                        detail: "repair inference did not stop".to_string(),
-                    });
-                }
-                Some(resolved.profile.profile_id())
-            }
-            #[cfg(not(feature = "semantic-search"))]
-            {
-                let _ = embedding;
-                return Err(ConstellationError::ModelUnavailable {
-                    detail: "semantic indexing is configured but this build has no semantic-search feature".to_string(),
+                return Err(ConstellationError::IndexGenerationUnavailable {
+                    detail: "managed generations have no valid protocol marker".into(),
                 });
             }
         }
-        None => None,
+    }
+    guard
+        .validate_for(&publisher)
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+    Ok(false)
+}
+
+pub async fn reconcile_identity_repair(
+    capability: &MaintainCapability,
+    transaction_id: &str,
+    authorized: Option<&super::authority::AuthorizedWorkspace>,
+    deadline: std::time::Instant,
+) -> Result<RepairReconcileOutcome, ConstellationError> {
+    let embedding =
+        {
+            let publisher = super::publisher::RootedIndexPublisher::acquire(
+                capability.opened_root()?,
+                capability.workspace(),
+                maintenance_budget(deadline)?,
+            )?;
+            let admission = begin_rooted_repair(&publisher, transaction_id, deadline).await?;
+            let guard = rooted_workspace_guard(&publisher, Some(&admission), deadline).await?;
+            let status = crate::workspace::lock::rooted_repair_status(&admission, &guard).map_err(
+                |error| ConstellationError::Io {
+                    detail: error.to_string(),
+                },
+            )?;
+            let (descriptor, baseline) = publisher.current()?.ok_or_else(|| {
+                ConstellationError::IndexGenerationUnavailable {
+                    detail: "explicit managed repair requires an existing valid CURRENT".into(),
+                }
+            })?;
+            super::publisher::bootstrap_or_recover_rooted(
+                &publisher,
+                &guard,
+                CaptureLimits::default(),
+                deadline,
+            )
+            .await?;
+            let marker = active_rooted_marker(&publisher, &descriptor)?;
+            // Only rollback needs to inspect the pre-maintenance corpus. If it
+            // has no diagnostic inventory, carry its charges through reconcile.
+            let mut repair_capture = if status
+                == crate::artifact::identity_repair::JournalStatus::RolledBackIndexPending
+            {
+                let baseline = Arc::new(baseline);
+                let mut budget = CaptureBudget::until(deadline);
+                let captured = capture_rooted_for_index(
+                    &publisher,
+                    &guard,
+                    &marker,
+                    Some(Arc::clone(&baseline)),
+                    CaptureLimits::default(),
+                    &mut budget,
+                )
+                .await?;
+                let capture_paused_at = std::time::Instant::now();
+                drop(guard);
+                if let Some(conflicts) = captured.diagnostic_inventory() {
+                    return reconcile_rollback_diagnostic(
+                        RollbackDiagnosticRequest {
+                            transaction_id,
+                            deadline,
+                            publisher: &publisher,
+                            repair: &admission,
+                            descriptor: &descriptor,
+                            published: &baseline,
+                            captured: &captured,
+                            conflicts,
+                        },
+                        &mut budget,
+                        capture_paused_at,
+                    )
+                    .await;
+                }
+                Some((budget, capture_paused_at))
+            } else {
+                drop(guard);
+                None
+            };
+            maintain_index_owned_using(
+                CaptureLimits::default(),
+                deadline,
+                &publisher,
+                Some(&admission),
+                false,
+                repair_capture.as_mut(),
+            )
+            .await?;
+            let guard = rooted_workspace_guard(&publisher, Some(&admission), deadline).await?;
+            let (descriptor, manifest) = publisher.current()?.ok_or_else(|| {
+                ConstellationError::IndexGenerationUnavailable {
+                    detail: "repair lost CURRENT".into(),
+                }
+            })?;
+            let marker = active_rooted_marker(&publisher, &descriptor)?;
+            let mut budget = match repair_capture {
+                Some((mut budget, paused_at)) => {
+                    budget.resume_after_non_capture(paused_at, deadline);
+                    budget
+                }
+                None => CaptureBudget::until(deadline),
+            };
+            let canonical = super::capture::capture_canonical_census_at_with_budget(
+                &CaptureRequest::new(capability.workspace()),
+                CaptureLimits::default(),
+                &mut budget,
+                capability.opened_root()?,
+            )
+            .await?;
+            let captured = capture_rooted_for_index(
+                &publisher,
+                &guard,
+                &marker,
+                Some(Arc::new(manifest)),
+                CaptureLimits::default(),
+                &mut budget,
+            )
+            .await?;
+            if !canonical.is_complete()
+                || canonical.managed_digests(&captured.layout.fingerprint())
+                    != (
+                        descriptor.config_digest.clone(),
+                        descriptor.source_set_digest.clone(),
+                    )
+            {
+                return Err(ConstellationError::SourceUnavailable {
+                    detail: "repair full configuration and managed source differ".into(),
+                });
+            }
+            let configured = canonical
+                .config_bytes()
+                .map(crate::workspace::init::decode_config)
+                .transpose()
+                .map_err(|error| ConstellationError::SourceUnavailable {
+                    detail: format!("invalid captured repair configuration: {error}"),
+                })?
+                .and_then(|config| config.embedding);
+            if let Some(grant) = authorized {
+                if grant.maintenance_capability() != capability {
+                    return Err(ConstellationError::SourceUnavailable {
+                        detail: "semantic grant belongs to another held workspace".into(),
+                    });
+                }
+                grant
+                    .authorize(super::authority::Operation::CachedMaintenance)
+                    .map_err(|error| ConstellationError::SourceUnavailable {
+                        detail: error.to_string(),
+                    })?;
+                let policy =
+                    super::authority::ModelPolicy::from_capture(&canonical).map_err(|error| {
+                        ConstellationError::SourceUnavailable {
+                            detail: error.to_string(),
+                        }
+                    })?;
+                if &policy != grant.model_policy() {
+                    return Err(ConstellationError::ProfileIncompatible {
+                        detail: "captured repair model policy differs from its grant".into(),
+                    });
+                }
+                Some((
+                    policy.model().to_owned(),
+                    policy.repository().to_owned(),
+                    policy.chunk_size(),
+                    captured.layout.fingerprint().to_owned(),
+                ))
+            } else if configured.is_some() {
+                return Err(ConstellationError::SourceUnavailable {
+                detail:
+                    "configured semantic repair requires a same-workspace cached-maintenance grant"
+                        .into(),
+            });
+            } else {
+                None
+            }
+        }; // Every owner and workspace guard ends before profile/model work.
+    let profile_id: Option<String> = if let Some((model, repository, prefix, layout_fingerprint)) =
+        embedding
+    {
+        #[cfg(feature = "semantic-search")]
+        {
+            struct RepairWorkerControls([crate::embed::ModelWorkerControl; 2]);
+            impl Drop for RepairWorkerControls {
+                fn drop(&mut self) {
+                    for control in &self.0 {
+                        if let Err(error) = control.cancel_and_reap() {
+                            tracing::error!("failed to stop identity repair model worker: {error}");
+                        }
+                    }
+                }
+            }
+            let profile_control = crate::embed::ModelWorkerControl::new();
+            let inference_control = crate::embed::ModelWorkerControl::new();
+            let _controls =
+                RepairWorkerControls([profile_control.clone(), inference_control.clone()]);
+            let cache = crate::embed::resolve_cache_dir();
+            let repository_for_worker = repository.clone();
+            let profile_worker_control = profile_control.clone();
+            let mut profile_task = tokio::task::spawn_blocking(move || {
+                crate::embed::resolve_profile_controlled(
+                    &cache,
+                    &repository_for_worker,
+                    ENGINE_VERSION,
+                    prefix,
+                    deadline,
+                    &profile_worker_control,
+                )
+            });
+            let resolved = match tokio::time::timeout_at(deadline.into(), &mut profile_task).await {
+                Ok(Ok(Ok(resolved))) => resolved,
+                Ok(Ok(Err(error))) => {
+                    return Err(ConstellationError::ModelUnavailable {
+                        detail: error.to_string(),
+                    });
+                }
+                Ok(Err(error)) => {
+                    return Err(ConstellationError::ModelUnavailable {
+                        detail: format!("profile verifier task failed: {error}"),
+                    });
+                }
+                Err(_) => {
+                    let _ = profile_control.cancel_and_reap();
+                    let _ = profile_task.await;
+                    return Err(ConstellationError::IndexBusy {
+                        detail: "identity repair profile verification deadline expired".into(),
+                    });
+                }
+            };
+            if resolved.profile.model_repo != repository
+                || resolved.profile.body_prefix_chars != prefix
+                || resolved.profile.section_layout_fingerprint != layout_fingerprint
+            {
+                return Err(ConstellationError::ProfileIncompatible {
+                    detail: "identity repair profile does not match the captured model policy and section layout".into(),
+                });
+            }
+            maintenance_budget(deadline)?;
+            {
+                let publisher = super::publisher::RootedIndexPublisher::acquire(
+                    capability.opened_root()?,
+                    capability.workspace(),
+                    maintenance_budget(deadline)?,
+                )?;
+                let admission = begin_rooted_repair(&publisher, transaction_id, deadline).await?;
+                set_embedding_profile_owned(
+                    &publisher,
+                    Some(&admission),
+                    &resolved.profile,
+                    deadline,
+                    true,
+                )
+                .await?;
+                prepare_embedding_batch_owned(
+                    &resolved.profile,
+                    deadline,
+                    &publisher,
+                    Some(&admission),
+                    true,
+                )
+                .await?;
+            }
+            let worker = crate::embed::Embedder::isolated_from_snapshot_controlled(
+                &resolved.snapshot_root,
+                &model,
+                deadline,
+                &inference_control,
+            )
+            .map_err(|error| ConstellationError::ModelUnavailable {
+                detail: error.to_string(),
+            })?;
+            drain_repair_embeddings(capability, transaction_id, &resolved, worker, deadline)
+                .await?;
+            Some(resolved.profile.profile_id())
+        }
+        #[cfg(not(feature = "semantic-search"))]
+        {
+            let _ = (model, repository, prefix, layout_fingerprint);
+            return Err(ConstellationError::ModelUnavailable {
+                detail: "semantic repair requires the semantic-search feature".into(),
+            });
+        }
+    } else {
+        None
     };
+    let publisher = super::publisher::RootedIndexPublisher::acquire(
+        capability.opened_root()?,
+        capability.workspace(),
+        maintenance_budget(deadline)?,
+    )?;
+    let admission = begin_rooted_repair(&publisher, transaction_id, deadline).await?;
     verify_and_finish_repair(
-        capability,
         transaction_id,
         &publisher,
-        &repair,
+        &admission,
         profile_id.as_deref(),
         deadline,
     )
@@ -3195,117 +4189,147 @@ pub async fn reconcile_identity_repair(
 #[cfg(feature = "semantic-search")]
 async fn drain_repair_embeddings(
     capability: &MaintainCapability,
-    profile: &super::jobs::EmbeddingProfile,
-    worker: &mut super::runtime::InferenceWorker,
+    transaction_id: &str,
+    resolved: &super::jobs::ResolvedProfile,
+    worker: crate::embed::Embedder,
     deadline: std::time::Instant,
-    publisher: &super::publisher::IndexPublisher,
-    repair: &RepairContext<'_>,
 ) -> Result<(), ConstellationError> {
-    use super::runtime::{InferenceJob, Poll, SubmitOutcome};
+    let profile = &resolved.profile;
+    let (snapshot, worker_deadline) =
+        worker
+            .isolated_binding()
+            .ok_or_else(|| ConstellationError::ModelUnavailable {
+                detail: "repair requires a process-owned isolated model worker".into(),
+            })?;
+    if snapshot != resolved.snapshot_root
+        || worker_deadline != deadline
+        || worker.dim() != profile.dimensions as usize
+        || crate::embed::resolve_repo(worker.model_name()) != Some(profile.model_repo.as_str())
+    {
+        return Err(ConstellationError::ProfileIncompatible {
+            detail:
+                "repair worker does not match its verified snapshot, profile and original deadline"
+                    .into(),
+        });
+    }
+    let mut worker = Some(worker);
     loop {
-        if std::time::Instant::now() >= deadline {
-            return Err(ConstellationError::IndexBusy {
-                detail: "repair semantic drain deadline expired".to_string(),
-            });
-        }
-        let prepared = prepare_embedding_batch_owned(
-            capability,
-            profile,
-            deadline,
-            publisher,
-            Some(repair),
-            false,
-        )
-        .await?;
+        let prepared = {
+            let publisher = super::publisher::RootedIndexPublisher::acquire(
+                capability.opened_root()?,
+                capability.workspace(),
+                maintenance_budget(deadline)?,
+            )?;
+            let admission = begin_rooted_repair(&publisher, transaction_id, deadline).await?;
+            prepare_embedding_batch_owned(profile, deadline, &publisher, Some(&admission), false)
+                .await?
+        };
         if prepared.inputs.is_empty() {
-            return Ok(());
-        }
-        let _batch = worker.begin_batch();
-        let mut submitted = Vec::new();
-        for input in &prepared.inputs {
-            match worker.submit(InferenceJob {
-                job: input.job.clone(),
-                input_text: input.input_text.to_string(),
-            }) {
-                SubmitOutcome::Queued => submitted.push(input.job.clone()),
-                SubmitOutcome::QueueFull => break,
-                SubmitOutcome::WorkerStopped => {
-                    let _ = fail_embedding_batch_owned(
-                        capability,
-                        &prepared,
-                        &submitted,
-                        "inference worker stopped",
-                        deadline,
-                        publisher,
-                        Some(repair),
-                    )
-                    .await;
-                    return Err(ConstellationError::ModelUnavailable {
-                        detail: "repair inference worker stopped".to_string(),
-                    });
+            let publisher = super::publisher::RootedIndexPublisher::acquire(
+                capability.opened_root()?,
+                capability.workspace(),
+                maintenance_budget(deadline)?,
+            )?;
+            let admission = begin_rooted_repair(&publisher, transaction_id, deadline).await?;
+            let guard = rooted_workspace_guard(&publisher, Some(&admission), deadline).await?;
+            let (_, manifest) = publisher.current()?.ok_or_else(|| {
+                ConstellationError::IndexGenerationUnavailable {
+                    detail: "repair lost its pending generation".into(),
                 }
+            })?;
+            if manifest.pending_jobs.is_empty() {
+                return Ok(());
             }
-        }
-        if submitted.is_empty() {
-            return Err(ConstellationError::ModelUnavailable {
-                detail: "repair inference queue accepted no jobs".to_string(),
-            });
-        }
-        let mut results = Vec::with_capacity(submitted.len());
-        while results.len() < submitted.len() {
-            if std::time::Instant::now() >= deadline {
+            let retry = manifest
+                .pending_jobs
+                .values()
+                .flat_map(|group| group.inputs.values())
+                .filter_map(|job| job.retry_after.as_deref())
+                .filter_map(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .min();
+            drop(guard);
+            drop(admission);
+            drop(publisher);
+            let Some(retry) = retry else {
                 return Err(ConstellationError::IndexBusy {
-                    detail: "repair inference deadline expired".to_string(),
+                    detail:
+                        "repair has unresolved durable jobs outside ordinary semantic admission"
+                            .into(),
+                });
+            };
+            let delay = (retry.with_timezone(&chrono::Utc) - chrono::Utc::now())
+                .to_std()
+                .unwrap_or_default();
+            tokio::time::sleep(
+                delay
+                    .min(maintenance_budget(deadline)?)
+                    .min(std::time::Duration::from_millis(100)),
+            )
+            .await;
+            continue;
+        }
+        for input in &prepared.inputs {
+            maintenance_budget(deadline)?;
+            if super::sha256_hex(input.input_text.as_bytes()) != input.job.input_digest {
+                return Err(ConstellationError::SourceUnavailable {
+                    detail: "repair inference input does not match its durable job".into(),
                 });
             }
-            match worker.try_result() {
-                Poll::Ready(result) => {
-                    if !submitted.iter().any(|job| job == &result.job)
-                        || results
-                            .iter()
-                            .any(|prior: &super::jobs::ComputedEmbedding| prior.job == result.job)
-                    {
-                        return Err(ConstellationError::Io {
-                            detail: "repair worker returned an unexpected or duplicate job"
-                                .to_string(),
+            let mut active_worker =
+                worker
+                    .take()
+                    .ok_or_else(|| ConstellationError::ModelUnavailable {
+                        detail: "repair inference worker was lost".into(),
+                    })?;
+            let input_text = input.input_text.clone();
+            let (active_worker, computed) = tokio::task::spawn_blocking(move || {
+                let computed = active_worker.embed(&input_text);
+                (active_worker, computed)
+            })
+            .await
+            .map_err(|error| ConstellationError::ModelUnavailable {
+                detail: format!("repair inference worker task failed: {error}"),
+            })?;
+            worker = Some(active_worker);
+            let publisher = super::publisher::RootedIndexPublisher::acquire(
+                capability.opened_root()?,
+                capability.workspace(),
+                maintenance_budget(deadline)?,
+            )?;
+            let admission = begin_rooted_repair(&publisher, transaction_id, deadline).await?;
+            match computed {
+                Ok(vector) => {
+                    let result = super::jobs::ComputedEmbedding {
+                        job: input.job.clone(),
+                        vector,
+                    };
+                    let outcome = complete_embedding_batch_owned(
+                        &prepared,
+                        std::slice::from_ref(&result),
+                        deadline,
+                        &publisher,
+                        Some(&admission),
+                    )
+                    .await?;
+                    if !outcome.stale.is_empty() || outcome.published.len() != 1 {
+                        return Err(ConstellationError::SourceUnavailable {
+                            detail: "repair input was superseded before durable completion".into(),
                         });
                     }
-                    results.push(super::jobs::ComputedEmbedding {
-                        job: result.job,
-                        vector: result.vector,
-                    });
                 }
-                Poll::Empty => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
-                Poll::Disconnected => {
-                    let _ = fail_embedding_batch_owned(
-                        capability,
+                Err(error) => {
+                    fail_embedding_batch_owned(
                         &prepared,
-                        &submitted,
-                        "inference worker disconnected",
+                        std::slice::from_ref(&input.job),
+                        &error.to_string(),
                         deadline,
-                        publisher,
-                        Some(repair),
+                        &publisher,
+                        Some(&admission),
                     )
-                    .await;
-                    return Err(ConstellationError::ModelUnavailable {
-                        detail: "repair inference worker disconnected".to_string(),
-                    });
+                    .await?;
+                    break;
                 }
             }
-        }
-        let outcome = complete_embedding_batch_owned(
-            capability,
-            &prepared,
-            &results,
-            deadline,
-            publisher,
-            Some(repair),
-        )
-        .await?;
-        if !outcome.stale.is_empty() || outcome.published.len() != results.len() {
-            return Err(ConstellationError::SourceUnavailable {
-                detail: "repair inference produced stale or uncommitted results".to_string(),
-            });
         }
     }
 }
@@ -3313,10 +4337,8 @@ async fn drain_repair_embeddings(
 /// Preserve incarnation fences even if a retired binding survives only in a
 /// pinned physical row or an outstanding job, rather than a source entry.
 async fn diagnostic_incarnation_floors(
-    root: &Path,
-    marker: &super::manifest::ProtocolMarker,
+    tables: &super::lance_tables::ConfinedReadTables,
     manifest: &GenerationManifest,
-    versions: super::manifest::TableVersions,
     conflicts: &[super::manifest::ConflictSource],
 ) -> Result<BTreeMap<String, u64>, ConstellationError> {
     use arrow_array::{Array, StringArray, UInt64Array};
@@ -3331,11 +4353,10 @@ async fn diagnostic_incarnation_floors(
             }
         }
     }
-    for (name, version, key_column) in [
-        ("artifacts", versions.artifacts, "canonical_key"),
-        ("sections", versions.sections, "parent_key"),
+    for (name, table, key_column) in [
+        ("artifacts", &tables.artifacts, "canonical_key"),
+        ("sections", &tables.sections, "parent_key"),
     ] {
-        let table = super::lance_tables::open_table_at_version(root, marker, name, version).await?;
         for batch in table.select_columns(&[key_column, "incarnation"]).await? {
             let keys = batch
                 .column_by_name(key_column)
@@ -3367,11 +4388,10 @@ async fn diagnostic_incarnation_floors(
 /// Publish a complete path-census without choosing a canonical-key winner.
 /// This is reachable only after a validated rollback admission.
 struct RollbackDiagnosticRequest<'a, 'repair> {
-    capability: &'a MaintainCapability,
     transaction_id: &'a str,
     deadline: std::time::Instant,
-    publisher: &'a super::publisher::IndexPublisher,
-    repair: &'a RepairContext<'repair>,
+    publisher: &'a super::publisher::RootedIndexPublisher,
+    repair: &'a crate::workspace::lock::RootedRepairIndexAdmission<'repair>,
     descriptor: &'a CurrentDescriptor,
     published: &'a Arc<GenerationManifest>,
     captured: &'a Arc<CapturedSourceView>,
@@ -3380,9 +4400,10 @@ struct RollbackDiagnosticRequest<'a, 'repair> {
 
 async fn reconcile_rollback_diagnostic(
     request: RollbackDiagnosticRequest<'_, '_>,
+    budget: &mut CaptureBudget,
+    capture_paused_at: std::time::Instant,
 ) -> Result<RepairReconcileOutcome, ConstellationError> {
     let RollbackDiagnosticRequest {
-        capability,
         transaction_id,
         deadline,
         publisher,
@@ -3392,27 +4413,34 @@ async fn reconcile_rollback_diagnostic(
         captured,
         conflicts,
     } = request;
-    let root = capability.index_root();
-    let workspace = capability.workspace();
-    let marker = marker_for(published);
+    if published
+        .vector_repair_v1
+        .as_ref()
+        .is_some_and(|record| record.state == super::manifest::VectorRepairState::Quarantined)
+    {
+        return Err(ConstellationError::IndexBusy {
+            detail: "identity diagnostic publication cannot supersede an unresolved vector repair"
+                .into(),
+        });
+    }
+    let marker = active_rooted_marker(publisher, descriptor)?;
     let baseline = published_baseline(descriptor, published)?;
-    let tables = super::lance_tables::open_active_tables_for_repair(
-        root,
+    let guard = rooted_workspace_guard(publisher, Some(repair), deadline).await?;
+    let tables = publisher.open_tables(&guard, &marker).await?;
+    drop(guard);
+    restore_diverged_heads(&tables, &baseline, publisher, Some(repair), deadline).await?;
+    let guard = rooted_workspace_guard(publisher, Some(repair), deadline).await?;
+    let pins = open_rooted_pins(
+        publisher,
+        &guard,
         &marker,
-        Arc::clone(publisher.tracking_store()),
-        workspace,
-        repair,
-    )
-    .await?;
-    restore_diverged_heads(&tables, &baseline, workspace, Some(repair)).await?;
-    let physical_floors = diagnostic_incarnation_floors(
-        root,
-        &marker,
-        published,
         baseline.table_versions,
-        &conflicts,
+        deadline,
     )
     .await?;
+    let physical_floors = diagnostic_incarnation_floors(&pins, published, &conflicts).await?;
+    drop(pins);
+    drop(guard);
 
     let old_keys: Vec<String> = published
         .source_entries
@@ -3432,39 +4460,54 @@ async fn reconcile_rollback_diagnostic(
     // Restore and every mutation use the same owner and scoped journal guard.
     // A non-empty full merge removes every prior artifact not in the census.
     if artifacts.num_rows() > 0 {
-        let guard = acquire_index_workspace_lock(workspace, Some(repair)).await?;
+        let guard = rooted_workspace_guard(publisher, Some(repair), deadline).await?;
         tables.merge_into_artifacts(artifacts, true).await?;
         drop(guard);
     } else if !old_keys.is_empty() {
-        let guard = acquire_index_workspace_lock(workspace, Some(repair)).await?;
+        let guard = rooted_workspace_guard(publisher, Some(repair), deadline).await?;
         tables.delete_from_artifacts(&old_keys).await?;
         drop(guard);
     }
     if !old_keys.is_empty() {
-        let guard = acquire_index_workspace_lock(workspace, Some(repair)).await?;
+        let guard = rooted_workspace_guard(publisher, Some(repair), deadline).await?;
         tables.delete_from_relations(&old_keys).await?;
         drop(guard);
-        let guard = acquire_index_workspace_lock(workspace, Some(repair)).await?;
+        let guard = rooted_workspace_guard(publisher, Some(repair), deadline).await?;
         tables.delete_from_sections(&old_keys).await?;
         drop(guard);
     }
     if relations.num_rows() > 0 {
-        let guard = acquire_index_workspace_lock(workspace, Some(repair)).await?;
+        let guard = rooted_workspace_guard(publisher, Some(repair), deadline).await?;
         tables.merge_into_relations(relations, false).await?;
         drop(guard);
     }
     if sections.num_rows() > 0 {
-        let guard = acquire_index_workspace_lock(workspace, Some(repair)).await?;
+        let guard = rooted_workspace_guard(publisher, Some(repair), deadline).await?;
         tables.merge_into_sections(sections, true).await?;
         drop(guard);
     }
     let versions = tables.head_versions().await?;
-    verify_diagnostic_tables(root, &marker, versions, captured).await?;
+    let guard = rooted_workspace_guard(publisher, Some(repair), deadline).await?;
+    verify_rooted_staging(publisher, &guard, &marker, versions, captured, deadline).await?;
+    let pins = open_rooted_pins(publisher, &guard, &marker, versions, deadline).await?;
+    verify_diagnostic_tables(&pins).await?;
+    drop(pins);
+    drop(guard);
 
     let generation_id = super::publisher::generation_id_for(&captured.evaluated_at);
     let mut next = GenerationManifest::from_capture(captured, &generation_id, versions);
     next.tombstones = published.tombstones.clone();
     next.identity_retirements = published.identity_retirements.clone();
+    next.vector_repair_v1 = published.vector_repair_v1.clone();
+    next.pending_jobs = published.pending_jobs.clone();
+    for group in next.pending_jobs.values_mut() {
+        group.inputs.retain(|key, job| {
+            admitted_binding_and_input(captured, key, &job.profile_id, captured.body_prefix_chars)
+                .is_some_and(|(binding, _)| job.describes(&binding))
+        });
+    }
+    next.pending_jobs
+        .retain(|_, group| !group.inputs.is_empty());
     for conflict in &conflicts {
         let floor = next
             .identity_retirements
@@ -3499,31 +4542,33 @@ async fn reconcile_rollback_diagnostic(
 
     // This guard covers the last complete census, visibility switch, pinned
     // verification and journal transition: no workspace writer can pass it.
-    let guard = acquire_index_workspace_lock(workspace, Some(repair)).await?;
-    let status = crate::artifact::identity_repair::pending_recovery_status(
-        workspace,
-        transaction_id,
-        &guard,
-    )
-    .map_err(|error| ConstellationError::Io {
-        detail: format!("cannot recheck rollback status: {error}"),
+    let guard = rooted_workspace_guard(publisher, Some(repair), deadline).await?;
+    let status = crate::workspace::lock::rooted_repair_status(repair, &guard).map_err(|error| {
+        ConstellationError::Io {
+            detail: format!("cannot recheck rollback status: {error}"),
+        }
     })?;
     if status != crate::artifact::identity_repair::JournalStatus::RolledBackIndexPending {
         return Err(ConstellationError::SourceUnavailable {
             detail: "diagnostic publication requires rollback/index_pending".to_string(),
         });
     }
-    let recheck = super::publisher::capture_while_locked(
-        workspace,
-        super::capture::CaptureLimits::default(),
+    budget.resume_after_non_capture(capture_paused_at, deadline);
+    let recheck = capture_rooted_for_index(
+        publisher,
+        &guard,
+        &marker,
         Some(Arc::clone(published)),
+        CaptureLimits::default(),
+        budget,
     )
     .await?;
+    let capture_paused_at = std::time::Instant::now();
     if recheck.source_set_digest != captured.source_set_digest
         || recheck.config_digest != captured.config_digest
         || recheck.enumerated_paths != captured.enumerated_paths
         || recheck.diagnostic_inventory().as_ref() != Some(&conflicts)
-        || super::storage::read_current(root)?.as_ref() != Some(descriptor)
+        || publisher.current()?.as_ref().map(|(current, _)| current) != Some(descriptor)
     {
         return Err(ConstellationError::SourceUnavailable {
             detail: "rollback corpus or published baseline changed before diagnostic publication"
@@ -3535,21 +4580,29 @@ async fn reconcile_rollback_diagnostic(
             detail: "rollback diagnostic deadline expired".to_string(),
         });
     }
-    let installed = publisher.publish(&next, None)?;
-    let pinned = super::storage::pin_generation_read(root, &installed)?;
-    if pinned.manifest() != &next
-        || pinned.descriptor() != &installed
-        || super::storage::read_current(root)?.as_ref() != Some(&installed)
-    {
+    let installed = publisher.publish(&guard, &next, None)?;
+    let confirmed =
+        publisher
+            .current()?
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "diagnostic publication lost CURRENT".into(),
+            })?;
+    if confirmed.1 != next || confirmed.0 != installed {
         return Err(ConstellationError::IndexGenerationUnavailable {
             detail: "diagnostic publication did not retain its exact manifest".to_string(),
         });
     }
-    verify_diagnostic_tables(root, &marker, versions, captured).await?;
-    let final_capture = super::publisher::capture_while_locked(
-        workspace,
-        super::capture::CaptureLimits::default(),
+    let pins = open_rooted_pins(publisher, &guard, &marker, versions, deadline).await?;
+    verify_rooted_staging(publisher, &guard, &marker, versions, captured, deadline).await?;
+    verify_diagnostic_tables(&pins).await?;
+    budget.resume_after_non_capture(capture_paused_at, deadline);
+    let final_capture = capture_rooted_for_index(
+        publisher,
+        &guard,
+        &marker,
         Some(Arc::clone(published)),
+        CaptureLimits::default(),
+        budget,
     )
     .await?;
     if final_capture.source_set_digest != captured.source_set_digest
@@ -3566,7 +4619,7 @@ async fn reconcile_rollback_diagnostic(
             detail: "rollback diagnostic deadline expired before journal completion".to_string(),
         });
     }
-    crate::workspace::lock::finish_repair_index_admission(repair.admission, &guard).map_err(
+    crate::workspace::lock::finish_rooted_repair_index_admission(repair, &guard).map_err(
         |error| ConstellationError::Io {
             detail: format!("cannot finish rollback journal: {error}"),
         },
@@ -3574,7 +4627,7 @@ async fn reconcile_rollback_diagnostic(
     Ok(RepairReconcileOutcome::RollbackDiagnostic {
         proof: RepairIndexProof {
             transaction_id: transaction_id.to_string(),
-            journal_digest: repair.admission.journal_digest().to_string(),
+            journal_digest: repair.journal_digest().to_string(),
             generation_id,
             source_set_digest: next.source_set_digest,
             config_digest: next.config_digest,
@@ -3586,22 +4639,13 @@ async fn reconcile_rollback_diagnostic(
 }
 
 async fn verify_diagnostic_tables(
-    root: &Path,
-    marker: &super::manifest::ProtocolMarker,
-    versions: super::manifest::TableVersions,
-    captured: &CapturedSourceView,
+    tables: &super::lance_tables::ConfinedReadTables,
 ) -> Result<(), ConstellationError> {
     use arrow_array::{Array, StringArray};
-    verify_captured_rows_at_versions(root, marker, versions, captured).await?;
-    let relations =
-        super::lance_tables::open_table_at_version(root, marker, "relations", versions.relations)
-            .await?;
-    verify_captured_edges(&relations, captured).await?;
-    for (role, version) in [
-        ("artifacts", versions.artifacts),
-        ("sections", versions.sections),
+    for (role, table) in [
+        ("artifacts", &tables.artifacts),
+        ("sections", &tables.sections),
     ] {
-        let table = super::lance_tables::open_table_at_version(root, marker, role, version).await?;
         for batch in table.query_batches().await? {
             let vector = batch.column_by_name("embedding").ok_or_else(|| {
                 ConstellationError::IndexGenerationUnavailable {
@@ -3641,92 +4685,40 @@ async fn verify_diagnostic_tables(
     Ok(())
 }
 
-async fn verify_repair_projection(
-    capability: &MaintainCapability,
-    repair: &RepairContext<'_>,
-) -> Result<(), ConstellationError> {
-    let root = capability.index_root();
-    let workspace = capability.workspace();
-    let _guard = acquire_index_workspace_lock(workspace, Some(repair)).await?;
-    let descriptor = super::storage::read_current(root)?.ok_or_else(|| {
-        ConstellationError::IndexGenerationUnavailable {
-            detail: "repair has no published generation".to_string(),
-        }
-    })?;
-    let manifest = Arc::new(super::storage::read_manifest(root, &descriptor)?);
-    let captured = super::publisher::capture_while_locked(
-        workspace,
-        super::capture::CaptureLimits::default(),
-        Some(Arc::clone(&manifest)),
-    )
-    .await?;
-    if !captured.is_complete()
-        || captured.source_set_digest != descriptor.source_set_digest
-        || captured.config_digest != descriptor.config_digest
-    {
-        return Err(ConstellationError::SourceUnavailable {
-            detail: "repair capture differs from the published generation".to_string(),
-        });
-    }
-    validate_physical_read_pins(root, &descriptor, &manifest, &captured).await?;
-    verify_captured_rows(
-        root,
-        &marker_for(&manifest),
-        &descriptor,
-        &manifest,
-        &captured,
-    )
-    .await
-}
-
 async fn verify_and_finish_repair(
-    capability: &MaintainCapability,
     transaction_id: &str,
-    publisher: &super::publisher::IndexPublisher,
-    repair: &RepairContext<'_>,
+    publisher: &super::publisher::RootedIndexPublisher,
+    repair: &crate::workspace::lock::RootedRepairIndexAdmission<'_>,
     profile_id: Option<&str>,
     deadline: std::time::Instant,
 ) -> Result<RepairIndexProof, ConstellationError> {
     use arrow_array::{Array, FixedSizeListArray, Float32Array, StringArray};
-    let root = capability.index_root();
-    let workspace = capability.workspace();
-    let descriptor = super::storage::read_current(root)?.ok_or_else(|| {
-        ConstellationError::IndexGenerationUnavailable {
-            detail: "repair has no published generation".to_string(),
-        }
-    })?;
-    let manifest = Arc::new(super::storage::read_manifest(root, &descriptor)?);
+    let guard = rooted_workspace_guard(publisher, Some(repair), deadline).await?;
+    let (descriptor, manifest) =
+        publisher
+            .current()?
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "repair has no published generation".into(),
+            })?;
+    let manifest = Arc::new(manifest);
     if descriptor.profile_id.as_deref() != profile_id || !manifest.pending_jobs.is_empty() {
         return Err(ConstellationError::IndexGenerationUnavailable {
             detail: "repair semantic profile or durable backlog is not settled".to_string(),
         });
     }
-    let marker = marker_for(&manifest);
-    let tables = super::lance_tables::open_active_tables_for_repair(
-        root,
+    let marker = active_rooted_marker(publisher, &descriptor)?;
+    let tables = publisher.open_tables(&guard, &marker).await?;
+    let mut budget = super::capture::CaptureBudget::until(deadline);
+    let captured = capture_rooted_for_index(
+        publisher,
+        &guard,
         &marker,
-        Arc::clone(publisher.tracking_store()),
-        workspace,
-        repair,
-    )
-    .await?;
-    let guard = acquire_index_workspace_lock(workspace, Some(repair)).await?;
-    let current = super::storage::read_current(root)?.ok_or_else(|| {
-        ConstellationError::IndexGenerationUnavailable {
-            detail: "repair generation disappeared".to_string(),
-        }
-    })?;
-    if current != descriptor {
-        return Err(ConstellationError::SourceUnavailable {
-            detail: "repair generation changed before final proof".to_string(),
-        });
-    }
-    let captured = super::publisher::capture_while_locked(
-        workspace,
-        super::capture::CaptureLimits::default(),
         Some(Arc::clone(&manifest)),
+        CaptureLimits::default(),
+        &mut budget,
     )
     .await?;
+    let capture_paused_at = std::time::Instant::now();
     if !captured.is_complete()
         || captured.source_set_digest != descriptor.source_set_digest
         || captured.config_digest != descriptor.config_digest
@@ -3735,8 +4727,24 @@ async fn verify_and_finish_repair(
             detail: "repair final capture differs from the published generation".to_string(),
         });
     }
-    validate_physical_read_pins(root, &descriptor, &manifest, &captured).await?;
-    verify_captured_rows(root, &marker, &descriptor, &manifest, &captured).await?;
+    verify_rooted_staging(
+        publisher,
+        &guard,
+        &marker,
+        manifest.table_versions,
+        &captured,
+        deadline,
+    )
+    .await?;
+    if manifest
+        .vector_repair_v1
+        .as_ref()
+        .is_some_and(|record| record.state != super::manifest::VectorRepairState::Completed)
+    {
+        return Err(ConstellationError::IndexBusy {
+            detail: "vector repair cohort remains unresolved".into(),
+        });
+    }
     let heads = tables.head_versions().await?;
     if heads.artifacts != descriptor.effective_artifacts_version(&manifest)?
         || heads.relations != descriptor.effective_relations_version(&manifest)?
@@ -3748,7 +4756,7 @@ async fn verify_and_finish_repair(
     }
     if let Some(profile) = profile_id {
         let mut report = tables.artifacts_eligibility(&captured, profile).await?;
-        report.merge_from(&tables.sections_eligibility(&captured, profile).await?);
+        report.merge_unique(&tables.sections_eligibility(&captured, profile).await?)?;
         let expected: std::collections::BTreeSet<&str> = captured
             .entries
             .iter()
@@ -3770,18 +4778,15 @@ async fn verify_and_finish_repair(
             });
         }
     }
-    for (role, version) in [
-        (
-            "artifacts",
-            descriptor.effective_artifacts_version(&manifest)?,
-        ),
-        (
-            "sections",
-            descriptor.effective_sections_version(&manifest)?,
-        ),
-    ] {
-        let reader =
-            super::lance_tables::open_table_at_version(root, &marker, role, version).await?;
+    let pins = open_rooted_pins(
+        publisher,
+        &guard,
+        &marker,
+        manifest.table_versions,
+        deadline,
+    )
+    .await?;
+    for (role, reader) in [("artifacts", &pins.artifacts), ("sections", &pins.sections)] {
         for batch in reader.query_batches().await? {
             let vectors = batch
                 .column_by_name("embedding")
@@ -3834,19 +4839,30 @@ async fn verify_and_finish_repair(
             }
         }
     }
+    budget.resume_after_non_capture(capture_paused_at, deadline);
+    let recheck = capture_rooted_for_index(
+        publisher,
+        &guard,
+        &marker,
+        Some(Arc::clone(&manifest)),
+        CaptureLimits::default(),
+        &mut budget,
+    )
+    .await?;
+    require_same_capture(&captured, &recheck)?;
     if std::time::Instant::now() >= deadline {
         return Err(ConstellationError::IndexBusy {
             detail: "repair deadline expired before journal completion".to_string(),
         });
     }
-    crate::workspace::lock::finish_repair_index_admission(repair.admission, &guard).map_err(
+    crate::workspace::lock::finish_rooted_repair_index_admission(repair, &guard).map_err(
         |error| ConstellationError::Io {
             detail: format!("cannot finish repair journal: {error}"),
         },
     )?;
     Ok(RepairIndexProof {
         transaction_id: transaction_id.to_string(),
-        journal_digest: repair.admission.journal_digest().to_string(),
+        journal_digest: repair.journal_digest().to_string(),
         generation_id: descriptor.generation_id.clone(),
         source_set_digest: descriptor.source_set_digest.clone(),
         config_digest: descriptor.config_digest.clone(),
@@ -3983,7 +4999,8 @@ fn admitted_binding_and_input(
         // channel, and deliberately not the section layout's business.
         let text =
             super::jobs::embedding_input_text(&artifact.title, &artifact.body, body_prefix_chars);
-        return Some((binding, text));
+        return (super::sha256_hex(text.as_bytes()) == binding.input_digest)
+            .then_some((binding, text));
     }
     let section = captured.section(key)?;
     let parent = captured
@@ -3995,7 +5012,8 @@ fn admitted_binding_and_input(
     // capture's layout, and the shared builder is the only thing allowed to
     // assemble it — a second, independent character budget here is exactly the
     // coupling this removes.
-    Some((binding, captured.section_input(section).ok()?))
+    let text = captured.section_input(section).ok()?;
+    (super::sha256_hex(text.as_bytes()) == binding.input_digest).then_some((binding, text))
 }
 
 /// The manifest admission publishes: same generation identity and source set,
@@ -4073,20 +5091,47 @@ pub async fn complete_embedding_batch(
     results: &[super::jobs::ComputedEmbedding],
     deadline: std::time::Instant,
 ) -> Result<EmbeddingBatchOutcome, ConstellationError> {
-    let root = capability.index_root();
-    let publisher = super::publisher::IndexPublisher::acquire(root, inner_store_for(root))?;
-    complete_embedding_batch_owned(capability, prepared, results, deadline, &publisher, None).await
+    accepted_results(prepared, results)?;
+    let publisher = super::publisher::RootedIndexPublisher::acquire(
+        capability.opened_root()?,
+        capability.workspace(),
+        maintenance_budget(deadline)?,
+    )?;
+    if results.is_empty() {
+        return complete_embedding_batch_owned(prepared, results, deadline, &publisher, None).await;
+    }
+    let mut aggregate = EmbeddingBatchOutcome {
+        profile_id: prepared.profile.profile_id(),
+        eligible_keys: Vec::new(),
+        published: Vec::new(),
+        stale: Vec::new(),
+        cannot_judge: Vec::new(),
+    };
+    for result in results {
+        let outcome = complete_embedding_batch_owned(
+            prepared,
+            std::slice::from_ref(result),
+            deadline,
+            &publisher,
+            None,
+        )
+        .await?;
+        aggregate.eligible_keys = outcome.eligible_keys;
+        aggregate.published.extend(outcome.published);
+        aggregate.stale.extend(outcome.stale);
+        aggregate.cannot_judge = outcome.cannot_judge;
+    }
+    Ok(aggregate)
 }
 
 async fn complete_embedding_batch_owned(
-    capability: &MaintainCapability,
     prepared: &super::jobs::PreparedEmbeddingBatch,
     results: &[super::jobs::ComputedEmbedding],
     deadline: std::time::Instant,
-    publisher: &super::publisher::IndexPublisher,
-    repair: Option<&RepairContext<'_>>,
+    publisher: &super::publisher::RootedIndexPublisher,
+    repair: Option<&crate::workspace::lock::RootedRepairIndexAdmission<'_>>,
 ) -> Result<EmbeddingBatchOutcome, ConstellationError> {
-    use super::publisher::{capture_under_workspace_lock, publish_embeddings};
+    use super::publisher::publish_embeddings;
 
     if !is_admitting() {
         return Err(ConstellationError::IndexBusy {
@@ -4103,17 +5148,15 @@ async fn complete_embedding_batch_owned(
     // reaches the owner at all.
     let accepted = accepted_results(prepared, results)?;
 
-    let index_root = capability.index_root().to_path_buf();
-    let workspace = capability.workspace().to_path_buf();
     let profile_id = prepared.profile.profile_id();
 
-    let descriptor = super::storage::read_current(&index_root)?.ok_or_else(|| {
-        ConstellationError::IndexGenerationUnavailable {
-            detail: "the index published no generation; there is nothing to complete against"
-                .to_string(),
-        }
-    })?;
-    let published = Arc::new(super::storage::read_manifest(&index_root, &descriptor)?);
+    let (descriptor, published) =
+        publisher
+            .current()?
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "no generation exists for completion".into(),
+            })?;
+    let published = Arc::new(published);
     published.require_addressable()?;
 
     if descriptor.config_digest != prepared.config_digest {
@@ -4150,10 +5193,14 @@ async fn complete_embedding_batch_owned(
     // it is reported and left in place: retiring it would retire work this
     // batch never did.
     let mut superseded_keys: Vec<String> = Vec::new();
-    let mut admitted: Vec<super::jobs::ComputedEmbedding> = Vec::with_capacity(accepted.len());
-    for result in &accepted {
+    let mut admitted: Vec<&super::jobs::ComputedEmbedding> = Vec::with_capacity(accepted.len());
+    for result in accepted {
+        if repair_member_pending(&published, &result.job.canonical_key) {
+            superseded_keys.push(result.job.canonical_key.clone());
+            continue;
+        }
         match pending_job(&published.pending_jobs, &result.job.canonical_key) {
-            Some(current) if current == &result.job => admitted.push(result.clone()),
+            Some(current) if current == &result.job => admitted.push(result),
             // Either a different job is pending for this key, or none is: both
             // mean this result was computed for work this index no longer has
             // outstanding.
@@ -4161,36 +5208,12 @@ async fn complete_embedding_batch_owned(
         }
     }
 
-    let marker = marker_for(&published);
-    let tables = match repair {
-        Some(repair) => {
-            super::lance_tables::open_active_tables_for_repair(
-                &index_root,
-                &marker,
-                Arc::clone(publisher.tracking_store()),
-                &workspace,
-                repair,
-            )
-            .await?
-        }
-        None => {
-            super::lance_tables::open_active_tables(
-                &index_root,
-                &marker,
-                Arc::clone(publisher.tracking_store()),
-                &workspace,
-            )
-            .await?
-        }
-    };
-
-    // Recover the published baseline before the tables are read for a decision
-    // or written to. A completion publishes a vector **and** a manifest, so it
-    // has the same obligation as a reconcile: what the tables physically hold
-    // must be the published state first, or the vectors land on top of rows an
-    // abandoned pass wrote and the manifest records heads that include them.
+    let marker = active_rooted_marker(publisher, &descriptor)?;
+    let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+    let tables = publisher.open_tables(&guard, &marker).await?;
     let baseline = published_baseline(&descriptor, &published)?;
-    restore_diverged_heads(&tables, &baseline, &workspace, repair).await?;
+    drop(guard);
+    restore_diverged_heads(&tables, &baseline, publisher, repair, deadline).await?;
 
     // The same baseline admission used, for the same reason: the check below
     // compares this capture's binding against the job's, and the guarded
@@ -4198,30 +5221,66 @@ async fn complete_embedding_batch_owned(
     // identity only agree if all three were derived from the same published
     // state — so a row whose source moved is reported `stale` rather than
     // being misjudged as unchanged.
-    let captured = match repair {
-        Some(repair) => {
-            super::publisher::capture_under_repair_lock(
-                &workspace,
-                super::capture::CaptureLimits::default(),
-                Some(Arc::clone(&published)),
-                repair.admission,
-            )
-            .await?
-        }
-        None => {
-            capture_under_workspace_lock(
-                &workspace,
-                super::capture::CaptureLimits::default(),
-                Some(Arc::clone(&published)),
-            )
-            .await?
-        }
-    };
+    let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+    let mut budget = CaptureBudget::until(deadline);
+    let captured = capture_rooted_for_index(
+        publisher,
+        &guard,
+        &marker,
+        Some(Arc::clone(&published)),
+        CaptureLimits::default(),
+        &mut budget,
+    )
+    .await?;
+    validate_captured_profile(&captured, &prepared.profile)?;
+    if !captured.is_complete() {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "completion requires a complete canonical census".into(),
+        });
+    }
+    let capture_paused_at = std::time::Instant::now();
+    drop(guard);
+    if captured.source_set_digest != published.source_set_digest
+        || captured.config_digest != published.config_digest
+    {
+        // A moved source is not a publication basis. Report only genuinely
+        // stale results, leave every durable token intact, and let the normal
+        // reconcile install the new census before unchanged work is retried.
+        let mut report = tables.artifacts_eligibility(&captured, &profile_id).await?;
+        report.merge_unique(&tables.sections_eligibility(&captured, &profile_id).await?)?;
+        let mut stale = superseded_keys;
+        stale.extend(
+            admitted
+                .iter()
+                .filter(|result| {
+                    admitted_binding_and_input(
+                        &captured,
+                        &result.job.canonical_key,
+                        &profile_id,
+                        captured.body_prefix_chars,
+                    )
+                    .is_none_or(|(binding, _)| binding != result.binding())
+                })
+                .map(|result| result.job.canonical_key.clone()),
+        );
+        return Ok(EmbeddingBatchOutcome {
+            profile_id,
+            eligible_keys: report
+                .eligible_keys()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            published: Vec::new(),
+            stale,
+            cannot_judge: report
+                .cannot_judge()
+                .into_iter()
+                .map(|(key, reason)| (key.to_owned(), reason.to_owned()))
+                .collect(),
+        });
+    }
 
-    let body_prefix_chars = crate::workspace::init::load_config(&workspace)
-        .ok()
-        .and_then(|config| config.embedding.map(|embedding| embedding.chunk_size))
-        .unwrap_or(super::jobs::DEFAULT_BODY_PREFIX_CHARS);
+    let body_prefix_chars = captured.body_prefix_chars;
 
     // Verification only: does the live capture still describe each key with
     // the binding the result carries? No binding is built from it, and a
@@ -4230,7 +5289,7 @@ async fn complete_embedding_batch_owned(
     // would leave the caller guessing.
     let mut moved: Vec<String> = Vec::new();
     let mut cannot_judge: Vec<(String, String)> = Vec::new();
-    let mut live: Vec<super::jobs::ComputedEmbedding> = Vec::with_capacity(admitted.len());
+    let mut live: Vec<&super::jobs::ComputedEmbedding> = Vec::with_capacity(admitted.len());
     for result in &admitted {
         let key = result.job.canonical_key.as_str();
         let Some((binding, _)) =
@@ -4250,14 +5309,17 @@ async fn complete_embedding_batch_owned(
             moved.push(key.to_string());
             continue;
         }
-        live.push(result.clone());
+        live.push(*result);
     }
 
     // One lock for the whole conditional publish, held across exactly the
     // writes that must not interleave with a workspace mutation.
-    let guard = acquire_index_workspace_lock(&workspace, repair).await?;
-    let publishes = publish_embeddings(&tables, &live).await?;
-    drop(guard);
+    let mut publishes = Vec::with_capacity(live.len());
+    for result in &live {
+        let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+        publishes.extend(publish_embeddings(&tables, std::slice::from_ref(*result)).await?);
+        drop(guard);
+    }
 
     let mut published_keys = Vec::new();
     // A row the guard refused and a row the capture check found moved are the
@@ -4268,16 +5330,9 @@ async fn complete_embedding_batch_owned(
     // spent, so they are retired below. A superseded key's pending job belongs
     // to whoever superseded it and must survive untouched.
     let mut spent_keys: Vec<String> = moved;
-    let mut artifacts_embedded = 0usize;
-    let mut sections_embedded = 0usize;
     for outcome in &publishes {
         if outcome.published() {
             published_keys.push(outcome.binding.canonical_key.clone());
-            if super::jobs::section_parent_key(&outcome.binding.canonical_key).is_some() {
-                sections_embedded += 1;
-            } else {
-                artifacts_embedded += 1;
-            }
         } else {
             spent_keys.push(outcome.binding.canonical_key.clone());
         }
@@ -4286,7 +5341,7 @@ async fn complete_embedding_batch_owned(
     // Coverage as the index holds it, not as the batch hoped: a report read
     // under this same owner, after the writes.
     let mut after = tables.artifacts_eligibility(&captured, &profile_id).await?;
-    after.merge_from(&tables.sections_eligibility(&captured, &profile_id).await?);
+    after.merge_unique(&tables.sections_eligibility(&captured, &profile_id).await?)?;
     for (key, reason) in &cannot_judge {
         after.record(
             key.clone(),
@@ -4318,7 +5373,9 @@ async fn complete_embedding_batch_owned(
     for key in &spent_keys {
         remove_pending_job(&mut remaining, key);
     }
-    if remaining != published.pending_jobs {
+    if remaining != published.pending_jobs
+        || tables.head_versions().await? != published.table_versions
+    {
         let next = next_manifest_with_pending(
             &published,
             // A **new** immutable generation, not the one this pass read:
@@ -4334,43 +5391,38 @@ async fn complete_embedding_batch_owned(
         );
         // One lock for the switch, released before the republish below, which
         // takes its own. Never two at once: the lock is not reentrant.
-        let guard = acquire_index_workspace_lock(&workspace, repair).await?;
+        let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+        budget.resume_after_non_capture(capture_paused_at, deadline);
+        let recheck = capture_rooted_for_index(
+            publisher,
+            &guard,
+            &marker,
+            Some(Arc::clone(&published)),
+            CaptureLimits::default(),
+            &mut budget,
+        )
+        .await?;
+        require_same_capture(&captured, &recheck)?;
+        verify_rooted_staging(
+            publisher,
+            &guard,
+            &marker,
+            next.table_versions,
+            &captured,
+            deadline,
+        )
+        .await?;
+        maintenance_budget(deadline)?;
         // The fence above already established that the served space *is*
         // `profile_id` (or that none is claimed yet), so passing it here can
         // only carry the served space forward or make the first claim. The
         // publisher is still held, so no other pass moved the pointer since
         // the fence read it.
-        publisher.publish(&next, Some(&profile_id))?;
-        drop(guard);
-    }
-
-    // The heads this pass moved are already recorded: the manifest publish
-    // above wrote a **new generation** whose `table_versions` name the exact
-    // triple the index holds. There is nothing left to record on the
-    // descriptor, and nothing may be: `CURRENT` carries the manifest checksum
-    // binding and the claimed space, never a table version of its own.
-    //
-    // What can still move here is the claimed embedding space, and only when
-    // none is claimed yet — `fence_served_profile` already established that
-    // this index serves `profile_id` or names no space, so this can establish
-    // a first claim and never move the pointer onto a space a batch happens
-    // to carry.
-    let descriptor = super::storage::read_current(&index_root)?.ok_or_else(|| {
-        ConstellationError::IndexGenerationUnavailable {
-            detail: "the manifest publish left no pointer".to_string(),
-        }
-    })?;
-    let mut next = descriptor.clone();
-    if next.profile_id.is_none()
-        && (artifacts_embedded + sections_embedded > 0 || !after.current_keys().is_empty())
-    {
-        next.profile_id = Some(profile_id.clone());
-    }
-    if next != descriptor {
-        // Under the workspace lock, for the same reason the manifest publish
-        // above is.
-        let guard = acquire_index_workspace_lock(&workspace, repair).await?;
-        publisher.republish_current(&next)?;
+        publisher.publish(
+            &guard,
+            &next,
+            descriptor.profile_id.as_deref().or(Some(&profile_id)),
+        )?;
         drop(guard);
     }
 
@@ -4467,28 +5519,30 @@ pub async fn fail_embedding_batch(
     detail: &str,
     deadline: std::time::Instant,
 ) -> Result<EmbeddingFailureOutcome, ConstellationError> {
-    let root = capability.index_root();
-    let publisher = super::publisher::IndexPublisher::acquire(root, inner_store_for(root))?;
-    fail_embedding_batch_owned(
-        capability,
-        prepared,
-        failed_jobs,
-        detail,
-        deadline,
-        &publisher,
-        None,
-    )
-    .await
+    accepted_results(prepared, &[])?;
+    let mut seen = std::collections::BTreeSet::new();
+    for job in failed_jobs {
+        if !prepared.accepts(&job.canonical_key, job) || !seen.insert(job.canonical_key.as_str()) {
+            return Err(ConstellationError::Io {
+                detail: "failure batch contains a duplicate or unprepared exact job".into(),
+            });
+        }
+    }
+    let publisher = super::publisher::RootedIndexPublisher::acquire(
+        capability.opened_root()?,
+        capability.workspace(),
+        maintenance_budget(deadline)?,
+    )?;
+    fail_embedding_batch_owned(prepared, failed_jobs, detail, deadline, &publisher, None).await
 }
 
 async fn fail_embedding_batch_owned(
-    capability: &MaintainCapability,
     prepared: &super::jobs::PreparedEmbeddingBatch,
     failed_jobs: &[super::jobs::EmbeddingJob],
     detail: &str,
     deadline: std::time::Instant,
-    publisher: &super::publisher::IndexPublisher,
-    repair: Option<&RepairContext<'_>>,
+    publisher: &super::publisher::RootedIndexPublisher,
+    repair: Option<&crate::workspace::lock::RootedRepairIndexAdmission<'_>>,
 ) -> Result<EmbeddingFailureOutcome, ConstellationError> {
     if !is_admitting() {
         return Err(ConstellationError::IndexBusy {
@@ -4523,20 +5577,18 @@ async fn fail_embedding_batch_owned(
         });
     }
 
-    let index_root = capability.index_root().to_path_buf();
-    let workspace = capability.workspace().to_path_buf();
     let profile_id = prepared.profile.profile_id();
 
     // Owner first, then CURRENT — the same order as admission. A failure
     // record written against a generation another process has already
     // replaced would mark rows the new generation does not own.
-    let descriptor = super::storage::read_current(&index_root)?.ok_or_else(|| {
-        ConstellationError::IndexGenerationUnavailable {
-            detail: "the index published no generation; there is nothing to record against"
-                .to_string(),
-        }
-    })?;
-    let published = Arc::new(super::storage::read_manifest(&index_root, &descriptor)?);
+    let (descriptor, published) =
+        publisher
+            .current()?
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "no generation exists for failure recording".into(),
+            })?;
+    let published = Arc::new(published);
     published.require_addressable()?;
 
     // The same two fences completion applies, for the same reason. A failure
@@ -4559,39 +5611,50 @@ async fn fail_embedding_batch_owned(
     fence_served_profile(&descriptor, &profile_id, "this failure record")?;
 
     let baseline = published_baseline(&descriptor, &published)?;
-    let marker = marker_for(&published);
-    let tables = match repair {
-        Some(repair) => {
-            super::lance_tables::open_active_tables_for_repair(
-                &index_root,
-                &marker,
-                Arc::clone(publisher.tracking_store()),
-                &workspace,
-                repair,
-            )
-            .await?
-        }
-        None => {
-            super::lance_tables::open_active_tables(
-                &index_root,
-                &marker,
-                Arc::clone(publisher.tracking_store()),
-                &workspace,
-            )
-            .await?
-        }
-    };
-    restore_diverged_heads(&tables, &baseline, &workspace, repair).await?;
+    let marker = active_rooted_marker(publisher, &descriptor)?;
+    let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+    let tables = publisher.open_tables(&guard, &marker).await?;
+    drop(guard);
+    restore_diverged_heads(&tables, &baseline, publisher, repair, deadline).await?;
+    let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+    let mut budget = super::capture::CaptureBudget::until(deadline);
+    let captured = capture_rooted_for_index(
+        publisher,
+        &guard,
+        &marker,
+        Some(Arc::clone(&published)),
+        CaptureLimits::default(),
+        &mut budget,
+    )
+    .await?;
+    validate_captured_profile(&captured, &prepared.profile)?;
+    if !captured.is_complete() {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "failure recording requires a complete census".into(),
+        });
+    }
+    let capture_paused_at = std::time::Instant::now();
+    drop(guard);
 
     let now = chrono::Utc::now();
     let mut remaining = published.pending_jobs.clone();
     let mut failed: Vec<String> = Vec::with_capacity(failed_jobs.len());
     let mut skipped: Vec<String> = Vec::new();
     let mut retry_after: Option<String> = None;
-    let mut artifacts_failed = 0usize;
-    let mut sections_failed = 0usize;
 
     for job in failed_jobs {
+        if repair_member_pending(&published, &job.canonical_key)
+            || admitted_binding_and_input(
+                &captured,
+                &job.canonical_key,
+                &profile_id,
+                captured.body_prefix_chars,
+            )
+            .is_none_or(|(binding, _)| binding != job.binding())
+        {
+            skipped.push(job.canonical_key.clone());
+            continue;
+        }
         let Some(current) = pending_job(&remaining, &job.canonical_key) else {
             // The key was retired between admission and this record. There is
             // nothing outstanding for it, so there is nothing to fail.
@@ -4607,7 +5670,7 @@ async fn fail_embedding_batch_owned(
         let until = super::jobs::retry_after_at(job.attempt, now);
         let binding = job.binding();
 
-        let guard = acquire_index_workspace_lock(&workspace, repair).await?;
+        let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
         let outcome = match job.row_role() {
             super::jobs::EmbeddingRowRole::Artifact => {
                 tables
@@ -4626,10 +5689,6 @@ async fn fail_embedding_batch_owned(
             skipped.push(job.canonical_key.clone());
             continue;
         }
-        match job.row_role() {
-            super::jobs::EmbeddingRowRole::Artifact => artifacts_failed += 1,
-            super::jobs::EmbeddingRowRole::Section => sections_failed += 1,
-        }
         insert_pending_job(&mut remaining, job.failed_at(until.clone())?);
         retry_after = Some(until);
         failed.push(job.canonical_key.clone());
@@ -4646,36 +5705,36 @@ async fn fail_embedding_batch_owned(
             remaining,
             tables.head_versions().await?,
         );
-        let guard = acquire_index_workspace_lock(&workspace, repair).await?;
+        let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+        budget.resume_after_non_capture(capture_paused_at, deadline);
+        let recheck = capture_rooted_for_index(
+            publisher,
+            &guard,
+            &marker,
+            Some(Arc::clone(&published)),
+            CaptureLimits::default(),
+            &mut budget,
+        )
+        .await?;
+        require_same_capture(&captured, &recheck)?;
+        verify_rooted_staging(
+            publisher,
+            &guard,
+            &marker,
+            next.table_versions,
+            &captured,
+            deadline,
+        )
+        .await?;
+        maintenance_budget(deadline)?;
         // Carries the fenced served space forward, or makes the first claim —
         // see the same call in `complete_embedding_batch`.
-        publisher.publish(&next, Some(&profile_id))?;
+        publisher.publish(
+            &guard,
+            &next,
+            descriptor.profile_id.as_deref().or(Some(&profile_id)),
+        )?;
         drop(guard);
-    }
-
-    // The state writes above moved the physical heads, and the manifest publish
-    // just above wrote a new generation whose `table_versions` name the exact
-    // triple — so the next reconcile reads them as its baseline rather than as
-    // divergence to rewind over the recorded failure.
-    if artifacts_failed + sections_failed > 0 {
-        let descriptor = super::storage::read_current(&index_root)?.ok_or_else(|| {
-            ConstellationError::IndexGenerationUnavailable {
-                detail: "the manifest publish left no pointer".to_string(),
-            }
-        })?;
-        let mut next = descriptor.clone();
-        // Carried forward for the same reason as in completion: the fence above
-        // established that the index already serves this space or names none,
-        // so a batch can only establish a first claim, never move the pointer
-        // onto the space it happens to carry.
-        if next.profile_id.is_none() {
-            next.profile_id = Some(profile_id.clone());
-        }
-        if next != descriptor {
-            let guard = acquire_index_workspace_lock(&workspace, repair).await?;
-            publisher.republish_current(&next)?;
-            drop(guard);
-        }
     }
 
     drop(tables);
@@ -4737,12 +5796,31 @@ fn fence_served_profile(
 /// Refuses the whole batch on an unknown key, a duplicate key, or a result
 /// whose job is not the exact job admission issued. Returns only the results
 /// that passed, so the caller writes nothing at all for a malformed call.
-fn accepted_results(
+fn accepted_results<'a>(
     prepared: &super::jobs::PreparedEmbeddingBatch,
-    results: &[super::jobs::ComputedEmbedding],
-) -> Result<Vec<super::jobs::ComputedEmbedding>, ConstellationError> {
+    results: &'a [super::jobs::ComputedEmbedding],
+) -> Result<&'a [super::jobs::ComputedEmbedding], ConstellationError> {
+    let profile_id = prepared.profile.profile_id();
+    let mut inputs = std::collections::BTreeSet::new();
+    for input in &prepared.inputs {
+        if !inputs.insert(input.job.canonical_key.as_str())
+            || input.job.profile_id != profile_id
+            || super::sha256_hex(input.input_text.as_bytes()) != input.job.input_digest
+        {
+            return Err(ConstellationError::SourceUnavailable {
+                detail: "prepared input/profile/job identity is malformed".into(),
+            });
+        }
+    }
     let mut seen = std::collections::BTreeSet::new();
     for result in results {
+        if result.vector.len() != prepared.profile.dimensions as usize
+            || result.vector.iter().any(|value| !value.is_finite())
+        {
+            return Err(ConstellationError::ModelUnavailable {
+                detail: "computed vector has invalid dimensions or non-finite values".into(),
+            });
+        }
         let key = result.job.canonical_key.as_str();
         if !prepared.accepts(key, &result.job) {
             return Err(ConstellationError::Io {
@@ -4761,7 +5839,7 @@ fn accepted_results(
             });
         }
     }
-    Ok(results.to_vec())
+    Ok(results)
 }
 
 /// Drain the embedding queue for one workspace, under one verified profile.
@@ -4806,215 +5884,176 @@ pub async fn drain_embedding_queue(
     deadline: std::time::Instant,
     control: &super::runtime::DrainControl,
 ) -> Result<EmbeddingQueueOutcome, ConstellationError> {
-    use super::runtime::{InferenceJob, Poll};
-
-    if !is_admitting() {
-        return Err(ConstellationError::IndexBusy {
-            detail: "this process is shutting down and admits no new maintenance".to_string(),
-        });
+    use super::runtime::{InferenceJob, Poll, SubmitOutcome};
+    #[cfg(test)]
+    if !worker.is_injected_test_worker() {
+        worker.verify_isolated_binding(profile, deadline)?;
     }
-    let profile_id = profile.profile_id();
-    // Coverage as the index held it before this drain, read under its own
-    // short-lived owner and released again. Holding it across the loop would
-    // mean holding an owner across inference, which is the defect this split
-    // exists to remove.
-    let before = tables_eligibility_report(capability, &profile_id).await?;
-
-    let mut embedded = 0usize;
-    let mut stale_completions = 0usize;
-
-    // Bounded by the queue, not by a counter: every iteration either admits at
-    // least one input or returns. An admission that hands back nothing has
-    // nothing left to hand back, and looping on it would be a livelock.
-    loop {
-        if std::time::Instant::now() >= deadline {
-            return Err(ConstellationError::IndexBusy {
-                detail: format!(
-                    "the queue deadline expired after {embedded} publishes; the remaining \
-                     pending jobs are picked up by the next pass"
-                ),
-            });
-        }
-        // The host may need the loop back — to stop, or to run the control
-        // scan inside its period — while a native call is in flight. Checked
-        // here as well as inside the collection wait, because a give-up
-        // between batches costs nothing to honour and this is where a second
-        // batch would otherwise be submitted.
-        if let Some(reason) = control.give_up() {
-            return Err(gave_up_error(reason, embedded));
-        }
-        let prepared = prepare_embedding_batch(capability, profile, deadline).await?;
-        if prepared.inputs.is_empty() {
-            break;
-        }
-
-        // Submit and collect. No owner, no workspace lock, and no table
-        // handle is live here — that is the whole point of the split.
-        //
-        // One batch token per admission, so every submission below is marked
-        // as this pass's work. A drain that times out mid-collection and is
-        // run again against the same worker would otherwise hand the *new*
-        // batch's vector to the abandoned one, and the late answer would be
-        // attributed to work it was never computed for.
-        let _batch = worker.begin_batch();
-
-        // `submitted` is what was **actually queued**, not what admission
-        // prepared. Waiting on inputs the worker declined would spin to the
-        // deadline waiting for an answer that can never arrive, and marking a
-        // never-submitted input failed would spend an attempt on an inference
-        // that was never run.
-        let mut submitted: Vec<super::jobs::EmbeddingJob> = Vec::new();
-        for input in &prepared.inputs {
-            match worker.submit(InferenceJob {
-                job: input.job.clone(),
-                input_text: input.input_text.to_string(),
-            }) {
-                super::runtime::SubmitOutcome::Queued => submitted.push(input.job.clone()),
-                // Not a loss: the job stays durably pending in the manifest
-                // with its attempt history, and the next admission hands it
-                // over again. Drain what is already in flight and let the
-                // loop's next iteration pick the rest up.
-                super::runtime::SubmitOutcome::QueueFull => break,
-                // The worker thread is gone; no submission after this one can
-                // succeed either. Exactly the `Poll::Disconnected` case
-                // below — every job still queued is outstanding, it is
-                // recorded failed so the next pass backs off, and the caller
-                // is told the model is why it stopped.
-                super::runtime::SubmitOutcome::WorkerStopped => {
-                    record_failures(
-                        capability,
-                        &prepared,
-                        &submitted,
-                        "the inference worker had already stopped when this batch was submitted",
-                    )
-                    .await;
-                    return Err(ConstellationError::ModelUnavailable {
-                        detail: format!(
-                            "the inference worker stopped with {} of this batch's {} inputs \
-                             queued; they are recorded failed and retried after their delay",
-                            submitted.len(),
-                            prepared.inputs.len()
-                        ),
-                    });
-                }
-            }
-        }
-        let expected = submitted.len();
-        // No job was accepted. Leave it durably pending for the next pass,
-        // rather than re-capturing the whole corpus every 20 ms while busy.
-        if expected == 0 {
-            break;
-        }
-        let mut results: Vec<super::jobs::ComputedEmbedding> = Vec::with_capacity(expected);
-        while results.len() < expected {
-            if std::time::Instant::now() >= deadline {
-                // The unanswered jobs are recorded as failures before the error
-                // leaves. A soft deadline that leaves every row `pending` at
-                // `attempt: 0` is indistinguishable from a drain that never
-                // ran, and the next pass re-spends the same inferences.
-                //
-                // Scoped to what was actually **submitted**: an input the
-                // worker declined at submit time was never inferred, and
-                // marking it failed would burn an attempt on work no model
-                // ever saw. It stays pending, which is the truth.
-                let unanswered: Vec<super::jobs::EmbeddingJob> = submitted
-                    .iter()
-                    .filter(|job| {
-                        !results
-                            .iter()
-                            .any(|result| result.job.canonical_key == job.canonical_key)
-                    })
-                    .cloned()
-                    .collect();
-                record_failures(
-                    capability,
-                    &prepared,
-                    &unanswered,
-                    "the queue deadline expired before this key was answered",
-                )
-                .await;
-                return Err(ConstellationError::IndexBusy {
-                    detail: format!(
-                        "the queue deadline expired with {} of {expected} inferences answered; \
-                         the unanswered jobs are recorded failed and retried after their delay",
-                        results.len()
-                    ),
-                });
-            }
-            // Checked before every poll of the wait below. This is the check
-            // that makes a stop and the control scan responsive while a native
-            // call hangs: without it the loop could not leave until the 120 s
-            // soft deadline, and the host would be two minutes late noticing
-            // either. Nothing is recorded failed — the jobs stay durably
-            // pending, and the batch is abandoned so a late vector is
-            // discarded rather than attached to a later admission.
+    #[cfg(not(test))]
+    worker.verify_isolated_binding(profile, deadline)?;
+    let result = async {
+        let profile_id = profile.profile_id();
+        let before = tables_eligibility_report(capability, &profile_id, deadline).await?;
+        let mut embedded = 0;
+        let mut stale_completions = 0;
+        let mut failed = 0;
+        let mut stopped = false;
+        loop {
+            maintenance_budget(deadline)?;
             if let Some(reason) = control.give_up() {
-                worker.begin_batch();
                 return Err(gave_up_error(reason, embedded));
             }
-            match worker.try_result() {
-                Poll::Ready(result) => {
-                    // The job the worker echoes back must be the exact job
-                    // **this** admission issued. A worker answering for an
-                    // earlier admission cannot have its vector attached to a
-                    // different job, and one answering for a key nobody
-                    // admitted is refused outright rather than matched by key.
-                    if !prepared.accepts(result.canonical_key(), &result.job) {
-                        return Err(ConstellationError::Io {
-                            detail: format!(
-                                "the worker returned a vector for `{}` carrying a job this \
-                                 admission never issued",
-                                result.canonical_key()
-                            ),
-                        });
-                    }
-                    results.push(super::jobs::ComputedEmbedding {
-                        job: result.job,
-                        vector: result.vector,
+            let prepared = prepare_embedding_batch(capability, profile, deadline).await?;
+            if prepared.inputs.is_empty() {
+                let (after, generation_id, retry, pending) =
+                    rooted_queue_state(capability, &profile_id, deadline).await?;
+                if after.eligible_keys().is_empty() && after.cannot_judge().is_empty() && !pending {
+                    return Ok(EmbeddingQueueOutcome {
+                        generation_id,
+                        profile_id,
+                        before,
+                        embedded,
+                        stale_completions,
+                        failed,
+                        after,
                     });
                 }
-                Poll::Empty => {
-                    // A short sleep, not a busy spin: the worker thread is
-                    // doing native work and this executor has nothing else to
-                    // do with the turn.
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                if !after.cannot_judge().is_empty() {
+                    return Err(ConstellationError::SourceUnavailable {
+                        detail: "queue has unjudgeable canonical inputs".into(),
+                    });
                 }
-                Poll::Disconnected => {
-                    // The worker is gone. Report what it said, if anything —
-                    // a silent stop is the failure mode this channel exists
-                    // to make visible.
-                    let detail = match worker.try_failure() {
-                        Poll::Ready(detail) => detail,
-                        _ => "the inference worker stopped without reporting a failure".to_string(),
-                    };
-                    // Every job this drain actually queued is outstanding:
-                    // nothing can answer them now. They are recorded failed so
-                    // the next pass backs off rather than re-queueing the same
-                    // work into a worker that is already gone. Inputs the
-                    // worker declined are not among them — they were never
-                    // submitted and stay pending.
-                    record_failures(capability, &prepared, &submitted, &detail).await;
-                    return Err(ConstellationError::ModelUnavailable { detail });
+                let Some(retry) = retry else {
+                    return Err(ConstellationError::IndexBusy {
+                        detail: "durable queue includes work not admitted by this ordinary drain"
+                            .into(),
+                    });
+                };
+                let delay = (retry - chrono::Utc::now()).to_std().unwrap_or_default();
+                tokio::time::sleep(
+                    delay
+                        .min(maintenance_budget(deadline)?)
+                        .min(std::time::Duration::from_millis(100)),
+                )
+                .await;
+                continue;
+            }
+            if stopped {
+                worker.restart_isolated(profile, deadline)?;
+                stopped = false;
+            }
+            worker.begin_batch();
+            let mut submitted = Vec::new();
+            for input in &prepared.inputs {
+                if super::sha256_hex(input.input_text.as_bytes()) != input.job.input_digest {
+                    return Err(ConstellationError::SourceUnavailable {
+                        detail: "inference bytes do not match the exact admitted job".into(),
+                    });
+                }
+                match worker.submit(InferenceJob {
+                    job: input.job.clone(),
+                    input_text: input.input_text.to_string(),
+                }) {
+                    SubmitOutcome::Queued => submitted.push(input.job.clone()),
+                    SubmitOutcome::QueueFull => break,
+                    SubmitOutcome::WorkerStopped => {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            if submitted.is_empty() {
+                if stopped {
+                    worker.restart_isolated(profile, deadline)?;
+                    stopped = false;
+                    continue;
+                }
+                return Err(ConstellationError::IndexBusy {
+                    detail: "worker admitted no inputs; jobs remain durable".into(),
+                });
+            }
+            let mut completed = std::collections::BTreeSet::new();
+            while completed.len() < submitted.len() {
+                maintenance_budget(deadline)?;
+                if let Some(reason) = control.give_up() {
+                    return Err(gave_up_error(reason, embedded));
+                }
+                match worker.try_result() {
+                    Poll::Ready(result) => {
+                        if !submitted.iter().any(|job| job == &result.job)
+                            || !prepared.accepts(result.canonical_key(), &result.job)
+                            || !completed.insert(result.job.canonical_key.clone())
+                        {
+                            return Err(ConstellationError::Io {
+                                detail: "worker returned an unknown, superseded or duplicate job"
+                                    .into(),
+                            });
+                        }
+                        let computed = super::jobs::ComputedEmbedding {
+                            job: result.job,
+                            vector: result.vector,
+                        };
+                        let outcome = complete_embedding_batch(
+                            capability,
+                            &prepared,
+                            std::slice::from_ref(&computed),
+                            deadline,
+                        )
+                        .await?;
+                        embedded += outcome.published.len();
+                        stale_completions += outcome.stale.len();
+                    }
+                    Poll::Empty => {
+                        tokio::time::sleep(
+                            std::time::Duration::from_millis(20).min(maintenance_budget(deadline)?),
+                        )
+                        .await;
+                    }
+                    Poll::Disconnected => {
+                        let detail = match worker.try_failure() {
+                            Poll::Ready(detail) => detail,
+                            _ => {
+                                "isolated inference worker stopped without a failure detail".into()
+                            }
+                        };
+                        let unanswered: Vec<_> = submitted
+                            .iter()
+                            .filter(|job| !completed.contains(&job.canonical_key))
+                            .cloned()
+                            .collect();
+                        let outcome = fail_embedding_batch(
+                            capability,
+                            &prepared,
+                            &unanswered,
+                            &detail,
+                            deadline,
+                        )
+                        .await?;
+                        failed += outcome.failed.len();
+                        worker.cancel_and_join()?;
+                        stopped = true;
+                        break;
+                    }
                 }
             }
         }
-
-        let outcome = complete_embedding_batch(capability, &prepared, &results, deadline).await?;
-        embedded += outcome.published.len();
-        stale_completions += outcome.stale.len();
     }
-
-    let after = tables_eligibility_report(capability, &profile_id).await?;
-    let generation_id = current_generation_id(capability)?;
-    Ok(EmbeddingQueueOutcome {
-        generation_id,
-        profile_id,
-        before,
-        embedded,
-        stale_completions,
-        failed: 0,
-        after,
-    })
+    .await;
+    if result.is_err() {
+        // Native child termination/reaping precedes thread join. No storage
+        // commit future is cancelled: every completion above was awaited.
+        if let Err(cleanup) = worker.cancel_and_join() {
+            return match result {
+                Err(ConstellationError::PublicationUncertain { detail }) => {
+                    Err(ConstellationError::PublicationUncertain {
+                        detail: format!("{detail}; worker cleanup also failed: {cleanup}"),
+                    })
+                }
+                _ => Err(cleanup),
+            };
+        }
+    }
+    result
 }
 
 /// The error a drain returns when its control asked it to stop waiting.
@@ -5038,46 +6077,6 @@ fn gave_up_error(reason: super::runtime::DrainGiveUp, embedded: usize) -> Conste
     }
 }
 
-/// Record a failed attempt without letting the record itself mask the failure.
-///
-/// A bookkeeping write is not allowed to become the error a caller sees: the
-/// caller already has a model failure or an expired deadline to act on, and
-/// replacing that with a contention or durability error would hide which one
-/// actually stopped the drain. The row stays `pending` in that case, which is
-/// the honest pre-existing state, and the next pass re-admits it.
-///
-/// Returns how many keys were durably recorded `failed`.
-#[cfg(feature = "semantic-search")]
-async fn record_failures(
-    capability: &MaintainCapability,
-    prepared: &super::jobs::PreparedEmbeddingBatch,
-    jobs: &[super::jobs::EmbeddingJob],
-    detail: &str,
-) -> usize {
-    if jobs.is_empty() {
-        return 0;
-    }
-    // Its own short deadline: the compute deadline is what usually expired.
-    let record_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    match fail_embedding_batch(capability, prepared, jobs, detail, record_deadline).await {
-        Ok(outcome) => outcome.failed.len(),
-        Err(_) => 0,
-    }
-}
-
-/// The generation `CURRENT` names, or an empty string when nothing is
-/// published.
-///
-/// Read without any guard: replacing `CURRENT.json` is an atomic rename, so a
-/// read sees one generation or the other and never a mixture. The answer is
-/// used for reporting only, never for a decision that a write depends on.
-#[cfg(feature = "semantic-search")]
-fn current_generation_id(capability: &MaintainCapability) -> Result<String, ConstellationError> {
-    Ok(super::storage::read_current(capability.index_root())?
-        .map(|descriptor| descriptor.generation_id)
-        .unwrap_or_default())
-}
-
 /// Read the eligibility report the index holds right now, under its own
 /// short-lived owner.
 ///
@@ -5088,42 +6087,88 @@ fn current_generation_id(capability: &MaintainCapability) -> Result<String, Cons
 pub(super) async fn tables_eligibility_report(
     capability: &MaintainCapability,
     profile_id: &str,
+    deadline: std::time::Instant,
 ) -> Result<super::jobs::EligibilityReport, ConstellationError> {
-    use super::lance_tables::open_active_tables;
-    use super::publisher::{IndexPublisher, capture_under_workspace_lock};
+    rooted_queue_state(capability, profile_id, deadline)
+        .await
+        .map(|state| state.0)
+}
 
-    let index_root = capability.index_root().to_path_buf();
-    // Owner before CURRENT, as everywhere else: this report describes one
-    // generation, and a pointer read before the owner names a generation that
-    // may already have been replaced.
-    let publisher = IndexPublisher::acquire(&index_root, inner_store_for(&index_root))?;
-    let Some(descriptor) = super::storage::read_current(&index_root)? else {
-        return Ok(super::jobs::EligibilityReport::default());
-    };
-    let published = Arc::new(super::storage::read_manifest(&index_root, &descriptor)?);
-    published.require_addressable()?;
-    let tables = open_active_tables(
-        &index_root,
-        &marker_for(&published),
-        Arc::clone(publisher.tracking_store()),
+#[cfg(feature = "semantic-search")]
+async fn rooted_queue_state(
+    capability: &MaintainCapability,
+    profile_id: &str,
+    deadline: std::time::Instant,
+) -> Result<
+    (
+        super::jobs::EligibilityReport,
+        String,
+        Option<chrono::DateTime<chrono::Utc>>,
+        bool,
+    ),
+    ConstellationError,
+> {
+    let publisher = super::publisher::RootedIndexPublisher::acquire(
+        capability.opened_root()?,
         capability.workspace(),
+        maintenance_budget(deadline)?,
+    )?;
+    let guard = rooted_workspace_guard(&publisher, None, deadline).await?;
+    let (descriptor, published) =
+        publisher
+            .current()?
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "queue inspection requires a published generation".into(),
+            })?;
+    fence_served_profile(&descriptor, profile_id, "queue inspection")?;
+    let marker = active_rooted_marker(&publisher, &descriptor)?;
+    let published = Arc::new(published);
+    let tables = publisher.open_tables(&guard, &marker).await?;
+    let mut budget = super::capture::CaptureBudget::until(deadline);
+    let captured = capture_rooted_for_index(
+        &publisher,
+        &guard,
+        &marker,
+        Some(Arc::clone(&published)),
+        CaptureLimits::default(),
+        &mut budget,
     )
     .await?;
-    // Same baseline as every other production capture, because this report is a
-    // verdict about the same rows: eligibility compares each stored binding
-    // against the capture's, and a capture that re-derived identity from
-    // nothing would call every live row stale.
-    let captured = capture_under_workspace_lock(
-        capability.workspace(),
-        super::capture::CaptureLimits::default(),
-        Some(Arc::clone(&published)),
+    if !captured.is_complete()
+        || captured.source_set_digest != published.source_set_digest
+        || captured.config_digest != published.config_digest
+        || tables.head_versions().await? != published.table_versions
+    {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "queue inspection requires exact published source and heads".into(),
+        });
+    }
+    verify_rooted_staging(
+        &publisher,
+        &guard,
+        &marker,
+        published.table_versions,
+        &captured,
+        deadline,
     )
     .await?;
     let mut report = tables.artifacts_eligibility(&captured, profile_id).await?;
-    report.merge_from(&tables.sections_eligibility(&captured, profile_id).await?);
-    drop(tables);
-    drop(publisher);
-    Ok(report)
+    report.merge_unique(&tables.sections_eligibility(&captured, profile_id).await?)?;
+    let retry = published
+        .pending_jobs
+        .values()
+        .flat_map(|group| group.inputs.values())
+        .filter_map(|job| job.retry_after.as_deref())
+        .filter_map(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.with_timezone(&chrono::Utc))
+        .min();
+    maintenance_budget(deadline)?;
+    Ok((
+        report,
+        descriptor.generation_id,
+        retry,
+        !published.pending_jobs.is_empty(),
+    ))
 }
 
 /// Kind/status restriction a pinned search applies **before** the limit.
@@ -5204,6 +6249,9 @@ impl PinnedFilter {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LexicalHit {
     pub canonical_key: String,
+    /// Captured source-relative path, not part of the legacy JSON payload.
+    #[serde(skip)]
+    pub relative_path: Option<String>,
     pub display_id: Option<String>,
     pub title: String,
     pub kind: Option<String>,
@@ -5227,6 +6275,96 @@ pub struct LexicalSearchOutcome {
     /// generation — the flag only reports which path produced them.
     pub via_trigram: bool,
     pub hits: Vec<LexicalHit>,
+}
+
+/// A lexical page over the selected canonical census. Published metadata is
+/// optional because a valid census can be newer than any published index.
+#[derive(Debug)]
+pub struct RootedLexicalSearchOutcome {
+    pub generation_id: Option<String>,
+    pub rows_scanned: usize,
+    pub truncated: bool,
+    pub hits: Vec<LexicalHit>,
+}
+
+/// Search exactly the raw census held by `basis`, without opening a path or
+/// triggering maintenance. Semantic states are read only from matching pinned
+/// rows; a moved or ephemeral census never invents a state.
+pub async fn search_rooted_lexical(
+    basis: &super::read_selection::SelectedSourceBasis,
+    query: &str,
+    limit: usize,
+    filter: &PinnedFilter,
+    deadline: std::time::Instant,
+) -> Result<RootedLexicalSearchOutcome, ConstellationError> {
+    if limit == 0 {
+        return Err(ConstellationError::Io {
+            detail: "a lexical search with limit 0 cannot return anything".into(),
+        });
+    }
+    if !basis.census().is_complete() {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "lexical search requires a complete canonical census".into(),
+        });
+    }
+    let needle = query.to_lowercase();
+    let mut rows_scanned = 0;
+    let mut hits = Vec::new();
+    let mut truncated = false;
+    for artifact in basis.census().artifacts() {
+        if std::time::Instant::now() >= deadline {
+            return Err(ConstellationError::SourceUnavailable {
+                detail: "lexical search deadline expired".into(),
+            });
+        }
+        rows_scanned += 1;
+        if filter
+            .kind
+            .as_ref()
+            .is_some_and(|kind| kind != &artifact.kind)
+            || filter
+                .status
+                .as_ref()
+                .is_some_and(|status| status != &artifact.status)
+            || (!artifact.canonical_key.to_lowercase().contains(&needle)
+                && !artifact.title.to_lowercase().contains(&needle)
+                && !artifact.body.to_lowercase().contains(&needle))
+        {
+            continue;
+        }
+        if hits.len() == limit {
+            truncated = true;
+            break;
+        }
+        hits.push(LexicalHit {
+            canonical_key: artifact.canonical_key.clone(),
+            relative_path: Some(artifact.relative_path.clone()),
+            display_id: Some(artifact.display_id.clone()),
+            title: artifact.title.clone(),
+            kind: Some(artifact.kind.clone()),
+            status: Some(artifact.status.clone()),
+            semantic_state: None,
+        });
+    }
+    let keys: Vec<&str> = hits.iter().map(|hit| hit.canonical_key.as_str()).collect();
+    let states = basis.semantic_states(&keys, deadline).await?;
+    for hit in &mut hits {
+        hit.semantic_state = states
+            .get(&hit.canonical_key)
+            .map(|state| state.as_str().to_owned());
+    }
+    Ok(RootedLexicalSearchOutcome {
+        generation_id: if basis.is_persisted() {
+            basis
+                .descriptor()
+                .map(|descriptor| descriptor.generation_id.clone())
+        } else {
+            None
+        },
+        rows_scanned,
+        truncated,
+        hits,
+    })
 }
 
 /// One document in the published artifacts table (not a live filesystem scan).
@@ -5548,6 +6686,7 @@ pub async fn search_pinned_lexical(
                                 }
                                 hits.push(LexicalHit {
                                     canonical_key: key,
+                                    relative_path: read_str(batch, "relative_path", row),
                                     display_id: read_str(batch, "id", row),
                                     title,
                                     kind: read_str(batch, "kind", row),
@@ -5619,6 +6758,7 @@ pub async fn search_pinned_lexical(
                 }
                 hits.push(LexicalHit {
                     canonical_key: key,
+                    relative_path: read_str(batch, "relative_path", row),
                     display_id: read_str(batch, "id", row),
                     title,
                     kind: read_str(batch, "kind", row),
@@ -5870,6 +7010,39 @@ pub async fn search_semantic_in_view(
     .await
 }
 
+fn ready_bound_semantic_predicate(ready: &str, bindings: &[String]) -> String {
+    const OR: &str = " OR ";
+    const AND_OPEN: &str = ") AND (";
+
+    // Keep every exact binding, but keep the SQL planner's recursion
+    // logarithmic instead of handing it a left-deep chain of ORs.
+    fn append_disjunction(output: &mut String, bindings: &[String]) {
+        if let [binding] = bindings {
+            output.push_str(binding);
+            return;
+        }
+        let (left, right) = bindings.split_at(bindings.len() / 2);
+        output.push('(');
+        append_disjunction(output, left);
+        output.push_str(OR);
+        append_disjunction(output, right);
+        output.push(')');
+    }
+
+    if bindings.is_empty() {
+        return "false".to_string();
+    }
+    let bytes = ready.len() + bindings.iter().map(String::len).sum::<usize>();
+    let syntax_bytes = AND_OPEN.len() + 2 + (bindings.len() - 1) * (OR.len() + 2);
+    let mut predicate = String::with_capacity(bytes + syntax_bytes);
+    predicate.push('(');
+    predicate.push_str(ready);
+    predicate.push_str(AND_OPEN);
+    append_disjunction(&mut predicate, bindings);
+    predicate.push(')');
+    predicate
+}
+
 fn captured_semantic_predicates(
     captured: &CapturedSourceView,
     manifest: &GenerationManifest,
@@ -5917,14 +7090,10 @@ fn captured_semantic_predicates(
             previous.incarnation, previous.row_revision,
         ))
     }).collect();
-    let combine = |bindings: Vec<String>| {
-        if bindings.is_empty() {
-            "false".to_string()
-        } else {
-            format!("({ready}) AND ({})", bindings.join(" OR "))
-        }
-    };
-    (combine(artifacts), combine(sections))
+    (
+        ready_bound_semantic_predicate(ready, &artifacts),
+        ready_bound_semantic_predicate(ready, &sections),
+    )
 }
 fn published_semantic_predicates(manifest: &GenerationManifest, ready: &str) -> (String, String) {
     use super::publisher::escape_predicate_literal as quoted;
@@ -5944,14 +7113,10 @@ fn published_semantic_predicates(manifest: &GenerationManifest, ready: &str) -> 
             entry.row_revision,
         ));
     }
-    let combine = |bindings: Vec<String>| {
-        if bindings.is_empty() {
-            "false".to_string()
-        } else {
-            format!("({ready}) AND ({})", bindings.join(" OR "))
-        }
-    };
-    (combine(artifacts), combine(sections))
+    (
+        ready_bound_semantic_predicate(ready, &artifacts),
+        ready_bound_semantic_predicate(ready, &sections),
+    )
 }
 
 /// How many rows under `profile_id` are ready at the versions this view pins.
@@ -6022,6 +7187,262 @@ pub async fn count_eligible_semantic(
 ///
 /// Both published reads and captured vector reuse open the same pinned versions.
 /// Captured reuse adds exact input bindings before ranking, not after `limit`.
+/// The configured artifact prefix captured with this source, without reopening config.
+pub fn rooted_semantic_prefix(
+    basis: &super::read_selection::SelectedSourceBasis,
+) -> Result<usize, ConstellationError> {
+    super::read_selection::full_prefix(basis.census())
+}
+
+/// The profile of the verified, retained vector cache, if one exists.
+pub fn rooted_semantic_profile(basis: &super::read_selection::SelectedSourceBasis) -> Option<&str> {
+    basis
+        .descriptor()
+        .and_then(|descriptor| descriptor.profile_id.as_deref())
+}
+
+/// The model selected by the same fully decoded captured configuration.
+pub fn rooted_semantic_model(
+    basis: &super::read_selection::SelectedSourceBasis,
+) -> Result<String, ConstellationError> {
+    let model = match basis.census().config_bytes() {
+        None => super::jobs::DEFAULT_MODEL_NAME.to_string(),
+        Some(bytes) => crate::workspace::init::decode_config(bytes)
+            .map_err(|error| ConstellationError::SourceUnavailable {
+                detail: format!("invalid captured configuration: {error}"),
+            })?
+            .embedding
+            .map_or_else(
+                || super::jobs::DEFAULT_MODEL_NAME.to_string(),
+                |embedding| embedding.model,
+            ),
+    };
+    rooted_semantic_repository(&model)?;
+    Ok(model)
+}
+
+fn rooted_semantic_repository(model: &str) -> Result<&'static str, ConstellationError> {
+    #[cfg(feature = "tract-engine")]
+    {
+        crate::embed::resolve_repo(model).ok_or_else(|| {
+            ConstellationError::IndexGenerationUnavailable {
+                detail: format!("configured semantic model `{model}` is unsupported"),
+            }
+        })
+    }
+    #[cfg(not(feature = "tract-engine"))]
+    {
+        let _ = model;
+        Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "semantic search engine is unavailable".into(),
+        })
+    }
+}
+/// Count source-side artifact and section inputs for a filtered rooted capture.
+pub fn rooted_expected_semantic_rows(
+    basis: &super::read_selection::SelectedSourceBasis,
+    keys: &std::collections::HashSet<&str>,
+) -> Result<usize, ConstellationError> {
+    let model = rooted_semantic_model(basis)?;
+    let prefix = rooted_semantic_prefix(basis)?;
+    let repo = rooted_semantic_repository(&model)?;
+    let resolution = crate::embed::tokenizer::resolve_layout(repo);
+    let mut total = keys.len();
+    if let Some(tokenizer) = resolution.tokenizer() {
+        let budgets = crate::embed::tokenizer::TokenBudgets::resolve(&resolution.layout())
+            .map_err(|error| ConstellationError::IndexGenerationUnavailable {
+                detail: format!("invalid semantic layout: {error}"),
+            })?;
+        for artifact in basis.census().artifacts() {
+            if keys.contains(artifact.canonical_key.as_str()) {
+                let configured = artifact.as_ref().clone().into_configured(prefix);
+                total += super::capture::sections_for(&configured, tokenizer, &budgets)?.len();
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn rooted_semantic_predicates(
+    basis: &super::read_selection::SelectedSourceBasis,
+    profile: &str,
+    filter: &PinnedFilter,
+) -> Result<(String, String), ConstellationError> {
+    use super::publisher::escape_predicate_literal as quoted;
+    let manifest =
+        basis
+            .manifest()
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "the rooted capture has no verified vector generation".into(),
+            })?;
+    if manifest
+        .vector_repair_v1
+        .as_ref()
+        .is_some_and(|repair| repair.state != super::manifest::VectorRepairState::Completed)
+    {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "vector repair is incomplete; semantic results are unavailable".into(),
+        });
+    }
+    let descriptor =
+        basis
+            .descriptor()
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "the rooted capture has no verified descriptor".into(),
+            })?;
+    if descriptor.profile_id.as_deref() != Some(profile) {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "requested profile is not the verified served profile".into(),
+        });
+    }
+    if !basis.census().is_complete() {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "semantic search requires a complete canonical census".into(),
+        });
+    }
+    let model = rooted_semantic_model(basis)?;
+    let prefix = rooted_semantic_prefix(basis)?;
+    let repo = rooted_semantic_repository(&model)?;
+    let resolution = crate::embed::tokenizer::resolve_layout(repo);
+    let layout = resolution.layout();
+    let (config_digest, _) = basis.census().managed_digests(&layout.fingerprint());
+    if config_digest != manifest.config_digest {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail:
+                "captured configuration or section layout differs from the verified vector cache"
+                    .into(),
+        });
+    }
+    let previous: std::collections::HashMap<_, _> = manifest
+        .source_entries
+        .iter()
+        .map(|entry| (entry.canonical_key.as_str(), entry))
+        .collect();
+    if previous.len() != manifest.source_entries.len() {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "duplicate source bindings in vector generation".into(),
+        });
+    }
+    let mut artifacts = Vec::new();
+    let mut sections = Vec::new();
+    let budgets = if resolution.tokenizer().is_some() {
+        Some(
+            crate::embed::tokenizer::TokenBudgets::resolve(&layout).map_err(|error| {
+                ConstellationError::IndexGenerationUnavailable {
+                    detail: format!("invalid semantic layout: {error}"),
+                }
+            })?,
+        )
+    } else {
+        None
+    };
+    for artifact in basis.census().artifacts() {
+        let Some(entry) = previous.get(artifact.canonical_key.as_str()) else {
+            continue;
+        };
+        if entry.relative_path != artifact.relative_path
+            || filter
+                .kind
+                .as_ref()
+                .is_some_and(|kind| kind != &artifact.kind)
+            || filter
+                .status
+                .as_ref()
+                .is_some_and(|status| status != &artifact.status)
+        {
+            continue;
+        }
+        let configured = artifact.as_ref().clone().into_configured(prefix);
+        if entry.input_digest.as_deref() != Some(configured.input_digest.as_str()) {
+            continue;
+        }
+        artifacts.push(format!(
+            "(canonical_key = {} AND input_digest = {} AND incarnation = {} AND row_revision = {})",
+            quoted(&artifact.canonical_key),
+            quoted(&configured.input_digest),
+            entry.incarnation,
+            entry.row_revision,
+        ));
+        if let (Some(tokenizer), Some(budgets)) = (resolution.tokenizer(), budgets.as_ref()) {
+            for section in super::capture::sections_for(&configured, tokenizer, budgets)? {
+                sections.push(format!(
+                    "(canonical_key = {} AND parent_key = {} AND input_digest = {} AND incarnation = {} AND row_revision = {})",
+                    quoted(&section.canonical_key), quoted(&section.parent_key), quoted(&section.input_digest), entry.incarnation, entry.row_revision,
+                ));
+            }
+        }
+    }
+    let ready = format!(
+        "semantic_state = 'ready' AND profile_id = {}",
+        quoted(profile)
+    );
+    Ok((
+        ready_bound_semantic_predicate(&ready, &artifacts),
+        ready_bound_semantic_predicate(&ready, &sections),
+    ))
+}
+
+/// Count exact input-bound vectors on this basis's already-open confined tables.
+pub async fn count_rooted_semantic(
+    basis: &super::read_selection::SelectedSourceBasis,
+    profile: &str,
+) -> Result<usize, ConstellationError> {
+    let (artifacts, sections) =
+        rooted_semantic_predicates(basis, profile, &PinnedFilter::default())?;
+    let tables = basis
+        .tables()
+        .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+            detail: "verified confined vector tables are unavailable".into(),
+        })?;
+    Ok(tables.artifacts.count_rows_where(&artifacts).await?
+        + tables.sections.count_rows_where(&sections).await?)
+}
+
+/// Rank only exact current-input vectors from the retained, confined tables.
+pub async fn search_rooted_semantic(
+    basis: &super::read_selection::SelectedSourceBasis,
+    query_vector: &[f32],
+    profile: &str,
+    limit: usize,
+    filter: &PinnedFilter,
+) -> Result<SemanticSearchOutcome, ConstellationError> {
+    if limit == 0 {
+        return Err(ConstellationError::Io {
+            detail: "a semantic search with limit 0 cannot return anything".into(),
+        });
+    }
+    let (artifacts, sections) = rooted_semantic_predicates(basis, profile, filter)?;
+    let manifest =
+        basis
+            .manifest()
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "verified vector manifest is unavailable".into(),
+            })?;
+    let descriptor =
+        basis
+            .descriptor()
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "verified vector descriptor is unavailable".into(),
+            })?;
+    let tables = basis
+        .tables()
+        .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+            detail: "verified confined vector tables are unavailable".into(),
+        })?;
+    run_semantic_query(
+        &tables.artifacts,
+        &tables.sections,
+        manifest,
+        descriptor.effective_artifacts_version(manifest)?,
+        descriptor.effective_sections_version(manifest)?,
+        query_vector,
+        limit,
+        artifacts,
+        Some(sections),
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn search_semantic_at(
     index_root: &Path,
@@ -6101,6 +7522,32 @@ async fn search_semantic_at(
         (artifact_predicate, section_predicate)
     };
 
+    run_semantic_query(
+        &table,
+        &sections_table,
+        manifest,
+        artifacts_version,
+        sections_version,
+        query_vector,
+        limit,
+        artifact_predicate,
+        section_predicate,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_semantic_query(
+    table: &super::lance_tables::OpenedTable,
+    sections_table: &super::lance_tables::OpenedTable,
+    manifest: &GenerationManifest,
+    artifacts_version: u64,
+    sections_version: u64,
+    query_vector: &[f32],
+    limit: usize,
+    artifact_predicate: String,
+    section_predicate: Option<String>,
+) -> Result<SemanticSearchOutcome, ConstellationError> {
     let batches = table
         .nearest_embeddings(query_vector, &artifact_predicate, limit)
         .await?;
@@ -6479,7 +7926,8 @@ pub async fn get_pinned_artifact(
 /// The registry builds this for the index URI; constructing it here keeps the
 /// wrapper paired with the index the caller actually resolved, rather than
 /// with whatever a global happened to point at.
-fn inner_store_for(index_root: &Path) -> Arc<dyn object_store::ObjectStore> {
+#[cfg(test)]
+pub(super) fn inner_store_for(index_root: &Path) -> Arc<dyn object_store::ObjectStore> {
     // Root-anchored, not index-root-prefixed: lance addresses every object
     // by the absolute path the `file-object-store` URI carries, so the inner
     // store's own prefix must be the filesystem root for keys and files to
@@ -6521,6 +7969,514 @@ mod tests {
     use crate::workspace::ARTIFACT_DIRS;
     use tempfile::TempDir;
 
+    fn bound_capability(workspace: impl Into<PathBuf>) -> MaintainCapability {
+        let workspace = workspace.into().canonicalize().unwrap();
+        let mut budget = super::super::capture::CaptureBudget::default();
+        let root =
+            super::super::source_root::OpenedSourceRoot::open_registered(&workspace, &mut budget)
+                .unwrap();
+        MaintainCapability::from_opened_root(workspace, root).unwrap()
+    }
+
+    #[cfg(all(feature = "test-helpers", debug_assertions))]
+    #[test]
+    fn test_owner_guard_contends_and_releases() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().canonicalize().unwrap();
+        let mut budget = super::super::capture::CaptureBudget::default();
+        let root =
+            super::super::source_root::OpenedSourceRoot::open_registered(&workspace, &mut budget)
+                .unwrap();
+        let held =
+            hold_owner_for_test(&root, &workspace, std::time::Duration::from_secs(1)).unwrap();
+        assert!(
+            hold_owner_for_test(&root, &workspace, std::time::Duration::from_millis(20)).is_err()
+        );
+        drop(held);
+        assert!(hold_owner_for_test(&root, &workspace, std::time::Duration::from_secs(1)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn malformed_full_config_refuses_rooted_bootstrap_without_index_writes() {
+        let tmp = TempDir::new().unwrap();
+        for directory in ARTIFACT_DIRS {
+            std::fs::create_dir_all(tmp.path().join(directory)).unwrap();
+        }
+        let workspace = tmp.path().canonicalize().unwrap();
+        let config = b"integrity:\n  duplicate_threshold: 2\n";
+        std::fs::write(workspace.join("config.yaml"), config).unwrap();
+        let capability = bound_capability(workspace.clone());
+
+        let result = maintain_index(
+            &capability,
+            CaptureLimits::default(),
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await;
+
+        assert!(result.is_err(), "invalid full config must refuse bootstrap");
+        assert_eq!(
+            std::fs::read(workspace.join("config.yaml")).unwrap(),
+            config
+        );
+        assert!(
+            !workspace.join("lance").exists(),
+            "no marker, CURRENT, or table directory may be created"
+        );
+        for directory in ARTIFACT_DIRS {
+            assert_eq!(
+                std::fs::read_dir(workspace.join(directory))
+                    .unwrap()
+                    .count(),
+                0,
+                "source directory {directory} must remain unchanged",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rooted_bootstrap_does_not_follow_a_replaced_workspace_path() {
+        resume_admission();
+        let parent = TempDir::new().unwrap();
+        let selected = parent.path().join("selected");
+        std::fs::create_dir(&selected).unwrap();
+        for directory in ARTIFACT_DIRS {
+            std::fs::create_dir(selected.join(directory)).unwrap();
+        }
+        let original =
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Original\n---\nOriginal payload\n";
+        std::fs::write(selected.join("prds/original.md"), original).unwrap();
+        let capability = bound_capability(&selected);
+        let retained = parent.path().join("retained");
+        std::fs::rename(&selected, &retained).unwrap();
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::write(
+            selected.join("replacement-sentinel"),
+            b"replacement must stay untouched",
+        )
+        .unwrap();
+        let (view, _) = maintain_index(
+            &capability,
+            CaptureLimits::default(),
+            std::time::Instant::now() + std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.manifest.source_entries.len(), 1);
+        assert_eq!(
+            view.manifest.source_entries[0].source_digest,
+            super::super::sha256_hex(original.as_bytes())
+        );
+        assert!(retained.join("lance/CURRENT.json").exists());
+        assert!(!selected.join("lance").exists());
+        assert!(!selected.join(".lock").exists());
+        assert_eq!(
+            std::fs::read(selected.join("replacement-sentinel")).unwrap(),
+            b"replacement must stay untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_corrupt_current_is_never_replaced_by_bootstrap() {
+        resume_admission();
+        let tmp = workspace();
+        let capability = bound_capability(tmp.path());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        maintain_index(&capability, CaptureLimits::default(), deadline)
+            .await
+            .unwrap();
+        let current = capability.index_root().join("CURRENT.json");
+        let malformed = b"{corrupt CURRENT must remain";
+        std::fs::write(&current, malformed).unwrap();
+        let source = std::fs::read(capability.workspace().join("prds/PRD-001-auth.md")).unwrap();
+        let error = maintain_index(&capability, CaptureLimits::default(), deadline)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ConstellationError::IndexGenerationUnavailable { .. }
+        ));
+        assert_eq!(std::fs::read(current).unwrap(), malformed);
+        assert_eq!(
+            std::fs::read(capability.workspace().join("prds/PRD-001-auth.md")).unwrap(),
+            source
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_layout_bootstrap_refuses_a_legacy_index_under_its_owner() {
+        resume_admission();
+        let tmp = workspace();
+        let capability = bound_capability(tmp.path());
+        std::fs::create_dir(capability.index_root()).unwrap();
+        let marker = capability
+            .index_root()
+            .join(crate::db::migrate::IDENTITY_V5_MARKER_FILE);
+        std::fs::write(&marker, b"legacy identity sentinel").unwrap();
+        let error = maintain_index(
+            &capability,
+            CaptureLimits::default(),
+            std::time::Instant::now() + std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ConstellationError::IndexProtocolMismatch { .. }
+        ));
+        assert_eq!(std::fs::read(marker).unwrap(), b"legacy identity sentinel");
+        assert!(!capability.index_root().join("CURRENT.json").exists());
+        assert!(
+            !capability
+                .index_root()
+                .join("constellation/PROTOCOL.json")
+                .exists()
+        );
+    }
+
+    #[cfg(feature = "semantic-search")]
+    #[test]
+    fn concurrent_initial_profile_claims_preserve_the_winning_space() {
+        resume_admission();
+        let tmp = workspace();
+        let capability = bound_capability(tmp.path());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(maintain_index(
+                &capability,
+                CaptureLimits::default(),
+                deadline,
+            ))
+            .unwrap();
+        let first = test_profile(2000);
+        let mut second = first.clone();
+        second.weights_revision = "a-different-space".into();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [first.clone(), second.clone()]
+            .into_iter()
+            .map(|profile| {
+                let capability = capability.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let outcome = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(claim_initial_embedding_profile(
+                            &capability,
+                            &profile,
+                            deadline,
+                        ));
+                    (profile.profile_id(), outcome)
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|(_, result)| matches!(result, Ok(true)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|(_, result)| matches!(
+                    result,
+                    Err(ConstellationError::ProfileIncompatible { .. })
+                ))
+                .count(),
+            1
+        );
+        let winner = outcomes
+            .iter()
+            .find(|(_, result)| matches!(result, Ok(true)))
+            .unwrap()
+            .0
+            .as_str();
+        let current = storage::read_current(capability.index_root())
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.profile_id.as_deref(), Some(winner));
+    }
+
+    #[cfg(feature = "semantic-search")]
+    #[tokio::test]
+    async fn partial_completion_is_durable_and_bad_later_vectors_cannot_half_publish() {
+        resume_admission();
+        let tmp = linked_workspace();
+        let capability = bound_capability(tmp.path());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        maintain_index(&capability, CaptureLimits::default(), deadline)
+            .await
+            .unwrap();
+        let prepared = prepare_embedding_batch(&capability, &test_profile(2000), deadline)
+            .await
+            .unwrap();
+        assert!(prepared.inputs.len() >= 2);
+        let first = super::super::jobs::ComputedEmbedding {
+            job: prepared.inputs[0].job.clone(),
+            vector: vec![0.25; super::super::lance_tables::EMBEDDING_DIM as usize],
+        };
+        let mut invalid = super::super::jobs::ComputedEmbedding {
+            job: prepared.inputs[1].job.clone(),
+            vector: first.vector.clone(),
+        };
+        invalid.vector[0] = f32::NAN;
+        let before = storage::read_current(capability.index_root())
+            .unwrap()
+            .unwrap();
+        let malformed = [first.clone(), invalid];
+        assert!(matches!(
+            complete_embedding_batch(&capability, &prepared, &malformed, deadline).await,
+            Err(ConstellationError::ModelUnavailable { .. })
+        ));
+        assert_eq!(
+            storage::read_current(capability.index_root())
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        let outcome = complete_embedding_batch(
+            &capability,
+            &prepared,
+            std::slice::from_ref(&first),
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.published.as_slice(),
+            std::slice::from_ref(&first.job.canonical_key)
+        );
+        let after = storage::read_current(capability.index_root())
+            .unwrap()
+            .unwrap();
+        let manifest = storage::read_manifest(capability.index_root(), &after).unwrap();
+        assert!(pending_job(&manifest.pending_jobs, &first.job.canonical_key).is_none());
+        for input in &prepared.inputs[1..] {
+            assert_eq!(
+                pending_job(&manifest.pending_jobs, &input.job.canonical_key),
+                Some(&input.job)
+            );
+        }
+        let late = complete_embedding_batch(
+            &capability,
+            &prepared,
+            std::slice::from_ref(&first),
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert!(late.published.is_empty());
+        assert_eq!(late.stale, [first.job.canonical_key]);
+        assert_eq!(
+            storage::read_current(capability.index_root())
+                .unwrap()
+                .unwrap(),
+            after
+        );
+    }
+
+    #[cfg(feature = "semantic-search")]
+    #[tokio::test]
+    async fn completion_after_a_canonical_edit_keeps_the_exact_pending_attempt() {
+        resume_admission();
+        let tmp = workspace();
+        let capability = bound_capability(tmp.path());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        maintain_index(&capability, CaptureLimits::default(), deadline)
+            .await
+            .unwrap();
+        let prepared = prepare_embedding_batch(&capability, &test_profile(2000), deadline)
+            .await
+            .unwrap();
+        let input = prepared
+            .inputs
+            .iter()
+            .find(|input| input.job.canonical_key == "PRD-001")
+            .unwrap();
+        let before = storage::read_current(capability.index_root())
+            .unwrap()
+            .unwrap();
+        std::fs::write(capability.workspace().join("prds/PRD-001-auth.md"),
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Changed\n---\nDifferent inference bytes\n").unwrap();
+        let result = super::super::jobs::ComputedEmbedding {
+            job: input.job.clone(),
+            vector: vec![0.25; super::super::lance_tables::EMBEDDING_DIM as usize],
+        };
+        let outcome = complete_embedding_batch(&capability, &prepared, &[result], deadline)
+            .await
+            .unwrap();
+        assert!(outcome.published.is_empty());
+        assert_eq!(outcome.stale, ["PRD-001"]);
+        let current = storage::read_current(capability.index_root())
+            .unwrap()
+            .unwrap();
+        assert_eq!(current, before);
+        let manifest = storage::read_manifest(capability.index_root(), &current).unwrap();
+        assert_eq!(
+            pending_job(&manifest.pending_jobs, "PRD-001"),
+            Some(&input.job)
+        );
+    }
+
+    #[cfg(feature = "semantic-search")]
+    #[tokio::test]
+    async fn every_ordinary_publication_preserves_quarantine_and_section_retry_tokens() {
+        let cache = TempDir::new().unwrap();
+        let snapshot = cache
+            .path()
+            .join(format!(
+                "models--{}",
+                super::super::jobs::DEFAULT_MODEL_REPO.replace('/', "--")
+            ))
+            .join("snapshots/rev-fixture");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        crate::embed::tokenizer::testing::write_snapshot(&snapshot, 2000).unwrap();
+        crate::embed::tokenizer::with_test_layout_cache(cache.path().to_path_buf(), async {
+            resume_admission();
+            let tmp = linked_workspace();
+            let capability = bound_capability(tmp.path());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            maintain_index(&capability, CaptureLimits::default(), deadline)
+                .await
+                .unwrap();
+            let profile = test_profile(2000);
+            let old = prepare_embedding_batch(&capability, &profile, deadline)
+                .await
+                .unwrap();
+            let old_artifact = old
+                .inputs
+                .iter()
+                .find(|input| input.job.canonical_key == "PRD-001")
+                .unwrap();
+            super::super::runtime::quarantine_vector_repair(&capability, deadline)
+                .await
+                .unwrap();
+            let descriptor = storage::read_current(capability.index_root())
+                .unwrap()
+                .unwrap();
+            let quarantined = storage::read_manifest(capability.index_root(), &descriptor).unwrap();
+            let record = quarantined.vector_repair_v1.clone().unwrap();
+            let new_job = pending_job(&quarantined.pending_jobs, "PRD-001")
+                .unwrap()
+                .clone();
+            assert_ne!(
+                new_job.captured_input_ref,
+                old_artifact.job.captured_input_ref
+            );
+            let prepared = prepare_embedding_batch(&capability, &profile, deadline)
+                .await
+                .unwrap();
+            assert!(prepared.inputs.iter().all(|input| {
+                super::super::jobs::section_parent_key(&input.job.canonical_key).is_some()
+            }));
+            let section = prepared
+                .inputs
+                .first()
+                .expect("the tokenizer fixture must admit section work");
+            let failure = fail_embedding_batch(
+                &capability,
+                &prepared,
+                std::slice::from_ref(&section.job),
+                "controlled failure",
+                deadline,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                failure.failed.as_slice(),
+                std::slice::from_ref(&section.job.canonical_key)
+            );
+            let after = storage::read_current(capability.index_root())
+                .unwrap()
+                .unwrap();
+            let failed = storage::read_manifest(capability.index_root(), &after).unwrap();
+            assert_eq!(failed.vector_repair_v1.as_ref(), Some(&record));
+            assert_eq!(pending_job(&failed.pending_jobs, "PRD-001"), Some(&new_job));
+            let retry_job = pending_job(&failed.pending_jobs, &section.job.canonical_key)
+                .unwrap()
+                .clone();
+            assert_eq!(retry_job.attempt, section.job.attempt + 1);
+            assert_eq!(retry_job.captured_input_ref, section.job.captured_input_ref);
+            let stale = super::super::jobs::ComputedEmbedding {
+                job: old_artifact.job.clone(),
+                vector: vec![0.25; super::super::lance_tables::EMBEDDING_DIM as usize],
+            };
+            let outcome = complete_embedding_batch(&capability, &old, &[stale], deadline)
+                .await
+                .unwrap();
+            assert!(outcome.published.is_empty());
+            assert_eq!(outcome.stale, ["PRD-001"]);
+            assert!(
+                !claim_initial_embedding_profile(&capability, &profile, deadline)
+                    .await
+                    .unwrap()
+            );
+            let unchanged = storage::read_current(capability.index_root())
+                .unwrap()
+                .unwrap();
+            let unchanged = storage::read_manifest(capability.index_root(), &unchanged).unwrap();
+            assert_eq!(unchanged.vector_repair_v1.as_ref(), Some(&record));
+            assert_eq!(
+                pending_job(&unchanged.pending_jobs, &section.job.canonical_key),
+                Some(&retry_job)
+            );
+            std::fs::write(
+                capability.workspace().join("prds/PRD-001-auth.md"),
+                "---\nid: PRD-001\nkind: prd\nstatus: active\ntitle: Auth\n---\n\nBody.\n",
+            )
+            .unwrap();
+            let (reconciled, _) = maintain_index(&capability, CaptureLimits::default(), deadline)
+                .await
+                .unwrap();
+            let updated = reconciled.manifest.vector_repair_v1.as_ref().unwrap();
+            assert_eq!(updated.repair_id, record.repair_id);
+            assert_eq!(updated.baseline, record.baseline);
+            assert_eq!(
+                updated.members["PRD-001"].state,
+                super::super::manifest::VectorRepairMemberState::Superseded
+            );
+            assert!(pending_job(&reconciled.manifest.pending_jobs, "PRD-001").is_none());
+            for (key, member) in &record.members {
+                if key != "PRD-001" {
+                    assert_eq!(&updated.members[key], member);
+                }
+            }
+        })
+        .await;
+    }
+
+    #[test]
+    fn maintenance_capability_requires_an_explicit_matching_opened_root() {
+        let first = TempDir::new().unwrap();
+        let second = TempDir::new().unwrap();
+        let path = first.path().canonicalize().unwrap();
+        let other = second.path().canonicalize().unwrap();
+        let mut budget = super::super::capture::CaptureBudget::default();
+        let root = super::super::source_root::OpenedSourceRoot::open_registered(&path, &mut budget)
+            .unwrap();
+        assert!(
+            MaintainCapability::for_strict_maintenance(&path)
+                .opened_root()
+                .is_err()
+        );
+        assert!(MaintainCapability::from_opened_root(&other, root.clone()).is_err());
+        let bound = MaintainCapability::from_opened_root(&path, root).unwrap();
+        assert!(bound.opened_root().unwrap().matches_request(&path));
+        assert_eq!(bound, bound.clone());
+        assert_ne!(bound, MaintainCapability::for_strict_maintenance(&path));
+    }
+
     #[test]
     fn exact_edges_reject_equal_size_wrong_set_and_duplicates() {
         let edge = |target: &str| {
@@ -6561,16 +8517,303 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rooted_lexical_reads_selected_census_without_publishing_or_faking_generation() {
+        let tmp = workspace();
+        let root = tmp.path().canonicalize().unwrap();
+        let basis = open_rooted_canonical_read(&root, CaptureLimits::default())
+            .await
+            .unwrap();
+        std::fs::write(
+            root.join("prds/PRD-001-auth.md"),
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: New title\n---\n\nNew body.\n",
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let old = search_rooted_lexical(&basis, "Auth", 10, &PinnedFilter::default(), deadline)
+            .await
+            .unwrap();
+        assert_eq!(old.hits.len(), 1);
+        assert_eq!(old.hits[0].title, "Auth");
+        assert!(old.generation_id.is_none());
+        assert!(old.hits[0].semantic_state.is_none());
+        let filtered = search_rooted_lexical(
+            &basis,
+            "Auth",
+            10,
+            &PinnedFilter {
+                kind: Some("adr".into()),
+                status: None,
+            },
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert!(filtered.hits.is_empty());
+        let fresh = open_rooted_canonical_read(&root, CaptureLimits::default())
+            .await
+            .unwrap();
+        let result =
+            search_rooted_lexical(&fresh, "New title", 10, &PinnedFilter::default(), deadline)
+                .await
+                .unwrap();
+        assert_eq!(result.hits[0].title, "New title");
+        assert!(!root.join("lance").exists());
+    }
+
+    #[tokio::test]
+    async fn rooted_canonical_read_exposes_fresh_metadata_without_creating_index() {
+        let tmp = workspace();
+        let root = tmp.path().canonicalize().unwrap();
+        let path = root.join("prds/PRD-001-auth.md");
+        let basis = open_rooted_canonical_read(&root, CaptureLimits::default())
+            .await
+            .unwrap();
+        std::fs::write(
+            &path,
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Changed\n---\nchanged\n",
+        )
+        .unwrap();
+        assert_eq!(basis.census().artifact("PRD-001").unwrap().title, "Auth");
+        let records = basis.coverage_records().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].title, "Auth");
+        assert!(records[0].body.contains("Body."));
+        assert!(!basis.is_persisted());
+        assert!(basis.config_error().is_none());
+        assert!(!root.join("lance").exists());
+    }
+
+    #[tokio::test]
+    async fn canonical_resolver_preserves_collision_and_alias_candidates() {
+        use super::super::capture::{CaptureBudget, capture_canonical_census_at_with_budget};
+        use super::super::source_root::OpenedSourceRoot;
+        let tmp = workspace();
+        let root = tmp.path().canonicalize().unwrap();
+        for (name, id, slug, title) in [
+            ("PRD-002-a.md", "PRD-002", "prd-shared-key", "First"),
+            ("PRD-003-b.md", "PRD-003", "prd-shared-key", "Second"),
+        ] {
+            std::fs::write(root.join("prds").join(name), format!(
+                "---\nid: {id}\nkind: prd\nstatus: draft\ntitle: {title}\nslug: {slug}\n---\nBody\n"
+            )).unwrap();
+        }
+        let request = CaptureRequest::new(&root);
+        let mut budget = CaptureBudget::default();
+        let opened = OpenedSourceRoot::open_registered(&root, &mut budget).unwrap();
+        let canonical = capture_canonical_census_at_with_budget(
+            &request,
+            CaptureLimits::default(),
+            &mut budget,
+            &opened,
+        )
+        .await
+        .unwrap();
+        let legacy = capture_source(&request, CaptureLimits::default())
+            .await
+            .unwrap();
+        for selector in ["prd-shared-key", "PRD-999"] {
+            assert_eq!(
+                resolve_canonical_diagnostic_artifact(&canonical, selector),
+                resolve_diagnostic_artifact(&legacy, selector),
+            );
+        }
+        assert!(matches!(
+            resolve_canonical_diagnostic_artifact(&canonical, "prd-shared-key"),
+            Err(crate::artifact::canonical_key::ResolveError::ConflictingCanonicalKey { key, candidates })
+                if key == "prd-shared-key" && candidates.len() == 2
+        ));
+        let alias_root = workspace();
+        std::fs::write(
+            alias_root.path().join("prds/PRD-004-c.md"),
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Alias\nslug: prd-unique-key\n---\nBody\n",
+        )
+        .unwrap();
+        let mut alias_budget = CaptureBudget::default();
+        let alias_opened =
+            OpenedSourceRoot::open_registered(alias_root.path(), &mut alias_budget).unwrap();
+        let alias_capture = capture_canonical_census_at_with_budget(
+            &CaptureRequest::new(alias_root.path()),
+            CaptureLimits::default(),
+            &mut alias_budget,
+            &alias_opened,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolve_canonical_diagnostic_artifact(&alias_capture, "prd-unique-key")
+                .unwrap()
+                .unwrap()
+                .relative_path,
+            std::path::Path::new("prds/PRD-004-c.md"),
+        );
+        assert!(matches!(
+            resolve_canonical_diagnostic_artifact(&alias_capture, "PRD-001"),
+            Err(crate::artifact::canonical_key::ResolveError::Ambiguous {
+                candidates, ..
+            }) if candidates.iter().map(|candidate| candidate.relative_path.as_path()).collect::<Vec<_>>()
+                == [
+                    std::path::Path::new("prds/PRD-001-auth.md"),
+                    std::path::Path::new("prds/PRD-004-c.md"),
+                ]
+        ));
+        std::fs::write(root.join("prds/broken.md"), "---\nid: [unclosed\n").unwrap();
+        let mut budget = CaptureBudget::default();
+        let opened = OpenedSourceRoot::open_registered(&root, &mut budget).unwrap();
+        let incomplete = capture_canonical_census_at_with_budget(
+            &request,
+            CaptureLimits::default(),
+            &mut budget,
+            &opened,
+        )
+        .await
+        .unwrap();
+        assert!(incomplete.diagnostic_inventory().is_none());
+        assert!(matches!(
+            resolve_canonical_diagnostic_artifact(&incomplete, "prd-unique-key"),
+            Err(crate::artifact::canonical_key::ResolveError::IncompleteCapture { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn admission_rejects_input_not_matching_captured_digest() {
+        let tmp = workspace();
+        let captured = capture_source(&CaptureRequest::new(tmp.path()), CaptureLimits::default())
+            .await
+            .unwrap();
+        let artifact = &captured.artifacts[0];
+        let (binding, text) = admitted_binding_and_input(
+            &captured,
+            &artifact.canonical_key,
+            "profile",
+            captured.body_prefix_chars,
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::sha256_hex(text.as_bytes()),
+            binding.input_digest
+        );
+        assert!(
+            admitted_binding_and_input(&captured, &artifact.canonical_key, "profile", 0,).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_read_keeps_original_unknown_frontmatter() {
+        resume_admission();
+        let tmp = workspace();
+        let root = tmp.path().canonicalize().unwrap();
+        let path = root.join("prds/PRD-001-auth.md");
+        std::fs::write(&path, "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Auth\naffected_files:\n  - before.rs\n---\nBody\n").unwrap();
+        let capability = bound_capability(root.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        maintain_index(&capability, CaptureLimits::default(), deadline)
+            .await
+            .unwrap();
+        let read = open_workspace_read(&root, None, CaptureLimits::default())
+            .await
+            .unwrap();
+        assert!(read.is_persisted());
+        std::fs::write(&path, "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Auth\naffected_files:\n  - after.rs\n---\nBody\n").unwrap();
+        assert_eq!(
+            read.captured_frontmatter("PRD-001").unwrap()["affected_files"]
+                .as_sequence()
+                .unwrap()[0]
+                .as_str(),
+            Some("before.rs"),
+        );
+    }
+
+    #[cfg(feature = "semantic-search")]
+    #[tokio::test]
+    async fn initial_profile_claim_is_absent_or_identical() {
+        resume_admission();
+        let tmp = workspace();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut budget = super::super::capture::CaptureBudget::default();
+        let opened =
+            super::super::source_root::OpenedSourceRoot::open_registered(&root, &mut budget)
+                .unwrap();
+        let capability = MaintainCapability::from_opened_root(root, opened).unwrap();
+        let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
+        maintain_index(&capability, CaptureLimits::default(), deadline())
+            .await
+            .unwrap();
+        let first = test_profile(2000);
+        let mut other = first.clone();
+        other.weights_revision = "different-verified-revision".into();
+        assert!(
+            claim_initial_embedding_profile(&capability, &first, deadline())
+                .await
+                .unwrap()
+        );
+        let committed = storage::read_current(capability.index_root())
+            .unwrap()
+            .unwrap();
+        assert!(
+            !claim_initial_embedding_profile(&capability, &first, deadline())
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            claim_initial_embedding_profile(&capability, &other, deadline()).await,
+            Err(ConstellationError::ProfileIncompatible { .. })
+        ));
+        let after = storage::read_current(capability.index_root())
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, committed);
+        assert_eq!(
+            after.profile_id.as_deref(),
+            Some(first.profile_id().as_str())
+        );
+    }
+
+    #[cfg(feature = "semantic-search")]
+    #[tokio::test]
+    async fn profile_claim_rejects_source_movement_without_changing_current() {
+        resume_admission();
+        let tmp = workspace();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut budget = super::super::capture::CaptureBudget::default();
+        let opened =
+            super::super::source_root::OpenedSourceRoot::open_registered(&root, &mut budget)
+                .unwrap();
+        let capability = MaintainCapability::from_opened_root(&root, opened).unwrap();
+        let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
+        maintain_index(&capability, CaptureLimits::default(), deadline())
+            .await
+            .unwrap();
+        let before = storage::read_current(capability.index_root())
+            .unwrap()
+            .unwrap();
+        let path = root.join("prds/PRD-001-auth.md");
+        let changed =
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Changed\n---\n\nChanged body.\n";
+        std::fs::write(&path, changed).unwrap();
+        assert!(matches!(
+            claim_initial_embedding_profile(&capability, &test_profile(512), deadline()).await,
+            Err(ConstellationError::SourceUnavailable { .. })
+        ));
+        assert_eq!(
+            storage::read_current(capability.index_root())
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), changed);
+    }
+
+    #[tokio::test]
     async fn repair_refuses_unknown_transaction_on_repeated_calls() {
         let tmp = workspace();
         let root = tmp.path().canonicalize().unwrap();
         let artifact = root.join("prds/PRD-001-auth.md");
         let before = std::fs::read(&artifact).unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root);
+        let capability = bound_capability(root);
         for _ in 0..2 {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             assert!(
-                reconcile_identity_repair(&capability, "missing-transaction", deadline)
+                reconcile_identity_repair(&capability, "missing-transaction", None, deadline)
                     .await
                     .is_err()
             );
@@ -6589,22 +8832,10 @@ mod tests {
         let original = root.join("prds/PRD-001-auth.md");
         let duplicate = root.join("prds/PRD-001-copy.md");
         std::fs::copy(&original, &duplicate).unwrap();
-        match ensure_ordinary_mutation_allowed(&root).unwrap_err() {
-            ConstellationError::Resolve(
-                crate::artifact::canonical_key::ResolveError::ConflictingCanonicalKey {
-                    key,
-                    candidates,
-                },
-            ) => {
-                assert_eq!(key, "PRD-001");
-                assert_eq!(candidates.len(), 2);
-                assert!(candidates.iter().any(|candidate| candidate.relative_path
-                    == std::path::Path::new("prds/PRD-001-auth.md")));
-                assert!(candidates.iter().any(|candidate| candidate.relative_path
-                    == std::path::Path::new("prds/PRD-001-copy.md")));
-            }
-            error => panic!("expected structured conflict, got {error:?}"),
-        }
+        assert!(matches!(
+            ensure_ordinary_mutation_allowed(&root),
+            Err(ConstellationError::SourceUnavailable { .. })
+        ));
         match resolve_workspace_selector_with_permit(&root, &guard, "PRD-001")
             .await
             .unwrap_err()
@@ -6624,6 +8855,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(complete_census.conflict_artifacts.len(), 2);
+        assert_eq!(
+            complete_census
+                .conflict_artifacts
+                .iter()
+                .map(|artifact| artifact.relative_path.as_str())
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["prds/PRD-001-auth.md", "prds/PRD-001-copy.md",]
+                .into_iter()
+                .collect(),
+        );
         assert!(complete_census.diagnostic_inventory().is_some());
         assert!(
             open_workspace_read_with_permit(&root, &guard)
@@ -6682,7 +8923,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let workspace = crate::workspace::init::init_workspace(&root, "repair-test").unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(workspace.clone());
+        let capability = bound_capability(workspace.clone());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         // The old pin contains one would-be claimant; after the second arrives
         // it is not a valid representative of the restored collision.
@@ -6754,7 +8995,7 @@ mod tests {
         );
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        reconcile_identity_repair(&capability, &outcome.transaction_id, deadline)
+        reconcile_identity_repair(&capability, &outcome.transaction_id, None, deadline)
             .await
             .unwrap();
         assert_eq!(
@@ -6824,7 +9065,7 @@ mod tests {
         for _ in 0..2 {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
             assert!(
-                reconcile_identity_repair(&capability, &outcome.transaction_id, deadline)
+                reconcile_identity_repair(&capability, &outcome.transaction_id, None, deadline)
                     .await
                     .is_err()
             );
@@ -6843,7 +9084,7 @@ mod tests {
         }
         std::fs::write(&path, &postimage).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        reconcile_identity_repair(&capability, &outcome.transaction_id, deadline)
+        reconcile_identity_repair(&capability, &outcome.transaction_id, None, deadline)
             .await
             .unwrap();
         assert_eq!(
@@ -6858,7 +9099,7 @@ mod tests {
                 .is_ok()
         );
         assert!(
-            reconcile_identity_repair(&capability, &outcome.transaction_id, deadline)
+            reconcile_identity_repair(&capability, &outcome.transaction_id, None, deadline)
                 .await
                 .is_err()
         );
@@ -6887,9 +9128,10 @@ mod tests {
                 .is_err()
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let result = reconcile_identity_repair(&capability, &outcome.transaction_id, deadline)
-            .await
-            .unwrap();
+        let result =
+            reconcile_identity_repair(&capability, &outcome.transaction_id, None, deadline)
+                .await
+                .unwrap();
         let RepairReconcileOutcome::RollbackDiagnostic {
             proof,
             conflicts,
@@ -6984,25 +9226,43 @@ mod tests {
             }
             error => panic!("expected structured conflicting key, got {error:?}"),
         }
-        let federated = super::super::federation::federated_get(
+        let strict = super::super::federation::federated_get(
             &[super::super::federation::SourceSpec::new(workspace)],
             &conflicts[0].canonical_key,
             super::super::federation::QueryMode::Strict,
         )
         .await
-        .unwrap();
-        match federated.result {
+        .expect("a captured identity conflict must remain a typed resolution result");
+        assert!(!strict.read.partial);
+        assert!(strict.read.failures.is_empty());
+        assert_eq!(strict.read.sources.len(), 1);
+        assert!(!strict.read.sources[0].source_id.is_empty());
+        let source_prefix = std::path::Path::new(&strict.read.sources[0].source_id);
+        match strict.result {
             super::super::federation::FederatedGetResult::ResolveError(
                 crate::artifact::canonical_key::ResolveError::ConflictingCanonicalKey {
+                    key,
                     candidates,
-                    ..
                 },
             ) => {
+                assert_eq!(key, conflicts[0].canonical_key);
                 assert_eq!(candidates.len(), 2);
-                assert_eq!(candidates[0].title, "First");
-                assert_eq!(candidates[1].title, "Second");
+                for (title, relative_path) in [
+                    ("First", "prds/PRD-001-a.md"),
+                    ("Second", "prds/PRD-001-b.md"),
+                ] {
+                    assert!(
+                        candidates.iter().any(|candidate| {
+                            candidate.canonical_key == key
+                                && candidate.title == title
+                                && candidate.relative_path.strip_prefix(source_prefix).ok()
+                                    == Some(std::path::Path::new(relative_path))
+                        }),
+                        "missing source-qualified conflict {relative_path}: {candidates:?}"
+                    );
+                }
             }
-            result => panic!("federated pinned get lost conflict candidates: {result:?}"),
+            other => panic!("expected a typed rollback identity conflict, got {other:?}"),
         }
         let unique = get_pinned_artifact(capability.index_root(), "PRD-002")
             .await
@@ -7054,7 +9314,7 @@ mod tests {
         let next = apply_repair_plan(workspace, &plan).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         assert!(matches!(
-            reconcile_identity_repair(&capability, &next.transaction_id, deadline)
+            reconcile_identity_repair(&capability, &next.transaction_id, None, deadline)
                 .await
                 .unwrap(),
             RepairReconcileOutcome::Healthy(_)
@@ -7085,7 +9345,7 @@ mod tests {
         std::fs::write(&invalid, b"\xff\xfe").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         assert!(
-            reconcile_identity_repair(&capability, &outcome.transaction_id, deadline)
+            reconcile_identity_repair(&capability, &outcome.transaction_id, None, deadline)
                 .await
                 .is_err()
         );
@@ -7104,7 +9364,7 @@ mod tests {
         assert_eq!(std::fs::read(&invalid).unwrap(), b"\xff\xfe");
         std::fs::remove_file(&invalid).unwrap();
         assert!(matches!(
-            reconcile_identity_repair(&capability, &outcome.transaction_id, deadline)
+            reconcile_identity_repair(&capability, &outcome.transaction_id, None, deadline)
                 .await
                 .unwrap(),
             RepairReconcileOutcome::RollbackDiagnostic { .. }
@@ -7118,10 +9378,9 @@ mod tests {
             return;
         };
         let transaction = std::env::var("FORGEPLAN_DIAGNOSTIC_CRASH_TRANSACTION").unwrap();
-        let capability =
-            MaintainCapability::for_strict_maintenance(std::path::PathBuf::from(workspace));
+        let capability = bound_capability(std::path::PathBuf::from(workspace));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let _ = reconcile_identity_repair(&capability, &transaction, deadline).await;
+        let _ = reconcile_identity_repair(&capability, &transaction, None, deadline).await;
         panic!("fault child must be killed at the acknowledged CURRENT barrier");
     }
 
@@ -7202,7 +9461,7 @@ mod tests {
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         assert!(matches!(
-            reconcile_identity_repair(&capability, &outcome.transaction_id, deadline)
+            reconcile_identity_repair(&capability, &outcome.transaction_id, None, deadline)
                 .await
                 .unwrap(),
             RepairReconcileOutcome::RollbackDiagnostic { .. }
@@ -7226,7 +9485,7 @@ mod tests {
             )
         };
         std::fs::write(&path, source("ADR-002")).unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let (published, _) = maintain_index(&capability, CaptureLimits::default(), deadline)
             .await
@@ -7349,8 +9608,7 @@ mod tests {
         tmp: &TempDir,
     ) -> (Arc<CapturedSourceView>, Arc<GenerationManifest>) {
         resume_admission();
-        let capability =
-            MaintainCapability::for_strict_maintenance(tmp.path().canonicalize().unwrap());
+        let capability = bound_capability(tmp.path().canonicalize().unwrap());
         let (published, _) = maintain_index(
             &capability,
             CaptureLimits::default(),
@@ -7399,8 +9657,7 @@ mod tests {
     #[tokio::test]
     async fn a_published_workspace_is_migrated() {
         let tmp = workspace();
-        let capability =
-            MaintainCapability::for_strict_maintenance(tmp.path().canonicalize().unwrap());
+        let capability = bound_capability(tmp.path().canonicalize().unwrap());
         maintain_index(
             &capability,
             CaptureLimits::default(),
@@ -7805,17 +10062,34 @@ mod tests {
         );
     }
 
+    fn rebind_registry(
+        workspace: &Path,
+    ) -> (super::super::registry::ConstellationRegistry, String) {
+        use super::super::registry::{self, SourceRole};
+        let mut registry = registry::ConstellationRegistry::default();
+        registry::create(&mut registry, "test").unwrap();
+        let previous =
+            registry::add_source(&mut registry, "test", workspace, SourceRole::Required).unwrap();
+        (registry, previous)
+    }
+
+    fn rebind_deadline() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(120)
+    }
+
     #[cfg(not(unix))]
-    #[test]
-    fn rebind_refuses_before_creating_an_owner_on_unsupported_platforms() {
+    #[tokio::test]
+    async fn rebind_refuses_before_creating_an_owner_on_unsupported_platforms() {
+        use super::super::registry::rebind_source;
         let tmp = workspace();
-        let root = tmp.path().join("lance");
+        let (mut registry, old) = rebind_registry(tmp.path());
+        let target = rebind_source(&mut registry, "test", &old, tmp.path()).unwrap();
         let before: std::collections::BTreeSet<_> = std::fs::read_dir(tmp.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert!(matches!(
-            rebind_index_identity(&root),
+            rebind_index_identity(&target, false, rebind_deadline()).await,
             Err(ConstellationError::UnsupportedIndexFilesystem { .. })
         ));
         let after: std::collections::BTreeSet<_> = std::fs::read_dir(tmp.path())
@@ -7823,89 +10097,276 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(before, after);
-        assert!(!root.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rebind_of_a_root_with_no_marker_rewrites_nothing() {
-        let tmp = workspace();
-        let root = tmp.path().canonicalize().unwrap().join("lance");
-        // The index root itself need not exist — the owner lock lives in
-        // the (existing) canonical parent, and there is no marker to move.
-        assert_eq!(rebind_index_identity(&root).unwrap(), None);
-        assert_eq!(
-            super::super::storage::read_marker(&root).unwrap(),
-            IndexProtocolState::Uninitialized,
-            "a fresh workspace mints its own identity at first publish"
-        );
+        assert!(!tmp.path().join("lance").exists());
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn rebind_rewrites_a_moved_marker_and_burns_an_epoch() {
+    async fn rebind_of_a_root_with_no_marker_rewrites_nothing() {
+        use super::super::registry::rebind_source;
         let tmp = workspace();
-        // The root must exist for the marker to exist, and an existing root
-        // is classified component-wise — a TempDir's uncanonicalized `/var`
-        // is itself a symlink on macOS, so the canonical spelling is used.
-        let base = tmp.path().canonicalize().unwrap();
-        let root = base.join("lance");
-        let barrier = barrier_for(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let (mut registry, old) = rebind_registry(tmp.path());
+        let target = rebind_source(&mut registry, "test", &old, tmp.path()).unwrap();
+        assert_eq!(
+            rebind_index_identity(&target, false, rebind_deadline())
+                .await
+                .unwrap(),
+            RebindIndexOutcome::NoMarker
+        );
+        assert!(!tmp.path().join("lance").exists());
+    }
 
-        // The marker an index carries after its checkout moved: it still
-        // claims the identity of the old location.
-        let old_root = tmp.path().join("old-home").join("lance");
-        let old_bound = path_bound_checkout_id(&old_root);
-        let new_bound = path_bound_checkout_id(&root);
-        assert_ne!(old_bound, new_bound);
-        let marker = ProtocolMarker {
-            protocol_version: crate::constellation::FORMAT_VERSION,
-            state: BootstrapState::Active,
-            index_epoch: 1,
-            checkout_id: old_bound.clone(),
-            table_names: ProtocolMarker::active_table_names(),
-            storage_scheme: STORAGE_SCHEME_FILE_OBJECT_STORE.to_string(),
-            bootstrap_attempt: 2,
-        };
-        super::super::storage::write_marker(&root, &marker, barrier.as_ref()).unwrap();
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rebind_resumes_from_each_durable_boundary_without_advancing_twice() {
+        use super::super::registry::rebind_source;
+        resume_admission();
+        for (boundary, ordinary_retry) in [
+            ("before_rebind_marker", false),
+            ("after_rebind_marker", false),
+            ("after_rebind_current", false),
+            ("after_rebind_current", true),
+        ] {
+            let tmp = workspace();
+            let holder = TempDir::new().unwrap();
+            let moved = holder.path().join("moved");
+            let (mut registry, old) = rebind_registry(tmp.path());
+            let original = bound_capability(tmp.path());
+            let (before, _) =
+                maintain_index(&original, CaptureLimits::default(), rebind_deadline())
+                    .await
+                    .unwrap();
+            let original_marker = storage::read_marker(original.index_root()).unwrap();
+            drop(original);
+            std::fs::rename(tmp.path(), &moved).unwrap();
+            let target = rebind_source(&mut registry, "test", &old, &moved).unwrap();
+            let local = bound_capability(&moved);
+            let index = local.index_root();
+            let shadow = index.join("artifacts.lance");
+            let archive = index.join("artifacts.legacy-backup.lance");
+            std::fs::create_dir(&shadow).unwrap();
+            std::fs::create_dir(&archive).unwrap();
+            std::fs::write(shadow.join("sentinel"), b"shadow").unwrap();
+            std::fs::write(archive.join("sentinel"), b"archive").unwrap();
 
-        // Before the rebind the path-bound check refuses the index — the
-        // `index_identity_mismatch` `maintain_index` would report.
-        marker.check_identity(&new_bound).unwrap_err();
-
-        let report = rebind_index_identity(&root)
-            .unwrap()
-            .expect("a marker exists");
-        assert_eq!(report.old_checkout_id, old_bound);
-        assert_eq!(report.new_checkout_id, new_bound);
-        assert_eq!(report.old_epoch, 1);
-        assert_eq!(report.new_epoch, 2);
-
-        // After the rewrite the marker claims this path — `forgeplan index`
-        // at the new location passes `check_identity`.
-        match super::super::storage::read_marker(&root).unwrap() {
-            IndexProtocolState::Active(read) => {
-                read.check_identity(&new_bound).unwrap();
-                assert_eq!(read.index_epoch, 2);
-                // State survives the rewrite: an active index stays active.
-                assert_eq!(read.state, BootstrapState::Active);
+            let failure = ConstellationError::StorageIo {
+                detail: "interrupted at durable rebind boundary".into(),
+            };
+            let interrupted =
+                rebind_index_identity_using(&target, false, rebind_deadline(), |stage| {
+                    if stage == boundary {
+                        Err(failure.clone())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(interrupted, failure);
+            let state = storage::read_marker(index).unwrap();
+            let marker = state.marker().unwrap();
+            if boundary == "before_rebind_marker" {
+                assert_eq!(state, original_marker);
+                assert_eq!(marker.state, BootstrapState::Active);
+            } else {
+                assert_eq!(marker.state, BootstrapState::Initializing);
+                assert_eq!(marker.checkout_id, path_bound_checkout_id(index));
+                assert_eq!(marker.index_epoch, before.descriptor.index_epoch + 1);
             }
-            other => panic!("expected Active, got {other:?}"),
-        }
+            let current = storage::read_current(index).unwrap().unwrap();
+            let witness = std::fs::read_dir(index)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .find(|entry| entry.file_name().to_string_lossy().starts_with(".rebind-"))
+                .unwrap()
+                .path();
+            let witness_name = witness.file_name().unwrap().to_str().unwrap();
+            let digest = witness_name.strip_prefix(".rebind-").unwrap();
+            let decoy = index.join(format!(".rebind-{}", "f".repeat(64)));
+            assert_ne!(witness, decoy);
+            std::fs::write(&decoy, []).unwrap();
 
-        // The identity the next publisher derives is the rebound one — jobs
-        // bound to the old `(index_epoch, checkout_id)` pair can never match.
-        let identity = super::super::publisher::identity_for(&root).await;
-        assert_eq!(identity.checkout_id(), new_bound);
-        assert_eq!(identity.index_epoch(), 2);
+            let mut orphan = None;
+            if boundary == "before_rebind_marker" {
+                assert_eq!(current, before.descriptor);
+                let suffix = format!("-rebind-{digest}.json");
+                let staged = std::fs::read_dir(index.join(storage::GENERATIONS_DIR))
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .find(|entry| entry.file_name().to_string_lossy().ends_with(&suffix))
+                    .unwrap()
+                    .path();
+                orphan = Some((std::fs::read(&staged).unwrap(), staged));
+                assert!(matches!(
+                    rebind_index_identity(&target, false, rebind_deadline())
+                        .await
+                        .unwrap(),
+                    RebindIndexOutcome::Rebound(_)
+                ));
+            } else if boundary == "after_rebind_marker" {
+                assert_eq!(current, before.descriptor);
+                assert!(matches!(
+                    maintain_index(&local, CaptureLimits::default(), rebind_deadline()).await,
+                    Err(ConstellationError::IndexIdentityMismatch { .. })
+                ));
+                // Epoch+1 and the new path are not enough to resume an arbitrary
+                // mixed pair, even with --force.
+                // Leave another well-formed filename in place: only the
+                // exact witness for this predecessor can authorize retry.
+                let hidden = holder.path().join("interrupted-witness");
+                std::fs::rename(&witness, &hidden).unwrap();
+                assert!(matches!(
+                    rebind_index_identity(&target, true, rebind_deadline()).await,
+                    Err(ConstellationError::IndexIdentityMismatch { .. })
+                ));
+                assert_eq!(storage::read_current(index).unwrap(), Some(current.clone()));
+                assert_eq!(storage::read_marker(index).unwrap(), state);
+                std::fs::rename(hidden, &witness).unwrap();
+                assert!(matches!(
+                    rebind_index_identity(&target, false, rebind_deadline())
+                        .await
+                        .unwrap(),
+                    RebindIndexOutcome::Rebound(_)
+                ));
+            } else {
+                assert_ne!(current, before.descriptor);
+                assert_eq!(current.index_epoch, marker.index_epoch);
+                assert!(
+                    current
+                        .generation_id
+                        .ends_with(&format!("-rebind-{digest}"))
+                );
+                let hidden = holder.path().join("interrupted-witness");
+                std::fs::rename(&witness, &hidden).unwrap();
+                assert!(matches!(
+                    maintain_index(&local, CaptureLimits::default(), rebind_deadline()).await,
+                    Err(ConstellationError::IndexIdentityMismatch { .. })
+                ));
+                assert_eq!(storage::read_marker(index).unwrap(), state);
+                std::fs::rename(hidden, &witness).unwrap();
+                if ordinary_retry {
+                    let (maintained, _) =
+                        maintain_index(&local, CaptureLimits::default(), rebind_deadline())
+                            .await
+                            .unwrap();
+                    assert_eq!(maintained.descriptor, current);
+                } else {
+                    assert_eq!(
+                        rebind_index_identity(&target, false, rebind_deadline())
+                            .await
+                            .unwrap(),
+                        RebindIndexOutcome::AlreadyBound
+                    );
+                }
+                assert_eq!(storage::read_current(index).unwrap(), Some(current));
+            }
 
-        // A second rebind is a no-op: already bound, so no epoch is burned.
-        assert_eq!(rebind_index_identity(&root).unwrap(), None);
-        match super::super::storage::read_marker(&root).unwrap() {
-            IndexProtocolState::Active(read) => assert_eq!(read.index_epoch, 2),
-            other => panic!("expected Active, got {other:?}"),
+            let after = storage::read_current(index).unwrap().unwrap();
+            assert!(
+                !witness.exists(),
+                "the exact rebind witness was not retired"
+            );
+            assert!(decoy.is_file(), "a different witness was touched");
+            if let Some((bytes, staged)) = orphan {
+                assert_eq!(std::fs::read(&staged).unwrap(), bytes);
+                assert_ne!(index.join(&after.manifest_path), staged);
+            }
+            assert_eq!(after.index_epoch, before.descriptor.index_epoch + 1);
+            assert_eq!(after.checkout_id, path_bound_checkout_id(index));
+            assert_eq!(
+                storage::read_manifest(index, &before.descriptor).unwrap(),
+                *before.manifest
+            );
+            let state = storage::read_marker(index).unwrap();
+            assert!(matches!(state, IndexProtocolState::Active(_)));
+            // Retry with the old selector (registry save was lost) and then
+            // an explicitly same-path rebind. Neither can publish again.
+            assert_eq!(
+                rebind_index_identity(&target, false, rebind_deadline())
+                    .await
+                    .unwrap(),
+                RebindIndexOutcome::AlreadyBound
+            );
+            let same = rebind_source(&mut registry, "test", &target.new_path, &moved).unwrap();
+            assert_eq!(
+                rebind_index_identity(&same, false, rebind_deadline())
+                    .await
+                    .unwrap(),
+                RebindIndexOutcome::AlreadyBound
+            );
+            let (maintained, _) =
+                maintain_index(&local, CaptureLimits::default(), rebind_deadline())
+                    .await
+                    .unwrap();
+            assert_eq!(maintained.descriptor, after);
+            for (path, expected) in [
+                (shadow, b"shadow".as_slice()),
+                (archive, b"archive".as_slice()),
+            ] {
+                assert_eq!(std::fs::read(path.join("sentinel")).unwrap(), expected);
+                assert_eq!(std::fs::read_dir(path).unwrap().count(), 1);
+            }
         }
+    }
+
+    #[cfg(all(unix, feature = "semantic-search"))]
+    #[tokio::test]
+    async fn rebind_fences_a_real_pending_embedding_job_from_the_old_checkout() {
+        use super::super::jobs::ComputedEmbedding;
+        use super::super::registry::rebind_source;
+        resume_admission();
+        let tmp = workspace();
+        let holder = TempDir::new().unwrap();
+        let moved = holder.path().join("moved");
+        let (mut registry, old) = rebind_registry(tmp.path());
+        let original = bound_capability(tmp.path());
+        maintain_index(&original, CaptureLimits::default(), rebind_deadline())
+            .await
+            .unwrap();
+        let batch = prepare_embedding_batch(&original, &test_profile(2000), rebind_deadline())
+            .await
+            .unwrap();
+        let job = batch.inputs[0].job.clone();
+        let prior = storage::read_current(original.index_root())
+            .unwrap()
+            .unwrap();
+        let previous = storage::read_manifest(original.index_root(), &prior).unwrap();
+        assert_eq!(
+            pending_job(&previous.pending_jobs, &job.canonical_key),
+            Some(&job)
+        );
+        drop(original);
+
+        std::fs::rename(tmp.path(), &moved).unwrap();
+        let target = rebind_source(&mut registry, "test", &old, &moved).unwrap();
+        rebind_index_identity(&target, false, rebind_deadline())
+            .await
+            .unwrap();
+        let local = bound_capability(&moved);
+        let after = storage::read_current(local.index_root()).unwrap().unwrap();
+        let manifest = storage::read_manifest(local.index_root(), &after).unwrap();
+        assert!(manifest.pending_jobs.is_empty());
+        assert_ne!(after.checkout_id, job.checkout_id);
+        assert_eq!(after.index_epoch, job.index_epoch + 1);
+        assert_eq!(after.profile_id, prior.profile_id);
+        let key = job.canonical_key.clone();
+        let result = ComputedEmbedding {
+            job,
+            vector: vec![0.25; super::super::lance_tables::EMBEDDING_DIM as usize],
+        };
+        let late = complete_embedding_batch(&local, &batch, &[result], rebind_deadline())
+            .await
+            .unwrap();
+        assert!(late.published.is_empty());
+        assert_eq!(late.stale, [key]);
+        assert_eq!(
+            storage::read_current(local.index_root()).unwrap(),
+            Some(after)
+        );
+        assert_eq!(
+            storage::read_manifest(local.index_root(), &prior).unwrap(),
+            previous
+        );
     }
 
     #[test]
@@ -8028,7 +10489,7 @@ mod tests {
         // spelled root whose components are aliases, so the capability is
         // built on the canonical spelling — same rule as the POSIX fixtures.
         let canonical = tmp.path().canonicalize().unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(canonical);
+        let capability = bound_capability(canonical);
 
         let (view, outcome) = maintain_index(
             &capability,
@@ -8140,7 +10601,7 @@ mod tests {
         resume_admission();
         let tmp = linked_workspace();
         let root = tmp.path().canonicalize().unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         let (before, _) = maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
@@ -8213,7 +10674,7 @@ mod tests {
             "x".repeat(1024)
         );
         std::fs::write(&path, &original).unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         let (before, _) = maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
@@ -8240,7 +10701,7 @@ mod tests {
             read.is_persisted(),
             "the new configuration must have been published"
         );
-        assert_eq!(read.captured().body_prefix_chars, 512);
+        assert_eq!(read.captured().unwrap().body_prefix_chars, 512);
         let descriptor = storage::read_current(capability.index_root())
             .unwrap()
             .unwrap();
@@ -8275,7 +10736,7 @@ mod tests {
                 )
             };
             std::fs::write(&path, content("First body.")).unwrap();
-            let capability = MaintainCapability::for_strict_maintenance(root.clone());
+            let capability = bound_capability(root.clone());
             let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
             maintain_index(&capability, CaptureLimits::default(), deadline())
                 .await
@@ -8329,7 +10790,7 @@ mod tests {
                 .find(|entry| entry.canonical_key == "PRD-001")
                 .unwrap();
             entry.relative_path = "prds/unrelated.md".into();
-            assert!(capture_with_published_identity(read.captured(), &invalid).is_err());
+            assert!(capture_with_published_identity(read.captured().unwrap(), &invalid).is_err());
         }
     }
 
@@ -8355,7 +10816,7 @@ mod tests {
         resume_admission();
         let tmp = linked_workspace();
         let root = tmp.path().canonicalize().unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
@@ -8442,7 +10903,7 @@ mod tests {
             }),
             "the fixture must capture ADR-002's actual first section before publication"
         );
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
@@ -8473,9 +10934,10 @@ mod tests {
         let query = vec![0.25f32; crate::db::schema::EMBEDDING_DIM as usize];
         let found = search_semantic_in_view(
             capability.index_root(),
-            read.view(),
+            read.view().unwrap(),
             &query,
             read.view()
+                .unwrap()
                 .semantic_profile_id()
                 .expect("retain the verified vector space"),
             1,
@@ -8498,6 +10960,38 @@ mod tests {
                 .unwrap_or(&found.hits[0].canonical_key),
             "ADR-002"
         );
+        let rooted = open_rooted_canonical_read(&root, CaptureLimits::default())
+            .await
+            .unwrap();
+        let rooted_found = search_rooted_semantic(
+            &rooted,
+            &query,
+            &profile.profile_id(),
+            10,
+            &PinnedFilter {
+                status: Some("draft".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rooted_found.eligible_rows, 2);
+        assert!(
+            rooted_found.hits.iter().all(|hit| hit
+                .parent_key
+                .as_deref()
+                .unwrap_or(&hit.canonical_key)
+                == "ADR-002")
+        );
+        assert!(
+            search_rooted_semantic(&rooted, &query, "different-profile", 10, &NO_FILTER)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(capability.index_root().join("CURRENT.json")).unwrap(),
+            pointer
+        );
         assert_eq!(read.get_record("ADR-002").unwrap().status, "draft");
         std::fs::rename(&adr, root.join("adrs/ADR-002-renamed.md")).unwrap();
         let renamed = open_workspace_read(&root, None, CaptureLimits::default())
@@ -8505,7 +10999,7 @@ mod tests {
             .unwrap();
         let excluded = search_semantic_in_view(
             capability.index_root(),
-            renamed.view(),
+            renamed.view().unwrap(),
             &query,
             &profile.profile_id(),
             10,
@@ -8518,6 +11012,20 @@ mod tests {
             "a moved path cannot reuse its previous incarnation"
         );
         assert!(excluded.hits.is_empty());
+        let rooted_renamed = open_rooted_canonical_read(&root, CaptureLimits::default())
+            .await
+            .unwrap();
+        let rooted_excluded = search_rooted_semantic(
+            &rooted_renamed,
+            &query,
+            &profile.profile_id(),
+            10,
+            &NO_FILTER,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rooted_excluded.eligible_rows, 0);
+        assert!(rooted_excluded.hits.is_empty());
         assert_eq!(
             std::fs::read(capability.index_root().join("CURRENT.json")).unwrap(),
             pointer
@@ -8535,7 +11043,7 @@ mod tests {
              kind: prd\nstatus: active\ntitle: Alpha\n---\n\nAlpha body.\n",
         )
         .unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root);
+        let capability = bound_capability(root);
         let (published, _) = maintain_index(
             &capability,
             CaptureLimits::default(),
@@ -8589,7 +11097,7 @@ mod tests {
         resume_admission();
         let tmp = linked_workspace();
         let root = tmp.path().canonicalize().unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         let (first, _) = maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
@@ -8685,7 +11193,7 @@ mod tests {
         resume_admission();
         let tmp = linked_workspace();
         let root = tmp.path().canonicalize().unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
@@ -8764,10 +11272,11 @@ mod tests {
             max_tokens: super::super::jobs::DEFAULT_MAX_TOKENS,
             padding: "none".to_string(),
             truncation: "longest_first".to_string(),
-            // Distinct profiles must differ in `body_prefix_chars`, which
-            // changes `profile_id`; the layout fingerprint is held constant so
-            // this fixture exercises that one difference and not two.
-            section_layout_fingerprint: "layout-fixture".to_string(),
+            section_layout_fingerprint: crate::embed::tokenizer::resolve_layout(
+                super::super::jobs::DEFAULT_MODEL_REPO,
+            )
+            .layout()
+            .fingerprint(),
         }
     }
 
@@ -8778,7 +11287,7 @@ mod tests {
         resume_admission();
         let tmp = linked_workspace();
         let root = tmp.path().canonicalize().unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
@@ -8814,7 +11323,7 @@ mod tests {
             .unwrap();
         let manifest = storage::read_manifest(capability.index_root(), &descriptor).unwrap();
         let marker = marker_for(&manifest);
-        let bound = capture_with_published_identity(read.captured(), &manifest).unwrap();
+        let bound = capture_with_published_identity(read.captured().unwrap(), &manifest).unwrap();
         verify_captured_rows_at_versions(
             capability.index_root(),
             &marker,
@@ -8876,7 +11385,7 @@ mod tests {
             "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Auth\n---\n\nSurviving body.\n",
         )
         .unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
@@ -9014,25 +11523,19 @@ mod tests {
                 format!("---\nid: PRD-{n:03}\nkind: prd\nstatus: draft\ntitle: Item {n}\n---\n\nBody {n}.\n"),
             ).unwrap();
         }
-        let capability =
-            MaintainCapability::for_strict_maintenance(tmp.path().canonicalize().unwrap());
+        let capability = bound_capability(tmp.path().canonicalize().unwrap());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-        let publisher = super::super::publisher::IndexPublisher::acquire(
-            capability.index_root(),
-            inner_store_for(capability.index_root()),
+        let publisher = super::super::publisher::RootedIndexPublisher::acquire_for_bootstrap(
+            capability.opened_root().unwrap(),
+            capability.workspace(),
+            deadline.saturating_duration_since(std::time::Instant::now()),
         )
         .unwrap();
-        maintain_index_owned(
-            &capability,
-            CaptureLimits::default(),
-            deadline,
-            &publisher,
-            None,
-        )
-        .await
-        .unwrap();
+        maintain_index_owned(CaptureLimits::default(), deadline, &publisher, None, false)
+            .await
+            .unwrap();
         let profile = test_profile(2000);
-        prepare_embedding_batch_owned(&capability, &profile, deadline, &publisher, None, true)
+        prepare_embedding_batch_owned(&profile, deadline, &publisher, None, true)
             .await
             .unwrap();
         let descriptor = storage::read_current(capability.index_root())
@@ -9042,16 +11545,10 @@ mod tests {
         assert!(manifest.pending_jobs.len() > MAX_PREPARED_BATCH);
         let mut batches = 0;
         loop {
-            let prepared = prepare_embedding_batch_owned(
-                &capability,
-                &profile,
-                deadline,
-                &publisher,
-                None,
-                false,
-            )
-            .await
-            .unwrap();
+            let prepared =
+                prepare_embedding_batch_owned(&profile, deadline, &publisher, None, false)
+                    .await
+                    .unwrap();
             if prepared.inputs.is_empty() {
                 break;
             }
@@ -9063,16 +11560,10 @@ mod tests {
                     vector: vec![0.25; crate::db::schema::EMBEDDING_DIM as usize],
                 })
                 .collect();
-            let outcome = complete_embedding_batch_owned(
-                &capability,
-                &prepared,
-                &results,
-                deadline,
-                &publisher,
-                None,
-            )
-            .await
-            .unwrap();
+            let outcome =
+                complete_embedding_batch_owned(&prepared, &results, deadline, &publisher, None)
+                    .await
+                    .unwrap();
             assert!(outcome.stale.is_empty());
             assert_eq!(outcome.published.len(), results.len());
             batches += 1;
@@ -9129,7 +11620,7 @@ mod tests {
         resume_admission();
         let tmp = linked_workspace();
         let root = tmp.path().canonicalize().unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
@@ -9193,7 +11684,7 @@ mod tests {
         resume_admission();
         let tmp = linked_workspace();
         let root = tmp.path().canonicalize().unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
@@ -9325,7 +11816,7 @@ mod tests {
         // old vector even though CURRENT no longer admits that row.
         let snapshot_hits = search_semantic_in_view(
             capability.index_root(),
-            old_read.view(),
+            old_read.view().unwrap(),
             &old_vector,
             &profile.profile_id(),
             100,
@@ -9376,7 +11867,7 @@ mod tests {
         resume_admission();
         let tmp = linked_workspace();
         let root = tmp.path().canonicalize().unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
@@ -9460,7 +11951,7 @@ mod tests {
         resume_admission();
         let tmp = linked_workspace();
         let root = tmp.path().canonicalize().unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
@@ -9529,7 +12020,7 @@ mod tests {
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         for root in [&captured_root, &other_root] {
             maintain_index(
-                &MaintainCapability::for_strict_maintenance(root.clone()),
+                &bound_capability(root.clone()),
                 CaptureLimits::default(),
                 deadline(),
             )
@@ -9592,7 +12083,7 @@ mod tests {
         resume_admission();
         let tmp = linked_workspace();
         let root = tmp.path().canonicalize().unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
         maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
@@ -9661,11 +12152,288 @@ mod tests {
         );
     }
 
+    async fn projected_artifacts(
+        index_root: &Path,
+    ) -> std::collections::BTreeMap<String, serde_json::Value> {
+        use arrow_array::{Array, LargeStringArray, ListArray, StringArray};
+        let descriptor = storage::read_current(index_root).unwrap().unwrap();
+        let manifest = storage::read_manifest(index_root, &descriptor).unwrap();
+        let table = super::super::lance_tables::open_table_at_version(
+            index_root,
+            &marker_for(&manifest),
+            "artifacts",
+            descriptor.effective_artifacts_version(&manifest).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut rows = std::collections::BTreeMap::new();
+        for batch in table.query_batches().await.unwrap() {
+            for row in 0..batch.num_rows() {
+                let mut fields = serde_json::Map::new();
+                for name in [
+                    "id",
+                    "kind",
+                    "status",
+                    "title",
+                    "depth",
+                    "author",
+                    "parent_epic",
+                    "valid_until",
+                    "created_at",
+                    "updated_at",
+                    "canonical_key",
+                    "relative_path",
+                    "source_digest",
+                    "input_digest",
+                    "profile_id",
+                    "semantic_state",
+                ] {
+                    let col = batch
+                        .column_by_name(name)
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    let value = if col.is_null(row) {
+                        serde_json::Value::Null
+                    } else {
+                        col.value(row).into()
+                    };
+                    fields.insert(name.into(), value);
+                }
+                let body = batch
+                    .column_by_name("body")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<LargeStringArray>()
+                    .unwrap();
+                fields.insert("body".into(), body.value(row).into());
+                let tags = batch
+                    .column_by_name("tags")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .unwrap();
+                let values = if tags.is_null(row) {
+                    Vec::new()
+                } else {
+                    let values = tags.value(row);
+                    let strings = values.as_any().downcast_ref::<StringArray>().unwrap();
+                    (0..strings.len())
+                        .map(|i| strings.value(i).to_string())
+                        .collect::<Vec<_>>()
+                };
+                fields.insert("tags".into(), serde_json::json!(values));
+                let key = fields
+                    .get("canonical_key")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                assert!(rows.insert(key, fields.into()).is_none());
+            }
+        }
+        rows
+    }
+
+    #[cfg(feature = "semantic-search")]
+    async fn publish_real_vectors(
+        capability: &MaintainCapability,
+        profile: &super::super::jobs::EmbeddingProfile,
+        embedder: &mut crate::embed::Embedder,
+    ) {
+        loop {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+            let prepared = prepare_embedding_batch(capability, profile, deadline)
+                .await
+                .unwrap();
+            if prepared.inputs.is_empty() {
+                break;
+            }
+            let results: Vec<_> = prepared
+                .inputs
+                .iter()
+                .map(|input| {
+                    assert_eq!(
+                        super::super::sha256_hex(input.input_text.as_bytes()),
+                        input.job.input_digest
+                    );
+                    super::super::jobs::ComputedEmbedding {
+                        job: input.job.clone(),
+                        vector: embedder.embed(&input.input_text).unwrap(),
+                    }
+                })
+                .collect();
+            let outcome = complete_embedding_batch(capability, &prepared, &results, deadline)
+                .await
+                .unwrap();
+            assert!(outcome.stale.is_empty());
+            assert_eq!(outcome.published.len(), results.len());
+        }
+    }
+
+    #[cfg(feature = "semantic-search")]
+    async fn pinned_vectors(
+        index_root: &Path,
+        role: &str,
+    ) -> std::collections::BTreeMap<String, Vec<f32>> {
+        use arrow_array::{Array, FixedSizeListArray, Float32Array, StringArray};
+        let descriptor = storage::read_current(index_root).unwrap().unwrap();
+        let manifest = storage::read_manifest(index_root, &descriptor).unwrap();
+        let version = if role == "artifacts" {
+            descriptor.effective_artifacts_version(&manifest).unwrap()
+        } else {
+            descriptor.effective_sections_version(&manifest).unwrap()
+        };
+        let table = super::super::lance_tables::open_table_at_version(
+            index_root,
+            &marker_for(&manifest),
+            role,
+            version,
+        )
+        .await
+        .unwrap();
+        let mut rows = std::collections::BTreeMap::new();
+        for batch in table.query_batches().await.unwrap() {
+            let keys = batch
+                .column_by_name("canonical_key")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let vectors = batch
+                .column_by_name("embedding")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .unwrap();
+            let state = batch
+                .column_by_name("semantic_state")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                assert_eq!(state.value(row), "ready");
+                assert!(!vectors.is_null(row));
+                let vector = vectors.value(row);
+                let values = vector.as_any().downcast_ref::<Float32Array>().unwrap();
+                assert_eq!(values.len(), 1024, "{role} vector dimension");
+                assert_eq!(values.null_count(), 0, "{role} vector has null components");
+                assert!(values.values().iter().all(|value| value.is_finite()));
+                assert!(values.values().iter().any(|value| *value != 0.0));
+                let values = values.values().to_vec();
+                assert!(rows.insert(keys.value(row).to_string(), values).is_none());
+            }
+        }
+        rows
+    }
+
+    #[cfg(feature = "semantic-search")]
+    async fn pinned_sections(
+        index_root: &Path,
+    ) -> std::collections::BTreeMap<String, (String, usize, usize, String, String, String)> {
+        use arrow_array::{LargeStringArray, StringArray, UInt64Array};
+        let descriptor = storage::read_current(index_root).unwrap().unwrap();
+        let manifest = storage::read_manifest(index_root, &descriptor).unwrap();
+        let table = super::super::lance_tables::open_table_at_version(
+            index_root,
+            &marker_for(&manifest),
+            "sections",
+            descriptor.effective_sections_version(&manifest).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut result = std::collections::BTreeMap::new();
+        for batch in table.query_batches().await.unwrap() {
+            let strings = |name: &str| {
+                batch
+                    .column_by_name(name)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+            };
+            let starts = batch
+                .column_by_name("byte_start")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let ends = batch
+                .column_by_name("byte_end")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let content = batch
+                .column_by_name("content")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                let key = strings("canonical_key").value(row).to_string();
+                let value = (
+                    strings("parent_key").value(row).to_string(),
+                    starts.value(row) as usize,
+                    ends.value(row) as usize,
+                    content.value(row).to_string(),
+                    strings("input_digest").value(row).to_string(),
+                    strings("profile_id").value(row).to_string(),
+                );
+                assert!(result.insert(key, value).is_none());
+            }
+        }
+        result
+    }
+
     #[tokio::test]
     async fn incremental_publication_matches_a_fresh_build_after_mixed_changes() {
         resume_admission();
         let incremental = linked_workspace();
-        let fresh = linked_workspace();
+        let fresh = TempDir::new().unwrap();
+        let external = workspace();
+        std::fs::write(
+            external.path().join("adrs/ADR-900-external.md"),
+            "---\nid: ADR-900\nkind: adr\nstatus: active\ntitle: External\n---\n\nExternal body.\n",
+        )
+        .unwrap();
+        let external_spec =
+            super::super::federation::SourceSpec::new(external.path().to_path_buf());
+        let external_id = super::super::federation::spec_source_id(&external_spec).unwrap();
+        let qualified = format!("ADR-900@{external_id}");
+        let initial = incremental.path().join("prds/PRD-001-auth.md");
+        let doc = std::fs::read_to_string(&initial).unwrap();
+        std::fs::write(
+            &initial,
+            doc.replace(
+                "    relation: refines\n",
+                &format!("    relation: refines\n  - target: {qualified}\n    relation: refines\n"),
+            ),
+        )
+        .unwrap();
+        let git = |root: &Path, args: &[&str]| -> String {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .env("HOME", incremental.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_CONFIG_GLOBAL")
+                .env_remove("GIT_CONFIG_COUNT")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
         let apply_final_state = |root: &Path| {
             std::fs::remove_file(root.join("adrs/ADR-002-storage.md")).unwrap();
             std::fs::rename(
@@ -9675,7 +12443,7 @@ mod tests {
             .unwrap();
             std::fs::write(
                 root.join("prds/PRD-001-renamed.md"),
-                "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Auth revised\n---\n\nChanged.\n",
+                format!("---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Auth revised\ndepth: deep\nauthor: Eli Rum\ntags:\n  - security\nlinks:\n  - target: SPEC-002\n    relation: based_on\n  - target: {qualified}\n    relation: informs\n---\n\nChanged.\n"),
             )
             .unwrap();
             std::fs::write(
@@ -9684,16 +12452,185 @@ mod tests {
             )
             .unwrap();
         };
-        let incremental_cap =
-            MaintainCapability::for_strict_maintenance(incremental.path().canonicalize().unwrap());
-        let fresh_cap =
-            MaintainCapability::for_strict_maintenance(fresh.path().canonicalize().unwrap());
+        let incremental_cap = bound_capability(incremental.path().canonicalize().unwrap());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
+        #[cfg(feature = "semantic-search")]
+        let mut real_model = if std::env::var("FORGEPLAN_REQUIRE_MODEL_IN_TESTS").as_deref()
+            == Ok("1")
+        {
+            let resolved = super::super::jobs::ResolvedProfile::open(
+                &crate::embed::resolve_cache_dir(),
+                super::super::jobs::DEFAULT_MODEL_REPO,
+                ENGINE_VERSION,
+                super::super::jobs::DEFAULT_BODY_PREFIX_CHARS,
+            )
+            .expect("required cached model and tokenizer layout");
+            let tokenizer =
+                crate::embed::tokenizer::MetadataTokenizer::load(&resolved.snapshot_root)
+                    .expect("required cached tokenizer metadata");
+            assert_eq!(
+                tokenizer.layout().fingerprint(),
+                resolved.profile.section_layout_fingerprint
+            );
+            let embedder = crate::embed::Embedder::from_snapshot(&resolved.snapshot_root, "bge-m3")
+                .expect("required cached model must load without downloading");
+            Some((resolved.profile, embedder, tokenizer))
+        } else {
+            None
+        };
         maintain_index(&incremental_cap, CaptureLimits::default(), deadline())
             .await
             .unwrap();
+        #[cfg(feature = "semantic-search")]
+        let metadata_vectors = if let Some((profile, embedder, _)) = &mut real_model {
+            publish_real_vectors(&incremental_cap, profile, embedder).await;
+            let artifacts = pinned_vectors(incremental_cap.index_root(), "artifacts").await;
+            let sections = pinned_vectors(incremental_cap.index_root(), "sections").await;
+            assert!(!artifacts.is_empty());
+            assert!(!sections.is_empty());
+            let section_bindings = pinned_sections(incremental_cap.index_root()).await;
+            let descriptor = storage::read_current(incremental_cap.index_root())
+                .unwrap()
+                .unwrap();
+            let manifest =
+                storage::read_manifest(incremental_cap.index_root(), &descriptor).unwrap();
+            assert!(manifest.pending_jobs.is_empty());
+            Some((artifacts, sections, section_bindings))
+        } else {
+            None
+        };
+        let original_graph = list_pinned_graph(incremental_cap.index_root())
+            .await
+            .unwrap();
+        assert_eq!(original_graph.edges.len(), 2);
+        assert!(original_graph.edges.contains(&(
+            "PRD-001".into(),
+            "ADR-002".into(),
+            "refines".into()
+        )));
+        assert!(original_graph.edges.contains(&(
+            "PRD-001".into(),
+            qualified.clone(),
+            "refines".into()
+        )));
+        let before_metadata = projected_artifacts(incremental_cap.index_root()).await;
+        let initial_path = incremental.path().join("prds/PRD-001-auth.md");
+        let initial_bytes = std::fs::read_to_string(&initial_path).unwrap();
+        std::fs::write(
+            &initial_path,
+            initial_bytes.replace("title: Auth\n", "title: Auth\nauthor: Eli Rum\n"),
+        )
+        .unwrap();
+        maintain_index(&incremental_cap, CaptureLimits::default(), deadline())
+            .await
+            .unwrap();
+        #[cfg(feature = "semantic-search")]
+        if let Some((artifacts, sections, section_bindings)) = &metadata_vectors {
+            assert_eq!(
+                *artifacts,
+                pinned_vectors(incremental_cap.index_root(), "artifacts").await
+            );
+            assert_eq!(
+                *sections,
+                pinned_vectors(incremental_cap.index_root(), "sections").await
+            );
+            assert_eq!(
+                *section_bindings,
+                pinned_sections(incremental_cap.index_root()).await
+            );
+            let descriptor = storage::read_current(incremental_cap.index_root())
+                .unwrap()
+                .unwrap();
+            let manifest =
+                storage::read_manifest(incremental_cap.index_root(), &descriptor).unwrap();
+            assert!(
+                manifest.pending_jobs.is_empty(),
+                "metadata-only reconcile reopened embedding jobs"
+            );
+        }
+        let after_metadata = projected_artifacts(incremental_cap.index_root()).await;
+        assert_eq!(after_metadata["PRD-001"]["author"], "Eli Rum");
+        assert_ne!(
+            before_metadata["PRD-001"]["source_digest"],
+            after_metadata["PRD-001"]["source_digest"]
+        );
+        assert_eq!(
+            before_metadata["PRD-001"]["input_digest"],
+            after_metadata["PRD-001"]["input_digest"]
+        );
+        assert_eq!(before_metadata["ADR-002"], after_metadata["ADR-002"]);
+        #[cfg(feature = "semantic-search")]
+        if metadata_vectors.is_some() {
+            for key in ["PRD-001", "ADR-002"] {
+                assert_eq!(before_metadata[key]["semantic_state"], "ready");
+                assert_eq!(after_metadata[key]["semantic_state"], "ready");
+                assert_eq!(
+                    before_metadata[key]["profile_id"],
+                    after_metadata[key]["profile_id"]
+                );
+                assert_eq!(
+                    before_metadata[key]["input_digest"],
+                    after_metadata[key]["input_digest"]
+                );
+            }
+        }
+        #[cfg(feature = "semantic-search")]
+        drop(metadata_vectors);
         apply_final_state(incremental.path());
-        apply_final_state(fresh.path());
+        git(incremental.path(), &["init", "-q"]);
+        git(
+            incremental.path(),
+            &[
+                "add",
+                "--",
+                "prds/PRD-001-renamed.md",
+                "specs/SPEC-002-new.md",
+            ],
+        );
+        git(
+            incremental.path(),
+            &[
+                "-c",
+                "user.name=Eli Rum",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "final canonical corpus",
+            ],
+        );
+        let oid = git(incremental.path(), &["rev-parse", "HEAD"]);
+        let tree = git(incremental.path(), &["rev-parse", "HEAD^{tree}"]);
+        assert!(!oid.is_empty() && !tree.is_empty());
+        git(
+            fresh.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--no-hardlinks",
+                incremental.path().to_str().unwrap(),
+                ".",
+            ],
+        );
+        assert_eq!(git(fresh.path(), &["rev-parse", "HEAD"]), oid);
+        assert_eq!(git(fresh.path(), &["rev-parse", "HEAD^{tree}"]), tree);
+        for path in ["prds/PRD-001-renamed.md", "specs/SPEC-002-new.md"] {
+            let object = git(incremental.path(), &["rev-parse", &format!("HEAD:{path}")]);
+            assert!(!object.is_empty());
+            assert_eq!(
+                git(incremental.path(), &["hash-object", "--", path]),
+                object
+            );
+            assert_eq!(git(fresh.path(), &["hash-object", "--", path]), object);
+            assert_eq!(
+                std::fs::read(incremental.path().join(path)).unwrap(),
+                std::fs::read(fresh.path().join(path)).unwrap()
+            );
+        }
+        for dir in ARTIFACT_DIRS {
+            std::fs::create_dir_all(fresh.path().join(dir)).unwrap();
+        }
+        let fresh_cap = bound_capability(fresh.path().canonicalize().unwrap());
         // Stage 8 requires the equivalence to be *measured*: both the
         // delta pass and the fresh build report their wall time and their
         // commit counters, and the resulting row sets must coincide.
@@ -9709,6 +12646,27 @@ mod tests {
                 .await
                 .unwrap();
         let fresh_elapsed = t_fresh.elapsed();
+        #[cfg(feature = "semantic-search")]
+        if let Some((profile, embedder, _)) = &mut real_model {
+            publish_real_vectors(&incremental_cap, profile, embedder).await;
+            publish_real_vectors(&fresh_cap, profile, embedder).await;
+            for role in ["artifacts", "sections"] {
+                let actual = pinned_vectors(incremental_cap.index_root(), role).await;
+                let expected = pinned_vectors(fresh_cap.index_root(), role).await;
+                assert!(!actual.is_empty(), "{role} must contain real vectors");
+                assert_eq!(
+                    actual.keys().collect::<Vec<_>>(),
+                    expected.keys().collect::<Vec<_>>()
+                );
+                for (key, vector) in &actual {
+                    let reference = &expected[key];
+                    assert_eq!(vector.len(), reference.len());
+                    for (a, b) in vector.iter().zip(reference) {
+                        assert!((a - b).abs() <= 1e-6, "{role} {key}: {a} != {b}");
+                    }
+                }
+            }
+        }
         let rows_of = |outcome: &ReconcileOutcome| -> u64 {
             outcome.commits.iter().map(|c| c.rows_affected).sum()
         };
@@ -9731,7 +12689,15 @@ mod tests {
         );
         let page = |rows: Vec<IndexedDocument>| {
             rows.into_iter()
-                .map(|row| (row.canonical_key, row.relative_path, row.source_digest))
+                .map(|row| {
+                    (
+                        row.canonical_key,
+                        row.display_id,
+                        row.relative_path,
+                        row.source_digest,
+                        row.semantic_state,
+                    )
+                })
                 .collect::<std::collections::BTreeSet<_>>()
         };
         let delta_rows = list_pinned_documents(incremental_cap.index_root(), 0, 100)
@@ -9742,7 +12708,237 @@ mod tests {
             .await
             .unwrap()
             .documents;
-        assert_eq!(page(delta_rows), page(fresh_rows));
+        let delta_rows = page(delta_rows);
+        let fresh_rows = page(fresh_rows);
+        assert_eq!(delta_rows, fresh_rows);
+        assert_eq!(delta_rows.len(), 2);
+        assert!(delta_rows.iter().any(|(key, display, path, digest, _)| {
+            key == "PRD-001"
+                && display.as_deref() == Some("PRD-001")
+                && path == "prds/PRD-001-renamed.md"
+                && !digest.is_empty()
+        }));
+        assert!(delta_rows.iter().any(|(key, display, path, digest, _)| {
+            key == "SPEC-002"
+                && display.as_deref() == Some("SPEC-002")
+                && path == "specs/SPEC-002-new.md"
+                && !digest.is_empty()
+        }));
+        for (_, _, path, digest, _) in &delta_rows {
+            let bytes = std::fs::read(incremental.path().join(path)).unwrap();
+            assert_eq!(
+                *digest,
+                crate::artifact::identity_repair::sha256_hex(&bytes)
+            );
+            assert_eq!(bytes, std::fs::read(fresh.path().join(path)).unwrap());
+        }
+        drop(incremental_cap);
+        let reopened = bound_capability(incremental.path().canonicalize().unwrap());
+        let mut delta_graph = list_pinned_graph(reopened.index_root()).await.unwrap();
+        let mut fresh_graph = list_pinned_graph(fresh_cap.index_root()).await.unwrap();
+        let delta_projection = projected_artifacts(reopened.index_root()).await;
+        let captured_delta =
+            open_rooted_canonical_read(reopened.workspace(), CaptureLimits::default())
+                .await
+                .unwrap();
+        let captured_fresh =
+            open_rooted_canonical_read(fresh_cap.workspace(), CaptureLimits::default())
+                .await
+                .unwrap();
+        let canonical = |basis: &super::super::read_selection::SelectedSourceBasis| {
+            basis
+                .census()
+                .artifacts()
+                .iter()
+                .map(|artifact| {
+                    (
+                        artifact.canonical_key.clone(),
+                        artifact.display_id.clone(),
+                        artifact.title.clone(),
+                        artifact.body.to_string(),
+                        artifact.depth.clone(),
+                        artifact.author.clone(),
+                        artifact.tags.clone(),
+                        artifact.source_digest.clone(),
+                        artifact.raw_bytes.to_vec(),
+                    )
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let canonical_delta = canonical(&captured_delta);
+        let canonical_fresh = canonical(&captured_fresh);
+        assert_eq!(canonical_delta, canonical_fresh);
+        assert_eq!(canonical_delta.len(), 2);
+        let captured_prd = captured_delta
+            .census()
+            .artifacts()
+            .iter()
+            .find(|artifact| artifact.canonical_key == "PRD-001")
+            .unwrap();
+        assert_eq!(captured_prd.tags, vec!["security"]);
+        assert_eq!(captured_prd.depth.as_deref(), Some("deep"));
+        assert_eq!(captured_prd.author.as_deref(), Some("Eli Rum"));
+        let fresh_projection = projected_artifacts(fresh_cap.index_root()).await;
+        #[cfg(feature = "semantic-search")]
+        if let Some((profile, _, tokenizer)) = &real_model {
+            let budgets =
+                crate::embed::tokenizer::TokenBudgets::resolve(tokenizer.layout()).unwrap();
+            let mut expected_sections = std::collections::BTreeMap::new();
+            for artifact in captured_delta.census().artifacts() {
+                let expected_input = super::super::jobs::embedding_input_digest(
+                    &artifact.title,
+                    &artifact.body,
+                    profile.body_prefix_chars,
+                );
+                for rows in [&delta_projection, &fresh_projection] {
+                    let row = &rows[&artifact.canonical_key];
+                    assert_eq!(row["input_digest"], expected_input);
+                    assert_eq!(row["profile_id"], profile.profile_id());
+                    assert_eq!(row["semantic_state"], "ready");
+                }
+                let parsed = artifact
+                    .as_ref()
+                    .clone()
+                    .into_configured(profile.body_prefix_chars);
+                for section in
+                    super::super::capture::sections_for(&parsed, tokenizer, &budgets).unwrap()
+                {
+                    assert!(
+                        expected_sections
+                            .insert(section.canonical_key.clone(), section)
+                            .is_none()
+                    );
+                }
+            }
+            assert!(!expected_sections.is_empty());
+            let delta_sections = pinned_sections(reopened.index_root()).await;
+            let fresh_sections = pinned_sections(fresh_cap.index_root()).await;
+            assert!(!delta_sections.is_empty());
+            assert_eq!(delta_sections, fresh_sections);
+            let delta_descriptor = storage::read_current(reopened.index_root())
+                .unwrap()
+                .unwrap();
+            let delta_manifest =
+                storage::read_manifest(reopened.index_root(), &delta_descriptor).unwrap();
+            let fresh_descriptor = storage::read_current(fresh_cap.index_root())
+                .unwrap()
+                .unwrap();
+            let fresh_manifest =
+                storage::read_manifest(fresh_cap.index_root(), &fresh_descriptor).unwrap();
+            assert!(!delta_manifest.section_bindings.is_empty());
+            assert_eq!(
+                delta_manifest.section_bindings,
+                fresh_manifest.section_bindings
+            );
+            assert_eq!(delta_sections.len(), expected_sections.len());
+            for (key, (parent, start, end, content, input, profile_id)) in &delta_sections {
+                let artifact = captured_delta
+                    .census()
+                    .artifacts()
+                    .iter()
+                    .find(|artifact| &artifact.canonical_key == parent)
+                    .unwrap();
+                let expected_section = expected_sections
+                    .get(key)
+                    .expect("published section must be in canonical layout");
+                assert_eq!(expected_section.parent_key, *parent);
+                assert_eq!(expected_section.byte_start, *start);
+                assert_eq!(expected_section.byte_end, *end);
+                assert_eq!(expected_section.content.as_bytes(), content.as_bytes());
+                let expected_input = super::super::jobs::section_input_digest(
+                    tokenizer,
+                    &budgets,
+                    &artifact.title,
+                    expected_section.heading.as_deref(),
+                    &artifact.body[*start..*end],
+                )
+                .unwrap();
+                assert_eq!(*input, expected_input);
+                assert_eq!(
+                    artifact.body.as_bytes().get(*start..*end).unwrap(),
+                    content.as_bytes(),
+                    "{key}"
+                );
+                assert!(!input.is_empty());
+                assert_eq!(profile_id, &profile.profile_id());
+                let binding = delta_manifest
+                    .section_bindings
+                    .iter()
+                    .find(|binding| &binding.section_key == key)
+                    .unwrap();
+                assert_eq!(binding.byte_start, *start);
+                assert_eq!(binding.byte_end, *end);
+                assert_eq!(&binding.section_input_digest, input);
+                assert_eq!(
+                    binding.layout_fingerprint,
+                    profile.section_layout_fingerprint
+                );
+            }
+        }
+        assert_eq!(delta_projection, fresh_projection);
+        let prd = &delta_projection["PRD-001"];
+        assert_eq!(prd["id"], "PRD-001");
+        assert_eq!(prd["title"], "Auth revised");
+        assert_eq!(prd["depth"], "deep");
+        assert_eq!(prd["author"], "Eli Rum");
+        assert_eq!(prd["tags"], serde_json::json!(["security"]));
+        assert!(prd["body"].as_str().unwrap().contains("Changed."));
+        assert!(!prd["input_digest"].as_str().unwrap().is_empty());
+        let spec = &delta_projection["SPEC-002"];
+        assert_eq!(spec["title"], "New");
+        assert!(spec["body"].as_str().unwrap().contains("New document."));
+        delta_graph.nodes.sort_unstable();
+        fresh_graph.nodes.sort_unstable();
+        delta_graph.edges.sort_unstable();
+        fresh_graph.edges.sort_unstable();
+        assert_eq!(delta_graph.nodes, fresh_graph.nodes);
+        assert_eq!(delta_graph.edges, fresh_graph.edges);
+        assert_eq!(delta_graph.edges.len(), 2);
+        assert!(delta_graph.edges.contains(&(
+            "PRD-001".into(),
+            "SPEC-002".into(),
+            "based_on".into()
+        )));
+        assert!(delta_graph.edges.contains(&(
+            "PRD-001".into(),
+            qualified.clone(),
+            "informs".into()
+        )));
+        assert!(!delta_graph.edges.contains(&(
+            "PRD-001".into(),
+            qualified.clone(),
+            "refines".into()
+        )));
+        for root in [reopened.workspace(), fresh_cap.workspace()] {
+            let local_spec = super::super::federation::SourceSpec::new(root.to_path_buf());
+            let local_id = super::super::federation::spec_source_id(&local_spec).unwrap();
+            let graph = super::super::graph::graph_live(
+                &[local_spec, external_spec.clone()],
+                super::super::graph::GraphBounds::default(),
+                super::super::federation::QueryMode::Strict,
+            )
+            .await
+            .unwrap();
+            let edge = graph
+                .edges
+                .iter()
+                .find(|edge| {
+                    edge.source_id == local_id
+                        && edge.from == "PRD-001"
+                        && edge.target == qualified
+                        && edge.relation == "informs"
+                })
+                .unwrap();
+            assert_eq!(edge.resolved.as_deref(), Some("ADR-900"));
+            assert_eq!(
+                edge.resolved_source_id.as_deref(),
+                Some(external_id.as_str())
+            );
+            assert!(!graph.edges.iter().any(|edge| edge.source_id == local_id
+                && edge.from == "PRD-001"
+                && edge.target == qualified
+                && edge.relation == "refines"));
+        }
         assert_eq!(updated.manifest.coverage, rebuilt.manifest.coverage);
     }
 
@@ -9755,8 +12951,7 @@ mod tests {
             "---\nkind: spec\nstatus: draft\ntitle: Unrelated\n---\n\nNothing about its name.\n",
         )
         .unwrap();
-        let capability =
-            MaintainCapability::for_strict_maintenance(tmp.path().canonicalize().unwrap());
+        let capability = bound_capability(tmp.path().canonicalize().unwrap());
         maintain_index(
             &capability,
             CaptureLimits::default(),
@@ -9805,7 +13000,7 @@ mod tests {
     async fn one_document_change_publishes_a_new_generation_and_search_serves_the_new_revision() {
         let tmp = workspace();
         let root = tmp.path().canonicalize().unwrap();
-        let capability = MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = bound_capability(root.clone());
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
 
         // The `workspace()` fixture pre-seeds `prds/PRD-001-auth.md`. This
@@ -9869,8 +13064,21 @@ mod tests {
         );
 
         // Edit ONE document.
-        let beta_v2 = "---\nid: PRD-102\nkind: prd\nstatus: active\ntitle: Beta revised\n---\n\nbeta-new-unique-token body.\n";
+        let beta_v2 = "---\nid: PRD-102\nkind: prd\nstatus: active\ntitle: Beta\n---\n\nbeta-new-unique-token body.\n";
+        assert_eq!(beta_v1.len(), beta_v2.len());
+        let beta_path = root.join("prds/PRD-102-beta.md");
+        let original_mtime = std::fs::metadata(&beta_path).unwrap().modified().unwrap();
         std::fs::write(root.join("prds/PRD-102-beta.md"), beta_v2).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&beta_path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(original_mtime))
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&beta_path).unwrap().modified().unwrap(),
+            original_mtime
+        );
 
         let (second, second_outcome) =
             maintain_index(&capability, CaptureLimits::default(), deadline())
@@ -9933,7 +13141,7 @@ mod tests {
             .iter()
             .find(|h| h.canonical_key == "PRD-102")
             .expect("the new revision must be findable in the pinned index");
-        assert_eq!(hit.title, "Beta revised");
+        assert_eq!(hit.title, "Beta");
         let gone = search_pinned_lexical(
             capability.index_root(),
             "beta-old-unique-token",

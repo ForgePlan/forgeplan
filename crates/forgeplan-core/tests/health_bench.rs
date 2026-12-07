@@ -118,16 +118,19 @@ async fn seed_workspace(
         .expect("write benchmark artifact");
     }
 
-    let capability = MaintainCapability::for_strict_maintenance(
-        workspace.canonicalize().expect("workspace path"),
-    );
-    maintain_index(
-        &capability,
-        fixture_capture_limits(),
-        Instant::now() + Duration::from_secs(120),
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let canonical = workspace.canonicalize().expect("workspace path");
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
     )
-    .await
-    .expect("publish benchmark corpus");
+    .expect("open fixture source root");
+    let capability = MaintainCapability::from_opened_root(canonical, root)
+        .expect("bind maintenance to fixture root");
+    maintain_index(&capability, fixture_capture_limits(), deadline)
+        .await
+        .expect("publish benchmark corpus");
 
     let phases = [
         Phase::Shape,

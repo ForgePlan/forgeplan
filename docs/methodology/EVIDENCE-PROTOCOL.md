@@ -212,10 +212,10 @@ The honest way to clear a stale weak pack is displacement — link the re-verifi
 The hook `.claude/hooks/pre-pr-evidence-check.sh`:
 - Runs before `gh pr create` (if wired into Claude Code hooks system)
 - Scans branch name and last 20 commits for artifact IDs
-- Queries `forgeplan graph` or `forgeplan get` to check for evidence links
+- Joins `forgeplan list --json` and `forgeplan graph --json` with `jq`. It requires an unambiguous ID, a source artifact of kind `evidence`, and a directed evidence link. Prose mentions do not count.
 - Exit codes:
   - **0** = proceed (evidence found or bypassed)
-  - **2** = evidence missing (blocks PR)
+  - **2** = evidence missing or could not be verified (blocks PR)
 - Soft fallback: if `forgeplan` binary not on PATH, exits 0 (doesn't block)
 
 ### Artifact ID Detection

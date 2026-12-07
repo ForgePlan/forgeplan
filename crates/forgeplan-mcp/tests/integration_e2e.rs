@@ -52,7 +52,22 @@ use forgeplan_core::db::store::NewArtifact;
 use serde_json::json;
 
 mod common;
-use common::McpFixture;
+use common::{CallToolEnvelope, McpFixture};
+
+fn opened_maintenance_capability(
+    workspace: &std::path::Path,
+    deadline: std::time::Instant,
+) -> forgeplan_core::constellation::facade::MaintainCapability {
+    let canonical = workspace.canonicalize().unwrap();
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .unwrap();
+    forgeplan_core::constellation::facade::MaintainCapability::from_opened_root(canonical, root)
+        .unwrap()
+}
 
 /// Build a frontmatter+body string with explicit `assigned_number: null`
 /// — the Phase 2 "pre-merge" form that the CI bot will eventually mint.
@@ -1367,12 +1382,11 @@ auth bounded context.\n\
             ("PRD-001", "prd", "auth prd", prd_body),
             ("RFC-001", "rfc", "auth rfc", rfc_body),
         ] {
-            let kind_value = kind
-                .parse::<forgeplan_core::artifact::types::ArtifactKind>()
-                .expect("valid artifact kind");
-            let canonical_key =
-                forgeplan_core::artifact::canonical_key::mint_artifact_key(&kind_value, title)
-                    .expect("mint canonical key");
+            let (frontmatter, _) =
+                forgeplan_core::artifact::frontmatter::parse_frontmatter(body).unwrap();
+            let canonical_key = forgeplan_core::artifact::frontmatter::slug_from_frontmatter(&frontmatter)
+                .expect("seed declares its canonical slug")
+                .to_owned();
             canonical_keys.insert(id, canonical_key.clone());
             store
                 .create_artifact_for_test(&seed_guard, &NewArtifact {
@@ -1508,6 +1522,667 @@ async fn t40_brownfield_inspectors_wire_shape_on_empty_workspace() {
         env.is_error,
         "coverage_business with missing DM id must surface an error envelope"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn brownfield_reports_use_resolved_captured_edges_and_display_labels() {
+    use forgeplan_core::constellation::capture::CaptureLimits;
+    use forgeplan_core::constellation::facade::maintain_index;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = forgeplan_core::workspace::init_workspace(tmp.path(), "brownfield").unwrap();
+    for (dir, name, text) in [
+        (
+            "domain_models",
+            "dm.md",
+            "---\nid: DM-001\nkind: domain_model\ntitle: Domain\nslug: dm-domain\n---\n\n## Composition\n- UC-001\n- INV-001\n- SCEN-001\n",
+        ),
+        (
+            "use_cases",
+            "legacy.md",
+            "---\nid: UC-001\nkind: use_case\ntitle: Legacy\n---\n\nLegacy.\n",
+        ),
+        (
+            "use_cases",
+            "slug.md",
+            "---\nid: UC-001\nkind: use_case\ntitle: Slug\nslug: uc-slug\n---\n\nSlug.\n",
+        ),
+        (
+            "invariants",
+            "inv.md",
+            "---\nid: INV-001\nkind: invariant\ntitle: Total\nslug: inv-total\n---\n\nTotal.\n",
+        ),
+        (
+            "scenarios",
+            "scenario.md",
+            "---\nid: SCEN-001\nkind: scenario\ntitle: Example\nslug: scen-example\nlinks:\n  - target: UC-001\n    relation: demonstrates\n  - target: inv-total\n    relation: contradicts\n---\n\nExample.\n",
+        ),
+    ] {
+        std::fs::create_dir_all(ws.join(dir)).unwrap();
+        std::fs::write(ws.join(dir).join(name), text).unwrap();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let capability = opened_maintenance_capability(&ws, deadline);
+    maintain_index(&capability, CaptureLimits::default(), deadline)
+        .await
+        .unwrap();
+    let fx = McpFixture::new_rooted(tmp.path().to_path_buf()).await;
+    let coverage = fx
+        .call_tool_json(
+            "forgeplan_coverage_business",
+            json!({"domain_model_id": "dm-domain"}),
+        )
+        .await;
+    assert_eq!(coverage.assert_ok()["scenarios"]["coverage_rate"], 0.0);
+    let orphans = fx.call_tool_json("forgeplan_orphans", json!({})).await;
+    assert_eq!(
+        orphans.assert_ok()["uncovered_use_cases"],
+        json!(["UC-001", "UC-001"])
+    );
+    assert_eq!(
+        orphans.assert_ok()["unverified_invariants"],
+        json!(["INV-001"])
+    );
+    let anomalies = fx.call_tool_json("forgeplan_anomalies", json!({})).await;
+    let items = anomalies.assert_ok()["anomalies"].as_array().unwrap();
+    let slug = items
+        .iter()
+        .find(|a| {
+            a["kind"] == "uncovered_use_case" && a["suggested_resolution"]["target"] == "uc-slug"
+        })
+        .unwrap();
+    assert_eq!(slug["evidence"]["id"], "UC-001");
+    assert_eq!(slug["evidence"]["title"], "Slug");
+    let inv = items
+        .iter()
+        .find(|a| a["kind"] == "unverified_invariant")
+        .unwrap();
+    assert_eq!(inv["evidence"]["id"], "INV-001");
+    assert_eq!(inv["suggested_resolution"]["target"], "inv-total");
+
+    std::fs::write(ws.join("use_cases/slug.md"), "---\nid: UC-001\nkind: use_case\ntitle: Slug\nslug: uc-slug\nlinks:\n  - target: scen-example\n    relation: demonstrates\n---\n\nSlug.\n").unwrap();
+    std::fs::write(ws.join("invariants/inv.md"), "---\nid: INV-001\nkind: invariant\ntitle: Total\nslug: inv-total\nlinks:\n  - target: scen-example\n    relation: covers\n---\n\nTotal.\n").unwrap();
+    let covered = fx
+        .call_tool_json(
+            "forgeplan_coverage_business",
+            json!({"domain_model_id": "dm-domain"}),
+        )
+        .await;
+    assert_eq!(covered.assert_ok()["scenarios"]["coverage_rate"], 0.5);
+    let covered_orphans = fx.call_tool_json("forgeplan_orphans", json!({})).await;
+    assert_eq!(
+        covered_orphans.assert_ok()["uncovered_use_cases"],
+        json!(["UC-001"])
+    );
+    assert_eq!(
+        covered_orphans.assert_ok()["unverified_invariants"],
+        json!([])
+    );
+    let covered_anomalies = fx.call_tool_json("forgeplan_anomalies", json!({})).await;
+    let covered_items = covered_anomalies.assert_ok()["anomalies"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !covered_items.iter().any(|item| {
+            item["kind"] == "uncovered_use_case"
+                && item["affected"]
+                    .as_array()
+                    .is_some_and(|affected| affected.iter().any(|key| key == "uc-slug"))
+        }),
+        "the canonically linked use case must not remain anomalous: {covered_items:?}"
+    );
+    assert!(
+        !covered_items.iter().any(|item| {
+            item["kind"] == "unverified_invariant"
+                && item["affected"]
+                    .as_array()
+                    .is_some_and(|affected| affected.iter().any(|key| key == "inv-total"))
+        }),
+        "the canonically linked invariant must not remain anomalous: {covered_items:?}"
+    );
+    assert!(
+        covered_items.iter().any(|item| {
+            item["kind"] == "uncovered_use_case"
+                && item["affected"]
+                    .as_array()
+                    .is_some_and(|affected| affected.iter().any(|key| key == "UC-001"))
+        }),
+        "the genuinely unlinked duplicate-display sibling must remain anomalous: {covered_items:?}"
+    );
+    std::fs::write(ws.join("use_cases/slug.md"), "---\nid: UC-001\nkind: use_case\ntitle: Slug\nslug: uc-slug\nlinks:\n  - target: scen-example\n    relation: contradicts\n---\n\nSlug.\n").unwrap();
+    let no_positive_edge = fx
+        .call_tool_json(
+            "forgeplan_coverage_business",
+            json!({"domain_model_id": "dm-domain"}),
+        )
+        .await;
+    assert_eq!(
+        no_positive_edge.assert_ok()["scenarios"]["coverage_rate"],
+        0.0
+    );
+    let covered_score = covered.assert_ok()["extract_score"].as_f64().unwrap();
+    let no_positive_edge_score = no_positive_edge.assert_ok()["extract_score"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (covered_score - no_positive_edge_score - 0.10).abs() < f64::EPSILON,
+        "the MCP weighted score must reflect the 0.5-to-0.0 scenario coverage delta: {covered_score} vs {no_positive_edge_score}"
+    );
+}
+
+#[tokio::test]
+async fn legacy_v5_forward_edge_is_resolved_for_mcp_brownfield_reports() {
+    let fx = McpFixture::new_with_seed(|store, guard| async move {
+        let scenario = NewArtifact {
+            canonical_key: "scen-example".into(), id: "SCEN-001".into(),
+            kind: "scenario".into(), status: "draft".into(), title: "Example".into(),
+            body: "---\nid: SCEN-001\nkind: scenario\ntitle: Example\nslug: scen-example\n---\n\nExample.\n".into(),
+            ..Default::default()
+        };
+        store.create_artifact_for_test(&guard, &scenario).await.unwrap();
+        store.add_relation_for_test(&guard, "scen-example", "UC-001", "demonstrates").await.unwrap();
+        let uc = NewArtifact {
+            canonical_key: "uc-checkout".into(), id: "UC-001".into(),
+            kind: "use_case".into(), status: "draft".into(), title: "Checkout".into(),
+            body: "---\nid: UC-001\nkind: use_case\ntitle: Checkout\nslug: uc-checkout\n---\n\nCheckout.\n".into(),
+            ..Default::default()
+        };
+        let dm = NewArtifact {
+            canonical_key: "dm-domain".into(), id: "DM-001".into(),
+            kind: "domain_model".into(), status: "draft".into(), title: "Domain".into(),
+            body: "---\nid: DM-001\nkind: domain_model\ntitle: Domain\nslug: dm-domain\n---\n\n## Composition\n- UC-001\n- SCEN-001\n".into(),
+            ..Default::default()
+        };
+        store.create_artifact_for_test(&guard, &uc).await.unwrap();
+        store.create_artifact_for_test(&guard, &dm).await.unwrap();
+    }).await;
+    let coverage = fx
+        .call_tool_json(
+            "forgeplan_coverage_business",
+            json!({"domain_model_id": "dm-domain"}),
+        )
+        .await;
+    assert_eq!(coverage.assert_ok()["scenarios"]["coverage_rate"], 1.0);
+    let orphans = fx.call_tool_json("forgeplan_orphans", json!({})).await;
+    assert_eq!(orphans.assert_ok()["uncovered_use_cases"], json!([]));
+    let anomalies = fx.call_tool_json("forgeplan_anomalies", json!({})).await;
+    assert!(
+        !anomalies.assert_ok()["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "uncovered_use_case")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_stdio_coverage_distinguishes_duplicate_domain_model_aliases() {
+    use forgeplan_core::constellation::capture::CaptureLimits;
+    use forgeplan_core::constellation::facade::maintain_index;
+    use rmcp::ServiceExt;
+    use rmcp::model::{CallToolRequestParams, ContentBlock};
+    use std::time::Duration;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = forgeplan_core::workspace::init_workspace(tmp.path(), "duplicate-dm").unwrap();
+    for (dir, file, contents) in [
+        (
+            "domain_models",
+            "dm.md",
+            "---\nid: DM-001\nkind: domain_model\nstatus: draft\ntitle: Domain\nslug: dm-domain\n---\n\n## Composition\n- UC-001\n- INV-001\n- SCEN-001\n",
+        ),
+        (
+            "domain_models",
+            "other.md",
+            "---\nid: DM-001\nkind: domain_model\nstatus: draft\ntitle: Other\nslug: dm-other\n---\n\n## Composition\n- UC-001\n- UC-002\n- SCEN-001\n",
+        ),
+        (
+            "use_cases",
+            "legacy.md",
+            "---\nid: UC-001\nkind: use_case\nstatus: draft\ntitle: Legacy\n---\n\nLegacy.\n",
+        ),
+        (
+            "use_cases",
+            "slug.md",
+            "---\nid: UC-001\nkind: use_case\nstatus: draft\ntitle: Slug\nslug: uc-slug\nlinks:\n  - target: scen-example\n    relation: demonstrates\n---\n\nSlug.\n",
+        ),
+        (
+            "invariants",
+            "inv.md",
+            "---\nid: INV-001\nkind: invariant\nstatus: draft\ntitle: Total\nslug: inv-total\nlinks:\n  - target: scen-example\n    relation: covers\n---\n\nTotal.\n",
+        ),
+        (
+            "scenarios",
+            "scenario.md",
+            "---\nid: SCEN-001\nkind: scenario\nstatus: draft\ntitle: Example\nslug: scen-example\n---\n\nExample.\n",
+        ),
+    ] {
+        std::fs::create_dir_all(ws.join(dir)).unwrap();
+        std::fs::write(ws.join(dir).join(file), contents).unwrap();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let capability = opened_maintenance_capability(&ws, deadline);
+    maintain_index(&capability, CaptureLimits::default(), deadline)
+        .await
+        .unwrap();
+    let home = tempfile::TempDir::new().unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_forgeplan-mcp"))
+        .current_dir(tmp.path())
+        .env_remove("FORGEPLAN_WORKSPACE")
+        .env("HOME", home.path())
+        .env("HF_HUB_OFFLINE", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let mut worker = tokio::spawn(async move {
+        let client = tokio::time::timeout(Duration::from_secs(10), ().serve((stdout, stdin)))
+            .await
+            .expect("MCP initialize timed out")
+            .expect("MCP initialize failed");
+        for (key, expected_ucs, expected_invariants) in [("dm-domain", 1, 1), ("dm-other", 2, 0)] {
+            let request = CallToolRequestParams::new("forgeplan_coverage_business")
+                .with_arguments(common::value_to_object(json!({"domain_model_id": key})));
+            let result =
+                tokio::time::timeout(Duration::from_secs(10), client.peer().call_tool(request))
+                    .await
+                    .expect("coverage RPC timed out")
+                    .expect("coverage RPC failed");
+            assert_ne!(result.is_error, Some(true));
+            let ContentBlock::Text(text) = &result.content[0] else {
+                panic!("expected JSON text")
+            };
+            let body: serde_json::Value = serde_json::from_str(&text.text).unwrap();
+            assert_eq!(body["scenarios"]["coverage_rate"], 0.5);
+            assert_eq!(body["use_cases"]["expected"], expected_ucs);
+            assert_eq!(body["invariants"]["expected"], expected_invariants);
+        }
+        let request = CallToolRequestParams::new("forgeplan_coverage_business").with_arguments(
+            common::value_to_object(json!({"domain_model_id": "DM-001"})),
+        );
+        let result =
+            tokio::time::timeout(Duration::from_secs(10), client.peer().call_tool(request))
+                .await
+                .expect("ambiguity RPC timed out")
+                .expect("ambiguity RPC failed");
+        assert_eq!(result.is_error, Some(true));
+        let ContentBlock::Text(text) = &result.content[0] else {
+            panic!("expected typed JSON")
+        };
+        let body: serde_json::Value = serde_json::from_str(&text.text).unwrap();
+        assert_eq!(body["code"], "ambiguous");
+        assert_eq!(body["input"], "DM-001");
+        let candidates = body["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0]["canonical_key"], "dm-domain");
+        assert_eq!(candidates[0]["relative_path"], "domain_models/dm.md");
+        assert_eq!(candidates[1]["canonical_key"], "dm-other");
+        assert_eq!(candidates[1]["relative_path"], "domain_models/other.md");
+        for (selector, expected) in [("DM-999", "not found"), ("inv-total", "kind=invariant")] {
+            let request = CallToolRequestParams::new("forgeplan_coverage_business").with_arguments(
+                common::value_to_object(json!({"domain_model_id": selector})),
+            );
+            let result =
+                tokio::time::timeout(Duration::from_secs(10), client.peer().call_tool(request))
+                    .await
+                    .expect("negative RPC timed out")
+                    .expect("negative RPC failed");
+            assert_eq!(result.is_error, Some(true));
+            let ContentBlock::Text(text) = &result.content[0] else {
+                panic!("expected error text")
+            };
+            assert!(text.text.contains(expected), "{}", text.text);
+        }
+        tokio::time::timeout(Duration::from_secs(10), client.cancel())
+            .await
+            .expect("MCP cancellation timed out")
+            .expect("MCP cancellation failed");
+    });
+    let result = tokio::time::timeout(Duration::from_secs(75), &mut worker).await;
+    let aborted = if result.is_err() {
+        worker.abort();
+        Some(tokio::time::timeout(Duration::from_secs(5), &mut worker).await)
+    } else {
+        None
+    };
+    let shutdown = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    let timed_out = shutdown.is_err();
+    let status = if timed_out {
+        tokio::time::timeout(Duration::from_secs(5), child.kill())
+            .await
+            .expect("child kill timed out")
+            .expect("child kill failed");
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("child reap timed out")
+            .expect("child reap failed");
+        None
+    } else {
+        Some(shutdown.unwrap().expect("child wait failed"))
+    };
+    if let Some(aborted) = aborted {
+        assert!(
+            aborted.expect("worker abort timed out").is_err(),
+            "timed-out worker unexpectedly completed"
+        );
+    }
+    assert!(!timed_out, "MCP child did not exit after client shutdown");
+    result
+        .expect("MCP worker timed out")
+        .expect("MCP worker failed");
+    assert!(
+        status.expect("child was not reaped normally").success(),
+        "MCP child exited unsuccessfully"
+    );
+    fn collect_logs(path: &std::path::Path, entries: &mut Vec<serde_json::Value>) {
+        for item in std::fs::read_dir(path).unwrap() {
+            let item = item.unwrap();
+            if item.file_type().unwrap().is_dir() {
+                collect_logs(&item.path(), entries);
+            } else {
+                let text = std::fs::read_to_string(item.path()).unwrap();
+                entries.extend(text.lines().map(|line| serde_json::from_str(line).unwrap()));
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    collect_logs(&home.path().join(".forgeplan/logs"), &mut entries);
+    let coverage: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry["tool"] == "forgeplan_coverage_business")
+        .collect();
+    assert_eq!(coverage.len(), 5);
+    assert!(coverage.iter().all(|entry| entry["args"].is_null()));
+    assert_eq!(
+        coverage
+            .iter()
+            .filter(|entry| entry["status"] == "ok")
+            .count(),
+        2
+    );
+    assert_eq!(
+        coverage
+            .iter()
+            .filter(|entry| entry["status"] == "tool_err")
+            .count(),
+        3
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiskEntry {
+    Directory,
+    File(Vec<u8>),
+    Symlink(std::path::PathBuf),
+}
+
+fn disk_snapshot(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, DiskEntry> {
+    fn visit(
+        root: &std::path::Path,
+        path: &std::path::Path,
+        files: &mut std::collections::BTreeMap<std::path::PathBuf, DiskEntry>,
+    ) {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("cannot inspect {}: {error}", path.display()),
+        };
+        let relative = path.strip_prefix(root).unwrap().to_owned();
+        let kind = metadata.file_type();
+        if kind.is_symlink() {
+            files.insert(
+                relative,
+                DiskEntry::Symlink(std::fs::read_link(path).unwrap()),
+            );
+        } else if kind.is_dir() {
+            files.insert(relative, DiskEntry::Directory);
+            for entry in std::fs::read_dir(path).unwrap() {
+                visit(root, &entry.unwrap().path(), files);
+            }
+        } else if kind.is_file() {
+            files.insert(relative, DiskEntry::File(std::fs::read(path).unwrap()));
+        } else {
+            panic!("unsupported image entry: {}", path.display());
+        }
+    }
+    let mut files = std::collections::BTreeMap::new();
+    visit(root, root, &mut files);
+    files
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn brownfield_reports_reject_unreadable_census_not_shared_display_ids() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = forgeplan_core::workspace::init_workspace(tmp.path(), "v4-brownfield").unwrap();
+    std::fs::write(ws.join(".lock"), b"").unwrap();
+    let ws = forgeplan_core::db::migrate::populated_identity_v4_workspace_for_test(tmp.path())
+        .await
+        .unwrap();
+    std::fs::write(ws.join("prds/PRD-001-second.md"), "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Second\nslug: prd-second\n---\n\nSecond.\n").unwrap();
+    let fx = McpFixture::new_rooted(tmp.path().to_path_buf()).await;
+    for (tool, field) in [
+        ("forgeplan_orphans", "uncovered_use_cases"),
+        ("forgeplan_anomalies", "anomalies"),
+    ] {
+        let response = fx.call_tool_json(tool, json!({})).await;
+        assert!(
+            response.assert_ok()[field].is_array(),
+            "{tool}: {}",
+            response.raw_text
+        );
+    }
+    let corrupt = ws.join("prds/PRD-999-corrupt.md");
+    std::fs::write(&corrupt, b"---\nid: [\n").unwrap();
+    let before = disk_snapshot(tmp.path());
+    for tool in ["forgeplan_orphans", "forgeplan_anomalies"] {
+        let response = fx.call_tool_json(tool, json!({})).await;
+        assert!(response.is_error, "{tool}: {}", response.raw_text);
+        let body = response
+            .json
+            .as_ref()
+            .expect("typed incomplete-census error");
+        assert_eq!(body["code"], "incomplete_capture");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("prds/PRD-999-corrupt.md")
+        );
+        assert_eq!(body["candidates"], json!([]));
+        assert!(!response.raw_text.contains(ws.to_str().unwrap()));
+        assert!(body.get("anomalies").is_none());
+        assert!(body.get("uncovered_use_cases").is_none());
+        assert_eq!(std::fs::read(&corrupt).unwrap(), b"---\nid: [\n");
+    }
+    assert_eq!(disk_snapshot(tmp.path()), before);
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn canonical_domain_model_keys_win_over_shared_alias_and_stale_v4_row() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = forgeplan_core::workspace::init_workspace(tmp.path(), "v4-dm").unwrap();
+    std::fs::write(ws.join(".lock"), b"").unwrap();
+    let ws = forgeplan_core::db::migrate::populated_identity_v4_workspace_for_test(tmp.path())
+        .await
+        .unwrap();
+    std::fs::create_dir_all(ws.join("domain_models")).unwrap();
+    for (name, slug, composition) in [
+        ("first.md", "dm-first", "- UC-001"),
+        ("second.md", "dm-second", "- INV-001"),
+    ] {
+        std::fs::write(ws.join("domain_models").join(name), format!("---\nid: DM-001\nkind: domain_model\nstatus: draft\ntitle: {slug}\nslug: {slug}\n---\n\n## Composition\n{composition}\n")).unwrap();
+    }
+    {
+        let lock = forgeplan_core::workspace::lock::acquire_workspace_lock(&ws)
+            .await
+            .unwrap();
+        let store = forgeplan_core::db::store::LanceStore::open(&ws)
+            .await
+            .unwrap();
+        let record = NewArtifact {
+            canonical_key: "dm-first".into(),
+            id: "DM-001".into(),
+            kind: "domain_model".into(),
+            status: "draft".into(),
+            title: "First".into(),
+            body: "## Composition\n- UC-001\n".into(),
+            ..Default::default()
+        };
+        store
+            .insert_v4_artifact_for_test(&lock, &record)
+            .await
+            .unwrap();
+    }
+    let fx = McpFixture::new_rooted(tmp.path().to_path_buf()).await;
+    let before = disk_snapshot(tmp.path());
+    for (key, use_cases, invariants) in [("dm-first", 1, 0), ("dm-second", 0, 1)] {
+        let response = fx
+            .call_tool_json(
+                "forgeplan_coverage_business",
+                json!({"domain_model_id": key}),
+            )
+            .await;
+        let body = response.assert_ok();
+        assert_eq!(body["use_cases"]["expected"], use_cases);
+        assert_eq!(body["invariants"]["expected"], invariants);
+    }
+    assert_eq!(disk_snapshot(tmp.path()), before);
+    let before = disk_snapshot(tmp.path());
+    let response = fx
+        .call_tool_json(
+            "forgeplan_coverage_business",
+            json!({"domain_model_id": "DM-001"}),
+        )
+        .await;
+    assert!(response.is_error, "{}", response.raw_text);
+    let body = response.json.as_ref().expect("typed error JSON");
+    assert_eq!(body["code"], "ambiguous");
+    assert_eq!(body["input"], "DM-001");
+    let candidates = body["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+    for (key, path) in [
+        ("dm-first", "domain_models/first.md"),
+        ("dm-second", "domain_models/second.md"),
+    ] {
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate["canonical_key"] == key
+                    && candidate["relative_path"] == path),
+            "{body}"
+        );
+    }
+    assert_eq!(disk_snapshot(tmp.path()), before);
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn canonical_coverage_distinguishes_absence_from_unreadable_census() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = forgeplan_core::workspace::init_workspace(tmp.path(), "v4-missing-dm").unwrap();
+    std::fs::write(ws.join(".lock"), b"").unwrap();
+    let ws = forgeplan_core::db::migrate::populated_identity_v4_workspace_for_test(tmp.path())
+        .await
+        .unwrap();
+    std::fs::create_dir_all(ws.join("domain_models")).unwrap();
+    let dm_path = ws.join("domain_models/DM-001.md");
+    std::fs::write(&dm_path, "---\nid: DM-001\nkind: domain_model\nstatus: draft\ntitle: Domain\nslug: dm-domain\n---\n\n## Composition\n- UC-001\n").unwrap();
+    {
+        let lock = forgeplan_core::workspace::lock::acquire_workspace_lock(&ws)
+            .await
+            .unwrap();
+        let store = forgeplan_core::db::store::LanceStore::open(&ws)
+            .await
+            .unwrap();
+        let record = NewArtifact {
+            canonical_key: "dm-domain".into(),
+            id: "DM-001".into(),
+            kind: "domain_model".into(),
+            status: "draft".into(),
+            title: "Domain".into(),
+            body: "## Composition\n- UC-001\n".into(),
+            ..Default::default()
+        };
+        store
+            .insert_v4_artifact_for_test(&lock, &record)
+            .await
+            .unwrap();
+    }
+    let fx = McpFixture::new_rooted(tmp.path().to_path_buf()).await;
+    let before = disk_snapshot(tmp.path());
+    let present = fx
+        .call_tool_json(
+            "forgeplan_coverage_business",
+            json!({"domain_model_id": "DM-001"}),
+        )
+        .await;
+    assert!(!present.is_error, "{}", present.raw_text);
+    let unknown = fx
+        .call_tool_json(
+            "forgeplan_coverage_business",
+            json!({"domain_model_id": "DM-999"}),
+        )
+        .await;
+    assert!(unknown.is_error);
+    assert!(
+        unknown.raw_text.contains("not found"),
+        "{}",
+        unknown.raw_text
+    );
+    assert!(!unknown.raw_text.contains("incomplete_capture"));
+    assert_eq!(disk_snapshot(tmp.path()), before);
+    std::fs::remove_file(&dm_path).unwrap();
+    let before = disk_snapshot(tmp.path());
+    let missing = fx
+        .call_tool_json(
+            "forgeplan_coverage_business",
+            json!({"domain_model_id": "DM-001"}),
+        )
+        .await;
+    assert!(missing.is_error, "{}", missing.raw_text);
+    assert!(
+        missing.raw_text.contains("not found"),
+        "{}",
+        missing.raw_text
+    );
+    assert!(!missing.raw_text.contains("incomplete_capture"));
+    assert!(!dm_path.exists());
+    assert_eq!(disk_snapshot(tmp.path()), before);
+    let corrupt = ws.join("domain_models/DM-002-corrupt.md");
+    std::fs::write(&corrupt, b"---\nid: [\n").unwrap();
+    let before = disk_snapshot(tmp.path());
+    let incomplete = fx
+        .call_tool_json(
+            "forgeplan_coverage_business",
+            json!({"domain_model_id": "DM-999"}),
+        )
+        .await;
+    assert!(incomplete.is_error, "{}", incomplete.raw_text);
+    let body = incomplete
+        .json
+        .as_ref()
+        .expect("typed incomplete-census error");
+    assert_eq!(body["code"], "incomplete_capture");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("domain_models/DM-002-corrupt.md")
+    );
+    assert_eq!(body["candidates"], json!([]));
+    assert!(!incomplete.raw_text.contains(ws.to_str().unwrap()));
+    assert_eq!(std::fs::read(&corrupt).unwrap(), b"---\nid: [\n");
+    assert_eq!(disk_snapshot(tmp.path()), before);
 }
 
 /// T41 — Audit-r7 F1 (CRITICAL) closure: after `forgeplan_hypothesis_promote`,
@@ -1849,4 +2524,429 @@ async fn t14d_forgeplan_new_parent_id_rejected_for_non_evidence_kind() {
         env.is_error,
         "parent_id with non-evidence kind must be rejected: {env:?}"
     );
+}
+#[tokio::test]
+async fn hypothesis_promotion_keeps_canonical_keys_through_evidence_and_cascade() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = forgeplan_core::workspace::init_workspace(tmp.path(), "promotion").unwrap();
+    for dir in ["hypotheses", "evidence", "prds"] {
+        std::fs::create_dir_all(ws.join(dir)).unwrap();
+    }
+    let first_hypothesis = ws.join("hypotheses/first.md");
+    let second_hypothesis = ws.join("hypotheses/second.md");
+    let first_evidence = ws.join("evidence/first.md");
+    let second_evidence = ws.join("evidence/second.md");
+    let parent = ws.join("prds/parent.md");
+    std::fs::write(
+        &first_hypothesis,
+        "---\nid: HYP-001\nkind: hypothesis\nstatus: draft\ntitle: First\nslug: hyp-first\nhypothesis_state: strong-inferred\n---\n\nFirst hypothesis.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &second_hypothesis,
+        "---\nid: HYP-001\nkind: hypothesis\nstatus: draft\ntitle: Second\nslug: hyp-second\nhypothesis_state: strong-inferred\n---\n\nSecond hypothesis.\n",
+    )
+    .unwrap();
+    for (path, title, key) in [
+        (&first_evidence, "First evidence", "evid-first"),
+        (&second_evidence, "Second evidence", "evid-second"),
+    ] {
+        std::fs::write(
+            path,
+            format!(
+                "---\nid: EVID-001\nkind: evidence\nstatus: active\ntitle: {title}\nslug: {key}\n---\n\nverdict: supports\ncongruence_level: 3\nevidence_type: measurement\n"
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        &parent,
+        "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Parent\nslug: prd-parent\nlinks:\n  - target: hyp-first\n    relation: based_on\n---\n\nParent.\n",
+    )
+    .unwrap();
+    let first_hypothesis_before = std::fs::read(&first_hypothesis).unwrap();
+    let second_hypothesis_before = std::fs::read(&second_hypothesis).unwrap();
+    let first_evidence_before = std::fs::read(&first_evidence).unwrap();
+    let second_evidence_before = std::fs::read(&second_evidence).unwrap();
+    let workspace = ws.canonicalize().unwrap();
+    let opened = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &workspace,
+        &mut forgeplan_core::constellation::capture::CaptureBudget::default(),
+    )
+    .unwrap();
+    let capability = forgeplan_core::constellation::facade::MaintainCapability::from_opened_root(
+        &workspace, opened,
+    )
+    .unwrap();
+    forgeplan_core::constellation::facade::maintain_index(
+        &capability,
+        forgeplan_core::constellation::capture::CaptureLimits::default(),
+        std::time::Instant::now() + std::time::Duration::from_secs(120),
+    )
+    .await
+    .unwrap();
+
+    let fixture = McpFixture::new_rooted(tmp.path().to_path_buf()).await;
+    let promoted = fixture
+        .call_tool_json(
+            "forgeplan_hypothesis_promote",
+            json!({
+                "hypothesis_id": "hyp-first",
+                "new_state": "verified",
+                "evidence_refs": ["evid-first"],
+                "rationale": "validated exact evidence"
+            }),
+        )
+        .await;
+    let promoted = promoted.assert_ok();
+    assert_eq!(promoted["canonical_key"], "hyp-first");
+    assert_eq!(promoted["evidence_refs"], json!(["evid-first"]));
+    assert_eq!(promoted["cascade"], json!(["prd-parent"]));
+    let promoted_bytes = std::fs::read(&first_hypothesis).unwrap();
+    assert_ne!(promoted_bytes, first_hypothesis_before);
+    assert_eq!(
+        std::fs::read(&second_hypothesis).unwrap(),
+        second_hypothesis_before,
+        "the duplicate-display-id sibling must remain byte-identical after the successful promotion"
+    );
+    let sibling_bytes = second_hypothesis_before;
+    assert!(
+        String::from_utf8_lossy(&promoted_bytes).contains("evid-first"),
+        "lifecycle audit must retain the exact canonical evidence key"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&promoted_bytes)
+            .split("hypothesis_state: ")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .next(),
+        Some("verified")
+    );
+
+    for (hypothesis_id, evidence_refs, expected) in [
+        ("HYP-001", json!(["evid-first"]), "ambiguous"),
+        ("hyp-second", json!(["EVID-001"]), "ambiguous"),
+        ("hyp-missing", json!(["evid-first"]), "not_found"),
+        ("hyp-second", json!(["evid-missing"]), "not_found"),
+    ] {
+        let refused = fixture
+            .call_tool_json(
+                "forgeplan_hypothesis_promote",
+                json!({
+                    "hypothesis_id": hypothesis_id,
+                    "new_state": "verified",
+                    "evidence_refs": evidence_refs,
+                    "rationale": "must not write"
+                }),
+            )
+            .await;
+        assert!(refused.is_error, "{}", refused.raw_text);
+        assert!(
+            refused.raw_text.contains(expected),
+            "expected {expected} refusal: {}",
+            refused.raw_text
+        );
+        if expected == "not_found" {
+            let payload = refused
+                .json
+                .as_ref()
+                .expect("typed missing selector response");
+            assert_eq!(payload["code"], "not_found");
+            assert_eq!(payload["candidates"], json!([]));
+        }
+        if expected == "ambiguous" {
+            for candidate in ["hyp-first", "hyp-second", "evid-first", "evid-second"] {
+                if refused.raw_text.contains(candidate) {
+                    continue;
+                }
+                if hypothesis_id == "HYP-001" && candidate.starts_with("hyp-") {
+                    panic!(
+                        "missing hypothesis candidate {candidate}: {}",
+                        refused.raw_text
+                    );
+                }
+                if evidence_refs[0] == "EVID-001" && candidate.starts_with("evid-") {
+                    panic!(
+                        "missing evidence candidate {candidate}: {}",
+                        refused.raw_text
+                    );
+                }
+            }
+        }
+        assert_eq!(std::fs::read(&first_hypothesis).unwrap(), promoted_bytes);
+        assert_eq!(std::fs::read(&second_hypothesis).unwrap(), sibling_bytes);
+    }
+    assert_eq!(
+        std::fs::read(&first_evidence).unwrap(),
+        first_evidence_before
+    );
+    assert_eq!(
+        std::fs::read(&second_evidence).unwrap(),
+        second_evidence_before
+    );
+}
+
+#[tokio::test]
+async fn approved_problem_filing_reuses_stable_key_and_stops_on_uncertain_lookup() {
+    async fn problem_census(fx: &McpFixture) -> Vec<serde_json::Value> {
+        fx.call_tool_json("forgeplan_list", json!({"kind": "problem"}))
+            .await
+            .assert_ok()["artifacts"]
+            .as_array()
+            .expect("problem census")
+            .clone()
+    }
+
+    fn render_problem_payload(
+        title: &str,
+        stable_key: &str,
+        source_path: &str,
+        source_text: &str,
+        private_ids: &[&str],
+    ) -> serde_json::Value {
+        let finding = json!({
+            "dedup_key": stable_key,
+            "source_path": source_path,
+            "source_text": source_text,
+            "source_artifact_ids": private_ids,
+        });
+        let input_render = finding.to_string();
+        for sensitive in [source_path, source_text]
+            .into_iter()
+            .chain(private_ids.iter().copied())
+        {
+            assert!(
+                input_render.contains(sensitive),
+                "finding render input omitted {sensitive}"
+            );
+        }
+
+        let safe_key = finding["dedup_key"].as_str().unwrap();
+        let payload = json!({
+            "kind": "problem",
+            "title": title,
+            "body": format!("Approved source finding key: {safe_key}."),
+        });
+        let wire_payload = payload.to_string();
+        for sensitive in [source_path, source_text]
+            .into_iter()
+            .chain(private_ids.iter().copied())
+        {
+            assert!(!wire_payload.contains(sensitive));
+        }
+        payload
+    }
+
+    async fn approved_filing_decision(
+        fx: &McpFixture,
+        search_args: serde_json::Value,
+        workspace: Option<&str>,
+    ) -> Result<String, String> {
+        let mut search_args = search_args;
+        if let Some(workspace) = workspace {
+            search_args["workspace"] = json!(workspace);
+        }
+        let search = fx
+            .try_call_tool("forgeplan_search", search_args)
+            .await
+            .map(CallToolEnvelope::from)
+            .map_err(|error| error.to_string())?;
+        if search.is_error {
+            return Err(search.raw_text);
+        }
+        let matches = search
+            .json
+            .as_ref()
+            .and_then(|value| value["results"].as_array())
+            .ok_or_else(|| "search returned no result list".to_owned())?;
+        match matches.as_slice() {
+            [candidate] => candidate["canonical_key"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "search candidate has no canonical key".to_owned()),
+            [] => Err("no approved canonical match; owner review is required".to_owned()),
+            _ => Err(format!(
+                "{} competing matches require owner review",
+                matches.len()
+            )),
+        }
+    }
+
+    let fx = McpFixture::new().await;
+    let stable_key = "source-finding-7c83f2";
+    let original_source_text = "PRIVATE_ORIGINAL_SOURCE_TEXT";
+    let absolute_source_path = "/private/worktree/customer/secret.md";
+    let private_ids = ["PRIVATE_SOURCE_ID_ONE", "PRIVATE_SOURCE_ID_TWO"];
+
+    // This is the separately owner-approved initial filing into a private,
+    // disposable workspace. Follow-on submissions may reuse it, never create.
+    let seeded_title = format!("Source mismatch finding [{stable_key}] source-revision-a");
+    let seed_payload = render_problem_payload(
+        &seeded_title,
+        stable_key,
+        absolute_source_path,
+        original_source_text,
+        &private_ids,
+    );
+    let submitted_payload = seed_payload.to_string();
+    assert!(submitted_payload.contains(stable_key));
+    for sensitive in [absolute_source_path, original_source_text]
+        .into_iter()
+        .chain(private_ids.iter().copied())
+    {
+        assert!(!submitted_payload.contains(sensitive));
+    }
+    let seeded = fx
+        .call_tool_json("forgeplan_new", seed_payload)
+        .await
+        .assert_ok()
+        .clone();
+    let canonical_key = seeded["canonical_key"]
+        .as_str()
+        .expect("owner-approved finding canonical key")
+        .to_owned();
+    let stored = fx
+        .call_tool_json("forgeplan_get", json!({"id": canonical_key}))
+        .await
+        .assert_ok()
+        .clone();
+    assert_eq!(stored["title"], seeded_title);
+    let stored_payload = stored.to_string();
+    for sensitive in [absolute_source_path, original_source_text]
+        .into_iter()
+        .chain(private_ids.iter().copied())
+    {
+        assert!(!stored_payload.contains(sensitive));
+    }
+    let stored_body = stored["body"].as_str().unwrap();
+    for sensitive in [absolute_source_path, original_source_text]
+        .into_iter()
+        .chain(private_ids.iter().copied())
+    {
+        assert!(!stored_body.contains(sensitive));
+    }
+
+    for revision in ["source-revision-a", "source-revision-b"] {
+        let proposal = render_problem_payload(
+            &format!("Source mismatch finding [{stable_key}] {revision}"),
+            stable_key,
+            absolute_source_path,
+            original_source_text,
+            &private_ids,
+        );
+        assert_eq!(proposal["kind"], "problem");
+        let selected = approved_filing_decision(
+            &fx,
+            json!({
+                "query": stable_key,
+                "kind": "problem",
+                "mode": "keyword",
+                "no_expand": true,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected, canonical_key);
+        let reread = fx
+            .call_tool_json("forgeplan_get", json!({"id": selected}))
+            .await
+            .assert_ok()
+            .clone();
+        assert_eq!(reread["canonical_key"], canonical_key);
+        assert_eq!(reread["title"], seeded_title);
+    }
+
+    let filed = problem_census(&fx).await;
+    assert_eq!(
+        filed
+            .iter()
+            .filter(|item| item["canonical_key"] == canonical_key)
+            .count(),
+        1,
+        "two separately approved submissions reuse exactly the seeded canonical finding"
+    );
+
+    let before_missing = problem_census(&fx).await;
+    let no_match = approved_filing_decision(
+        &fx,
+        json!({
+            "query": "source-finding-never-approved",
+            "kind": "problem",
+            "mode": "keyword",
+            "no_expand": true,
+        }),
+        None,
+    )
+    .await;
+    assert!(
+        no_match.is_err(),
+        "zero results stop for owner review; they never create"
+    );
+    assert_eq!(problem_census(&fx).await, before_missing);
+
+    let lookup_failure =
+        approved_filing_decision(&fx, json!({"query": stable_key, "mode": "invalid"}), None).await;
+    assert!(lookup_failure.is_err(), "failed lookup stops filing");
+    assert_eq!(problem_census(&fx).await, before_missing);
+
+    let initialized_destination = tempfile::TempDir::new().unwrap();
+    forgeplan_core::workspace::init_workspace(
+        initialized_destination.path(),
+        "unapproved destination",
+    )
+    .unwrap();
+    let destination_path = initialized_destination
+        .path()
+        .to_string_lossy()
+        .into_owned();
+    let before_destination = disk_snapshot(initialized_destination.path());
+    let refused_destination = approved_filing_decision(
+        &fx,
+        json!({
+            "query": stable_key,
+            "kind": "problem",
+            "mode": "keyword",
+            "no_expand": true,
+        }),
+        Some(&destination_path),
+    )
+    .await;
+    assert!(
+        refused_destination.is_err(),
+        "unapproved destination stops filing"
+    );
+    assert_eq!(
+        disk_snapshot(initialized_destination.path()),
+        before_destination,
+        "refusal preserves the complete initialized destination"
+    );
+
+    let competing_key = "source-finding-competing-45b2";
+    for title in [
+        format!("Source mismatch [{competing_key}] claimant A"),
+        format!("Source mismatch [{competing_key}] claimant B"),
+    ] {
+        fx.call_tool_json("forgeplan_new", json!({"kind": "problem", "title": title}))
+            .await
+            .assert_ok();
+    }
+    let before_competing = problem_census(&fx).await;
+    let competing = approved_filing_decision(
+        &fx,
+        json!({
+            "query": competing_key,
+            "kind": "problem",
+            "mode": "keyword",
+            "no_expand": true,
+        }),
+        None,
+    )
+    .await;
+    assert!(
+        competing.is_err(),
+        "competing records stop for owner review"
+    );
+    assert_eq!(problem_census(&fx).await, before_competing);
 }
