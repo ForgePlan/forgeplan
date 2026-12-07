@@ -77,7 +77,7 @@ fn legacy_fixture() -> (TempDir, Value) {
     let root = TempDir::new().unwrap();
     let ws = workspace::init_workspace(root.path(), "Export history compatibility").unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let expected_prd = runtime.block_on(async {
+    let cached_prd = runtime.block_on(async {
         let lock = acquire_workspace_lock(&ws).await.unwrap();
         let store = LanceStore::init_new(&ws, &lock).await.unwrap();
         write_fixture_files(&ws);
@@ -120,22 +120,22 @@ fn legacy_fixture() -> (TempDir, Value) {
                 .await
                 .unwrap();
         }
-        // A nonzero cached legacy score must not be replaced with a placeholder.
+        // Make the mutable cache disagree with the canonical files. Export
+        // must derive the score from the linked evidence, not read this value.
         store
             .update_r_eff_score(&lock, "PRD-021", 0.625)
             .await
             .unwrap();
         let record = store.get_record(&lock, "PRD-021").await.unwrap().unwrap();
-        let prd_body = prose(PRD);
         expected_prd(
             &record.created_at,
             &record.updated_at,
-            0.625,
-            &prd_body,
+            record.r_eff_score,
+            &prose(PRD),
             "prd-export-contract",
         )
     });
-    (root, expected_prd)
+    (root, cached_prd)
 }
 
 fn migrate(root: &Path) {
@@ -169,11 +169,7 @@ fn artifact<'a>(bundle: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {id} in {bundle}"))
 }
 
-/// The bundle of one layout.
-///
-/// `key` is the canonical key the PRD carries in that layout: a legacy index
-/// row that was written with the display id as its key keeps that key, while
-/// the managed layout derives the key from the document's own slug.
+/// Both layouts derive the bundle from the same authoritative Markdown.
 fn assert_bundle(bundle: &Value, expected_prd: &Value, key: &str) {
     let mut keys: Vec<_> = bundle
         .as_object()
@@ -193,12 +189,16 @@ fn assert_bundle(bundle: &Value, expected_prd: &Value, key: &str) {
     assert_eq!(ids, ["EVID-023", "PRD-021", "RFC-022"]);
     assert_eq!(artifact(bundle, "PRD-021"), expected_prd);
     assert_eq!(artifact(bundle, "EVID-023")["body"], json!(prose(EVIDENCE)));
+    assert_eq!(artifact(bundle, "EVID-023")["created_at"], "");
+    assert_eq!(artifact(bundle, "EVID-023")["updated_at"], "");
     let rfc = artifact(bundle, "RFC-022");
     assert_eq!(rfc["body"], json!(prose(RFC)));
     assert_eq!(rfc["author"], Value::Null);
     assert_eq!(rfc["parent_epic"], Value::Null);
     assert_eq!(rfc["valid_until"], Value::Null);
     assert_eq!(rfc["tags"], json!([]));
+    assert_eq!(rfc["created_at"], "");
+    assert_eq!(rfc["updated_at"], "");
     let mut relations = bundle["relations"].as_array().unwrap().clone();
     relations.sort_by_key(|relation| relation["source"].as_str().unwrap().to_string());
     assert_eq!(
@@ -239,9 +239,24 @@ fn export(root: &Path, output: &str) -> Value {
 
 #[test]
 fn export_preserves_nonempty_legacy_and_managed_bundle_metadata_bodies_and_links() {
-    let (root, legacy_prd) = legacy_fixture();
+    let (root, cached_prd) = legacy_fixture();
+    // One active supporting CL3 pack yields 1.0; the dates are the two
+    // explicitly declared values in PRD, not the legacy projection times.
+    let prd = expected_prd(
+        "2026-01-02T03:04:05+00:00",
+        "2026-02-03T04:05:06+00:00",
+        1.0,
+        &prose(PRD),
+        "prd-export-contract",
+    );
+    assert_eq!(cached_prd["r_eff_score"], 0.625);
+    assert_ne!(cached_prd["created_at"], prd["created_at"]);
+    assert_ne!(cached_prd["updated_at"], prd["updated_at"]);
+    let ws = root.path().join(".forgeplan");
+    let before = inventory(&ws);
     let legacy = export(root.path(), "backups/legacy.json");
-    assert_bundle(&legacy, &legacy_prd, "prd-export-contract");
+    assert_bundle(&legacy, &prd, "prd-export-contract");
+    assert_eq!(inventory(&ws), before, "export changed the legacy layout");
     migrate(root.path());
     // A residual old table cannot reclaim a managed index or become an export source.
     for name in ["artifacts.lance", "relations.lance"] {
@@ -251,20 +266,9 @@ fn export_preserves_nonempty_legacy_and_managed_bundle_metadata_bodies_and_links
         )
         .unwrap();
     }
-    let ws = root.path().join(".forgeplan");
     let before = inventory(&ws);
     let captured = export(root.path(), "backups/captured.json");
-    assert_bundle(
-        &captured,
-        &expected_prd(
-            "2026-01-02T03:04:05+00:00",
-            "2026-02-03T04:05:06+00:00",
-            1.0,
-            &prose(PRD),
-            "prd-export-contract",
-        ),
-        "prd-export-contract",
-    );
+    assert_bundle(&captured, &prd, "prd-export-contract");
     assert_eq!(
         inventory(&ws),
         before,

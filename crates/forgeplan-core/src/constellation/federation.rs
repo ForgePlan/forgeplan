@@ -1,27 +1,19 @@
 //! Stage 1 — federated reads over explicitly named `.forgeplan` sources.
 //!
-//! Two ideas from the architecture document drive everything here:
+//! Registry selections retain opened source-root capabilities; explicit paths
+//! use the separate ad-hoc binding. Each read selects a bounded canonical
+//! census against that same root and verifies any published generation before
+//! serving it. No read grants maintenance authority or triggers writes.
 //!
-//! * **Path-only resolution.** A caller names a `.forgeplan` directory and
-//!   gets answers. Nothing here opens a `LanceStore`, runs migrations, or
-//!   fires project hooks — the same boundary `resolve_workspace_dir` gives
-//!   the MCP Constellation tools, applied to more than one root.
-//! * **An honest envelope.** Every result names the source it came from and
-//!   the version the answer was read at — the pinned generation when a
-//!   Constellation index exists, the captured source-set digest when it
-//!   does not. An unavailable source is reported as unavailable, never as
-//!   zero matches.
-//!
-//! Reading an unindexed workspace falls back to parsing the canonical
-//! markdown directly through [`capture_source`]. That path is slower than a
-//! pinned table and carries no `semantic_state` coverage, and the envelope
-//! says so rather than pretending otherwise.
+//! Results name their source and the verified generation or captured
+//! source-set digest. Unavailable sources are reported, never treated as
+//! empty. Semantic state is exposed only from a matching verified generation.
 
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::capture::{CaptureLimits, CaptureRequest, capture_canonical_census};
+use super::capture::{CaptureBudget, CaptureLimits, CaptureRequest};
 use super::registry::SourceRole;
 use super::{ConstellationError, sha256_hex};
 
@@ -35,12 +27,11 @@ use super::{ConstellationError, sha256_hex};
 #[derive(Debug, Clone)]
 pub struct SourceSpec {
     pub path: PathBuf,
-    /// Required or optional under the strict-query contract — carried
-    /// here, not only in the registry, because callers that skip the
-    /// registry (ad-hoc path lists, tests) must still pick a side.
-    /// `SourceSpec::new` keeps `Required`: an unnamed caller saying
-    /// "read this" is saying it matters.
+    /// Required or optional under the strict-query contract.
     pub role: SourceRole,
+    /// Registration-time descriptor identity; absent only for explicit
+    /// ad-hoc sources or legacy registry rows that must fail closed.
+    pub expected_root_binding: Option<String>,
 }
 
 impl SourceSpec {
@@ -48,22 +39,25 @@ impl SourceSpec {
         Self {
             path: path.into(),
             role: SourceRole::Required,
+            expected_root_binding: None,
         }
     }
 
-    /// An optional source — its failure is a `failures` entry on a
-    /// partial answer, never a query error.
     pub fn new_optional(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
             role: SourceRole::Optional,
+            expected_root_binding: None,
         }
     }
 
-    /// Builder form for the registry-driven paths, which read the role
-    /// out of `RegistrySource` rather than choosing one.
     pub fn with_role(mut self, role: SourceRole) -> Self {
         self.role = role;
+        self
+    }
+
+    pub(crate) fn with_expected_root_binding(mut self, binding: Option<String>) -> Self {
+        self.expected_root_binding = binding;
         self
     }
 }
@@ -162,11 +156,32 @@ pub struct SourceFailure {
     pub reason: String,
 }
 
+/// Presentation-only projection: paths in read DTOs are relative to their
+/// selected source root. The root itself is `.`; source id and version retain
+/// provenance without disclosing the host checkout path. Never use this
+/// projection for opening or selecting a source.
+pub fn public_source(source: &SourceRef) -> SourceRef {
+    let mut public = source.clone();
+    public.path = ".".into();
+    public
+}
+
+/// Failure details can contain operating-system paths, so public read DTOs
+/// retain the failure shape without disclosing those implementation details.
+pub fn public_failure(_failure: &SourceFailure) -> SourceFailure {
+    SourceFailure {
+        path: ".".into(),
+        reason: "source unavailable".into(),
+    }
+}
+
 /// One search hit, stamped with the source that produced it.
 #[derive(Debug, Clone, Serialize)]
 pub struct FederatedHit {
     pub source: SourceRef,
     pub canonical_key: String,
+    pub relative_path: String,
+    pub conflicting: bool,
     pub display_id: Option<String>,
     pub title: String,
     pub kind: Option<String>,
@@ -175,6 +190,82 @@ pub struct FederatedHit {
     /// channel — an unindexed workspace has no vector coverage to report,
     /// and inventing `unavailable` would describe a queue that does not exist.
     pub semantic_state: Option<String>,
+}
+
+/// Versioned, source-scoped lexical diagnostics independent of hit limits.
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchDiagnostics {
+    pub version: u8,
+    pub sources: Vec<SearchSourceDiagnostics>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchCoverage {
+    Complete,
+    Partial,
+    Unavailable,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchSourceDiagnostics {
+    pub source_id: String,
+    pub version: Option<String>,
+    pub coverage: SearchCoverage,
+    pub observed_group_count: usize,
+    pub details_complete: bool,
+    pub diagnostics: Vec<SearchDiagnostic>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "class", rename_all = "snake_case")]
+pub enum SearchDiagnostic {
+    CanonicalCollision {
+        canonical_key: String,
+        claimants: Vec<CollisionClaimant>,
+        dedup_key: String,
+        reference_coverage: &'static str,
+        check_command: &'static str,
+        check_context: &'static str,
+        lookup_instruction: &'static str,
+        filing_instruction: &'static str,
+        repair_instruction: &'static str,
+    },
+    InvalidLinks {
+        relative_path: String,
+        detail: String,
+    },
+    IncompleteContent {
+        relative_path: Option<String>,
+        detail: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CollisionClaimant {
+    pub relative_path: String,
+    pub display_id: String,
+}
+
+pub(crate) fn collision_diagnostic(
+    source_id: &str,
+    canonical_key: String,
+    mut claimants: Vec<CollisionClaimant>,
+) -> SearchDiagnostic {
+    claimants.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    let identity = format!("constellation/canonical-collision/v1\0{source_id}\0{canonical_key}");
+    SearchDiagnostic::CanonicalCollision {
+        canonical_key,
+        claimants,
+        dedup_key: format!("canonical-collision:v1:{}", sha256_hex(identity.as_bytes())),
+        reference_coverage: "not_checked",
+        check_command: "forgeplan reconcile-ids --workspace . --check-only --json",
+        check_context: "Run from the parent of the selected .forgeplan directory; other source layouts require a supported workspace path.",
+        lookup_instruction: "Search the explicitly approved destination for this exact dedup_key; stop on failed lookup, conflicting matches, or unavailable uniqueness control.",
+        filing_instruction: "Report only. File or update only with separate destination approval; reuse an existing match and require destination-enforced uniqueness or review.",
+        repair_instruction: "An authorized operator may request reconcile-ids --plan-out; applying a fresh plan requires separate approval for the exact checkout and plan.",
+    }
 }
 
 /// The envelope every federated read returns, success or partial.
@@ -186,8 +277,68 @@ pub struct FederatedSearchOutcome {
     /// "not read" is never folded into "no matches".
     pub failures: Vec<SourceFailure>,
     pub hits: Vec<FederatedHit>,
+    pub diagnostics: SearchDiagnostics,
     pub truncated: bool,
     pub partial: bool,
+}
+
+impl SearchSourceDiagnostics {
+    pub(crate) fn unavailable(source_id: String, version: Option<String>) -> Self {
+        Self::unobserved(
+            source_id,
+            version,
+            SearchCoverage::Unavailable,
+            "source unavailable",
+        )
+    }
+
+    pub(crate) fn skipped(source_id: String) -> Self {
+        Self::unobserved(
+            source_id,
+            None,
+            SearchCoverage::Skipped,
+            "source was not pinned",
+        )
+    }
+
+    fn unobserved(
+        source_id: String,
+        version: Option<String>,
+        coverage: SearchCoverage,
+        detail: &str,
+    ) -> Self {
+        Self {
+            source_id,
+            version,
+            coverage,
+            observed_group_count: 0,
+            details_complete: false,
+            diagnostics: vec![SearchDiagnostic::IncompleteContent {
+                relative_path: None,
+                detail: detail.into(),
+            }],
+        }
+    }
+}
+
+pub(crate) fn checked_relative_path(path: &str) -> Result<String, ConstellationError> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path
+            .split('/')
+            .next()
+            .is_some_and(|part| part.contains(':'))
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "artifact has an unsafe source-relative path".into(),
+        });
+    }
+    Ok(path.to_string())
 }
 
 /// Shared resolution metadata, including sources scanned but not responsible
@@ -241,11 +392,8 @@ fn looks_like_forgeplan_dir(dir: &Path) -> bool {
         .any(|d| dir.join(d).is_dir())
 }
 
-/// Canonicalize a caller-named source without following a symlink boundary.
-///
-/// Same confinement rule `capture` applies at its root: a `.forgeplan`
-/// spelled through an alias would read bytes outside the stated boundary,
-/// so the alias is refused, not silently resolved.
+/// Resolve ancestor aliases without following the final source-root entry.
+/// The opened-root capability must still bind all subsequent reads.
 pub(super) fn resolve_source(spec: &SourceSpec) -> Result<PathBuf, SourceFailure> {
     let spelled = spec.path.display().to_string();
     let meta = std::fs::symlink_metadata(&spec.path).map_err(|e| SourceFailure {
@@ -264,10 +412,22 @@ pub(super) fn resolve_source(spec: &SourceSpec) -> Result<PathBuf, SourceFailure
             reason: "source root is not a directory".into(),
         });
     }
-    let canonical = spec.path.canonicalize().map_err(|e| SourceFailure {
+    let leaf = spec.path.file_name().ok_or_else(|| SourceFailure {
         path: spelled.clone(),
-        reason: format!("cannot canonicalize the source root: {e}"),
+        reason: "the source root has no final component".into(),
     })?;
+    let parent = spec
+        .path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical = parent
+        .canonicalize()
+        .map_err(|e| SourceFailure {
+            path: spelled.clone(),
+            reason: format!("cannot canonicalize the source parent: {e}"),
+        })?
+        .join(leaf);
     if !looks_like_forgeplan_dir(&canonical) {
         return Err(SourceFailure {
             path: spelled,
@@ -278,6 +438,234 @@ pub(super) fn resolve_source(spec: &SourceSpec) -> Result<PathBuf, SourceFailure
         });
     }
     Ok(canonical)
+}
+
+pub(crate) fn open_source_root(
+    spec: &SourceSpec,
+    budget: &mut CaptureBudget,
+) -> Result<(PathBuf, super::source_root::OpenedSourceRoot), SourceFailure> {
+    let failure = |error: ConstellationError| SourceFailure {
+        path: spec.path.display().to_string(),
+        reason: error.to_string(),
+    };
+    budget
+        .snapshot_source()
+        .check_read_admission()
+        .map_err(failure)?;
+    let canonical = spec.path.clone();
+    let root = super::source_root::OpenedSourceRoot::open_registered(&canonical, budget)
+        .map_err(failure)?;
+    let expected = spec
+        .expected_root_binding
+        .as_deref()
+        .ok_or_else(|| SourceFailure {
+            path: spec.path.display().to_string(),
+            reason: "registered source has no physical-root binding; explicitly rebind it".into(),
+        })?;
+    let actual = root.persistent_identity().map_err(|error| SourceFailure {
+        path: spec.path.display().to_string(),
+        reason: format!("cannot identify registered source root: {error}"),
+    })?;
+    if actual != expected {
+        return Err(SourceFailure {
+            path: spec.path.display().to_string(),
+            reason: "registered source root changed; explicitly rebind it".into(),
+        });
+    }
+    Ok((canonical, root))
+}
+
+pub(crate) fn open_ad_hoc_source_root(
+    spec: &SourceSpec,
+    budget: &mut CaptureBudget,
+) -> Result<(PathBuf, super::source_root::OpenedSourceRoot), SourceFailure> {
+    budget
+        .snapshot_source()
+        .check_read_admission()
+        .map_err(|error| SourceFailure {
+            path: spec.path.display().to_string(),
+            reason: error.to_string(),
+        })?;
+    let canonical = resolve_source(spec)?;
+    let root = super::source_root::OpenedSourceRoot::open_registered(&canonical, budget).map_err(
+        |error| SourceFailure {
+            path: spec.path.display().to_string(),
+            reason: error.to_string(),
+        },
+    )?;
+    Ok((canonical, root))
+}
+
+/// Registry-selected sources bound to the roots actually opened at selection.
+/// This read-only context is not maintenance or write authority.
+#[derive(Debug, Clone)]
+pub struct RegisteredSources {
+    pub(crate) bindings: Vec<RegisteredSourceBinding>,
+}
+
+impl RegisteredSources {
+    /// Read opening tokens using the already-bound roots and one operation budget.
+    pub async fn version_tokens(
+        &self,
+        budget: &mut CaptureBudget,
+    ) -> Vec<(Option<String>, Option<String>)> {
+        let mut tokens = Vec::with_capacity(self.bindings.len());
+        for binding in &self.bindings {
+            match select_registered_source(binding, budget).await {
+                Ok(basis) => {
+                    tokens.push((
+                        Some(basis.census().source_set_digest().to_string()),
+                        Some(source_id_for(&binding.spec.path)),
+                    ));
+                }
+                _ => tokens.push((None, None)),
+            }
+        }
+        tokens
+    }
+
+    /// Narrow an already-bound selection without reopening any root.
+    pub fn matching(&self, qualifier: &str) -> Self {
+        Self {
+            bindings: self
+                .bindings
+                .iter()
+                .filter(|binding| {
+                    let path = binding.spec.path.display().to_string();
+                    path.contains(qualifier) || {
+                        let id = source_id_for(&binding.spec.path);
+                        id == qualifier || id.starts_with(qualifier)
+                    }
+                })
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RegisteredSourceBinding {
+    pub(crate) spec: SourceSpec,
+    pub(crate) root: Result<super::source_root::OpenedSourceRoot, SourceFailure>,
+}
+
+pub(crate) fn bind_registered_sources(
+    specs: Vec<SourceSpec>,
+    budget: &mut CaptureBudget,
+) -> RegisteredSources {
+    let bindings = specs
+        .into_iter()
+        .map(|spec| {
+            let root = open_source_root(&spec, budget).map(|(_, root)| root);
+            RegisteredSourceBinding { spec, root }
+        })
+        .collect();
+    RegisteredSources { bindings }
+}
+
+/// Bind explicitly supplied paths as ad-hoc roots, without registry authority.
+pub(crate) fn bind_ad_hoc_sources(
+    specs: &[SourceSpec],
+    budget: &mut CaptureBudget,
+) -> RegisteredSources {
+    RegisteredSources {
+        bindings: specs
+            .iter()
+            .cloned()
+            .map(|mut spec| {
+                let root = match open_ad_hoc_source_root(&spec, budget) {
+                    Ok((canonical, root)) => {
+                        spec.path = canonical;
+                        Ok(root)
+                    }
+                    Err(failure) => Err(failure),
+                };
+                RegisteredSourceBinding { spec, root }
+            })
+            .collect(),
+    }
+}
+
+pub(crate) async fn select_registered_source(
+    binding: &RegisteredSourceBinding,
+    budget: &mut CaptureBudget,
+) -> Result<super::read_selection::SelectedSourceBasis, SourceFailure> {
+    let root = binding.root.as_ref().map_err(Clone::clone)?;
+    let capture = super::capture::capture_canonical_census_at_with_budget(
+        &CaptureRequest::new(&binding.spec.path),
+        CaptureLimits::default(),
+        budget,
+        root,
+    )
+    .await
+    .map_err(|error| SourceFailure {
+        path: binding.spec.path.display().to_string(),
+        reason: error.to_string(),
+    })?;
+    let basis = super::read_selection::select_federated_source_basis_at(
+        root,
+        std::sync::Arc::new(capture),
+        budget,
+    )
+    .await
+    .map_err(|error| SourceFailure {
+        path: binding.spec.path.display().to_string(),
+        reason: error.to_string(),
+    })?;
+    // This surface has no compatible config-invalid diagnostic block. Refuse
+    // rather than serving a view which looks as though configuration decoded.
+    if let Some(error) = basis.config_error() {
+        return Err(SourceFailure {
+            path: binding.spec.path.display().to_string(),
+            reason: error.to_string(),
+        });
+    }
+    Ok(basis)
+}
+
+pub(crate) fn registered_source_ref(
+    binding: &RegisteredSourceBinding,
+    basis: &super::read_selection::SelectedSourceBasis,
+) -> SourceRef {
+    let digest = basis.census().source_set_digest();
+    SourceRef {
+        source_id: source_id_for(&binding.spec.path),
+        path: binding.spec.path.display().to_string(),
+        channel: if basis.is_persisted() {
+            SourceChannel::Pinned
+        } else {
+            SourceChannel::Markdown
+        },
+        version_key: if basis.is_persisted() {
+            basis
+                .descriptor()
+                .expect("persisted selection has a descriptor")
+                .generation_id
+                .clone()
+        } else {
+            digest.to_owned()
+        },
+        source_set_digest: Some(digest.to_owned()),
+    }
+}
+
+pub(crate) fn lexical_complete(capture: &super::capture::CanonicalSourceCapture) -> bool {
+    capture.artifacts().len()
+        + capture.conflict_artifacts().len()
+        + capture.lexical_invalid_links().len()
+        == capture.coverage().expected
+        && capture.unusable().iter().all(|u| match u.code {
+            super::DiagnosticCode::IdentityCollision => true,
+            super::DiagnosticCode::InvalidLinks => capture
+                .lexical_invalid_links()
+                .iter()
+                .any(|a| a.relative_path == u.relative_path),
+            _ => false,
+        })
 }
 
 pub(crate) fn source_id_for(canonical: &Path) -> String {
@@ -368,149 +756,232 @@ pub fn specs_matching<'a>(specs: &'a [SourceSpec], qualifier: &str) -> Vec<&'a S
         .collect()
 }
 
-// -- Per-source read paths ----------------------------------------------------
-
-async fn read_pinned(
-    canonical: &Path,
-    query: &str,
-    limit: usize,
-) -> Result<(SourceRef, Vec<FederatedHit>), ConstellationError> {
-    let index_root = canonical.join("lance");
-    let outcome =
-        super::facade::search_pinned_lexical(&index_root, query, limit, &Default::default())
-            .await?;
-    let source = SourceRef {
-        source_id: source_id_for(canonical),
-        path: canonical.display().to_string(),
-        channel: SourceChannel::Pinned,
-        version_key: outcome.generation_id.clone(),
-        source_set_digest: Some(outcome.source_set_digest),
-    };
-    let hits = outcome
-        .hits
-        .into_iter()
-        .map(|h| FederatedHit {
-            source: source.clone(),
-            canonical_key: h.canonical_key,
-            display_id: h.display_id,
-            title: h.title,
-            kind: h.kind,
-            status: h.status,
-            semantic_state: h.semantic_state,
-        })
-        .collect();
-    Ok((source, hits))
-}
-
-async fn read_markdown(
-    canonical: &Path,
-    query: &str,
-    limit: usize,
-) -> Result<(SourceRef, Vec<FederatedHit>), ConstellationError> {
-    let captured =
-        capture_canonical_census(&CaptureRequest::new(canonical), CaptureLimits::default()).await?;
-    if !captured.is_complete() {
-        return Err(ConstellationError::SourceUnavailable {
-            detail: format!(
-                "canonical source capture is incomplete: {:?}",
-                captured.diagnostics
-            ),
-        });
-    }
-    let source = SourceRef {
-        source_id: source_id_for(canonical),
-        path: canonical.display().to_string(),
-        channel: SourceChannel::Markdown,
-        version_key: captured.source_set_digest.clone(),
-        source_set_digest: Some(captured.source_set_digest.clone()),
-    };
-    let needle = query.to_lowercase();
-    let mut hits = Vec::new();
-    'outer: for artifact in &captured.artifacts {
-        if artifact.canonical_key.to_lowercase().contains(&needle)
-            || artifact.display_id.to_lowercase().contains(&needle)
-            || artifact.title.to_lowercase().contains(&needle)
-            || artifact.body.to_lowercase().contains(&needle)
-        {
-            hits.push(FederatedHit {
-                source: source.clone(),
-                canonical_key: artifact.canonical_key.clone(),
-                display_id: Some(artifact.display_id.clone()),
-                title: artifact.title.clone(),
-                kind: Some(artifact.kind.clone()),
-                status: Some(artifact.status.clone()),
-                semantic_state: None,
-            });
-            if hits.len() >= limit {
-                break 'outer;
-            }
-        }
-    }
-    Ok((source, hits))
-}
-
-/// The live source's identity token: the published generation's source-set
-/// digest, or the canonical census digest otherwise.
-///
-/// A confirmed collision-only census can bind identity diagnostics to a scope;
-/// this token does not make that census available for ordinary reads. The scope
-/// compares the actual served witness with its opening token before returning
-/// an outcome. Publication over unchanged bytes keeps the digest equal.
+/// Capture a live ad-hoc source's canonical identity through its held root.
 pub async fn live_source_version(spec: &SourceSpec) -> Result<String, SourceFailure> {
-    let canonical = resolve_source(spec)?;
-    if has_published_index(&canonical) {
-        let index_root = canonical.join("lance");
-        let descriptor = super::storage::read_current(&index_root)
-            .map_err(|error| SourceFailure {
-                path: canonical.display().to_string(),
-                reason: error.to_string(),
-            })?
-            .ok_or_else(|| SourceFailure {
-                path: canonical.display().to_string(),
-                reason: "index exists without a published generation".to_string(),
-            })?;
-        let manifest =
-            super::storage::read_manifest(&index_root, &descriptor).map_err(|error| {
-                SourceFailure {
-                    path: canonical.display().to_string(),
-                    reason: error.to_string(),
-                }
-            })?;
-        return Ok(manifest.source_set_digest);
-    }
-    let captured =
-        capture_canonical_census(&CaptureRequest::new(&canonical), CaptureLimits::default())
-            .await
-            .map_err(|error| SourceFailure {
-                path: canonical.display().to_string(),
-                reason: error.to_string(),
-            })?;
-    if !captured.is_complete() && captured.diagnostic_inventory().is_none() {
-        return Err(SourceFailure {
-            path: canonical.display().to_string(),
-            reason: format!("incomplete canonical source: {:?}", captured.diagnostics),
-        });
-    }
-    Ok(captured.source_set_digest)
-}
-
-/// Whether a source has a *published* generation to pin to. Three states:
-///
-/// * no `lance/` at all → markdown channel, clearly;
-/// * `lance/` exists but no `CURRENT.json` → the index directory was
-///   created (e.g. by `init`) but never published; the markdown channel is
-///   still the honest answer, not an error — nothing was ever born there;
-/// * `CURRENT.json` present → the pinned channel; a failure to *read* it
-///   is a genuine index fault and surfaces as a source failure, not a
-///   silent downgrade to markdown.
-fn has_published_index(canonical: &Path) -> bool {
-    canonical
-        .join("lance")
-        .join(super::storage::CURRENT_FILE_NAME)
-        .is_file()
+    let mut budget = CaptureBudget::default();
+    let selected = bind_ad_hoc_sources(std::slice::from_ref(spec), &mut budget);
+    let basis = select_registered_source(&selected.bindings[0], &mut budget).await?;
+    Ok(basis.census().source_set_digest().to_owned())
 }
 
 // -- The facade ---------------------------------------------------------------
+
+/// Search a registry-selected set using only its held root capabilities.
+pub async fn search_registered(
+    selected: &RegisteredSources,
+    query: &str,
+    limit: usize,
+    mode: QueryMode,
+    budget: &mut CaptureBudget,
+) -> Result<FederatedSearchOutcome, ConstellationError> {
+    if limit == 0 {
+        return Err(ConstellationError::Io {
+            detail: "a federated search with limit 0 cannot return anything".into(),
+        });
+    }
+    let mut sources = Vec::new();
+    let mut failures = Vec::new();
+    let mut hits = Vec::new();
+    let mut diagnostics = Vec::new();
+    let needle = query.to_lowercase();
+    let candidate_limit = limit.saturating_add(1);
+    for binding in &selected.bindings {
+        let basis = match select_registered_source(binding, budget).await {
+            Ok(basis) => basis,
+            Err(failure) => {
+                if failure_is_fatal(&binding.spec, mode) {
+                    return Err(source_unavailable(&failure));
+                }
+                diagnostics.push(SearchSourceDiagnostics::unavailable(
+                    source_id_for(Path::new(&failure.path)),
+                    None,
+                ));
+                failures.push(failure);
+                continue;
+            }
+        };
+        let capture = basis.census();
+        let source = registered_source_ref(binding, &basis);
+        let mut source_diagnostics = Vec::new();
+        let mut incomplete = false;
+        for item in capture.unusable() {
+            match item.code {
+                super::DiagnosticCode::IdentityCollision => {}
+                super::DiagnosticCode::InvalidLinks
+                    if capture
+                        .lexical_invalid_links()
+                        .iter()
+                        .any(|a| a.relative_path == item.relative_path) =>
+                {
+                    source_diagnostics.push(SearchDiagnostic::InvalidLinks {
+                        relative_path: checked_relative_path(&item.relative_path)?,
+                        detail: "invalid links".into(),
+                    });
+                }
+                _ => {
+                    incomplete = true;
+                    source_diagnostics.push(SearchDiagnostic::IncompleteContent {
+                        relative_path: Some(checked_relative_path(&item.relative_path)?),
+                        detail: "content unavailable".into(),
+                    });
+                }
+            }
+        }
+        let retained = capture.artifacts().len()
+            + capture.conflict_artifacts().len()
+            + capture.lexical_invalid_links().len();
+        if retained != capture.coverage().expected && !incomplete {
+            incomplete = true;
+            source_diagnostics.push(SearchDiagnostic::IncompleteContent {
+                relative_path: None,
+                detail: "source census is incomplete".into(),
+            });
+        }
+        if incomplete {
+            let failure = SourceFailure {
+                path: source.path.clone(),
+                reason: "one or more artifacts have unreadable lexical content".into(),
+            };
+            if failure_is_fatal(&binding.spec, mode) {
+                return Err(source_unavailable(&failure));
+            }
+            failures.push(failure);
+        }
+        let mut groups = std::collections::BTreeMap::<String, Vec<CollisionClaimant>>::new();
+        let mut local_hits = Vec::new();
+        let remaining = candidate_limit.saturating_sub(hits.len());
+        let mut observe = |key: &str,
+                           id: &str,
+                           title: &str,
+                           kind: &str,
+                           status: &str,
+                           body: &str,
+                           path: &str|
+         -> Result<(), ConstellationError> {
+            let relative_path = checked_relative_path(path)?;
+            groups
+                .entry(key.to_owned())
+                .or_default()
+                .push(CollisionClaimant {
+                    relative_path: relative_path.clone(),
+                    display_id: id.to_owned(),
+                });
+            if local_hits.len() < remaining
+                && [key, id, title, body]
+                    .iter()
+                    .any(|value| value.to_lowercase().contains(&needle))
+            {
+                local_hits.push(FederatedHit {
+                    source: source.clone(),
+                    canonical_key: key.to_owned(),
+                    relative_path,
+                    conflicting: false,
+                    display_id: Some(id.to_owned()),
+                    title: title.to_owned(),
+                    kind: Some(kind.to_owned()),
+                    status: Some(status.to_owned()),
+                    semantic_state: None,
+                });
+            }
+            Ok(())
+        };
+        let mut views: Vec<(&str, &str, &str, &str, &str, &str, &str)> = Vec::new();
+        for a in capture
+            .artifacts()
+            .iter()
+            .chain(capture.conflict_artifacts())
+        {
+            views.push((
+                &a.canonical_key,
+                &a.display_id,
+                &a.title,
+                &a.kind,
+                &a.status,
+                &a.body,
+                &a.relative_path,
+            ));
+        }
+        for a in capture.lexical_invalid_links() {
+            views.push((
+                &a.canonical_key,
+                &a.display_id,
+                &a.title,
+                &a.kind,
+                &a.status,
+                &a.body,
+                &a.relative_path,
+            ));
+        }
+        views.sort_unstable_by(|a, b| a.6.cmp(b.6));
+        for (key, id, title, kind, status, body, path) in views {
+            observe(key, id, title, kind, status, body, path)?;
+        }
+        if basis.is_persisted() && !local_hits.is_empty() {
+            let keys: Vec<&str> = local_hits
+                .iter()
+                .map(|hit| hit.canonical_key.as_str())
+                .collect();
+            let states = match basis.semantic_states(&keys, budget.deadline()).await {
+                Ok(states) => states,
+                Err(error) => {
+                    let failure = SourceFailure {
+                        path: source.path.clone(),
+                        reason: error.to_string(),
+                    };
+                    if failure_is_fatal(&binding.spec, mode) {
+                        return Err(source_unavailable(&failure));
+                    }
+                    diagnostics.push(SearchSourceDiagnostics::unavailable(
+                        source_id_for(Path::new(&failure.path)),
+                        None,
+                    ));
+                    failures.push(failure);
+                    continue;
+                }
+            };
+            for hit in &mut local_hits {
+                hit.semantic_state = states
+                    .get(&hit.canonical_key)
+                    .map(|state| state.as_str().to_owned());
+            }
+        }
+        let mut conflicts = std::collections::BTreeSet::new();
+        for (key, claimants) in groups.into_iter().filter(|(_, claims)| claims.len() > 1) {
+            conflicts.insert(key.clone());
+            source_diagnostics.push(collision_diagnostic(&source.source_id, key, claimants));
+        }
+        for hit in &mut local_hits {
+            hit.conflicting = conflicts.contains(&hit.canonical_key);
+        }
+        hits.extend(local_hits);
+        diagnostics.push(SearchSourceDiagnostics {
+            source_id: source.source_id.clone(),
+            version: Some(source.version_key.clone()),
+            coverage: if incomplete {
+                SearchCoverage::Partial
+            } else {
+                SearchCoverage::Complete
+            },
+            observed_group_count: conflicts.len(),
+            details_complete: !incomplete,
+            diagnostics: source_diagnostics,
+        });
+        sources.push(source);
+    }
+    let truncated = hits.len() > limit;
+    hits.truncate(limit);
+    Ok(FederatedSearchOutcome {
+        partial: !failures.is_empty(),
+        sources,
+        failures,
+        hits,
+        diagnostics: SearchDiagnostics {
+            version: 1,
+            sources: diagnostics,
+        },
+        truncated,
+    })
+}
 
 /// Search every named source at whatever honest channel it offers.
 ///
@@ -531,63 +1002,177 @@ pub async fn federated_search(
     limit: usize,
     mode: QueryMode,
 ) -> Result<FederatedSearchOutcome, ConstellationError> {
-    if limit == 0 {
-        return Err(ConstellationError::Io {
-            detail: "a federated search with limit 0 cannot return anything".to_string(),
-        });
+    let mut budget = CaptureBudget::default();
+    let selected = bind_ad_hoc_sources(specs, &mut budget);
+    search_registered(&selected, query, limit, mode, &mut budget).await
+}
+
+/// Resolve an artifact against the exact roots held by a registry selection.
+pub async fn get_registered(
+    selected: &RegisteredSources,
+    key_or_id: &str,
+    mode: QueryMode,
+    budget: &mut CaptureBudget,
+) -> Result<FederatedGet, ConstellationError> {
+    use crate::artifact::canonical_key::{ArtifactCandidate, resolve_artifact};
+    if key_or_id.trim().is_empty() {
+        return Err(ConstellationError::Resolve(
+            crate::artifact::canonical_key::ResolveError::InvalidSelector {
+                input: key_or_id.to_owned(),
+            },
+        ));
     }
+    let mut found = Vec::<FederatedArtifact>::new();
     let mut sources = Vec::new();
-    // Retain one extra hit to detect truncation without retaining every
-    // source's results. The hit budget never limits source coverage.
-    let candidate_limit = limit.saturating_add(1);
     let mut failures = Vec::new();
-    let mut hits = Vec::new();
-    for spec in specs {
-        let canonical = match resolve_source(spec) {
-            Ok(c) => c,
-            Err(f) => {
-                if failure_is_fatal(spec, mode) {
-                    return Err(source_unavailable(&f));
-                }
-                failures.push(f);
-                continue;
-            }
-        };
-        let source_limit = candidate_limit.saturating_sub(hits.len()).max(1);
-        // A present-but-broken index is a failure the caller sees, not a
-        // silent downgrade to the markdown channel: reporting markdown
-        // hits under a "pinned" banner would hide that the index rotted.
-        let result = if has_published_index(&canonical) {
-            read_pinned(&canonical, query, source_limit).await
-        } else {
-            read_markdown(&canonical, query, source_limit).await
-        };
-        match result {
-            Ok((source, source_hits)) => {
-                sources.push(source);
-                let remaining = candidate_limit.saturating_sub(hits.len());
-                hits.extend(source_hits.into_iter().take(remaining));
-            }
-            Err(e) => {
-                let failure = SourceFailure {
-                    path: spec.path.display().to_string(),
-                    reason: format!("{e}"),
-                };
-                if failure_is_fatal(spec, mode) {
+    let mut errors = Vec::new();
+    for binding in &selected.bindings {
+        let basis = match select_registered_source(binding, budget).await {
+            Ok(basis) => basis,
+            Err(failure) => {
+                if failure_is_fatal(&binding.spec, mode) {
                     return Err(source_unavailable(&failure));
                 }
                 failures.push(failure);
+                continue;
+            }
+        };
+        let capture = basis.census();
+        let incomplete = !lexical_complete(capture);
+        if incomplete {
+            let failure = SourceFailure {
+                path: binding.spec.path.display().to_string(),
+                reason: "canonical source capture has unreadable content".into(),
+            };
+            if failure_is_fatal(&binding.spec, mode) {
+                return Err(source_unavailable(&failure));
+            }
+            failures.push(failure);
+            continue;
+        }
+        let source = registered_source_ref(binding, &basis);
+        let mut candidates = Vec::new();
+        for a in capture
+            .artifacts()
+            .iter()
+            .chain(capture.conflict_artifacts())
+        {
+            candidates.push(ArtifactCandidate {
+                canonical_key: a.canonical_key.clone(),
+                display_id: a.display_id.clone(),
+                title: a.title.clone(),
+                relative_path: checked_relative_path(&a.relative_path)?.into(),
+            });
+        }
+        for a in capture.lexical_invalid_links() {
+            candidates.push(ArtifactCandidate {
+                canonical_key: a.canonical_key.clone(),
+                display_id: a.display_id.clone(),
+                title: a.title.clone(),
+                relative_path: checked_relative_path(&a.relative_path)?.into(),
+            });
+        }
+        sources.push(source.clone());
+        let resolved = match resolve_artifact(key_or_id, &candidates) {
+            Ok(value) => value,
+            Err(error) => {
+                errors.push(qualify_resolve_candidates(error, &source.source_id));
+                continue;
+            }
+        };
+        if let Some(resolved) = resolved {
+            let semantic_state = if basis.is_persisted() {
+                match basis
+                    .semantic_states(
+                        &[resolved.identity.canonical_key.as_str()],
+                        budget.deadline(),
+                    )
+                    .await
+                {
+                    Ok(states) => states
+                        .get(&resolved.identity.canonical_key)
+                        .map(|state| state.as_str().to_owned()),
+                    Err(error) => {
+                        let failure = SourceFailure {
+                            path: source.path.clone(),
+                            reason: error.to_string(),
+                        };
+                        if failure_is_fatal(&binding.spec, mode) {
+                            return Err(source_unavailable(&failure));
+                        }
+                        sources.pop();
+                        failures.push(failure);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let path = resolved.relative_path.to_string_lossy();
+            if let Some(a) = capture
+                .artifacts()
+                .iter()
+                .chain(capture.conflict_artifacts())
+                .find(|a| a.relative_path == path.as_ref())
+            {
+                found.push(FederatedArtifact {
+                    source,
+                    canonical_key: a.canonical_key.clone(),
+                    display_id: Some(a.display_id.clone()),
+                    title: a.title.clone(),
+                    kind: Some(a.kind.clone()),
+                    status: Some(a.status.clone()),
+                    body: a.body.to_string(),
+                    relative_path: a.relative_path.clone(),
+                    source_digest: a.source_digest.clone(),
+                    semantic_state: semantic_state.clone(),
+                });
+            } else if let Some(a) = capture
+                .lexical_invalid_links()
+                .iter()
+                .find(|a| a.relative_path == path.as_ref())
+            {
+                found.push(FederatedArtifact {
+                    source,
+                    canonical_key: a.canonical_key.clone(),
+                    display_id: Some(a.display_id.clone()),
+                    title: a.title.clone(),
+                    kind: Some(a.kind.clone()),
+                    status: Some(a.status.clone()),
+                    body: a.body.to_string(),
+                    relative_path: a.relative_path.clone(),
+                    source_digest: a.source_digest.clone(),
+                    semantic_state,
+                });
             }
         }
     }
-    let truncated = hits.len() > limit;
-    hits.truncate(limit);
-    Ok(FederatedSearchOutcome {
-        partial: !failures.is_empty(),
-        sources,
-        failures,
-        hits,
-        truncated,
+    let result = if let Some(error) = merge_get_resolve_errors(
+        errors,
+        found.iter().map(|a| ArtifactCandidate {
+            canonical_key: a.canonical_key.clone(),
+            display_id: a.display_id.clone().unwrap_or_default(),
+            title: a.title.clone(),
+            relative_path: PathBuf::from(&a.source.source_id).join(&a.relative_path),
+        }),
+    ) {
+        FederatedGetResult::ResolveError(error)
+    } else if found.len() > 1 {
+        FederatedGetResult::Ambiguous {
+            sources: found.iter().map(|a| a.source.clone()).collect(),
+        }
+    } else if let Some(artifact) = found.pop() {
+        FederatedGetResult::Found(Box::new(artifact))
+    } else {
+        FederatedGetResult::NotFound
+    };
+    Ok(FederatedGet {
+        result,
+        read: FederatedReadMetadata {
+            partial: !failures.is_empty(),
+            sources,
+            failures,
+        },
     })
 }
 
@@ -607,213 +1192,9 @@ pub async fn federated_get(
     key_or_id: &str,
     mode: QueryMode,
 ) -> Result<FederatedGet, ConstellationError> {
-    if key_or_id.trim().is_empty() {
-        return Err(ConstellationError::Resolve(
-            crate::artifact::canonical_key::ResolveError::InvalidSelector {
-                input: key_or_id.to_string(),
-            },
-        ));
-    }
-    let mut found: Vec<(SourceRef, super::facade::PinnedArtifact)> = Vec::new();
-    let mut sources = Vec::new();
-    let mut failures = Vec::new();
-    let mut resolve_errors = Vec::new();
-    for spec in specs {
-        let canonical = match resolve_source(spec) {
-            Ok(c) => c,
-            Err(f) => {
-                if failure_is_fatal(spec, mode) {
-                    return Err(source_unavailable(&f));
-                }
-                failures.push(f);
-                continue;
-            }
-        };
-        if has_published_index(&canonical) {
-            match super::facade::get_pinned_artifact(&canonical.join("lance"), key_or_id).await {
-                Ok(pinned) => {
-                    let source = SourceRef {
-                        source_id: source_id_for(&canonical),
-                        path: canonical.display().to_string(),
-                        channel: SourceChannel::Pinned,
-                        version_key: pinned.generation_id,
-                        source_set_digest: Some(pinned.source_set_digest),
-                    };
-                    sources.push(source.clone());
-                    match pinned.result {
-                        Ok(Some(artifact)) => found.push((source, artifact)),
-                        Ok(None) => {}
-                        Err(error) => resolve_errors
-                            .push(qualify_resolve_candidates(error, &source.source_id)),
-                    }
-                }
-                Err(ConstellationError::Resolve(error)) => {
-                    resolve_errors.push(qualify_resolve_candidates(
-                        error,
-                        &source_id_for(&canonical),
-                    ));
-                }
-                Err(e) => {
-                    let failure = SourceFailure {
-                        path: spec.path.display().to_string(),
-                        reason: format!("{e}"),
-                    };
-                    if failure_is_fatal(spec, mode) {
-                        return Err(source_unavailable(&failure));
-                    }
-                    failures.push(failure);
-                }
-            }
-        } else {
-            match capture_canonical_census(
-                &CaptureRequest::new(&canonical),
-                CaptureLimits::default(),
-            )
-            .await
-            {
-                Ok(captured) => {
-                    // A collision census may diagnose identity, but never supplies a body.
-                    let diagnostic_error = if captured.is_complete() {
-                        None
-                    } else {
-                        match super::facade::resolve_diagnostic_artifact(&captured, key_or_id) {
-                            Err(error)
-                                if !matches!(
-                                    &error,
-                                    crate::artifact::canonical_key::ResolveError::IncompleteCapture {
-                                        ..
-                                    }
-                                ) =>
-                            {
-                                Some(error)
-                            }
-                            _ => {
-                                let failure = SourceFailure {
-                                    path: spec.path.display().to_string(),
-                                    reason: format!(
-                                        "source capture is incomplete: {:?}",
-                                        captured.diagnostics
-                                    ),
-                                };
-                                if failure_is_fatal(spec, mode) {
-                                    return Err(source_unavailable(&failure));
-                                }
-                                failures.push(failure);
-                                continue;
-                            }
-                        }
-                    };
-                    let source = SourceRef {
-                        source_id: source_id_for(&canonical),
-                        path: canonical.display().to_string(),
-                        channel: SourceChannel::Markdown,
-                        version_key: captured.source_set_digest.clone(),
-                        source_set_digest: Some(captured.source_set_digest.clone()),
-                    };
-                    sources.push(source.clone());
-                    if let Some(error) = diagnostic_error {
-                        resolve_errors.push(qualify_resolve_candidates(error, &source.source_id));
-                        continue;
-                    }
-                    let candidates: Vec<_> = captured
-                        .artifacts
-                        .iter()
-                        .map(
-                            |artifact| crate::artifact::canonical_key::ArtifactCandidate {
-                                canonical_key: artifact.canonical_key.clone(),
-                                display_id: artifact.display_id.clone(),
-                                title: artifact.title.clone(),
-                                relative_path: artifact.relative_path.clone().into(),
-                            },
-                        )
-                        .collect();
-                    let selected = match crate::artifact::canonical_key::resolve_artifact(
-                        key_or_id,
-                        &candidates,
-                    ) {
-                        Ok(selected) => selected,
-                        Err(error) => {
-                            resolve_errors
-                                .push(qualify_resolve_candidates(error, &source.source_id));
-                            continue;
-                        }
-                    };
-                    if let Some(resolved) = selected
-                        && let Some(artifact) = captured.artifacts.iter().find(|artifact| {
-                            artifact.canonical_key == resolved.identity.canonical_key
-                        })
-                    {
-                        found.push((
-                            source,
-                            super::facade::PinnedArtifact {
-                                canonical_key: artifact.canonical_key.clone(),
-                                display_id: Some(artifact.display_id.clone()),
-                                title: artifact.title.clone(),
-                                kind: Some(artifact.kind.clone()),
-                                status: Some(artifact.status.clone()),
-                                body: Some(artifact.body.to_string()),
-                                source_path: Some(artifact.relative_path.clone()),
-                                source_digest: Some(artifact.source_digest.clone()),
-                                semantic_state: None,
-                            },
-                        ));
-                    }
-                }
-                Err(e) => {
-                    let failure = SourceFailure {
-                        path: spec.path.display().to_string(),
-                        reason: format!("{e}"),
-                    };
-                    if failure_is_fatal(spec, mode) {
-                        return Err(source_unavailable(&failure));
-                    }
-                    failures.push(failure);
-                }
-            }
-        }
-    }
-    let partial = !failures.is_empty();
-    let result = if let Some(error) = merge_get_resolve_errors(
-        resolve_errors,
-        found.iter().map(
-            |(source, artifact)| crate::artifact::canonical_key::ArtifactCandidate {
-                canonical_key: artifact.canonical_key.clone(),
-                display_id: artifact.display_id.clone().unwrap_or_default(),
-                title: artifact.title.clone(),
-                relative_path: PathBuf::from(&source.source_id)
-                    .join(artifact.source_path.as_deref().unwrap_or_default()),
-            },
-        ),
-    ) {
-        FederatedGetResult::ResolveError(error)
-    } else if found.len() > 1 {
-        FederatedGetResult::Ambiguous {
-            sources: found.iter().map(|(source, _)| source.clone()).collect(),
-        }
-    } else if let Some((source, artifact)) = found.into_iter().next() {
-        FederatedGetResult::Found(Box::new(FederatedArtifact {
-            source,
-            canonical_key: artifact.canonical_key,
-            display_id: artifact.display_id,
-            title: artifact.title,
-            kind: artifact.kind,
-            status: artifact.status,
-            body: artifact.body.unwrap_or_default(),
-            relative_path: artifact.source_path.unwrap_or_default(),
-            source_digest: artifact.source_digest.unwrap_or_default(),
-            semantic_state: artifact.semantic_state,
-        }))
-    } else {
-        FederatedGetResult::NotFound
-    };
-    Ok(FederatedGet {
-        result,
-        read: FederatedReadMetadata {
-            sources,
-            failures,
-            partial,
-        },
-    })
+    let mut budget = CaptureBudget::default();
+    let selected = bind_ad_hoc_sources(specs, &mut budget);
+    get_registered(&selected, key_or_id, mode, &mut budget).await
 }
 
 /// Preserve identity diagnostics as identity errors, not source availability
@@ -913,8 +1294,14 @@ mod tests {
 
     async fn publish(tmp: &TempDir) {
         resume_admission();
-        let capability =
-            MaintainCapability::for_strict_maintenance(tmp.path().canonicalize().unwrap());
+        let workspace = tmp.path().canonicalize().unwrap();
+        let mut budget = crate::constellation::capture::CaptureBudget::default();
+        let opened = crate::constellation::source_root::OpenedSourceRoot::open_registered(
+            &workspace,
+            &mut budget,
+        )
+        .unwrap();
+        let capability = MaintainCapability::from_opened_root(workspace, opened).unwrap();
         maintain_index(
             &capability,
             CaptureLimits::default(),
@@ -1209,17 +1596,16 @@ mod tests {
             other => panic!("expected typed source conflict, got {other:?}"),
         }
 
-        let incomplete = federated_get(
+        let unrelated = federated_get(
             &[SourceSpec::new(conflicted.path())],
             "PRD-002",
             QueryMode::Strict,
         )
         .await
-        .unwrap_err();
-        assert!(matches!(
-            incomplete,
-            ConstellationError::SourceUnavailable { .. }
-        ));
+        .unwrap();
+        assert!(
+            matches!(unrelated.result, FederatedGetResult::Found(a) if a.body.contains("unrelated body"))
+        );
 
         for specs in [
             vec![
@@ -1376,6 +1762,42 @@ mod tests {
         assert_eq!(outcome.failures.len(), 1);
         assert!(outcome.failures[0].reason.contains("symlink"));
         assert!(outcome.hits.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registered_source_does_not_follow_a_replaced_ancestor_alias() {
+        let holder = TempDir::new().unwrap();
+        let original = holder.path().join("original");
+        let foreign = holder.path().join("foreign");
+        std::fs::create_dir_all(original.join(".forgeplan/adrs")).unwrap();
+        std::fs::create_dir_all(foreign.join(".forgeplan/adrs")).unwrap();
+        let mut registry = super::super::registry::ConstellationRegistry::default();
+        super::super::registry::create(&mut registry, "scope").unwrap();
+        super::super::registry::add_source(
+            &mut registry,
+            "scope",
+            &original.join(".forgeplan"),
+            SourceRole::Required,
+        )
+        .unwrap();
+        std::fs::rename(&original, holder.path().join("displaced")).unwrap();
+        std::os::unix::fs::symlink(&foreign, &original).unwrap();
+
+        let mut budget = CaptureBudget::default();
+        let bound =
+            super::super::registry::bind_named_sources(&registry, "scope", &mut budget).unwrap();
+        assert!(bound.bindings[0].root.is_err());
+
+        // An explicitly named ad-hoc ancestor alias remains a valid spelling.
+        let mut budget = CaptureBudget::default();
+        let (canonical, _) =
+            open_ad_hoc_source_root(&SourceSpec::new(original.join(".forgeplan")), &mut budget)
+                .unwrap();
+        assert_eq!(
+            canonical,
+            foreign.canonicalize().unwrap().join(".forgeplan")
+        );
     }
 
     // -- Qualified refs (`KEY@qualifier`) --------------------------------------
@@ -1677,5 +2099,205 @@ mod tests {
             }
             other => panic!("expected partial ambiguity, got {other:?}"),
         }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn registered_get_graph_impact_and_pack_never_switch_to_replaced_root() {
+        use crate::constellation::{context_pack, graph, impact, registry};
+        let holder = TempDir::new().unwrap();
+        let checkout = holder.path().join("checkout");
+        let foreign = holder.path().join("foreign");
+        for (root, marker) in [(&checkout, "original"), (&foreign, "foreign")] {
+            let fp = root.join(".forgeplan");
+            workspace_at(&fp);
+            std::fs::write(
+                fp.join("adrs/one.md"),
+                artifact("ADR-001", "adr", marker, marker),
+            )
+            .unwrap();
+            std::fs::write(fp.join("adrs/two.md"), format!(
+                "---\nid: ADR-002\nkind: adr\nstatus: draft\ntitle: {marker} dependent\nlinks:\n  - target: ADR-001\n    relation: based_on\n---\n\n{marker} dependent\n"
+            )).unwrap();
+        }
+        let mut registry = registry::ConstellationRegistry::default();
+        registry::create(&mut registry, "scope").unwrap();
+        registry::add_source(
+            &mut registry,
+            "scope",
+            &checkout.join(".forgeplan"),
+            SourceRole::Required,
+        )
+        .unwrap();
+        let mut budget = CaptureBudget::default();
+        let selected = registry::bind_named_sources(&registry, "scope", &mut budget).unwrap();
+        let normal = get_registered(&selected, "ADR-001", QueryMode::Strict, &mut budget)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&normal.result, FederatedGetResult::Found(a) if a.body.contains("original"))
+        );
+        let mut budget = CaptureBudget::default();
+        let graph = graph::graph_registered(
+            &selected,
+            graph::GraphBounds::default(),
+            QueryMode::Strict,
+            &mut budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(graph.nodes.len(), 2);
+        let mut budget = CaptureBudget::default();
+        let impact = impact::impact_registered(
+            &selected,
+            "ADR-001",
+            impact::ImpactBounds::default(),
+            QueryMode::Strict,
+            &mut budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(impact.impacted.len(), 1);
+        let measure = |pack: &context_pack::ContextPack| {
+            serde_json::to_vec(pack)
+                .map(|v| v.len())
+                .map_err(|e| e.to_string())
+        };
+        let mut budget = CaptureBudget::default();
+        let pack = context_pack::pack_registered(
+            &selected,
+            "original",
+            &context_pack::PackOptions::default(),
+            QueryMode::Strict,
+            &measure,
+            &mut budget,
+        )
+        .await
+        .unwrap();
+        assert!(!pack.units.is_empty());
+        std::fs::rename(&checkout, holder.path().join("displaced")).unwrap();
+        std::os::unix::fs::symlink(&foreign, &checkout).unwrap();
+
+        let mut budget = CaptureBudget::default();
+        match get_registered(&selected, "ADR-001", QueryMode::Strict, &mut budget).await {
+            Ok(read) => assert!(
+                matches!(&read.result, FederatedGetResult::Found(a) if a.body.contains("original") && !a.body.contains("foreign"))
+            ),
+            Err(error) => assert!(matches!(
+                error,
+                ConstellationError::SourceUnavailable { .. }
+            )),
+        }
+        let mut budget = CaptureBudget::default();
+        match graph::graph_registered(
+            &selected,
+            graph::GraphBounds::default(),
+            QueryMode::Strict,
+            &mut budget,
+        )
+        .await
+        {
+            Ok(outcome) => assert!(
+                outcome
+                    .nodes
+                    .iter()
+                    .all(|node| !node.title.contains("foreign"))
+            ),
+            Err(error) => assert!(matches!(
+                error,
+                ConstellationError::SourceUnavailable { .. }
+            )),
+        }
+        let mut budget = CaptureBudget::default();
+        match impact::impact_registered(
+            &selected,
+            "ADR-001",
+            impact::ImpactBounds::default(),
+            QueryMode::Strict,
+            &mut budget,
+        )
+        .await
+        {
+            Ok(report) => assert!(
+                report
+                    .impacted
+                    .iter()
+                    .all(|node| !node.title.contains("foreign"))
+            ),
+            Err(error) => assert!(matches!(
+                error,
+                ConstellationError::SourceUnavailable { .. }
+            )),
+        }
+        let mut budget = CaptureBudget::default();
+        match context_pack::pack_registered(
+            &selected,
+            "original",
+            &context_pack::PackOptions::default(),
+            QueryMode::Strict,
+            &measure,
+            &mut budget,
+        )
+        .await
+        {
+            Ok(pack) => assert!(
+                pack.units
+                    .iter()
+                    .all(|unit| !unit.excerpt.contains("foreign"))
+            ),
+            Err(error) => assert!(matches!(
+                error,
+                ConstellationError::SourceUnavailable { .. }
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_collision_keeps_invalid_links_claimant_and_graph_unresolved() {
+        use crate::constellation::{graph, registry};
+        let valid = "---\nid: ADR-001\nslug: adr-shared\nkind: adr\nstatus: draft\ntitle: First\n---\n\nneedle\n";
+        let invalid = "---\nid: ADR-002\nslug: adr-shared\nkind: adr\nstatus: draft\ntitle: Second\nlinks: invalid\n---\n\nneedle\n";
+        let dependent = "---\nid: ADR-003\nkind: adr\nstatus: draft\ntitle: Dependent\nlinks:\n  - target: adr-shared\n    relation: based_on\n---\n\nbody\n";
+        let ws = workspace_with(&[
+            ("adrs", "first.md", valid),
+            ("adrs", "second.md", invalid),
+            ("adrs", "dependent.md", dependent),
+        ]);
+        let mut registry = registry::ConstellationRegistry::default();
+        registry::create(&mut registry, "scope").unwrap();
+        registry::add_source(&mut registry, "scope", ws.path(), SourceRole::Required).unwrap();
+        let mut budget = CaptureBudget::default();
+        let selected = registry::bind_named_sources(&registry, "scope", &mut budget).unwrap();
+        let search = search_registered(&selected, "needle", 1, QueryMode::Strict, &mut budget)
+            .await
+            .unwrap();
+        assert!(search.truncated);
+        assert_eq!(search.diagnostics.sources[0].observed_group_count, 1);
+        assert!(search.hits[0].conflicting);
+        let mut budget = CaptureBudget::default();
+        let read = get_registered(&selected, "adr-shared", QueryMode::Strict, &mut budget)
+            .await
+            .unwrap();
+        assert!(matches!(
+            read.result,
+            FederatedGetResult::ResolveError(
+                crate::artifact::canonical_key::ResolveError::ConflictingCanonicalKey { .. }
+            )
+        ));
+        let mut budget = CaptureBudget::default();
+        let graph = graph::graph_registered(
+            &selected,
+            graph::GraphBounds::default(),
+            QueryMode::Strict,
+            &mut budget,
+        )
+        .await
+        .unwrap();
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|edge| edge.target == "adr-shared" && edge.resolved.is_none())
+        );
+        assert!(graph.edges.iter().all(|edge| edge.from != "adr-shared"));
     }
 }

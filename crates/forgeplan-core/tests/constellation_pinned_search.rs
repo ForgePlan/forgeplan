@@ -15,15 +15,13 @@
 //! which is enough to prove *which* rows are eligible and *which* rows a
 //! filter admits, and is never a similarity-quality claim.
 
-use forgeplan_core::constellation::capture::CaptureLimits;
+use forgeplan_core::constellation::capture::{CaptureLimits, CaptureRequest, capture_source};
 use forgeplan_core::constellation::facade::{
     EmbeddingBatchOutcome, MaintainCapability, PinnedFilter, complete_embedding_batch,
     maintain_index, prepare_embedding_batch, resume_admission, search_pinned_lexical,
     search_pinned_semantic,
 };
-use forgeplan_core::constellation::jobs::{
-    DEFAULT_BODY_PREFIX_CHARS, DEFAULT_MAX_TOKENS, DEFAULT_MODEL_REPO, EmbeddingProfile,
-};
+use forgeplan_core::constellation::jobs::EmbeddingProfile;
 use forgeplan_core::constellation::lance_tables::open_active_tables_readonly;
 use forgeplan_core::constellation::manifest::{
     BootstrapState, ProtocolMarker, STORAGE_SCHEME_FILE_OBJECT_STORE,
@@ -32,60 +30,67 @@ use forgeplan_core::constellation::{ConstellationError, FORMAT_VERSION};
 use forgeplan_core::workspace::ARTIFACT_DIRS;
 use tempfile::TempDir;
 
-#[cfg(feature = "test-helpers")]
-use std::future::Future;
 fn deadline() -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_secs(120)
 }
 
-#[cfg(feature = "test-helpers")]
 async fn with_section_metadata<F: Future>(future: F) -> F::Output {
-    use forgeplan_core::embed::tokenizer::{testing, with_test_layout_cache};
+    #[cfg(all(feature = "test-helpers", debug_assertions))]
+    {
+        use forgeplan_core::embed::tokenizer::{testing, with_test_layout_cache};
 
-    let cache = TempDir::new().unwrap();
-    let repo = cache.path().join("models--BAAI--bge-m3");
-    let snapshot = repo.join("snapshots/fixture");
-    std::fs::create_dir_all(&snapshot).unwrap();
-    std::fs::create_dir_all(repo.join("refs")).unwrap();
-    std::fs::write(repo.join("refs/main"), "fixture").unwrap();
-    testing::write_snapshot(&snapshot, 512).unwrap();
-    with_test_layout_cache(cache.path().to_path_buf(), future).await
+        let cache = TempDir::new().unwrap();
+        let repo = cache.path().join("models--BAAI--bge-m3");
+        let snapshot = repo.join("snapshots/fixture");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs/main"), "fixture").unwrap();
+        testing::write_snapshot(&snapshot, 512).unwrap();
+        with_test_layout_cache(cache.path().to_path_buf(), future).await
+    }
+    #[cfg(not(all(feature = "test-helpers", debug_assertions)))]
+    future.await
 }
 
-#[cfg(feature = "test-helpers")]
+#[cfg(all(feature = "test-helpers", debug_assertions))]
 const NO_FILTER: PinnedFilter = PinnedFilter {
     kind: None,
     status: None,
 };
 
-/// A profile whose dimensions match the table, so admission accepts it.
-fn profile() -> EmbeddingProfile {
+/// An admission-only space bound to the same full configuration as CURRENT.
+/// The metadata comes from capture; no weights are resolved or used.
+async fn profile(capability: &MaintainCapability) -> EmbeddingProfile {
+    let captured = capture_source(
+        &CaptureRequest::new(capability.workspace()),
+        CaptureLimits::default(),
+    )
+    .await
+    .expect("capture the fixture workspace");
+    let current = forgeplan_core::constellation::storage::read_current(capability.index_root())
+        .unwrap()
+        .expect("the fixture workspace has a published generation");
+    assert!(captured.is_complete(), "{:?}", captured.diagnostics);
+    assert_eq!(captured.source_set_digest, current.source_set_digest);
+    assert_eq!(captured.config_digest, current.config_digest);
+
     EmbeddingProfile {
-        model_repo: DEFAULT_MODEL_REPO.to_string(),
+        model_repo: "admission-only-test-space".to_string(),
         weights_revision: "test-revision".to_string(),
-        weights_checksums: vec!["weights-sha".to_string()],
-        tokenizer_checksum: "tok-sha".to_string(),
-        tokenizer_config_checksum: "tokcfg-sha".to_string(),
+        weights_checksums: Vec::new(),
+        tokenizer_checksum: captured.layout.tokenizer_checksum.clone(),
+        tokenizer_config_checksum: captured.layout.tokenizer_config_checksum.clone(),
         dimensions: forgeplan_core::db::schema::EMBEDDING_DIM as u32,
-        // Spelled out rather than read from `facade::ENGINE_VERSION`: that
-        // constant is `#[cfg(feature = "semantic-search")]`, and these tests
-        // run in every feature configuration — the admission and completion
-        // contract they exercise is not feature-gated. A profile's engine
-        // version only has to be *some* consistent string for these purposes;
-        // it is what a real profile hashes to matter, and nothing here hashes
-        // against a published one.
-        engine_version: "tract-onnx-0.23".to_string(),
+        engine_version: "queue-proof-no-encode".to_string(),
         pooling: "cls".to_string(),
         normalization: "l2".to_string(),
         query_prefix: String::new(),
         document_prefix: String::new(),
-        body_prefix_chars: DEFAULT_BODY_PREFIX_CHARS,
-        max_tokens: DEFAULT_MAX_TOKENS,
+        body_prefix_chars: captured.body_prefix_chars,
+        max_tokens: captured.layout.max_tokens,
         padding: "none".to_string(),
         truncation: "longest_first".to_string(),
-        // Hashed into `profile_id`, so it must be stated. A fixed value is
-        // enough: nothing here compares against a published layout.
-        section_layout_fingerprint: "layout-fixture".to_string(),
+        section_layout_fingerprint: captured.layout.fingerprint(),
     }
 }
 
@@ -101,6 +106,11 @@ fn mixed_workspace(adrs: usize, prds: usize) -> TempDir {
     for dir in ARTIFACT_DIRS {
         std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
     }
+    std::fs::write(
+        tmp.path().join("config.yaml"),
+        "embedding:\n  chunk_size: 128\n",
+    )
+    .unwrap();
     for index in 0..adrs {
         std::fs::write(
             tmp.path()
@@ -129,7 +139,14 @@ fn mixed_workspace(adrs: usize, prds: usize) -> TempDir {
 }
 
 fn capability_for(tmp: &TempDir) -> MaintainCapability {
-    MaintainCapability::for_strict_maintenance(tmp.path().canonicalize().unwrap())
+    let workspace = tmp.path().canonicalize().unwrap();
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &workspace,
+        &mut budget,
+    )
+    .unwrap();
+    MaintainCapability::from_opened_root(workspace, root).unwrap()
 }
 
 /// Drain until nothing is eligible, then return what landed overall.
@@ -181,7 +198,7 @@ fn query_vector(fill: f32) -> Vec<f32> {
 /// rows asked for 2 reported `eligible_rows == 2`, which a client reads as
 /// "the corpus is embedded" — leaving 6 rows permanently unembedded while the
 /// answer claims completeness.
-#[cfg(feature = "test-helpers")]
+#[cfg(all(feature = "test-helpers", debug_assertions))]
 #[tokio::test]
 async fn coverage_is_counted_before_the_semantic_limit() {
     with_section_metadata(async {
@@ -193,7 +210,7 @@ async fn coverage_is_counted_before_the_semantic_limit() {
             .await
             .unwrap();
 
-        let profile = profile();
+        let profile = profile(&capability).await;
         let embedded = embed_everything(&capability, &profile, 0.25).await;
         assert!(
             embedded >= 8,
@@ -251,7 +268,7 @@ async fn coverage_is_counted_before_the_semantic_limit() {
 /// asked for 10, and the caller filtered the 10 returned rows afterwards. All
 /// ten were ADRs, so all ten were discarded and the command printed "no
 /// results" — for a corpus that contains matching PRDs.
-#[cfg(feature = "test-helpers")]
+#[cfg(all(feature = "test-helpers", debug_assertions))]
 #[tokio::test]
 async fn a_kind_filter_is_applied_before_the_limit_not_after() {
     with_section_metadata(async {
@@ -305,7 +322,7 @@ async fn a_kind_filter_is_applied_before_the_limit_not_after() {
         // The same rule on the semantic channel, where the filter has to reach a
         // **section** row through its parent — a section row stores no kind of its
         // own, so a filter applied after ranking could not have excluded it.
-        let profile = profile();
+        let profile = profile(&capability).await;
         embed_everything(&capability, &profile, 0.25).await;
         let query = query_vector(0.25);
         let semantic =
@@ -365,6 +382,10 @@ async fn a_kind_filter_is_applied_before_the_limit_not_after() {
 /// from "the index is broken".
 #[tokio::test]
 async fn a_filter_that_admits_nothing_returns_no_hits() {
+    with_section_metadata(check_empty_filter()).await;
+}
+
+async fn check_empty_filter() {
     resume_admission();
     let tmp = mixed_workspace(2, 2);
     let capability = capability_for(&tmp);
@@ -389,8 +410,8 @@ async fn a_filter_that_admits_nothing_returns_no_hits() {
 
     // With sections in play, the parent set is empty and the section half must
     // be skipped rather than run against a filter nothing satisfies.
-    let profile = profile();
-    embed_everything(&capability, &profile, 0.25).await;
+    let profile = profile(&capability).await;
+    assert!(embed_everything(&capability, &profile, 0.25).await >= 4);
     let semantic = search_pinned_semantic(
         &index_root,
         &query_vector(0.25),

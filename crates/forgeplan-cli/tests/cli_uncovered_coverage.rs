@@ -22,45 +22,71 @@ mod historical_lance;
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-/// Build the `forgeplan` binary command.
-fn forgeplan() -> Command {
-    Command::cargo_bin("forgeplan").unwrap()
+struct Fixture {
+    _temp: TempDir,
+    checkout: PathBuf,
 }
 
-/// Initialise a fresh `.forgeplan/` workspace in a tempdir and return it.
-///
-/// LOW-3 (w4-security-audit): the binary's `discover_known_playbooks`
-/// enumerates `$HOME/.claude/plugins/` on every `forgeplan init`. Without
-/// HOME override that enumeration is non-deterministic between CI (no
-/// user plugins) and local dev (e.g. dev-toolkit, forge plugin installed).
-/// We override HOME — and USERPROFILE for Windows portability — to the
-/// tempdir so plugin discovery is hermetic. XDG_DATA_HOME pinned too,
-/// matching the setup-skill test for consistency.
-fn init_workspace() -> TempDir {
-    let tmp = TempDir::new().unwrap();
-    forgeplan()
-        .args(["init", "-y"])
-        .env("HOME", tmp.path())
-        .env("USERPROFILE", tmp.path())
-        .env("XDG_DATA_HOME", tmp.path())
-        .current_dir(tmp.path())
-        .assert()
-        .success();
+impl Fixture {
+    fn new() -> Self {
+        let temp = TempDir::new().unwrap();
+        let checkout = temp.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Self {
+            _temp: temp,
+            checkout,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.checkout
+    }
+
+    fn home(&self) -> PathBuf {
+        self.checkout.with_file_name("home")
+    }
+
+    fn configure(&self, mut command: Command) -> Command {
+        let home = self.home();
+        // Keep plugin discovery and user state outside the project.
+        command
+            .current_dir(self.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env_remove("FORGEPLAN_WORKSPACE")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE");
+        command
+    }
+
+    fn command(&self) -> Command {
+        self.configure(Command::cargo_bin("forgeplan").unwrap())
+    }
+}
+
+fn init_workspace() -> Fixture {
+    let tmp = Fixture::new();
+    tmp.command().args(["init", "-y"]).assert().success();
     tmp
 }
 
 /// Create a draft PRD inside `tmp` and return its id (`PRD-001`).
-fn new_prd(tmp: &TempDir, title: &str) -> String {
-    forgeplan()
-        .args(["new", "prd", title])
-        .env("HOME", tmp.path())
-        .env("USERPROFILE", tmp.path())
-        .env("XDG_DATA_HOME", tmp.path())
-        .current_dir(tmp.path())
-        .assert()
-        .success();
+fn new_prd(tmp: &Fixture, title: &str) -> String {
+    tmp.command().args(["new", "prd", title]).assert().success();
     "PRD-001".to_string()
 }
 
@@ -77,9 +103,8 @@ fn new_prd(tmp: &TempDir, title: &str) -> String {
 fn embed_without_feature_returns_error_with_fix() {
     let tmp = init_workspace();
 
-    forgeplan()
+    tmp.command()
         .args(["embed"])
-        .current_dir(tmp.path())
         .assert()
         .failure()
         .stderr(predicate::str::contains("Embedding not available"))
@@ -94,9 +119,8 @@ fn embed_without_feature_returns_error_with_fix() {
 fn tree_empty_workspace_shows_empty_message() {
     let tmp = init_workspace();
 
-    forgeplan()
+    tmp.command()
         .args(["tree"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("No artifacts"));
@@ -107,9 +131,8 @@ fn tree_with_artifact_renders_id() {
     let tmp = init_workspace();
     let _ = new_prd(&tmp, "Tree test PRD");
 
-    forgeplan()
+    tmp.command()
         .args(["tree"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("PRD-001"));
@@ -120,9 +143,9 @@ fn tree_json_emits_valid_array() {
     let tmp = init_workspace();
     let _ = new_prd(&tmp, "Tree JSON test");
 
-    let output = forgeplan()
+    let output = tmp
+        .command()
         .args(["tree", "--json"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .get_output()
@@ -146,16 +169,13 @@ fn tree_json_emits_valid_array() {
 fn git_sync_without_orig_head_reports_error() {
     let tmp = init_workspace();
     // Init git repo but no pull/merge → no ORIG_HEAD
-    Command::new("git")
-        .arg("init")
-        .arg("-q")
-        .current_dir(tmp.path())
+    tmp.configure(Command::new("git"))
+        .args(["init", "-q"])
         .assert()
         .success();
 
-    forgeplan()
+    tmp.command()
         .args(["git-sync"])
-        .current_dir(tmp.path())
         .assert()
         .failure()
         .stderr(predicate::str::contains("ORIG_HEAD"));
@@ -169,9 +189,8 @@ fn git_sync_without_orig_head_reports_error() {
 fn log_empty_workspace_no_entries() {
     let tmp = init_workspace();
 
-    forgeplan()
+    tmp.command()
         .args(["log"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("No change log entries"));
@@ -182,9 +201,8 @@ fn log_after_create_shows_entry() {
     let tmp = init_workspace();
     let _ = new_prd(&tmp, "Log test");
 
-    forgeplan()
+    tmp.command()
         .args(["log", "-n", "5"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("PRD-001"))
@@ -196,9 +214,9 @@ fn log_json_emits_entries_array() {
     let tmp = init_workspace();
     let _ = new_prd(&tmp, "Log JSON test");
 
-    let output = forgeplan()
+    let output = tmp
+        .command()
         .args(["log", "--json", "-n", "5"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .get_output()
@@ -218,9 +236,8 @@ fn context_existing_artifact_renders_id_and_status() {
     let tmp = init_workspace();
     let id = new_prd(&tmp, "Context test");
 
-    forgeplan()
+    tmp.command()
         .args(["context", &id])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("PRD-001"))
@@ -232,9 +249,9 @@ fn context_json_has_artifact_and_validation_fields() {
     let tmp = init_workspace();
     let id = new_prd(&tmp, "Context JSON test");
 
-    let output = forgeplan()
+    let output = tmp
+        .command()
         .args(["context", &id, "--json"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .get_output()
@@ -251,9 +268,8 @@ fn context_json_has_artifact_and_validation_fields() {
 fn context_missing_artifact_errors() {
     let tmp = init_workspace();
 
-    forgeplan()
+    tmp.command()
         .args(["context", "PRD-999"])
-        .current_dir(tmp.path())
         .assert()
         .failure();
 }
@@ -265,9 +281,9 @@ fn context_missing_artifact_errors() {
 #[test]
 fn promote_memory_to_note_creates_new_artifact() {
     let tmp = init_workspace();
-    let remembered = forgeplan()
+    let remembered = tmp
+        .command()
         .args(["remember", "test memory for promote"])
-        .current_dir(tmp.path())
         .output()
         .unwrap();
     assert!(remembered.status.success());
@@ -280,9 +296,8 @@ fn promote_memory_to_note_creates_new_artifact() {
         .unwrap()
         .0;
 
-    forgeplan()
+    tmp.command()
         .args(["promote", id, "--kind", "note"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("Promoted"))
@@ -304,9 +319,8 @@ fn promote_non_memory_errors() {
     let tmp = init_workspace();
     let _ = new_prd(&tmp, "Not a memory");
 
-    forgeplan()
+    tmp.command()
         .args(["promote", "PRD-001", "--kind", "note"])
-        .current_dir(tmp.path())
         .assert()
         .failure();
 }
@@ -325,9 +339,8 @@ fn reopen_draft_artifact_errors_with_fix_hint() {
     let tmp = init_workspace();
     let id = new_prd(&tmp, "Reopen test draft");
 
-    forgeplan()
+    tmp.command()
         .args(["reopen", &id, "--reason", "test"])
-        .current_dir(tmp.path())
         .assert()
         .failure()
         .stderr(predicate::str::contains("Fix:"));
@@ -341,9 +354,8 @@ fn reopen_draft_artifact_errors_with_fix_hint() {
 fn scan_import_dry_run_empty_project() {
     let tmp = init_workspace();
 
-    forgeplan()
+    tmp.command()
         .args(["scan-import", "--dry-run"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("Dry-run mode"));
@@ -360,9 +372,8 @@ fn scan_import_finds_external_markdown() {
     )
     .unwrap();
 
-    forgeplan()
+    tmp.command()
         .args(["scan-import", "--dry-run"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("document(s)"));
@@ -375,23 +386,14 @@ fn scan_import_finds_external_markdown() {
 #[test]
 fn setup_skill_writes_skill_file_under_fake_home() {
     let tmp = init_workspace();
-    let fake_home = TempDir::new().unwrap();
-
-    // LOW-1 (w4-security-audit): override HOME, USERPROFILE (Windows), and
-    // XDG_DATA_HOME so `dirs::home_dir()` resolves to the tempdir on every
-    // platform — and never falls through to passwd entry when HOME is blank.
-    forgeplan()
+    tmp.command()
         .args(["setup-skill"])
-        .env("HOME", fake_home.path())
-        .env("USERPROFILE", fake_home.path())
-        .env("XDG_DATA_HOME", fake_home.path())
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("Installed /forge skill"));
 
-    let skill_path = fake_home
-        .path()
+    let skill_path = tmp
+        .home()
         .join(".claude")
         .join("skills")
         .join("forge")
@@ -413,9 +415,8 @@ fn tag_adds_tag_to_artifact() {
     let tmp = init_workspace();
     let id = new_prd(&tmp, "Tag test");
 
-    forgeplan()
+    tmp.command()
         .args(["tag", &id, "smoke"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("Added"))
@@ -426,15 +427,13 @@ fn tag_adds_tag_to_artifact() {
 fn untag_removes_tag_from_artifact() {
     let tmp = init_workspace();
     let id = new_prd(&tmp, "Untag test");
-    forgeplan()
+    tmp.command()
         .args(["tag", &id, "removeme"])
-        .current_dir(tmp.path())
         .assert()
         .success();
 
-    forgeplan()
+    tmp.command()
         .args(["untag", &id, "removeme"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("Removed"));
@@ -444,9 +443,8 @@ fn untag_removes_tag_from_artifact() {
 fn tag_missing_artifact_errors() {
     let tmp = init_workspace();
 
-    forgeplan()
+    tmp.command()
         .args(["tag", "PRD-999", "ghost"])
-        .current_dir(tmp.path())
         .assert()
         .failure();
 }
@@ -459,9 +457,8 @@ fn tag_missing_artifact_errors() {
 fn recall_empty_workspace_shows_no_memories() {
     let tmp = init_workspace();
 
-    forgeplan()
+    tmp.command()
         .args(["recall"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("No memories found"));
@@ -470,15 +467,13 @@ fn recall_empty_workspace_shows_no_memories() {
 #[test]
 fn recall_after_remember_returns_memory() {
     let tmp = init_workspace();
-    forgeplan()
+    tmp.command()
         .args(["remember", "recall coverage fact"])
-        .current_dir(tmp.path())
         .assert()
         .success();
 
-    forgeplan()
+    tmp.command()
         .args(["recall", "recall"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("mem-"));
@@ -487,15 +482,14 @@ fn recall_after_remember_returns_memory() {
 #[test]
 fn recall_json_emits_memories_array() {
     let tmp = init_workspace();
-    forgeplan()
+    tmp.command()
         .args(["remember", "recall json fact"])
-        .current_dir(tmp.path())
         .assert()
         .success();
 
-    let output = forgeplan()
+    let output = tmp
+        .command()
         .args(["recall", "--json"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .get_output()
@@ -515,9 +509,9 @@ fn recall_json_emits_memories_array() {
 fn remember_creates_memory_artifact() {
     let tmp = init_workspace();
 
-    let output = forgeplan()
+    let output = tmp
+        .command()
         .args(["remember", "remember coverage fact"])
-        .current_dir(tmp.path())
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -551,9 +545,8 @@ fn remember_creates_memory_artifact() {
 fn remember_list_empty_shows_no_memories() {
     let tmp = init_workspace();
 
-    forgeplan()
+    tmp.command()
         .args(["remember", "--list"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("No memories"));
@@ -562,15 +555,13 @@ fn remember_list_empty_shows_no_memories() {
 #[test]
 fn remember_list_after_capture_shows_entry() {
     let tmp = init_workspace();
-    forgeplan()
+    tmp.command()
         .args(["remember", "list-coverage entry"])
-        .current_dir(tmp.path())
         .assert()
         .success();
 
-    forgeplan()
+    tmp.command()
         .args(["remember", "--list"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("MEM-001"));
@@ -600,9 +591,8 @@ fn remember_list_shows_the_git_author_column() {
         vec!["config", "user.name", "Ada Lovelace"],
         vec!["config", "user.email", "ada@example.org"],
     ] {
-        std::process::Command::new("git")
+        tmp.configure(Command::new("git"))
             .args(&args)
-            .current_dir(tmp.path())
             .output()
             .unwrap();
     }
@@ -612,19 +602,17 @@ fn remember_list_shows_the_git_author_column() {
     // `git rebase` / `git am`, both of which export the pair — would
     // otherwise satisfy tier 1 before the local config is consulted and
     // this test would assert the ambient environment, not the repo.
-    forgeplan()
+    tmp.command()
         .args(["remember", "LanceDB index is derived, never commit it"])
         .env_remove("GIT_AUTHOR_NAME")
         .env_remove("GIT_AUTHOR_EMAIL")
-        .current_dir(tmp.path())
         .assert()
         .success();
 
-    forgeplan()
+    tmp.command()
         .args(["remember", "--list"])
         .env_remove("GIT_AUTHOR_NAME")
         .env_remove("GIT_AUTHOR_EMAIL")
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("Author"))
@@ -643,15 +631,14 @@ fn remember_list_shows_the_git_author_column() {
 fn recall_json_carries_provenance() {
     let tmp = init_workspace();
 
-    forgeplan()
+    tmp.command()
         .args(["remember", "PostgreSQL for concurrent writes, not SQLite"])
-        .current_dir(tmp.path())
         .assert()
         .success();
 
-    let output = forgeplan()
+    let output = tmp
+        .command()
         .args(["recall", "PostgreSQL", "--json"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .get_output()
@@ -675,9 +662,9 @@ fn recall_json_carries_provenance() {
 #[test]
 fn remember_forget_removes_memory() {
     let tmp = init_workspace();
-    let remembered = forgeplan()
+    let remembered = tmp
+        .command()
         .args(["remember", "to be forgotten"])
-        .current_dir(tmp.path())
         .output()
         .unwrap();
     assert!(remembered.status.success());
@@ -690,9 +677,8 @@ fn remember_forget_removes_memory() {
         .unwrap()
         .0;
 
-    forgeplan()
+    tmp.command()
         .args(["remember", "--forget", id])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("Forgotten"));
@@ -704,12 +690,11 @@ fn remember_forget_removes_memory() {
 
 #[test]
 fn migrate_runs_schema_migrations() {
-    let tmp = TempDir::new().unwrap();
+    let tmp = Fixture::new();
     historical_lance::init_legacy_workspace(tmp.path(), "Schema migration fixture");
 
-    forgeplan()
+    tmp.command()
         .args(["migrate"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("migrations"))
@@ -724,9 +709,8 @@ fn migrate_runs_schema_migrations() {
 fn migrate_dry_run_empty_workspace_no_collisions() {
     let tmp = init_workspace();
 
-    forgeplan()
+    tmp.command()
         .args(["migrate-dry-run"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("No collisions"))
@@ -738,9 +722,9 @@ fn migrate_dry_run_json_schema_v1() {
     let tmp = init_workspace();
     let _ = new_prd(&tmp, "Migrate dry-run JSON");
 
-    let output = forgeplan()
+    let output = tmp
+        .command()
         .args(["migrate-dry-run", "--json"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .get_output()
@@ -769,9 +753,9 @@ fn reconcile_ids_check_only_emits_json() {
     // with double-wrapped frontmatter. Together these close the bad-first-
     // run UX where a fresh `forgeplan init` + `new prd` would surface
     // body_links_drift. Strict assertion: exit 0, summary.unresolved=false.
-    let output = forgeplan()
+    let output = tmp
+        .command()
         .args(["reconcile-ids", "--check-only", "--json"])
-        .current_dir(tmp.path())
         .assert()
         .success()
         .get_output()
@@ -796,19 +780,17 @@ fn reconcile_ids_check_only_emits_json() {
 fn ci_assign_id_dry_run_no_candidates_emits_json() {
     let tmp = init_workspace();
     // Real git repo required (binary calls `git remote get-url`).
-    Command::new("git")
-        .arg("init")
-        .arg("-q")
-        .current_dir(tmp.path())
+    tmp.configure(Command::new("git"))
+        .args(["init", "-q"])
         .assert()
         .success();
 
     // Exit code contract (CD-1): 0 = success, 2 = no candidates. Fresh
     // workspace без PRD/RFC slug-без-assigned_number кандидатов → exit 2.
     // Структура JSON emits в обоих случаях, проверяем shape.
-    let output = forgeplan()
+    let output = tmp
+        .command()
         .args(["ci-assign-id", "--dry-run", "--json"])
-        .current_dir(tmp.path())
         .assert()
         .code(predicate::in_iter([0i32, 2i32]))
         .get_output()
@@ -831,11 +813,11 @@ fn ci_assign_id_dry_run_no_candidates_emits_json() {
 /// is exactly what the prebuilt binaries are (PROB-088 / ADR-022).
 #[test]
 fn setup_creates_the_fpl_alias_next_to_the_binary() {
-    let dir = TempDir::new().unwrap();
+    let dir = Fixture::new();
     let exe = dir.path().join("forgeplan");
     std::fs::copy(assert_cmd::cargo::cargo_bin("forgeplan"), &exe).unwrap();
 
-    Command::new(&exe)
+    dir.configure(Command::new(&exe))
         .args(["setup", "--skip-model"])
         .assert()
         .success();
@@ -853,16 +835,16 @@ fn setup_creates_the_fpl_alias_next_to_the_binary() {
 /// or report a fresh creation it did not perform.
 #[test]
 fn setup_is_idempotent() {
-    let dir = TempDir::new().unwrap();
+    let dir = Fixture::new();
     let exe = dir.path().join("forgeplan");
     std::fs::copy(assert_cmd::cargo::cargo_bin("forgeplan"), &exe).unwrap();
 
-    Command::new(&exe)
+    dir.configure(Command::new(&exe))
         .args(["setup", "--skip-model"])
         .assert()
         .success();
 
-    Command::new(&exe)
+    dir.configure(Command::new(&exe))
         .args(["setup", "--skip-model"])
         .assert()
         .success()
@@ -873,14 +855,14 @@ fn setup_is_idempotent() {
 /// binary because our command happened to want the name would be indefensible.
 #[test]
 fn setup_refuses_to_overwrite_an_existing_fpl() {
-    let dir = TempDir::new().unwrap();
+    let dir = Fixture::new();
     let exe = dir.path().join("forgeplan");
     std::fs::copy(assert_cmd::cargo::cargo_bin("forgeplan"), &exe).unwrap();
 
     let alias = dir.path().join("fpl");
     std::fs::write(&alias, b"someone elses tool").unwrap();
 
-    Command::new(&exe)
+    dir.configure(Command::new(&exe))
         .args(["setup", "--skip-model"])
         .assert()
         .success();
@@ -897,13 +879,9 @@ fn setup_refuses_to_overwrite_an_existing_fpl() {
 /// would be a denial of service on someone's build.
 #[test]
 fn init_non_interactive_never_mentions_or_fetches_the_model() {
-    let dir = TempDir::new().unwrap();
+    let dir = Fixture::new();
 
-    let out = forgeplan()
-        .args(["init", "-y"])
-        .current_dir(dir.path())
-        .assert()
-        .success();
+    let out = dir.command().args(["init", "-y"]).assert().success();
 
     let stdout = String::from_utf8_lossy(&out.get_output().stdout).to_lowercase();
     assert!(
@@ -918,11 +896,10 @@ fn init_non_interactive_never_mentions_or_fetches_the_model() {
 /// never reached the preparation step. Only an end-to-end run caught it.
 #[test]
 fn init_with_model_flag_is_accepted_on_the_non_interactive_path() {
-    let dir = TempDir::new().unwrap();
+    let dir = Fixture::new();
 
-    forgeplan()
+    dir.command()
         .args(["init", "-y", "--with-model"])
-        .current_dir(dir.path())
         .assert()
         .success();
 

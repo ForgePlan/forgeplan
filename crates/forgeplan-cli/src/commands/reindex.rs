@@ -145,7 +145,7 @@ async fn audit_captured_reindex(
     let previous = published_history_records(ws).await?;
     let current =
         forgeplan_core::constellation::facade::open_workspace_read_with_permit(ws, guard).await?;
-    if !current.captured().is_complete() {
+    if !current.is_complete_capture() {
         anyhow::bail!("reindex: incomplete capture; refusing orphan decisions");
     }
     let candidates = forgeplan_core::artifact::documents::capture_candidates(&current);
@@ -260,7 +260,36 @@ pub async fn run() -> anyhow::Result<()> {
     // an unreachable legacy row-by-row mutation path beside its transaction.
     drop(store);
     drop(_lock);
-    let changes = forgeplan_core::db::store::LanceStore::reconcile_identity_v5_source(&ws).await?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let canonical_ws = ws.canonicalize()?;
+    let mut capture_budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical_ws,
+        &mut capture_budget,
+    )?;
+    let capability = forgeplan_core::constellation::facade::MaintainCapability::from_opened_root(
+        canonical_ws,
+        root,
+    )?;
+    #[cfg(feature = "semantic-search")]
+    let authorized = {
+        let home = forgeplan_core::constellation::runtime::semantic_user_home()?;
+        forgeplan_core::constellation::runtime::load_optional_semantic_authority_for(
+            capability.clone(),
+            &home,
+            forgeplan_core::constellation::authority::Operation::CachedMaintenance,
+            deadline,
+        )
+        .await?
+    };
+    #[cfg(not(feature = "semantic-search"))]
+    let authorized: Option<forgeplan_core::constellation::authority::AuthorizedWorkspace> = None;
+    let changes = forgeplan_core::db::store::LanceStore::reconcile_identity_v5_source(
+        &capability,
+        authorized.as_ref(),
+        deadline,
+    )
+    .await?;
     let guard = forgeplan_core::workspace::acquire_workspace_lock(&ws).await?;
     let store = forgeplan_core::db::store::LanceStore::open_for_write(&ws, &guard).await?;
     for change in changes {
@@ -277,7 +306,8 @@ pub async fn run() -> anyhow::Result<()> {
     }
     drop(store);
     drop(guard);
-    forgeplan_core::db::store::LanceStore::drain_identity_semantic_backlog(&ws).await?;
+    #[cfg(feature = "semantic-search")]
+    common::drain_legacy_semantic_after_mutation(&ws).await?;
     println!("Identity-v5 index reconciled from canonical Markdown.");
 
     Ok(())

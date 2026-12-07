@@ -134,6 +134,11 @@ pub async fn run(args: MigrateSecretsArgs) -> anyhow::Result<i32> {
                         .unwrap_or_else(|| PathBuf::from("."))
                 }
                 None => {
+                    emit_refusal(
+                        args.json,
+                        "workspace_unavailable",
+                        "no .forgeplan/ workspace found",
+                    )?;
                     eprintln!(
                         "Error: no `.forgeplan/` workspace found in current dir or any parent.\n\
                          Fix: cd into a forgeplan workspace, or run `forgeplan init` to create one."
@@ -150,10 +155,17 @@ pub async fn run(args: MigrateSecretsArgs) -> anyhow::Result<i32> {
     let existing = match forgeplan_core::config::secrets::load_secrets_env(&workspace) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!(
-                "Error: failed to read .forgeplan/secrets.env: {e}\n\
-                 Fix: inspect the file manually, or remove malformed lines."
-            );
+            let message = "failed to read .forgeplan/secrets.env";
+            emit_refusal(args.json, "secrets_load_failed", message)?;
+            if args.json
+                && crate::json_envelope::selected_version()
+                    == Some(crate::json_envelope::JsonVersion::V2)
+            {
+                eprintln!("Error: {message}");
+            } else {
+                eprintln!("Error: {message}: {e}");
+            }
+            eprintln!("Fix: inspect the file manually, or remove malformed lines.");
             return Ok(1);
         }
     };
@@ -176,6 +188,37 @@ pub async fn run(args: MigrateSecretsArgs) -> anyhow::Result<i32> {
                 report.backup_path = backup;
             }
             Err(e) => {
+                if args.json {
+                    let details = serde_json::Map::from_iter([
+                        ("stage".into(), serde_json::json!(e.stage)),
+                        ("backup_state".into(), serde_json::json!(e.backup_state)),
+                        (
+                            "backup_path".into(),
+                            serde_json::json!(
+                                e.backup_path.as_ref().map(|p| p.display().to_string())
+                            ),
+                        ),
+                        (
+                            "destination_state".into(),
+                            serde_json::json!(e.destination_state),
+                        ),
+                        ("temp_state".into(), serde_json::json!(e.temp_state)),
+                        (
+                            "temp_path".into(),
+                            serde_json::json!(
+                                e.temp_path.as_ref().map(|p| p.display().to_string())
+                            ),
+                        ),
+                    ]);
+                    let message = format!("migration apply failed: {e}");
+                    let legacy = serde_json::json!({"ok": false, "error": message});
+                    crate::json_envelope::emit_failure(
+                        &legacy,
+                        "secrets_apply_failed",
+                        &message,
+                        &details,
+                    )?;
+                }
                 eprintln!(
                     "Error: migration apply failed: {e}\n\
                      Fix: check write permissions on .forgeplan/, retry."
@@ -187,7 +230,7 @@ pub async fn run(args: MigrateSecretsArgs) -> anyhow::Result<i32> {
 
     // Phase 4: render.
     if args.json {
-        render_json(&report);
+        render_json(&report)?;
     } else {
         render_text(&report, args.apply);
     }
@@ -239,35 +282,123 @@ fn inspect_canonical_keys(existing: &HashMap<String, String>) -> Vec<(String, Ke
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ApplyStage {
+    CreateDir,
+    BackupMetadata,
+    BackupCopy,
+    ReadExisting,
+    ValidateValue,
+    TempOpen,
+    TempWrite,
+    TempSync,
+    Rename,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BackupState {
+    NotCreated,
+    Committed,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DestinationState {
+    NotModified,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TempState {
+    NotCreated,
+    Created,
+    Unknown,
+}
+
+#[derive(Debug)]
+struct ApplyFailure {
+    stage: ApplyStage,
+    backup_state: BackupState,
+    backup_path: Option<PathBuf>,
+    destination_state: DestinationState,
+    temp_state: TempState,
+    temp_path: Option<PathBuf>,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for ApplyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.source)
+    }
+}
+
+impl std::error::Error for ApplyFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 /// Write the new entries to `secrets.env`. Returns the backup path if
 /// one was created (pre-existing file got rotated). Atomic via tempfile
 /// + rename — crash mid-write leaves the original intact.
 fn apply_migration(
     secrets_path: &Path,
     statuses: &[(String, KeyStatus)],
-) -> anyhow::Result<Option<PathBuf>> {
-    let parent = secrets_path.parent().ok_or_else(|| {
-        anyhow::anyhow!("secrets.env has no parent dir: {}", secrets_path.display())
-    })?;
-    fs::create_dir_all(parent)?;
+) -> std::result::Result<Option<PathBuf>, ApplyFailure> {
+    let mut backup_state = BackupState::NotCreated;
+    let mut backup_path: Option<PathBuf> = None;
+    let mut destination_state = DestinationState::NotModified;
+    let mut temp_state = TempState::NotCreated;
+    let mut temp_path: Option<PathBuf> = None;
+    macro_rules! stage {
+        ($name:ident, $operation:expr) => {
+            match $operation {
+                Ok(value) => value,
+                Err(source) => {
+                    return Err(ApplyFailure {
+                        stage: ApplyStage::$name,
+                        backup_state,
+                        backup_path: backup_path.clone(),
+                        destination_state,
+                        temp_state,
+                        temp_path: temp_path.clone(),
+                        source: source.into(),
+                    })
+                }
+            }
+        };
+    }
+    let parent = stage!(
+        CreateDir,
+        secrets_path.parent().ok_or_else(|| {
+            anyhow::anyhow!("secrets.env has no parent dir: {}", secrets_path.display())
+        })
+    );
+    stage!(CreateDir, fs::create_dir_all(parent));
 
-    // Backup if file exists + has content.
-    let backup_path = if secrets_path.exists() && fs::metadata(secrets_path)?.len() > 0 {
+    // Copy failures can leave a partial backup, so retain its path even then.
+    if secrets_path.exists() && stage!(BackupMetadata, fs::metadata(secrets_path)).len() > 0 {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let bak = secrets_path.with_extension(format!("env.bak-{ts}"));
-        fs::copy(secrets_path, &bak)?;
-        Some(bak)
-    } else {
-        None
-    };
+        backup_path = Some(secrets_path.with_extension(format!("env.bak-{ts}")));
+        backup_state = BackupState::Unknown;
+        stage!(
+            BackupCopy,
+            fs::copy(secrets_path, backup_path.as_ref().unwrap())
+        );
+        backup_state = BackupState::Committed;
+    }
 
     // Read the existing body (preserves user's comments + ordering) and
     // append the new entries at the end.
     let mut body = if secrets_path.exists() {
-        fs::read_to_string(secrets_path)?
+        stage!(ReadExisting, fs::read_to_string(secrets_path))
     } else {
         // Bootstrap with the canonical template header so a fresh file
         // looks like one created by `forgeplan init`.
@@ -298,10 +429,14 @@ fn apply_migration(
             // value because real API keys never contain single quotes.
             // Validate that — if a future key format does contain `'`,
             // we refuse rather than corrupt the file.
-            anyhow::ensure!(
-                !value.contains('\''),
-                "key {name} contains a single quote; refusing to write to avoid shell quoting ambiguity"
-            );
+            if value.contains('\'') {
+                stage!(
+                    ValidateValue,
+                    Err::<(), _>(anyhow::anyhow!(
+                        "key {name} contains a single quote; refusing to write to avoid shell quoting ambiguity"
+                    ))
+                );
+            }
             body.push_str(&format!("export {name}='{value}'\n"));
         }
     }
@@ -322,7 +457,8 @@ fn apply_migration(
     // (mitigates the predictable-name issue from concurrent invocations —
     // a separate process at the same PID is impossible, but signal-driven
     // replay or test parallelism could collide).
-    let tmp = parent.join(format!(".secrets.env.tmp-{}", std::process::id()));
+    temp_path = Some(parent.join(format!(".secrets.env.tmp-{}", std::process::id())));
+    temp_state = TempState::Unknown;
     {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -331,11 +467,17 @@ fn apply_migration(
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(body.as_bytes())?;
-        f.sync_all()?;
+        let mut f = stage!(TempOpen, opts.open(temp_path.as_ref().unwrap()));
+        temp_state = TempState::Created;
+        stage!(TempWrite, f.write_all(body.as_bytes()));
+        stage!(TempSync, f.sync_all());
     }
-    fs::rename(&tmp, secrets_path)?;
+    destination_state = DestinationState::Unknown;
+    temp_state = TempState::Unknown;
+    stage!(
+        Rename,
+        fs::rename(temp_path.as_ref().unwrap(), secrets_path)
+    );
 
     // On non-Unix (Windows native, network mounts) the open-time mode is
     // ignored — best-effort post-rename chmod stands in. On Unix this is
@@ -427,7 +569,15 @@ fn render_text(report: &MigrationReport, apply: bool) {
     }
 }
 
-fn render_json(report: &MigrationReport) {
+fn emit_refusal(json: bool, code: &str, message: &str) -> anyhow::Result<()> {
+    if json {
+        let legacy = serde_json::json!({"ok": false, "error": message});
+        crate::json_envelope::emit_failure(&legacy, code, message, &serde_json::Map::new())?;
+    }
+    Ok(())
+}
+
+fn render_json(report: &MigrationReport) -> anyhow::Result<()> {
     use serde_json::json;
     let entries: Vec<_> = report
         .statuses
@@ -455,12 +605,56 @@ fn render_json(report: &MigrationReport) {
         "entries": entries,
         "_next_action": next_action,
     });
-    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+    crate::json_envelope::emit_result(&payload)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_failure_retains_confirmed_backup_after_invalid_utf8_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.env");
+        let bytes = [0xff, 0xfe];
+        fs::write(&path, bytes).unwrap();
+        let failure = apply_migration(&path, &[]).unwrap_err();
+        assert_eq!(failure.stage, ApplyStage::ReadExisting);
+        assert_eq!(failure.backup_state, BackupState::Committed);
+        assert_eq!(failure.destination_state, DestinationState::NotModified);
+        assert_eq!(failure.temp_state, TempState::NotCreated);
+        assert!(failure.temp_path.is_none());
+        assert_eq!(fs::read(failure.backup_path.unwrap()).unwrap(), bytes);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn temp_open_failure_preserves_existing_file_and_confirmed_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.env");
+        let contents = b"# original private file\n";
+        fs::write(&path, contents).unwrap();
+        let occupied = dir
+            .path()
+            .join(format!(".secrets.env.tmp-{}", std::process::id()));
+        fs::write(&occupied, b"unrelated existing file").unwrap();
+        let failure = apply_migration(&path, &[]).unwrap_err();
+        assert_eq!(failure.stage, ApplyStage::TempOpen);
+        assert_eq!(failure.backup_state, BackupState::Committed);
+        assert_eq!(failure.destination_state, DestinationState::NotModified);
+        assert_eq!(failure.temp_state, TempState::Unknown);
+        assert_eq!(failure.temp_path.as_deref(), Some(occupied.as_path()));
+        assert_eq!(
+            fs::read(failure.backup_path.unwrap()).unwrap().as_slice(),
+            contents
+        );
+        assert_eq!(fs::read(path).unwrap().as_slice(), contents);
+        assert_eq!(
+            fs::read(occupied).unwrap().as_slice(),
+            b"unrelated existing file"
+        );
+    }
 
     /// Helper: build a process-env-snapshot map by reading the canonical keys.
     /// Used to verify our `inspect_canonical_keys` logic — we don't mutate

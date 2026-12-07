@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use forgeplan_core::artifact::canonical_key::ArtifactCandidate;
-use forgeplan_core::artifact::frontmatter::parse_frontmatter;
 use forgeplan_core::graph;
 use forgeplan_core::hints::{self, Hint};
 use forgeplan_core::hypothesis::{HypothesisState, current_state_from_frontmatter};
@@ -9,19 +8,10 @@ use forgeplan_core::hypothesis::{HypothesisState, current_state_from_frontmatter
 use crate::commands::common;
 
 pub async fn run(json: bool, brownfield_only: bool) -> anyhow::Result<()> {
-    let (_, source, _read_guard) = common::open_read_source().await?;
-    let relations = match &source {
-        common::ReadSource::Legacy(store) => store.get_all_relations(&_read_guard).await?,
-        common::ReadSource::Captured(read) => read.get_all_relations(),
-    };
-    let legacy_records;
-    let records = match &source {
-        common::ReadSource::Legacy(store) => {
-            legacy_records = store.list_records(&_read_guard, None).await?;
-            legacy_records.as_slice()
-        }
-        common::ReadSource::Captured(read) => read.records(),
-    };
+    let (_, source, _read_guard) = common::open_read_source(&[]).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let relations = read.get_all_relations();
+    let records = read.records();
     let edges: Vec<graph::Edge> = relations
         .into_iter()
         .map(|(from, to, relation)| graph::Edge { from, to, relation })
@@ -68,32 +58,15 @@ pub async fn run(json: bool, brownfield_only: bool) -> anyhow::Result<()> {
     for record in records {
         match record.kind.as_str() {
             "hypothesis" => {
-                // Parse the frontmatter to extract the canonical
-                // `hypothesis_state:` field. Failures default to `parked`
-                // via `current_state_from_frontmatter` — the renderer
-                // then falls back further to `inferred` (amber) when the
-                // id is absent from the map, which matches the contract.
-                match parse_frontmatter(&record.body) {
-                    Ok((fm, _)) => {
-                        let state = current_state_from_frontmatter(&fm);
-                        // Keyed by the canonical key: the key IS the node id
-                        // of the graph, and two documents may share a
-                        // display id.
-                        hypothesis_states.insert(record.canonical_key.clone(), state);
-                    }
-                    Err(err) => {
-                        // Body without parseable frontmatter is a recovery
-                        // case (corrupted artifact). Surface a warning on
-                        // stderr and continue — the renderer falls back to
-                        // the default state for the missing entry. We
-                        // print to stderr so stdout stays a clean mermaid
-                        // stream for `mmdc` pipelines.
-                        eprintln!(
-                            "warning: graph: failed to parse hypothesis frontmatter for {}: {} (using default state)",
-                            record.id, err
-                        );
-                    }
-                }
+                let fm = read
+                    .captured_frontmatter(&record.canonical_key)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("captured frontmatter missing for {}", record.canonical_key)
+                    })?;
+                hypothesis_states.insert(
+                    record.canonical_key.clone(),
+                    current_state_from_frontmatter(fm),
+                );
             }
             "domain_model" => {
                 // `composition_for_dm` is total — empty section yields an
@@ -138,7 +111,7 @@ pub async fn run(json: bool, brownfield_only: bool) -> anyhow::Result<()> {
             "brownfield_only": brownfield_only,
             "_next_action": hints::primary_action(&hints_vec),
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

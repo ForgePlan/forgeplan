@@ -145,7 +145,7 @@ pub async fn run_list(json: bool) -> anyhow::Result<()> {
             "playbooks": arr,
             "_next_action": next_action,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 
@@ -207,7 +207,7 @@ pub async fn run_show(target: &str, json: bool) -> anyhow::Result<()> {
     let resolved = match resolve_target(target) {
         Ok(path) => path,
         Err(msg) => {
-            print_resolve_error(target, &msg, json);
+            print_resolve_error(target, &msg, json)?;
             std::process::exit(2);
         }
     };
@@ -215,7 +215,7 @@ pub async fn run_show(target: &str, json: bool) -> anyhow::Result<()> {
     let yaml = match read_playbook_with_limits(&resolved) {
         Ok(s) => s,
         Err(e) => {
-            print_playbook_read_error(&resolved, &e, json);
+            print_playbook_read_error(&resolved, &e, json)?;
             std::process::exit(2);
         }
     };
@@ -223,7 +223,7 @@ pub async fn run_show(target: &str, json: bool) -> anyhow::Result<()> {
     let pb = match load_playbook(&yaml) {
         Ok(pb) => pb,
         Err(err) => {
-            emit_loader_error(&resolved, &err, json);
+            emit_loader_error(&resolved, &err, json)?;
             std::process::exit(2);
         }
     };
@@ -234,7 +234,7 @@ pub async fn run_show(target: &str, json: bool) -> anyhow::Result<()> {
             "source_path": resolved.display().to_string(),
             "_next_action": format!("forgeplan playbook run {} --yes --dry-run", pb.name),
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 
@@ -313,7 +313,7 @@ pub async fn run_validate(target: &str, json: bool) -> anyhow::Result<()> {
     let resolved = match resolve_target(target) {
         Ok(path) => path,
         Err(msg) => {
-            print_resolve_error(target, &msg, json);
+            print_resolve_error(target, &msg, json)?;
             std::process::exit(2);
         }
     };
@@ -321,7 +321,7 @@ pub async fn run_validate(target: &str, json: bool) -> anyhow::Result<()> {
     let yaml = match read_playbook_with_limits(&resolved) {
         Ok(s) => s,
         Err(e) => {
-            print_playbook_read_error(&resolved, &e, json);
+            print_playbook_read_error(&resolved, &e, json)?;
             std::process::exit(2);
         }
     };
@@ -340,7 +340,7 @@ pub async fn run_validate(target: &str, json: bool) -> anyhow::Result<()> {
                         pb.name
                     ),
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                crate::json_envelope::emit_result(&payload)?;
             } else {
                 println!("OK: {} ({} steps)", pb.name, pb.steps.len());
                 println!();
@@ -349,7 +349,7 @@ pub async fn run_validate(target: &str, json: bool) -> anyhow::Result<()> {
             Ok(())
         }
         Err(err) => {
-            emit_loader_error(&resolved, &err, json);
+            emit_loader_error(&resolved, &err, json)?;
             std::process::exit(2);
         }
     }
@@ -389,7 +389,12 @@ pub async fn run_execute(
                 "error": "playbook run requires --yes confirmation",
                 "_next_action": fix,
             });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            emit_playbook_failure(
+                &payload,
+                "playbook_confirmation_required",
+                "playbook run requires --yes confirmation",
+            )?;
+            eprintln!("Error: playbook run requires --yes confirmation");
         } else {
             eprintln!("Error: playbook run requires --yes confirmation (ADR-009 security gate).");
             eprintln!("Fix: {}", fix);
@@ -405,7 +410,7 @@ pub async fn run_execute(
     let resolved = match resolve_target(target) {
         Ok(p) => p,
         Err(msg) => {
-            print_resolve_error(target, &msg, json);
+            print_resolve_error(target, &msg, json)?;
             std::process::exit(2);
         }
     };
@@ -413,7 +418,7 @@ pub async fn run_execute(
     let yaml = match read_playbook_with_limits(&resolved) {
         Ok(s) => s,
         Err(e) => {
-            print_playbook_read_error(&resolved, &e, json);
+            print_playbook_read_error(&resolved, &e, json)?;
             std::process::exit(2);
         }
     };
@@ -421,7 +426,7 @@ pub async fn run_execute(
     let pb = match load_playbook(&yaml) {
         Ok(pb) => pb,
         Err(err) => {
-            emit_loader_error(&resolved, &err, json);
+            emit_loader_error(&resolved, &err, json)?;
             std::process::exit(2);
         }
     };
@@ -440,7 +445,8 @@ pub async fn run_execute(
                     "error": msg,
                     "_next_action": format!("forgeplan playbook show {}", pb.name),
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                emit_playbook_failure(&payload, "playbook_invalid_step", &msg)?;
+                eprintln!("Error: {msg}");
             } else {
                 eprintln!("Error: {}", msg);
                 eprintln!("Fix: forgeplan playbook show {}", pb.name);
@@ -477,7 +483,11 @@ pub async fn run_execute(
     };
     let journal = Journal::open(&workspace_root)?;
 
-    let dispatcher = RoutingDispatcher::new(workspace_root.clone());
+    let dispatcher = if json {
+        RoutingDispatcher::for_machine(workspace_root.clone())
+    } else {
+        RoutingDispatcher::new(workspace_root.clone())
+    };
 
     // PRD-074 §FR-1+§FR-2: resolve effective allow-shell signal from
     // CLI flag OR workspace config opt-in. This is the input to
@@ -536,7 +546,36 @@ pub async fn run_execute(
         eprintln!("Running playbook: {} ({} steps)", pb.name, pb.steps.len());
     }
 
-    let report = executor.run(&pb).await?;
+    let report = match executor.run(&pb).await {
+        Ok(report) => report,
+        Err(forgeplan_core::playbook::executor::ExecutorError::JournalProgress {
+            kind,
+            report,
+            pending_steps,
+        }) if json => {
+            let message = format!("journal write failed after partial execution ({kind:?})");
+            let details = serde_json::json!({
+                "report": report,
+                "pending_steps": pending_steps,
+                "journal_state": "unconfirmed",
+            });
+            let legacy = serde_json::json!({
+                "ok": false, "error": message,
+                "report": details["report"],
+                "pending_steps": details["pending_steps"],
+                "journal_state": "unconfirmed",
+            });
+            crate::json_envelope::emit_failure(
+                &legacy,
+                "internal",
+                &message,
+                details.as_object().expect("object"),
+            )?;
+            eprintln!("Error: {message}");
+            std::process::exit(1);
+        }
+        Err(error) => return Err(error.into()),
+    };
 
     if json {
         let payload = serde_json::json!({
@@ -544,7 +583,7 @@ pub async fn run_execute(
             "report": report,
             "_next_action": next_action_after_run(&pb, &report),
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
     } else {
         print_run_text(&pb, &report);
     }
@@ -556,7 +595,7 @@ pub async fn run_execute(
     // step. Skipped-only runs are still considered success — skips are
     // routine (predecessor failed → on_error policy → skip cascade) and
     // are already reflected in the report body.
-    if report.failed > 0 {
+    if report.failed > 0 || report.handoffs > 0 {
         std::process::exit(1);
     }
     Ok(())
@@ -778,7 +817,7 @@ fn run_dry_run(
             "steps": steps,
             "_next_action": next,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 
@@ -816,6 +855,7 @@ fn print_run_text(pb: &Playbook, report: &ExecutionReport) {
             forgeplan_core::playbook::StepStatus::Success => "[OK]",
             forgeplan_core::playbook::StepStatus::Failed => "[FAIL]",
             forgeplan_core::playbook::StepStatus::Skipped => "[SKIP]",
+            forgeplan_core::playbook::StepStatus::Handoff => "[HANDOFF]",
         };
         println!("  {} {}", icon, s.step_id);
         if let Some(msg) = &s.message {
@@ -835,6 +875,9 @@ fn print_run_text(pb: &Playbook, report: &ExecutionReport) {
 
 /// Decide the canonical next-action after a run completed.
 fn next_action_after_run(pb: &Playbook, report: &ExecutionReport) -> Option<String> {
+    if report.handoffs > 0 {
+        return Some("Execute the requested skill handoff before continuing".to_string());
+    }
     if report.failed > 0 {
         // Re-run after the user investigates the failure.
         Some(format!("forgeplan playbook show {}", pb.name))
@@ -871,8 +914,20 @@ fn shell_quote_if_needed(target: &str) -> String {
 // Error printing — uniform across show/validate/run
 // =====================================================================
 
+fn emit_playbook_failure(
+    payload: &serde_json::Value,
+    code: &str,
+    message: &str,
+) -> anyhow::Result<()> {
+    let details = payload
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("playbook failure details must be an object"))?;
+    crate::json_envelope::emit_failure(payload, code, message, details)?;
+    Ok(())
+}
+
 /// Print a `LoaderError` with file context + Fix hint per the contract.
-fn emit_loader_error(file: &Path, err: &LoaderError, json: bool) {
+fn emit_loader_error(file: &Path, err: &LoaderError, json: bool) -> anyhow::Result<()> {
     let summary = format_loader_error(err);
     let fix = loader_error_fix_hint(err, file);
 
@@ -885,12 +940,10 @@ fn emit_loader_error(file: &Path, err: &LoaderError, json: bool) {
             "details": summary.details,
             "_next_action": fix,
         });
-        // Best-effort serialize; if this fails, fall back to stderr.
-        match serde_json::to_string_pretty(&payload) {
-            Ok(s) => println!("{}", s),
-            Err(_) => eprintln!("Error: {}", summary.headline),
-        }
-        return;
+        emit_playbook_failure(&payload, "playbook_invalid", &summary.headline)?;
+        eprintln!("Error: {} ({})", summary.headline, file.display());
+        eprintln!("Fix: {}", fix);
+        return Ok(());
     }
 
     eprintln!("Error: {} ({})", summary.headline, file.display());
@@ -898,10 +951,11 @@ fn emit_loader_error(file: &Path, err: &LoaderError, json: bool) {
         eprintln!("  - {}", d);
     }
     eprintln!("Fix: {}", fix);
+    Ok(())
 }
 
 /// Print an I/O error (file not found, permission denied, etc).
-fn print_io_error(file: &Path, err: &std::io::Error, json: bool) {
+fn print_io_error(file: &Path, err: &std::io::Error, json: bool) -> anyhow::Result<()> {
     let msg = format!("cannot read {}: {}", file.display(), err);
     let fix = "forgeplan playbook list".to_string();
     if json {
@@ -910,13 +964,14 @@ fn print_io_error(file: &Path, err: &std::io::Error, json: bool) {
             "error": msg,
             "_next_action": fix,
         });
-        if let Ok(s) = serde_json::to_string_pretty(&payload) {
-            println!("{}", s);
-        }
+        emit_playbook_failure(&payload, "playbook_io_error", &msg)?;
+        eprintln!("Error: {msg}");
+        eprintln!("Fix: {fix}");
     } else {
         eprintln!("Error: {}", msg);
         eprintln!("Fix: {}", fix);
     }
+    Ok(())
 }
 
 /// Print a [`PlaybookReadError`] with the appropriate `Fix:` hint.
@@ -924,10 +979,14 @@ fn print_io_error(file: &Path, err: &std::io::Error, json: bool) {
 /// HIGH-S2 (Audit Round 1): size/depth limit violations are surfaced as
 /// structured errors with actionable remediation rather than letting
 /// `serde_yaml` panic or OOM the process.
-fn print_playbook_read_error(file: &Path, err: &PlaybookReadError, json: bool) {
+fn print_playbook_read_error(
+    file: &Path,
+    err: &PlaybookReadError,
+    json: bool,
+) -> anyhow::Result<()> {
     match err {
         PlaybookReadError::Io(io) => {
-            print_io_error(file, io, json);
+            print_io_error(file, io, json)?;
         }
         PlaybookReadError::TooLarge { actual, limit } => {
             let msg = format!(
@@ -949,9 +1008,9 @@ fn print_playbook_read_error(file: &Path, err: &PlaybookReadError, json: bool) {
                     "actual_bytes": actual,
                     "_next_action": fix,
                 });
-                if let Ok(s) = serde_json::to_string_pretty(&payload) {
-                    println!("{}", s);
-                }
+                emit_playbook_failure(&payload, "playbook_size_exceeded", &msg)?;
+                eprintln!("Error: {msg}");
+                eprintln!("Fix: {fix}");
             } else {
                 eprintln!("Error: {}", msg);
                 eprintln!("Fix: {}", fix);
@@ -977,19 +1036,20 @@ fn print_playbook_read_error(file: &Path, err: &PlaybookReadError, json: bool) {
                     "actual": actual,
                     "_next_action": fix,
                 });
-                if let Ok(s) = serde_json::to_string_pretty(&payload) {
-                    println!("{}", s);
-                }
+                emit_playbook_failure(&payload, "playbook_depth_exceeded", &msg)?;
+                eprintln!("Error: {msg}");
+                eprintln!("Fix: {fix}");
             } else {
                 eprintln!("Error: {}", msg);
                 eprintln!("Fix: {}", fix);
             }
         }
     }
+    Ok(())
 }
 
 /// Print an error from `resolve_target` (no playbook by that name / path).
-fn print_resolve_error(target: &str, msg: &str, json: bool) {
+fn print_resolve_error(target: &str, msg: &str, json: bool) -> anyhow::Result<()> {
     let fix = "forgeplan playbook list".to_string();
     if json {
         let payload = serde_json::json!({
@@ -998,13 +1058,14 @@ fn print_resolve_error(target: &str, msg: &str, json: bool) {
             "error": msg,
             "_next_action": fix,
         });
-        if let Ok(s) = serde_json::to_string_pretty(&payload) {
-            println!("{}", s);
-        }
+        emit_playbook_failure(&payload, "playbook_target_not_found", msg)?;
+        eprintln!("Error: {msg}");
+        eprintln!("Fix: {fix}");
     } else {
         eprintln!("Error: {}", msg);
         eprintln!("Fix: {}", fix);
     }
+    Ok(())
 }
 
 /// Decompose a loader error into a short headline + 0..N detail lines
@@ -1243,6 +1304,7 @@ mod tests {
             success: 1,
             failed: 0,
             skipped: 0,
+            handoffs: 0,
             per_step: Vec::new(),
         };
         assert!(next_action_after_run(&pb, &report).is_none());
@@ -1256,6 +1318,7 @@ mod tests {
             success: 0,
             failed: 1,
             skipped: 0,
+            handoffs: 0,
             per_step: Vec::new(),
         };
         let next = next_action_after_run(&pb, &report).expect("some");

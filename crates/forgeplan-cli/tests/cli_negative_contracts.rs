@@ -4,6 +4,7 @@
 //! never panic, never silently succeed.
 
 use assert_cmd::Command;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 fn forgeplan() -> Command {
@@ -47,6 +48,223 @@ fn cmd(tmp: &TempDir, args: &[&str]) -> (bool, String, String) {
         String::from_utf8_lossy(&out.stdout).to_string(),
         String::from_utf8_lossy(&out.stderr).to_string(),
     )
+}
+fn workspace_image(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn visit(root: &Path, dir: &Path, image: &mut Vec<(PathBuf, Vec<u8>)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                image.push((relative, b"<directory>".to_vec()));
+                visit(root, &path, image);
+            } else if kind.is_file() {
+                image.push((relative, std::fs::read(path).unwrap()));
+            } else if kind.is_symlink() {
+                image.push((
+                    relative,
+                    std::fs::read_link(path)
+                        .unwrap()
+                        .to_string_lossy()
+                        .as_bytes()
+                        .to_vec(),
+                ));
+            }
+        }
+    }
+    let mut image = Vec::new();
+    visit(root, root, &mut image);
+    image.sort_by(|a, b| a.0.cmp(&b.0));
+    image
+}
+
+fn seed_index(tmp: &TempDir) {
+    let (ok, out, err) = cmd(tmp, &["index"]);
+    assert!(ok, "valid config must seed an index: {out}\n{err}");
+}
+
+fn write_selector_artifact(
+    tmp: &TempDir,
+    relative_path: &str,
+    kind: &str,
+    id: &str,
+    slug: &str,
+    title: &str,
+    body: &str,
+) {
+    let path = tmp.path().join(".forgeplan").join(relative_path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        format!(
+            "---\nid: {id}\nkind: {kind}\nstatus: draft\ntitle: {title}\nslug: {slug}\ndepth: standard\n---\n\n{body}\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Seed a managed generation, then make the canonical source stale before the
+/// tested selector command. Ambiguity adds a second canonical key with the
+/// same display id only after that generation was published.
+fn stale_selector_workspace(
+    tmp: &TempDir,
+    ambiguous_kind: Option<&str>,
+) -> Vec<(PathBuf, Vec<u8>)> {
+    init_workspace(tmp);
+    write_selector_artifact(
+        tmp,
+        "prds/prd-first.md",
+        "prd",
+        "PRD-001",
+        "prd-first",
+        "First PRD",
+        "indexed body",
+    );
+    write_selector_artifact(
+        tmp,
+        "epics/epic-first.md",
+        "epic",
+        "EPIC-001",
+        "epic-first",
+        "First epic",
+        "indexed body",
+    );
+    seed_index(tmp);
+    write_selector_artifact(
+        tmp,
+        "prds/prd-first.md",
+        "prd",
+        "PRD-001",
+        "prd-first",
+        "First PRD",
+        "edited after the index was published",
+    );
+    match ambiguous_kind {
+        Some("prd") => write_selector_artifact(
+            tmp,
+            "prds/prd-second.md",
+            "prd",
+            "PRD-001",
+            "prd-second",
+            "Second PRD",
+            "second canonical document",
+        ),
+        Some("epic") => write_selector_artifact(
+            tmp,
+            "epics/epic-second.md",
+            "epic",
+            "EPIC-001",
+            "epic-second",
+            "Second epic",
+            "second canonical document",
+        ),
+        None => {}
+        Some(kind) => panic!("unsupported ambiguous selector kind: {kind}"),
+    }
+    workspace_image(&tmp.path().join(".forgeplan"))
+}
+
+fn selector_command(consumer: &str, selector: &str) -> Vec<String> {
+    match consumer {
+        "fpf" => vec!["fpf", "check", selector, "--json"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        "dispatch" => vec!["dispatch", "--agents", "1", "--epic", selector, "--json"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        "claim" => vec!["claim", selector, "--agent", "selector-test", "--json"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        _ => unreachable!("known selector consumer"),
+    }
+}
+
+fn assert_selector_refusal(
+    tmp: &TempDir,
+    args: &[String],
+    selector: &str,
+    expected_status: i32,
+    candidates: &[&str],
+    before: &[(PathBuf, Vec<u8>)],
+) {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let output = forgeplan()
+        .args(args)
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(expected_status),
+        "selector refusal must retain its typed exit status; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "stdout must be one complete JSON error report: {error}\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        });
+    assert!(
+        report.get("error").is_some() || report["ok"] == false,
+        "the parsed JSON must report an error: {report}"
+    );
+    let serialized = report.to_string();
+    assert!(
+        serialized.contains(selector),
+        "the typed error must preserve the refused selector {selector:?}: {report}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for candidate in candidates {
+        assert!(
+            stderr.contains(candidate),
+            "V1 ambiguity diagnostics must identify {candidate:?}: {stderr}"
+        );
+    }
+    assert_eq!(
+        workspace_image(&tmp.path().join(".forgeplan")),
+        before,
+        "selector refusal must preserve the complete stale managed workspace image"
+    );
+}
+
+#[test]
+fn read_consumers_refuse_missing_selectors_before_managed_maintenance() {
+    for (consumer, selector) in [("fpf", "PRD-404"), ("dispatch", "EPIC-404")] {
+        let tmp = TempDir::new().unwrap();
+        let before = stale_selector_workspace(&tmp, None);
+        let args = selector_command(consumer, selector);
+        assert_selector_refusal(&tmp, &args, selector, 3, &[], &before);
+    }
+}
+
+#[test]
+fn read_consumers_refuse_ambiguous_selectors_before_managed_maintenance() {
+    for (consumer, selector, kind, candidates) in [
+        ("fpf", "PRD-001", "prd", ["prd-first", "prd-second"]),
+        (
+            "dispatch",
+            "EPIC-001",
+            "epic",
+            ["epic-first", "epic-second"],
+        ),
+        ("claim", "PRD-001", "prd", ["prd-first", "prd-second"]),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let before = stale_selector_workspace(&tmp, Some(kind));
+        let args = selector_command(consumer, selector);
+        assert_selector_refusal(&tmp, &args, selector, 5, &candidates, &before);
+    }
 }
 
 // ── get ───────────────────────────────────────────────────────────────────
@@ -313,6 +531,41 @@ fn index_reports_corrupt_workspace() {
     );
 }
 
+/// Full config validation rejects every malformed entry before bootstrap
+/// changes the seeded index or any workspace file.
+#[test]
+fn index_rejects_invalid_config_without_persistent_index_state() {
+    let tmp = TempDir::new().unwrap();
+    init_workspace(&tmp);
+    seed_index(&tmp);
+    let config_path = tmp.path().join(".forgeplan/config.yaml");
+    let invalid = [
+        b"".as_slice(),
+        b"{{{{not valid yaml: [unclosed",
+        b"integrity:\n  duplicate_threshold: 2\n",
+        b"embedding:\n  chunk_size: wrong-type\n",
+    ];
+    for config in invalid {
+        std::fs::write(&config_path, config).unwrap();
+        let before = workspace_image(&tmp.path().join(".forgeplan"));
+        let (ok, out, err) = cmd(&tmp, &["index"]);
+        assert!(
+            !ok,
+            "invalid config must refuse index bootstrap: {out}\n{err}"
+        );
+        assert!(
+            format!("{out}{err}").contains("config.yaml"),
+            "the refusal must identify config.yaml: {out}\n{err}",
+        );
+        assert_eq!(std::fs::read(&config_path).unwrap(), config);
+        assert_eq!(
+            workspace_image(&tmp.path().join(".forgeplan")),
+            before,
+            "invalid config refusal must preserve CURRENT, marker, tables, ledger, and all workspace files",
+        );
+    }
+}
+
 /// `index` must fail closed when `.forgeplan/config.yaml` exists but is not a
 /// readable file. The old `is_file()` gate read a directory or a broken
 /// symlink as "no config" and indexed under silent defaults — a TOCTOU-adjacent
@@ -324,12 +577,14 @@ fn index_reports_corrupt_workspace() {
 fn index_fails_when_config_yaml_is_a_directory() {
     let tmp = TempDir::new().unwrap();
     init_workspace(&tmp);
+    seed_index(&tmp);
 
     let config = tmp.path().join(".forgeplan/config.yaml");
     if config.exists() {
         std::fs::remove_file(&config).unwrap();
     }
     std::fs::create_dir(&config).unwrap();
+    let before = workspace_image(&tmp.path().join(".forgeplan"));
 
     let (ok, out, err) = cmd(&tmp, &["index"]);
     assert!(
@@ -340,6 +595,11 @@ fn index_fails_when_config_yaml_is_a_directory() {
     assert!(
         all.contains("config.yaml"),
         "the failure must name config.yaml; got:\n{all}"
+    );
+    assert_eq!(
+        workspace_image(&tmp.path().join(".forgeplan")),
+        before,
+        "directory config refusal must preserve the seeded workspace image",
     );
 }
 
@@ -352,12 +612,14 @@ fn index_fails_when_config_yaml_is_a_directory() {
 fn index_fails_when_config_yaml_is_a_broken_symlink() {
     let tmp = TempDir::new().unwrap();
     init_workspace(&tmp);
+    seed_index(&tmp);
 
     let config = tmp.path().join(".forgeplan/config.yaml");
     if config.exists() {
         std::fs::remove_file(&config).unwrap();
     }
     std::os::unix::fs::symlink(tmp.path().join(".forgeplan/does-not-exist.yaml"), &config).unwrap();
+    let before = workspace_image(&tmp.path().join(".forgeplan"));
 
     let (ok, out, err) = cmd(&tmp, &["index"]);
     assert!(
@@ -368,6 +630,11 @@ fn index_fails_when_config_yaml_is_a_broken_symlink() {
     assert!(
         all.contains("config.yaml"),
         "the failure must name config.yaml; got:\n{all}"
+    );
+    assert_eq!(
+        workspace_image(&tmp.path().join(".forgeplan")),
+        before,
+        "broken symlink config refusal must preserve the seeded workspace image",
     );
 }
 

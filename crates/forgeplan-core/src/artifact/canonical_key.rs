@@ -316,6 +316,70 @@ pub fn resolve_structural_target(
     resolve_borrowed(target, documents.iter(), true).map(|value| value.map(resolved))
 }
 
+/// Index the complete candidate closure used by the shared structural resolver.
+pub(crate) struct StructuralCandidateIndex<'a> {
+    documents: &'a [ArtifactCandidate],
+    keys: std::collections::HashMap<&'a str, Vec<usize>>,
+    aliases: std::collections::HashMap<&'a str, Vec<usize>>,
+    normalized: std::collections::HashMap<String, Vec<usize>>,
+}
+
+impl<'a> StructuralCandidateIndex<'a> {
+    pub(crate) fn new(documents: &'a [ArtifactCandidate]) -> Self {
+        let mut keys: std::collections::HashMap<&str, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut aliases: std::collections::HashMap<&str, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut normalized: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, document) in documents.iter().enumerate() {
+            keys.entry(&document.canonical_key).or_default().push(i);
+            aliases.entry(&document.display_id).or_default().push(i);
+            if let Some(id) = normalize_display_id(&document.display_id) {
+                normalized.entry(id).or_default().push(i);
+            }
+        }
+        Self {
+            documents,
+            keys,
+            aliases,
+            normalized,
+        }
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        target: &str,
+    ) -> Result<Option<&'a ArtifactCandidate>, ResolveError> {
+        let mut indices = Vec::new();
+        if let Some(matches) = self.keys.get(target) {
+            indices.extend_from_slice(matches);
+        }
+        if let Some(matches) = self.aliases.get(target) {
+            indices.extend_from_slice(matches);
+        }
+        if let Some(id) = normalize_display_id(target)
+            && let Some(matches) = self.normalized.get(&id)
+        {
+            indices.extend_from_slice(matches);
+        }
+        let aliases_end = indices.len();
+        let mut expanded = std::collections::HashSet::new();
+        for i in 0..aliases_end {
+            if expanded.insert(self.documents[indices[i]].canonical_key.as_str())
+                && let Some(matches) = self
+                    .keys
+                    .get(self.documents[indices[i]].canonical_key.as_str())
+            {
+                indices.extend_from_slice(matches);
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        resolve_borrowed(target, indices.iter().map(|&i| &self.documents[i]), true)
+    }
+}
+
 /// The shared resolver over a complete candidate closure. Indexed callers must
 /// include every exact canonical claimant and every exact or normalized alias
 /// claimant, including all claimants of any matched canonical key.
@@ -523,6 +587,68 @@ mod tests {
             display_id: display.to_string(),
             title: title.to_string(),
             relative_path: PathBuf::from(path),
+        }
+    }
+
+    #[test]
+    fn indexed_structural_resolution_matches_shared_resolver() {
+        let documents = vec![
+            candidate("UC-001", "UC-001", "Legacy", "a"),
+            candidate("uc-001", "uc-001", "Case", "b"),
+            candidate("uc-slug", "UC-001", "Slug", "c"),
+            candidate("inv-shared", "INV-001", "First", "d"),
+            candidate("inv-shared", "INV-002", "Second", "e"),
+            candidate("scen-unique", "SCEN-002", "Unique", "f"),
+        ];
+        let index = StructuralCandidateIndex::new(&documents);
+        for input in [
+            "UC-001",
+            "uc-001",
+            "uc-slug",
+            "INV-001",
+            "inv-shared",
+            "SCEN-2",
+            "scen-unique",
+            "UC-999",
+            "uc-slug@foreign",
+            "",
+            "garbage!",
+        ] {
+            let expected = resolve_structural_target(input, &documents);
+            let actual = index
+                .resolve(input)
+                .map(|candidate| candidate.map(resolved));
+            assert_eq!(actual, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn indexed_resolution_preserves_many_duplicate_key_claimants() {
+        let documents: Vec<_> = (0..256)
+            .rev()
+            .map(|i| {
+                candidate(
+                    "uc-shared",
+                    "UC-001",
+                    &format!("Title {i}"),
+                    &format!("docs/{i:03}.md"),
+                )
+            })
+            .collect();
+        let index = StructuralCandidateIndex::new(&documents);
+        for input in ["uc-shared", "UC-001", "uc-1"] {
+            let expected = resolve_structural_target(input, &documents);
+            let actual = index
+                .resolve(input)
+                .map(|candidate| candidate.map(resolved));
+            assert_eq!(actual, expected, "{input}");
+            match actual {
+                Err(ResolveError::ConflictingCanonicalKey { candidates, .. })
+                | Err(ResolveError::Ambiguous { candidates, .. }) => {
+                    assert_eq!(candidates.len(), 256)
+                }
+                other => panic!("expected all claimants, got {other:?}"),
+            }
         }
     }
 

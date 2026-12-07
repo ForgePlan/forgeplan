@@ -5,20 +5,11 @@
 use crate::commands::common;
 
 pub async fn run(json: bool) -> anyhow::Result<()> {
-    let (_ws, source, _read_guard) = common::open_read_source().await?;
+    let (_ws, source, _read_guard) = common::open_read_source(&[]).await?;
 
-    let legacy_records;
-    let records: &[forgeplan_core::db::store::ArtifactRecord] = match &source {
-        common::ReadSource::Legacy(store) => {
-            legacy_records = store.list_records(&_read_guard, None).await?;
-            legacy_records.as_slice()
-        }
-        common::ReadSource::Captured(read) => read.records(),
-    };
-    let relations = match &source {
-        common::ReadSource::Legacy(store) => store.get_all_relations(&_read_guard).await?,
-        common::ReadSource::Captured(read) => read.get_all_relations(),
-    };
+    let common::ReadSource::Captured(read) = &source;
+    let records = read.records();
+    let relations = read.get_resolved_relations();
 
     let report = forgeplan_core::brownfield::orphans_report(records, &relations);
 
@@ -44,7 +35,7 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
                 "_next_action".to_string(),
                 serde_json::Value::String(next_action),
             );
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

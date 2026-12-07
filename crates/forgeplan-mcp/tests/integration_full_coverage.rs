@@ -555,31 +555,51 @@ async fn c27_forgeplan_progress_no_id_smoke() {
 
 #[tokio::test]
 async fn c28_forgeplan_progress_with_id_smoke() {
-    // Contract pinned: progress with explicit id returns `{artifacts[],
-    // total_checkboxes, total_completed}` keyed on the requested artifact.
-    // Fresh PRD body has whatever checkboxes the template ships with
-    // (currently zero) — pin the shape, not the count, so the test stays
-    // stable across template tweaks. Previously assert_reachable accepted
-    // any envelope.
     let fx = McpFixture::new().await;
     let id = fx.seed_prd("Progress Subject").await;
-    let env = fx
+    let other = fx.seed_prd("Unrelated deployment checklist").await;
+    for (artifact, body) in [
+        (&id, "- [x] Design\n- [ ] Implement\n"),
+        (&other, "- [x] Release\n"),
+    ] {
+        fx.call_tool_json("forgeplan_update", json!({"id": artifact, "body": body}))
+            .await
+            .assert_ok();
+    }
+
+    let artifact = fx.call_tool_json("forgeplan_get", json!({"id": id})).await;
+    let key = artifact.assert_ok()["canonical_key"]
+        .as_str()
+        .expect("canonical key");
+    let lower_id = id.to_ascii_lowercase();
+    assert_ne!(key, lower_id);
+    let display = fx
         .call_tool_json("forgeplan_progress", json!({"id": id}))
         .await;
-    let resp = env.assert_ok();
-    assert!(
-        resp["artifacts"].is_array(),
-        "progress response carries artifacts[]: {resp}"
+    let expected = display.assert_ok();
+    assert_eq!(
+        expected["artifacts"],
+        json!([{
+            "id": id, "title": "Progress Subject", "kind": "prd",
+            "total": 2, "completed": 1, "percent": 50.0
+        }])
     );
-    assert!(
-        resp["total_checkboxes"].is_number(),
-        "progress response carries numeric total_checkboxes: {resp}"
-    );
-    assert!(
-        resp["total_completed"].is_number(),
-        "progress response carries numeric total_completed: {resp}"
-    );
-    let _ = id; // id may not be in artifacts[] when template has no checkboxes
+    assert_eq!(expected["total_checkboxes"], 2);
+    assert_eq!(expected["total_completed"], 1);
+    for selector in [key, lower_id.as_str()] {
+        let selected = fx
+            .call_tool_json("forgeplan_progress", json!({"id": selector}))
+            .await;
+        assert_eq!(selected.assert_ok(), expected, "selector: {selector}");
+    }
+
+    let all = fx.call_tool_json("forgeplan_progress", json!({})).await;
+    let all = all.assert_ok();
+    let entries = all["artifacts"].as_array().expect("artifacts");
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().any(|entry| entry["id"] == other));
+    assert_eq!(all["total_checkboxes"], 3);
+    assert_eq!(all["total_completed"], 2);
 }
 
 #[tokio::test]

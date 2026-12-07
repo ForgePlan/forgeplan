@@ -44,7 +44,17 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
                     "error": format!("No non-consumed receipt found for {id}"),
                     "_next_action": hints::primary_action(&fix_hints),
                 });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
+                let details = serde_json::Map::from_iter([(
+                    "_next_action".into(),
+                    serde_json::json!(hints::primary_action(&fix_hints)),
+                )]);
+                crate::json_envelope::emit_failure(
+                    &payload,
+                    "receipt_not_found",
+                    "No non-consumed receipt found",
+                    &details,
+                )?;
+                eprintln!("Error: No non-consumed receipt found for {id}");
             } else {
                 eprintln!(
                     "{} No non-consumed receipt found for `{}`.",
@@ -75,11 +85,30 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
     tokio::spawn(async move {
         let _ = undo::purge_expired(&ws_clone, undo::DEFAULT_TTL_DAYS).await;
     });
-    let report = match &store {
+    let attempt = match &store {
         Some(store) => undo::restore::apply_restore(&ws, &lock, store, &receipt)
             .await
-            .map_err(|e| common::describe_possible_legacy_partial_commit(true, e))?,
-        None => undo::restore::apply_restore_file_first(&ws, &lock, &receipt).await?,
+            .map_err(|e| common::describe_possible_legacy_partial_commit(true, e)),
+        None => undo::restore::apply_restore_file_first(&ws, &lock, &receipt).await,
+    };
+    let report = match attempt {
+        Ok(report) => report,
+        Err(_error)
+            if json
+                && crate::json_envelope::selected_version()
+                    == Some(crate::json_envelope::JsonVersion::V2) =>
+        {
+            let message = "restore outcome is unknown; inspect the receipt and canonical artifact before retrying";
+            let legacy = serde_json::json!({"ok": false, "error": message});
+            let details = serde_json::Map::from_iter([
+                ("restore_state".into(), serde_json::json!("unknown")),
+                ("artifact_id".into(), serde_json::json!(receipt.snapshot.id)),
+            ]);
+            crate::json_envelope::emit_failure(&legacy, "restore_failed", message, &details)?;
+            eprintln!("Error: {message}");
+            std::process::exit(1);
+        }
+        Err(error) => return Err(error),
     };
     let op_str = match report.op {
         undo::DestructiveOp::Delete => "delete",
@@ -97,18 +126,74 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
     let migrated = store.is_none();
     drop(store);
     drop(lock);
-    let published = if migrated {
+    let mut reconcile_failed = false;
+    let index_pending = if migrated {
         common::note_constellation_owns_index();
-        common::reconcile_after_file_mutation(&ws).await
+        match common::reconcile_after_file_mutation(&ws).await {
+            Ok(_) => false,
+            Err(error) => {
+                let (state, generation) = match &error {
+                    common::PostCommitReconcileError::Busy(_) => ("busy", None),
+                    common::PostCommitReconcileError::DiagnosticBlocked { generation_id } => {
+                        ("diagnostic_blocked", Some(generation_id.as_str()))
+                    }
+                    common::PostCommitReconcileError::Failed(_) => ("failed", None),
+                };
+                let message = "restore committed, but index reconciliation was not confirmed";
+                if json
+                    && crate::json_envelope::selected_version()
+                        == Some(crate::json_envelope::JsonVersion::V2)
+                {
+                    let legacy = serde_json::json!({"ok": false, "error": message});
+                    let serde_json::Value::Object(details) = serde_json::json!({
+                        "restore_state": "committed", "artifact_id": report.artifact_id,
+                        "reconcile_state": state, "generation_id": generation,
+                    }) else {
+                        unreachable!()
+                    };
+                    crate::json_envelope::emit_failure(
+                        &legacy,
+                        "restore_failed",
+                        message,
+                        &details,
+                    )?;
+                    eprintln!("Error: {message} ({state})");
+                    std::process::exit(1);
+                }
+                eprintln!("Error: {message} ({state})");
+                if let Some(generation) = generation {
+                    eprintln!("Diagnostic generation: {generation}");
+                }
+                reconcile_failed = true;
+                true
+            }
+        }
     } else {
-        common::drain_legacy_semantic_after_mutation(&ws).await?;
-        common::ReconcileOutcome::Published
+        if let Err(error) = common::drain_legacy_semantic_after_mutation(&ws).await {
+            if json
+                && crate::json_envelope::selected_version()
+                    == Some(crate::json_envelope::JsonVersion::V2)
+            {
+                let message = "restore committed, but semantic drain failed";
+                let legacy = serde_json::json!({"ok": false, "error": message});
+                let details = serde_json::Map::from_iter([
+                    ("restore_state".into(), serde_json::json!("committed")),
+                    ("artifact_id".into(), serde_json::json!(report.artifact_id)),
+                    ("drain_state".into(), serde_json::json!("failed")),
+                ]);
+                crate::json_envelope::emit_failure(&legacy, "restore_failed", message, &details)?;
+                eprintln!("Error: {message}");
+                std::process::exit(1);
+            }
+            return Err(error);
+        }
+        false
     };
 
     if json {
         // Reconciliation diagnostics use stderr; stdout remains one JSON value
         // carrying whether the derived index now agrees with the restore.
-        let index_pending = !published.is_published();
+        // A failed publication is a nonzero result, not a claim of rollback.
         let index_pending_reason =
             index_pending.then(|| "derived index not yet updated".to_string());
 
@@ -124,7 +209,10 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
             "index_pending_reason": index_pending_reason,
             "_next_action": hints::primary_action(&next_hints),
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
+        if reconcile_failed {
+            std::process::exit(1);
+        }
         return Ok(());
     }
 
@@ -153,6 +241,9 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
     }
 
     print!("{}", hints::render_next_action_line(&next_hints));
+    if reconcile_failed {
+        std::process::exit(1);
+    }
 
     Ok(())
 }

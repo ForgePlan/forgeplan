@@ -30,6 +30,9 @@ use tempfile::TempDir;
 /// owns the tempdir so dropping the test releases all temp state.
 pub struct McpFixture {
     _tempdir: TempDir,
+    _audit_dir: TempDir,
+    #[allow(dead_code)]
+    pub audit_home: forgeplan_core::activity::LogHome,
     // `#[allow(dead_code)]` because not every integration-test binary reads
     // this field — `mcp_new_update_title_validation.rs` only uses the JSON-RPC
     // client and never touches the filesystem path directly. Cargo compiles
@@ -160,7 +163,12 @@ impl McpFixture {
         // ForgeplanServer::new walks up from the supplied root looking for
         // `.forgeplan/` and opens a second Lance handle. The fixture's
         // own `store` handle is reserved for seeding fixtures.
-        let server = ForgeplanServer::new(tempdir.path().to_path_buf()).await;
+        let audit_dir = TempDir::new().expect("private audit home");
+        let audit_home =
+            forgeplan_core::activity::LogHome::for_home(audit_dir.path()).expect("audit home");
+        let server = ForgeplanServer::new(tempdir.path().to_path_buf())
+            .await
+            .with_audit_home(audit_home.clone());
 
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let server_task = tokio::spawn(async move {
@@ -186,6 +194,8 @@ impl McpFixture {
 
         Self {
             _tempdir: tempdir,
+            _audit_dir: audit_dir,
+            audit_home,
             workspace_path,
             client,
             _server_task: server_task,
@@ -213,7 +223,12 @@ impl McpFixture {
         let workspace_path =
             workspace::find_workspace(&root).unwrap_or_else(|| root.join(".forgeplan"));
 
-        let server = ForgeplanServer::new(root.clone()).await;
+        let audit_dir = TempDir::new().expect("private audit home");
+        let audit_home =
+            forgeplan_core::activity::LogHome::for_home(audit_dir.path()).expect("audit home");
+        let server = ForgeplanServer::new(root.clone())
+            .await
+            .with_audit_home(audit_home.clone());
 
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let server_task = tokio::spawn(async move {
@@ -226,6 +241,8 @@ impl McpFixture {
 
         Self {
             _tempdir: dummy_tempdir,
+            _audit_dir: audit_dir,
+            audit_home,
             workspace_path,
             client,
             _server_task: server_task,

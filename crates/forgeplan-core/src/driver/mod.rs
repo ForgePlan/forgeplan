@@ -182,12 +182,16 @@ pub trait VectorStorage: Send + Sync {
         false
     }
 
-    /// Search using text embedded by the backend's pinned model profile.
+    /// Search under both the ordinary read permit and the workspace's real
+    /// cached-maintenance grant. The caller's absolute deadline bounds the
+    /// profile verification and vector query; backends must not replace it.
     async fn vector_search(
         &self,
         _permit: &dyn WorkspaceReadPermit,
+        _authorized: &crate::constellation::authority::AuthorizedWorkspace,
         _query: &str,
         _limit: usize,
+        _deadline: std::time::Instant,
     ) -> anyhow::Result<Vec<VectorSearchHit>> {
         anyhow::bail!("this backend does not support profile-bound vector search")
     }

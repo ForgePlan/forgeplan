@@ -509,6 +509,7 @@ async fn advance_phase_inner(
         if was_missing {
             // First-time materialization — persist even though the
             // logical transition is a no-op.
+            state.history[0].reason = truncate_reason(reason);
             write_phase(workspace, &state).await?;
         }
         return Ok(state);

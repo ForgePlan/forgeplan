@@ -39,6 +39,17 @@ fn workspace() -> (TempDir, PathBuf) {
     (tmp, root)
 }
 
+fn opened_maintenance_capability(root: &Path, deadline: Instant) -> MaintainCapability {
+    let canonical = root.canonicalize().expect("canonical workspace");
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let opened = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .expect("open workspace root");
+    MaintainCapability::from_opened_root(canonical, opened).expect("bind workspace root")
+}
+
 async fn published() -> (TempDir, PathBuf) {
     let (tmp, root) = workspace();
     std::fs::write(root.join("prds/PRD-001-integrity.md"), SOURCE).expect("primary source");
@@ -48,14 +59,11 @@ async fn published() -> (TempDir, PathBuf) {
     )
     .expect("linked source");
     resume_admission();
-    let capability = MaintainCapability::for_strict_maintenance(&root);
-    maintain_index(
-        &capability,
-        CaptureLimits::default(),
-        Instant::now() + Duration::from_secs(120),
-    )
-    .await
-    .expect("real publisher creates a complete native generation");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let capability = opened_maintenance_capability(&root, deadline);
+    maintain_index(&capability, CaptureLimits::default(), deadline)
+        .await
+        .expect("real publisher creates a complete native generation");
     (tmp, root)
 }
 
@@ -162,7 +170,12 @@ async fn an_uninitialized_empty_workspace_is_a_real_empty_read_without_an_index(
     assert!(!read.is_persisted());
     assert!(read.records().is_empty());
     assert!(read.get_all_relations().is_empty());
-    assert!(read.captured().coverage.is_complete());
+    assert!(
+        read.captured()
+            .expect("legacy capture")
+            .coverage
+            .is_complete()
+    );
     assert_eq!(tree(&root), before);
     assert!(!root.join("lance").exists());
 }
@@ -205,7 +218,7 @@ async fn a_valid_published_snapshot_returns_exact_records_links_and_pins_without
         vec![("PRD-002".into(), "refines".into())]
     );
     assert_eq!(
-        read.view().pinned_versions(),
+        read.view().expect("legacy view").pinned_versions(),
         Some((
             manifest.table_versions.artifacts,
             manifest.table_versions.relations,
@@ -226,13 +239,21 @@ async fn a_valid_generation_does_not_require_recreating_a_lost_marker() {
         .await
         .unwrap();
     assert_eq!(
-        read.captured().checkout_id,
-        read.view().manifest().unwrap().checkout_id,
+        read.captured().expect("legacy capture").checkout_id,
+        read.view()
+            .expect("legacy view")
+            .manifest()
+            .unwrap()
+            .checkout_id,
         "lost-marker recovery must use the path-bound published checkout"
     );
     assert_eq!(
-        read.captured().index_epoch,
-        read.view().manifest().unwrap().index_epoch,
+        read.captured().expect("legacy capture").index_epoch,
+        read.view()
+            .expect("legacy view")
+            .manifest()
+            .unwrap()
+            .index_epoch,
         "lost-marker recovery must retain the verified published epoch"
     );
     assert_eq!(tree(&root), before);
@@ -285,7 +306,7 @@ async fn changed_source_still_yields_a_fresh_ephemeral_capture_over_valid_physic
         read.get_record("PRD-001").unwrap().body,
         "## Integrity\n\nChanged sentinel.\n"
     );
-    assert!(read.view().vector_cache().is_some());
+    assert!(read.view().expect("legacy view").vector_cache().is_some());
     assert_eq!(
         tree(&root),
         before,
@@ -639,13 +660,11 @@ async fn a_valid_snapshot_ignores_unreadable_legacy_table_contents() {
 async fn a_healthy_published_empty_generation_remains_a_real_empty_snapshot() {
     let (_tmp, root) = workspace();
     resume_admission();
-    maintain_index(
-        &MaintainCapability::for_strict_maintenance(&root),
-        CaptureLimits::default(),
-        Instant::now() + Duration::from_secs(120),
-    )
-    .await
-    .expect("empty canonical source still publishes the complete native triple");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let capability = opened_maintenance_capability(&root, deadline);
+    maintain_index(&capability, CaptureLimits::default(), deadline)
+        .await
+        .expect("empty canonical source still publishes the complete native triple");
     let before = tree(&root);
     let read = open_workspace_read(&root, None, CaptureLimits::default())
         .await
@@ -653,8 +672,13 @@ async fn a_healthy_published_empty_generation_remains_a_real_empty_snapshot() {
     assert!(read.is_persisted());
     assert!(read.records().is_empty());
     assert!(read.get_all_relations().is_empty());
-    assert_eq!(read.captured().coverage.read, 0);
-    assert!(read.captured().coverage.is_complete());
+    assert_eq!(read.captured().expect("legacy capture").coverage.read, 0);
+    assert!(
+        read.captured()
+            .expect("legacy capture")
+            .coverage
+            .is_complete()
+    );
     assert_eq!(tree(&root), before);
     assert_no_legacy_tables(&root);
 }

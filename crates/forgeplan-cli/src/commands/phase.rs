@@ -27,10 +27,14 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
         Some(state) => print_state(&state, &display, &canonical, json),
         None => print_unknown(&display, &canonical, json),
     }
-    Ok(())
 }
 
-fn print_state(state: &phase::PhaseState, display_id: &str, canonical_key: &str, json: bool) {
+fn print_state(
+    state: &phase::PhaseState,
+    display_id: &str,
+    canonical_key: &str,
+    json: bool,
+) -> anyhow::Result<()> {
     // PRD-071 contract: derive a single Next: action from the state. If a
     // suggested next phase exists, point at the full advance command. Else
     // (terminal phase) emit no action — handled as Done. terminal status.
@@ -62,11 +66,8 @@ fn print_state(state: &phase::PhaseState, display_id: &str, canonical_key: &str,
             })).collect::<Vec<_>>(),
             "_next_action": hints::primary_action(&hints_vec),
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_default()
-        );
-        return;
+        crate::json_envelope::emit_result(&payload)?;
+        return Ok(());
     }
 
     let current = state.current_phase.as_str();
@@ -123,9 +124,10 @@ fn print_state(state: &phase::PhaseState, display_id: &str, canonical_key: &str,
         Some(cmd) => println!("\nNext: {}", cmd),
         None => println!("\nDone."),
     }
+    Ok(())
 }
 
-fn print_unknown(display_id: &str, canonical_key: &str, json: bool) {
+fn print_unknown(display_id: &str, canonical_key: &str, json: bool) -> anyhow::Result<()> {
     // PRD-071 contract: bootstrap the phase tracking by suggesting a `shape` advance.
     let hints_vec = vec![
         Hint::suggestion("Start phase tracking")
@@ -142,11 +144,8 @@ fn print_unknown(display_id: &str, canonical_key: &str, json: bool) {
             "message": "No phase state file on disk -- advisory only, never an error",
             "_next_action": hints::primary_action(&hints_vec),
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_default()
-        );
-        return;
+        crate::json_envelope::emit_result(&payload)?;
+        return Ok(());
     }
     println!(
         "{} phase: {} (no state file)",
@@ -158,4 +157,5 @@ fn print_unknown(display_id: &str, canonical_key: &str, json: bool) {
          `phase.enabled: false` in config."
     );
     print!("{}", hints::render_next_action_line(&hints_vec));
+    Ok(())
 }

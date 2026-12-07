@@ -2,7 +2,7 @@ use anyhow::Result;
 use console::style;
 
 use forgeplan_core::artifact::types::ArtifactKind;
-use forgeplan_core::db::store::{ArtifactFilter, NewArtifact};
+use forgeplan_core::db::store::NewArtifact;
 use forgeplan_core::git::author::resolve_author;
 use forgeplan_core::hints::{self, Hint};
 use forgeplan_core::projection;
@@ -99,7 +99,12 @@ async fn run_remember(text: &str, category: &str) -> Result<()> {
         // Lock must drop before reconcile — it re-acquires the same lock per
         // storage commit, and a held guard would time the capture out.
         drop(lock);
-        common::reconcile_after_file_mutation(&workspace).await;
+        common::reconcile_after_file_mutation(&workspace)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error)
+                    .context(format!("memory {id} ({canonical_key}) committed"))
+            })?;
     } else {
         drop(store);
         drop(lock);
@@ -119,24 +124,14 @@ async fn run_remember(text: &str, category: &str) -> Result<()> {
 }
 
 async fn run_list() -> Result<()> {
-    let (_workspace, source, _read_guard) = common::open_read_source().await?;
+    let (_workspace, source, _read_guard) = common::open_read_source(&[]).await?;
 
-    let filter = ArtifactFilter {
-        kind: Some("memory".to_string()),
-        status: None,
-    };
-    let stored;
-    let records: Vec<_> = match &source {
-        common::ReadSource::Legacy(store) => {
-            stored = store.list_records(&_read_guard, Some(&filter)).await?;
-            stored.iter().collect()
-        }
-        common::ReadSource::Captured(read) => read
-            .records()
-            .iter()
-            .filter(|record| record.kind == "memory")
-            .collect(),
-    };
+    let common::ReadSource::Captured(read) = &source;
+    let records: Vec<_> = read
+        .records()
+        .iter()
+        .filter(|record| record.kind == "memory")
+        .collect();
 
     if records.is_empty() {
         println!("  No memories found.");
@@ -254,7 +249,11 @@ async fn run_forget(id: &str) -> Result<()> {
     if store.is_none() {
         common::note_constellation_owns_index();
         drop(lock);
-        common::reconcile_after_file_mutation(&ws).await;
+        common::reconcile_after_file_mutation(&ws)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error).context(format!("deletion of memory {id} committed"))
+            })?;
     } else {
         drop(store);
         drop(lock);

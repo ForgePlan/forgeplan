@@ -64,12 +64,1147 @@
 //!   registry behind it: who is allowed to signal a live runtime.
 //! * [`MaintenanceSupervisor`] — the registered runtime itself: one per
 //!   physical index, taking its own passes, recovering the durable pending set
-//!   after a restart, and owning the single inference worker its drains use.
+//!   after a restart, and holding the flag that keeps one drain running at a
+//!   time.
 //!
 //! A watcher registers a supervisor and calls [`MaintenanceSupervisor::capture_pass`]
 //! on its own tick. Nothing in this module starts a thread on its own.
 
 use super::{ConstellationError, DiagnosticCode};
+
+pub(crate) const SEMANTIC_STATE_PARENT: &str = ".forgeplan-semantic";
+
+/// Locate the same user-home parent for setup and grant lookup without writes.
+pub fn semantic_user_home() -> Result<std::path::PathBuf, ConstellationError> {
+    let home = dirs::home_dir().ok_or_else(|| ConstellationError::SourceUnavailable {
+        detail: "cannot locate the user home for semantic authorization".into(),
+    })?;
+    physical_semantic_home(&home).map_err(|error| ConstellationError::SourceUnavailable {
+        detail: format!("cannot resolve the user home for semantic authorization: {error}"),
+    })
+}
+
+fn physical_semantic_home(home: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::path::Component;
+
+    if !home.is_absolute() || home.components().any(|part| part == Component::ParentDir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "semantic user home must be absolute and cannot contain parent components",
+        ));
+    }
+    let (parent, name) = home.parent().zip(home.file_name()).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "semantic user home has no directory name",
+        )
+    })?;
+    // Resolve system aliases such as macOS /var, not the home entry itself.
+    // The held-directory opener rejects links at the home and below it.
+    Ok(parent.canonicalize()?.join(name))
+}
+
+fn open_semantic_state(
+    user_home: &std::path::Path,
+    workspace: &std::path::Path,
+    create: bool,
+    budget: &mut super::capture::CaptureBudget,
+) -> Result<Option<super::source_root::WriteDir>, ConstellationError> {
+    let error = |detail| ConstellationError::Io { detail };
+    let checkout = workspace
+        .parent()
+        .ok_or_else(|| error("workspace has no checkout parent".into()))?;
+    budget.snapshot_source().check_read_admission()?;
+    let home = physical_semantic_home(user_home)
+        .map_err(|e| error(format!("cannot resolve semantic user home: {e}")))?;
+    let physical_checkout = checkout
+        .canonicalize()
+        .map_err(|e| error(format!("cannot resolve semantic workspace checkout: {e}")))?;
+    if user_home.join(SEMANTIC_STATE_PARENT).starts_with(checkout)
+        || home
+            .join(SEMANTIC_STATE_PARENT)
+            .starts_with(physical_checkout)
+    {
+        return Err(error(
+            "semantic user state must be outside the checkout".into(),
+        ));
+    }
+    let parent = super::source_root::open_authority_dir(&home, budget)?;
+    parent
+        .verify_trusted_user_parent()
+        .map_err(|e| error(format!("untrusted user state parent: {e}")))?;
+    if create {
+        parent
+            .ensure_durable_namespace()
+            .map_err(|e| error(format!("user state durability unavailable: {e}")))?;
+    }
+    super::authority::open_private_child(&parent, SEMANTIC_STATE_PARENT, create)
+        .map_err(|e| error(e.to_string()))
+}
+
+/// Explicit setup creates private local consent outside the checkout. Merely
+/// reading workspace configuration never calls this function.
+pub async fn setup_semantic_authority(
+    workspace: &std::path::Path,
+    trusted_user_parent: &std::path::Path,
+    deadline: std::time::Instant,
+) -> Result<super::authority::AuthorizedWorkspace, ConstellationError> {
+    use super::authority;
+    use super::capture::{
+        CaptureBudget, CaptureLimits, CaptureRequest, capture_canonical_census_at_with_budget,
+    };
+    use super::facade::MaintainCapability;
+    use super::source_root::OpenedSourceRoot;
+
+    let mut budget = CaptureBudget::until(deadline);
+    let workspace_root = OpenedSourceRoot::open_registered(workspace, &mut budget)?;
+    let capture = capture_canonical_census_at_with_budget(
+        &CaptureRequest::new(workspace),
+        CaptureLimits::default(),
+        &mut budget,
+        &workspace_root,
+    )
+    .await?;
+    let capability = MaintainCapability::from_opened_root(workspace, workspace_root)?;
+    authority::ModelPolicy::from_capture(&capture).map_err(|error| ConstellationError::Io {
+        detail: error.to_string(),
+    })?;
+    let private = open_semantic_state(trusted_user_parent, workspace, true, &mut budget)?
+        .ok_or_else(|| ConstellationError::Io {
+            detail: "semantic user state disappeared".into(),
+        })?;
+    authority::setup_grant_at(&private, capability, &capture).map_err(|error| {
+        ConstellationError::Io {
+            detail: error.to_string(),
+        }
+    })
+}
+
+/// Load existing local consent for a freshly captured workspace without
+/// creating user state, a grant, or an index.
+pub async fn load_semantic_authority(
+    workspace: &std::path::Path,
+    trusted_user_parent: &std::path::Path,
+    operation: super::authority::Operation,
+    deadline: std::time::Instant,
+) -> Result<super::authority::AuthorizedWorkspace, ConstellationError> {
+    load_optional_semantic_authority(workspace, trusted_user_parent, operation, deadline)
+        .await?
+        .ok_or_else(|| ConstellationError::SourceUnavailable {
+            detail: super::authority::AuthorityError::MissingGrant.to_string(),
+        })
+}
+
+/// Read an existing grant without creating state. Only a genuinely missing
+/// grant returns `None`; corrupt or mismatched grants remain errors.
+pub async fn load_optional_semantic_authority(
+    workspace: &std::path::Path,
+    trusted_user_parent: &std::path::Path,
+    operation: super::authority::Operation,
+    deadline: std::time::Instant,
+) -> Result<Option<super::authority::AuthorizedWorkspace>, ConstellationError> {
+    use super::capture::CaptureBudget;
+    use super::facade::MaintainCapability;
+    use super::source_root::OpenedSourceRoot;
+    let root = OpenedSourceRoot::open_registered(workspace, &mut CaptureBudget::until(deadline))?;
+    let capability = MaintainCapability::from_opened_root(workspace, root)?;
+    load_optional_semantic_authority_for(capability, trusted_user_parent, operation, deadline).await
+}
+
+/// Check a grant against the caller's existing physical source binding.
+pub async fn load_optional_semantic_authority_for(
+    capability: super::facade::MaintainCapability,
+    trusted_user_parent: &std::path::Path,
+    operation: super::authority::Operation,
+    deadline: std::time::Instant,
+) -> Result<Option<super::authority::AuthorizedWorkspace>, ConstellationError> {
+    use super::capture::{
+        CaptureBudget, CaptureLimits, CaptureRequest, capture_canonical_census_at_with_budget,
+    };
+    let mut budget = CaptureBudget::until(deadline);
+    let capture = capture_canonical_census_at_with_budget(
+        &CaptureRequest::new(capability.workspace()),
+        CaptureLimits::default(),
+        &mut budget,
+        capability.opened_root()?,
+    )
+    .await?;
+    let Some(private) = open_semantic_state(
+        trusted_user_parent,
+        capability.workspace(),
+        false,
+        &mut budget,
+    )?
+    else {
+        return Ok(None);
+    };
+    match super::authority::load_grant_at(&private, capability, &capture, operation) {
+        Ok(authorization) => Ok(Some(authorization)),
+        Err(super::authority::AuthorityError::MissingGrant) => Ok(None),
+        Err(error) => Err(ConstellationError::Io {
+            detail: error.to_string(),
+        }),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum RepairQuarantine {
+    Published {
+        descriptor: super::manifest::CurrentDescriptor,
+        repair_id: String,
+        members: usize,
+    },
+    Existing(super::manifest::VectorRepairRecord),
+}
+
+/// Stage and publish one complete artifact-only quarantine. Computation is
+/// intentionally separate and cannot begin until this publication succeeds.
+pub(crate) async fn quarantine_vector_repair(
+    capability: &super::facade::MaintainCapability,
+    deadline: std::time::Instant,
+) -> Result<RepairQuarantine, ConstellationError> {
+    use super::capture::{
+        CaptureBudget, CaptureLimits, CaptureRequest, capture_canonical_census_at_with_budget,
+    };
+    use super::manifest::BootstrapState;
+    use super::publisher::RootedIndexPublisher;
+    use super::storage::IndexProtocolState;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| ConstellationError::IndexBusy {
+            detail: "vector repair deadline expired before owner acquisition".into(),
+        })?;
+    let root = capability.opened_root()?;
+    let owner = RootedIndexPublisher::acquire(root, capability.workspace(), remaining)?;
+    let (descriptor, previous) =
+        owner
+            .current()?
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "vector repair requires an existing published generation".into(),
+            })?;
+    let marker = match owner.marker()? {
+        IndexProtocolState::Active(marker) if marker.state == BootstrapState::Active => marker,
+        _ => {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "vector repair requires an active managed index".into(),
+            });
+        }
+    };
+    marker.check_identity(&descriptor.checkout_id)?;
+    if marker.index_epoch != descriptor.index_epoch {
+        return Err(ConstellationError::IndexIdentityMismatch {
+            detail: "marker and repair generation epochs differ".into(),
+        });
+    }
+    if let Some(record) = previous.vector_repair_v1.clone() {
+        return Ok(RepairQuarantine::Existing(record));
+    }
+    let previous = Arc::new(previous);
+    let request =
+        CaptureRequest::new(capability.workspace()).with_published_manifest(previous.clone());
+    let mut budget = CaptureBudget::until(deadline);
+    let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+        .await
+        .map_err(|error| ConstellationError::Io {
+            detail: format!("cannot lock workspace for vector repair: {error}"),
+        })?;
+    let tables = owner.open_tables(&guard, &marker).await?;
+    tables.restore_rooted_heads(&owner, &guard).await?;
+    let capture = capture_canonical_census_at_with_budget(
+        &request,
+        CaptureLimits::default(),
+        &mut budget,
+        root,
+    )
+    .await?;
+    drop(guard);
+    let rows = tables.observed_vector_rows().await?;
+    let repair_id = format!("repair-{:032x}", rand::random::<u128>());
+    let (record, jobs, selected) = super::reconciler::plan_canonical_vector_repair(
+        &capture,
+        &previous,
+        &descriptor,
+        &rows,
+        &repair_id,
+    )?;
+    for batch in selected.chunks(256) {
+        if Instant::now() >= deadline {
+            return Err(ConstellationError::IndexBusy {
+                detail: "vector repair deadline expired before quarantine commit".into(),
+            });
+        }
+        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+            .await
+            .map_err(|error| ConstellationError::Io {
+                detail: format!("cannot lock workspace for quarantine: {error}"),
+            })?;
+        tables.quarantine_vector_rows(batch).await?;
+        drop(guard);
+    }
+    super::reconciler::verify_vector_quarantine(
+        &rows,
+        &tables.observed_vector_rows().await?,
+        &selected,
+    )?;
+    let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+        .await
+        .map_err(|error| ConstellationError::Io {
+            detail: format!("cannot lock workspace for repair publication: {error}"),
+        })?;
+    let recheck = capture_canonical_census_at_with_budget(
+        &request,
+        CaptureLimits::default(),
+        &mut budget,
+        root,
+    )
+    .await?;
+    let (rechecked_record, rechecked_jobs, _) = super::reconciler::plan_canonical_vector_repair(
+        &recheck,
+        &previous,
+        &descriptor,
+        &rows,
+        &repair_id,
+    )?;
+    if rechecked_record != record
+        || rechecked_jobs != jobs
+        || recheck.config_bytes() != capture.config_bytes()
+        || recheck.source_set_digest() != capture.source_set_digest()
+        || owner.current()?.as_ref().map(|(current, _)| current) != Some(&descriptor)
+    {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "vector repair baseline changed before publication".into(),
+        });
+    }
+    let mut next = (*previous).clone();
+    next.generation_id = format!(
+        "{}-{repair_id}",
+        super::publisher::generation_id_for(capture.evaluated_at())
+    );
+    if !selected.is_empty() {
+        next.table_versions.artifacts = tables.artifacts_version().await?;
+    }
+    next.pending_jobs = jobs;
+    let members = record.members.len();
+    let repair_id = record.repair_id.clone();
+    next.vector_repair_v1 = Some(record);
+    if Instant::now() >= deadline {
+        return Err(ConstellationError::IndexBusy {
+            detail: "vector repair deadline expired before publication".into(),
+        });
+    }
+    let descriptor = owner.publish(&guard, &next, descriptor.profile_id.as_deref())?;
+    Ok(RepairQuarantine::Published {
+        descriptor,
+        repair_id,
+        members,
+    })
+}
+
+#[cfg(feature = "semantic-search")]
+pub(crate) struct RepairPrepared {
+    pub state: super::manifest::VectorRepairState,
+    pub batch: super::jobs::PreparedEmbeddingBatch,
+    pub deferred: Vec<(String, String)>,
+    pub unbound: Vec<String>,
+    pub remaining_due: usize,
+}
+
+#[cfg(feature = "semantic-search")]
+struct HeldRepairGeneration<'a> {
+    descriptor: &'a super::manifest::CurrentDescriptor,
+    previous: &'a std::sync::Arc<super::manifest::GenerationManifest>,
+    capture: &'a super::capture::CapturedSourceView,
+}
+
+/// Bind previously judgeable, profile-less cohort members without reminting
+/// any existing repair token or changing a served profile.
+#[cfg(feature = "semantic-search")]
+async fn bind_unbound_repair_members(
+    owner: &super::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    capability: &super::facade::MaintainCapability,
+    generation: HeldRepairGeneration<'_>,
+    profile_id: &str,
+    deadline: std::time::Instant,
+) -> Result<
+    Option<(
+        super::manifest::CurrentDescriptor,
+        super::manifest::GenerationManifest,
+    )>,
+    ConstellationError,
+> {
+    use super::capture::{
+        CaptureBudget, CaptureLimits, CaptureRequest, FilesystemSupport,
+        capture_source_at_with_budget,
+    };
+    use super::manifest::{VectorRepairMemberState, VectorRepairState};
+    let HeldRepairGeneration {
+        descriptor,
+        previous,
+        capture,
+    } = generation;
+    let repair = previous.vector_repair_v1.as_ref().ok_or_else(|| {
+        ConstellationError::IndexGenerationUnavailable {
+            detail: "repair record is missing".into(),
+        }
+    })?;
+    if repair.state == VectorRepairState::Completed
+        || !repair.members.values().any(|member| {
+            matches!(
+                member.state,
+                VectorRepairMemberState::Pending | VectorRepairMemberState::Unresolved
+            ) && member.job_token.is_none()
+        })
+    {
+        return Ok(None);
+    }
+    let marker = owner.marker()?.marker().cloned().ok_or_else(|| {
+        ConstellationError::IndexGenerationUnavailable {
+            detail: "repair marker is missing".into(),
+        }
+    })?;
+    marker.check_identity(&descriptor.checkout_id)?;
+    if marker.state != super::manifest::BootstrapState::Active
+        || marker.index_epoch != descriptor.index_epoch
+    {
+        return Err(ConstellationError::IndexIdentityMismatch {
+            detail: "repair marker and CURRENT differ".into(),
+        });
+    }
+    let tables = owner.open_tables(guard, &marker).await?;
+    tables.restore_rooted_heads(owner, guard).await?;
+    let observed = tables.observed_vector_rows().await?;
+    let rows: std::collections::BTreeMap<_, _> =
+        observed.iter().map(|row| (row.key.as_str(), row)).collect();
+    if rows.len() != observed.len() {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "duplicate physical artifact key during repair binding".into(),
+        });
+    }
+    let mut next = (**previous).clone();
+    let repair_id = repair.repair_id.clone();
+    let mut bound_keys = std::collections::BTreeSet::new();
+    let members = next
+        .vector_repair_v1
+        .as_mut()
+        .expect("repair already checked");
+    for (key, member) in &mut members.members {
+        if !matches!(
+            member.state,
+            VectorRepairMemberState::Pending | VectorRepairMemberState::Unresolved
+        ) || member.job_token.is_some()
+            || member
+                .observed
+                .profile_id
+                .as_deref()
+                .is_some_and(|old| old != profile_id)
+        {
+            continue;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(ConstellationError::IndexBusy {
+                detail: "deadline expired while binding repair jobs".into(),
+            });
+        }
+        let row = rows
+            .get(key.as_str())
+            .ok_or_else(|| ConstellationError::SourceUnavailable {
+                detail: format!("repair row {key} is absent"),
+            })?;
+        let mut expected = member.observed.clone();
+        expected.semantic_state = Some("pending".into());
+        if row.binding != expected {
+            return Err(ConstellationError::SourceUnavailable {
+                detail: format!("repair row {key} changed after quarantine"),
+            });
+        }
+        let entry = capture
+            .entries
+            .iter()
+            .find(|entry| entry.canonical_key == *key)
+            .ok_or_else(|| ConstellationError::SourceUnavailable {
+                detail: format!("repair source {key} is absent"),
+            })?;
+        if expected.index_epoch != Some(entry.index_epoch)
+            || expected.checkout_id.as_deref() != Some(entry.checkout_id.as_str())
+            || expected.incarnation != Some(entry.incarnation)
+            || expected.row_revision != Some(entry.row_revision)
+            || expected.source_digest.as_deref() != Some(entry.source_digest.as_str())
+            || expected.input_digest.as_deref() != entry.input_digest.as_deref()
+        {
+            continue;
+        }
+        let Ok(binding) = super::publisher::binding_for(entry, profile_id) else {
+            continue;
+        };
+        let Some(artifact) = capture.artifact(key) else {
+            continue;
+        };
+        if super::jobs::embedding_input_digest(
+            &artifact.title,
+            &artifact.body,
+            capture.body_prefix_chars,
+        ) != binding.input_digest
+        {
+            continue;
+        }
+        let job = super::jobs::EmbeddingJob::for_binding(&binding, &repair_id)?;
+        if expected.profile_id.is_none() {
+            let updated = tables.bind_repair_artifact(row, profile_id).await?;
+            if updated.rows_updated != 1 {
+                return Err(ConstellationError::SourceUnavailable {
+                    detail: format!("repair row {key} changed while binding"),
+                });
+            }
+        }
+        member.state = VectorRepairMemberState::Pending;
+        member.job_token = Some(job.captured_input_ref.clone());
+        next.pending_jobs
+            .entry(key.clone())
+            .or_default()
+            .inputs
+            .insert(key.clone(), job);
+        bound_keys.insert(key.clone());
+    }
+    if bound_keys.is_empty() {
+        return Ok(None);
+    }
+    let after = tables.observed_vector_rows().await?;
+    if after.len() != observed.len() {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "physical repair census changed while binding".into(),
+        });
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for row in &after {
+        let original = rows.get(row.key.as_str()).ok_or_else(|| {
+            ConstellationError::IndexGenerationUnavailable {
+                detail: "new physical artifact during repair binding".into(),
+            }
+        })?;
+        let mut expected = original.binding.clone();
+        if bound_keys.contains(&row.key) {
+            expected.profile_id = Some(profile_id.to_owned());
+        }
+        if !seen.insert(row.key.as_str())
+            || row.binding != expected
+            || row.has_vector != original.has_vector
+        {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "repair binding modified an unexpected artifact".into(),
+            });
+        }
+    }
+    let request =
+        CaptureRequest::new(capability.workspace()).with_published_manifest(previous.clone());
+    let recheck = capture_source_at_with_budget(
+        &request,
+        CaptureLimits::default(),
+        &mut CaptureBudget::until(deadline),
+        capability.opened_root()?,
+        &descriptor.checkout_id,
+        descriptor.index_epoch,
+        FilesystemSupport::Supported,
+    )
+    .await?;
+    if !recheck.is_complete()
+        || recheck.source_set_digest != capture.source_set_digest
+        || recheck.config_digest != capture.config_digest
+        || owner.current()?.as_ref().map(|(current, _)| current) != Some(descriptor)
+    {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "repair source changed while binding jobs".into(),
+        });
+    }
+    next.table_versions.artifacts = tables.artifacts_version().await?;
+    next.generation_id = format!(
+        "{}-repair-{:032x}",
+        super::publisher::generation_id_for(&capture.evaluated_at),
+        rand::random::<u128>()
+    );
+    let current = owner.publish(guard, &next, Some(profile_id))?;
+    Ok(Some((current, next)))
+}
+
+/// Prepare only jobs already bound to the published repair record.
+#[cfg(feature = "semantic-search")]
+pub(crate) async fn prepare_repair_batch(
+    capability: &super::facade::MaintainCapability,
+    resolved: &super::jobs::ResolvedProfile,
+    deadline: std::time::Instant,
+) -> Result<RepairPrepared, ConstellationError> {
+    use super::capture::{
+        CaptureBudget, CaptureLimits, CaptureRequest, FilesystemSupport,
+        capture_source_at_with_budget,
+    };
+    use super::publisher::RootedIndexPublisher;
+    use std::sync::Arc;
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .ok_or_else(|| ConstellationError::IndexBusy {
+            detail: "repair preparation deadline expired".into(),
+        })?;
+    let root = capability.opened_root()?;
+    let owner = RootedIndexPublisher::acquire(root, capability.workspace(), remaining)?;
+    let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+        .await
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+    let (mut descriptor, manifest) =
+        owner
+            .current()?
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "repair preparation requires a published generation".into(),
+            })?;
+    let mut manifest = Arc::new(manifest);
+    let request =
+        CaptureRequest::new(capability.workspace()).with_published_manifest(manifest.clone());
+    let capture = capture_source_at_with_budget(
+        &request,
+        CaptureLimits::default(),
+        &mut CaptureBudget::until(deadline),
+        root,
+        &descriptor.checkout_id,
+        descriptor.index_epoch,
+        FilesystemSupport::Supported,
+    )
+    .await?;
+    let profile = &resolved.profile;
+    if profile.body_prefix_chars != capture.body_prefix_chars
+        || profile.section_layout_fingerprint != capture.layout.fingerprint()
+    {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "repair profile does not match the captured layout and input prefix".into(),
+        });
+    }
+    if descriptor.profile_id.as_deref() != Some(profile.profile_id().as_str())
+        || !capture.is_complete()
+        || capture.config_digest != descriptor.config_digest
+        || capture.source_set_digest != descriptor.source_set_digest
+    {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "repair profile or capture does not match CURRENT".into(),
+        });
+    }
+    if let Some((new_descriptor, new_manifest)) = bind_unbound_repair_members(
+        &owner,
+        &guard,
+        capability,
+        HeldRepairGeneration {
+            descriptor: &descriptor,
+            previous: &manifest,
+            capture: &capture,
+        },
+        &profile.profile_id(),
+        deadline,
+    )
+    .await?
+    {
+        descriptor = new_descriptor;
+        manifest = Arc::new(new_manifest);
+    }
+    guard
+        .validate_for(&owner)
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+    let plan = super::reconciler::prepare_repair_inputs(
+        &manifest,
+        &descriptor,
+        &capture,
+        &profile.profile_id(),
+        chrono::Utc::now(),
+    )?;
+    Ok(RepairPrepared {
+        state: manifest
+            .vector_repair_v1
+            .as_ref()
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "repair record disappeared during preparation".into(),
+            })?
+            .state,
+        batch: super::jobs::PreparedEmbeddingBatch {
+            admission_generation: descriptor.generation_id,
+            config_digest: capture.config_digest,
+            profile: profile.clone(),
+            inputs: plan.inputs,
+        },
+        deferred: plan.deferred,
+        unbound: plan.unbound,
+        remaining_due: plan.remaining_due,
+    })
+}
+
+#[cfg(feature = "semantic-search")]
+pub(crate) enum RepairAttempt {
+    Vector(Vec<f32>),
+    Failed,
+}
+
+/// Publish one exact cohort result with its durable job transition.
+#[cfg(feature = "semantic-search")]
+pub(crate) async fn complete_repair_attempt(
+    capability: &super::facade::MaintainCapability,
+    batch: &super::jobs::PreparedEmbeddingBatch,
+    input: &super::jobs::PreparedEmbeddingInput,
+    attempt: RepairAttempt,
+    deadline: std::time::Instant,
+) -> Result<super::manifest::CurrentDescriptor, ConstellationError> {
+    use super::capture::{
+        CaptureBudget, CaptureLimits, CaptureRequest, FilesystemSupport,
+        capture_source_at_with_budget,
+    };
+    use super::manifest::{VectorRepairMemberState, VectorRepairState};
+    use super::publisher::RootedIndexPublisher;
+    use std::sync::Arc;
+    let stale = || ConstellationError::SourceUnavailable {
+        detail: "repair result no longer matches its durable job and source".into(),
+    };
+    if !batch.inputs.iter().any(|prepared| prepared == input)
+        || super::sha256_hex(input.input_text.as_bytes()) != input.job.input_digest
+    {
+        return Err(stale());
+    }
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .ok_or_else(|| ConstellationError::IndexBusy {
+            detail: "repair completion deadline expired".into(),
+        })?;
+    let root = capability.opened_root()?;
+    let owner = RootedIndexPublisher::acquire(root, capability.workspace(), remaining)?;
+    let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+        .await
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+    let (descriptor, previous) = owner.current()?.ok_or_else(stale)?;
+    let profile_id = batch.profile.profile_id();
+    if descriptor.profile_id.as_deref() != Some(profile_id.as_str())
+        || descriptor.config_digest != batch.config_digest
+    {
+        return Err(stale());
+    }
+    let repair = previous.vector_repair_v1.as_ref().ok_or_else(stale)?;
+    let member = repair
+        .members
+        .get(&input.job.canonical_key)
+        .ok_or_else(stale)?;
+    let job = previous
+        .pending_jobs
+        .get(&input.job.canonical_key)
+        .and_then(|group| group.inputs.get(&input.job.canonical_key))
+        .ok_or_else(stale)?;
+    if repair.state != VectorRepairState::Quarantined
+        || member.state != VectorRepairMemberState::Pending
+        || member.job_token.as_deref() != Some(input.job.captured_input_ref.as_str())
+        || job != &input.job
+    {
+        return Err(stale());
+    }
+    let previous = Arc::new(previous);
+    let request =
+        CaptureRequest::new(capability.workspace()).with_published_manifest(previous.clone());
+    let mut budget = CaptureBudget::until(deadline);
+    let capture = capture_source_at_with_budget(
+        &request,
+        CaptureLimits::default(),
+        &mut budget,
+        root,
+        &descriptor.checkout_id,
+        descriptor.index_epoch,
+        FilesystemSupport::Supported,
+    )
+    .await?;
+    if !capture.is_complete()
+        || capture.config_digest != descriptor.config_digest
+        || capture.source_set_digest != descriptor.source_set_digest
+        || capture.body_prefix_chars != batch.profile.body_prefix_chars
+        || capture.layout.fingerprint() != batch.profile.section_layout_fingerprint
+    {
+        return Err(stale());
+    }
+    let entry = capture
+        .entries
+        .iter()
+        .find(|entry| entry.canonical_key == input.job.canonical_key)
+        .ok_or_else(stale)?;
+    let binding = super::publisher::binding_for(entry, &profile_id)?;
+    let artifact = capture
+        .artifact(&input.job.canonical_key)
+        .ok_or_else(stale)?;
+    let actual_text = artifact.embedding_input(capture.body_prefix_chars);
+    if !input.job.describes(&binding)
+        || actual_text != input.input_text.as_ref()
+        || super::sha256_hex(actual_text.as_bytes()) != input.job.input_digest
+    {
+        return Err(stale());
+    }
+    let marker = owner.marker()?.marker().cloned().ok_or_else(stale)?;
+    if marker.state != super::manifest::BootstrapState::Active {
+        return Err(stale());
+    }
+    marker.check_identity(&descriptor.checkout_id)?;
+    if marker.index_epoch != descriptor.index_epoch {
+        return Err(stale());
+    }
+    let tables = owner.open_tables(&guard, &marker).await?;
+    tables.restore_rooted_heads(&owner, &guard).await?;
+    let mut next = (*previous).clone();
+    let updated = match attempt {
+        RepairAttempt::Vector(vector) => {
+            let updated = tables.complete_repair_artifact(&binding, &vector).await?;
+            next.retire_repair_job(&input.job)?;
+            updated
+        }
+        RepairAttempt::Failed => {
+            let retry_after = super::jobs::retry_after_at(input.job.attempt, chrono::Utc::now());
+            let updated = tables.fail_repair_artifact(&binding, &retry_after).await?;
+            next.fail_repair_job(&input.job, retry_after)?;
+            updated
+        }
+    };
+    if updated.rows_updated != 1 {
+        return Err(stale());
+    }
+    let recheck = capture_source_at_with_budget(
+        &request,
+        CaptureLimits::default(),
+        &mut budget,
+        root,
+        &descriptor.checkout_id,
+        descriptor.index_epoch,
+        FilesystemSupport::Supported,
+    )
+    .await?;
+    if !recheck.is_complete()
+        || recheck.config_digest != capture.config_digest
+        || recheck.source_set_digest != capture.source_set_digest
+        || owner.marker()?.marker() != Some(&marker)
+    {
+        return Err(stale());
+    }
+    if owner.current()?.as_ref().map(|(current, _)| current) != Some(&descriptor) {
+        return Err(stale());
+    }
+    if std::time::Instant::now() >= deadline {
+        return Err(ConstellationError::IndexBusy {
+            detail: "repair completion deadline expired before publication".into(),
+        });
+    }
+    next.table_versions.artifacts = updated.version;
+    next.generation_id = format!(
+        "{}-repair-{:032x}",
+        super::publisher::generation_id_for(&capture.evaluated_at),
+        rand::random::<u128>()
+    );
+    owner.publish(&guard, &next, Some(&profile_id))
+}
+
+/// Summary of a completed explicit vector-repair cohort.
+#[derive(Debug)]
+pub struct RepairReport {
+    pub repair_id: String,
+    pub members: usize,
+    pub completed_in_this_run: usize,
+}
+
+/// Explicitly quarantine and repair a managed index without downloading a model.
+pub async fn repair_vectors(
+    capability: &super::facade::MaintainCapability,
+    deadline: std::time::Instant,
+) -> Result<RepairReport, ConstellationError> {
+    use super::manifest::VectorRepairState;
+    let (repair_id, members) = match quarantine_vector_repair(capability, deadline).await? {
+        RepairQuarantine::Existing(record) if record.state == VectorRepairState::Completed => {
+            return Ok(RepairReport {
+                repair_id: record.repair_id,
+                members: record.members.len(),
+                completed_in_this_run: 0,
+            });
+        }
+        RepairQuarantine::Existing(record) => (record.repair_id, record.members.len()),
+        RepairQuarantine::Published {
+            descriptor,
+            repair_id,
+            members,
+        } => {
+            if members == 0 {
+                return Ok(RepairReport {
+                    repair_id,
+                    members,
+                    completed_in_this_run: 0,
+                });
+            }
+            // Unresolved members remain quarantined; the cached profile may
+            // subsequently prove their previously unknown layout.
+            if descriptor.profile_id.is_none() {
+                return Err(ConstellationError::ModelUnavailable {
+                    detail: format!("repair {repair_id} is quarantined but has no served profile"),
+                });
+            }
+            (repair_id, members)
+        }
+    };
+    #[cfg(not(feature = "semantic-search"))]
+    {
+        let _ = (capability, deadline, members);
+        Err(ConstellationError::ModelUnavailable {
+            detail: format!(
+                "repair {repair_id} is quarantined; this build has no semantic-search feature"
+            ),
+        })
+    }
+    #[cfg(feature = "semantic-search")]
+    {
+        let completed = drain_repair_cohort(capability, deadline, &DrainControl::never()).await?;
+        Ok(RepairReport {
+            repair_id,
+            members,
+            completed_in_this_run: completed,
+        })
+    }
+}
+
+/// Resume only an already-published repair; never admit a fresh quarantine.
+#[cfg(feature = "semantic-search")]
+pub async fn resume_existing_vector_repair(
+    authorization: &super::authority::AuthorizedWorkspace,
+    deadline: std::time::Instant,
+    control: &DrainControl,
+) -> Result<bool, ConstellationError> {
+    if control.give_up().is_some() {
+        return Err(ConstellationError::IndexBusy {
+            detail: "repair recovery interrupted".into(),
+        });
+    }
+    use super::manifest::VectorRepairState;
+    use super::publisher::RootedIndexPublisher;
+    authorization
+        .authorize(super::authority::Operation::CachedMaintenance)
+        .map_err(|error| ConstellationError::SourceUnavailable {
+            detail: error.to_string(),
+        })?;
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .ok_or_else(|| ConstellationError::IndexBusy {
+            detail: "repair recovery deadline expired".into(),
+        })?;
+    let capability = authorization.maintenance_capability();
+    let root = capability.opened_root()?;
+    if root
+        .dir()
+        .open_dir(std::ffi::OsStr::new("lance"))
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let owner = RootedIndexPublisher::acquire(root, capability.workspace(), remaining)?;
+    let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+        .await
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+    let current = owner.current()?;
+    if current.is_none()
+        && matches!(
+            owner.marker()?,
+            super::storage::IndexProtocolState::Active(_)
+        )
+    {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "active index is missing CURRENT".into(),
+        });
+    }
+    let pending = current
+        .and_then(|(_, manifest)| manifest.vector_repair_v1)
+        .is_some_and(|repair| repair.state != VectorRepairState::Completed);
+    drop(guard);
+    drop(owner);
+    if !pending {
+        return Ok(false);
+    }
+    drain_repair_cohort(capability, deadline, control).await?;
+    Ok(true)
+}
+
+#[cfg(feature = "semantic-search")]
+async fn drain_repair_cohort(
+    capability: &super::facade::MaintainCapability,
+    deadline: std::time::Instant,
+    control: &DrainControl,
+) -> Result<usize, ConstellationError> {
+    use super::capture::{
+        CaptureBudget, CaptureLimits, CaptureRequest, capture_canonical_census_at_with_budget,
+    };
+    use super::manifest::VectorRepairState;
+    use std::time::Instant;
+    let root = capability.opened_root()?;
+    let census = capture_canonical_census_at_with_budget(
+        &CaptureRequest::new(capability.workspace()),
+        CaptureLimits::default(),
+        &mut CaptureBudget::until(deadline),
+        root,
+    )
+    .await?;
+    if !census.is_complete() {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "repair capture is incomplete".into(),
+        });
+    }
+    let policy = super::authority::ModelPolicy::from_capture(&census).map_err(|error| {
+        ConstellationError::ModelUnavailable {
+            detail: format!("cannot resolve repair model policy: {error}"),
+        }
+    })?;
+    let profile_control = crate::embed::ModelWorkerControl::new();
+    let child_profile_control = profile_control.clone();
+    let cache = crate::embed::resolve_cache_dir();
+    let repository = policy.repository().to_owned();
+    let engine = super::facade::ENGINE_VERSION.to_owned();
+    let prefix = policy.chunk_size();
+    let profile_task = tokio::task::spawn_blocking(move || {
+        crate::embed::resolve_profile_controlled(
+            &cache,
+            &repository,
+            &engine,
+            prefix,
+            deadline,
+            &child_profile_control,
+        )
+    });
+    let resolved = await_controlled_model_task(
+        profile_task,
+        &profile_control,
+        control,
+        deadline,
+        "repair profile verification",
+    )
+    .await?;
+    let mut completed = 0usize;
+    loop {
+        if control.give_up().is_some() {
+            return Err(ConstellationError::IndexBusy {
+                detail: "vector repair interrupted".into(),
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(ConstellationError::IndexBusy {
+                detail: "vector repair deadline expired with pending work".into(),
+            });
+        }
+        let prepared = prepare_repair_batch(capability, &resolved, deadline).await?;
+        if prepared.state == VectorRepairState::Completed {
+            return Ok(completed);
+        }
+        if prepared.batch.inputs.is_empty() {
+            if !prepared.unbound.is_empty() {
+                return Err(ConstellationError::SourceUnavailable {
+                    detail: format!(
+                        "vector repair has {} unresolved or unbound member(s)",
+                        prepared.unbound.len()
+                    ),
+                });
+            }
+            if prepared.remaining_due != 0 {
+                return Err(ConstellationError::IndexGenerationUnavailable {
+                    detail: "repair preparation lost due jobs".into(),
+                });
+            }
+            let next = prepared
+                .deferred
+                .iter()
+                .filter_map(|(_, stamp)| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+                .map(|stamp| stamp.with_timezone(&chrono::Utc))
+                .min()
+                .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                    detail: "incomplete repair has no recoverable pending job".into(),
+                })?;
+            let wait = (next - chrono::Utc::now()).to_std().unwrap_or_default();
+            if Instant::now()
+                .checked_add(wait)
+                .is_none_or(|at| at >= deadline)
+            {
+                return Err(ConstellationError::IndexBusy {
+                    detail: format!("repair retry is deferred until {next}"),
+                });
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = control.inner.notify.notified() => {
+                    return Err(ConstellationError::IndexBusy { detail: "vector repair interrupted while waiting for retry".into() });
+                }
+            }
+            continue;
+        }
+        let inputs = prepared
+            .batch
+            .inputs
+            .iter()
+            .map(|input| input.input_text.clone())
+            .collect::<Vec<_>>();
+        let inference_control = crate::embed::ModelWorkerControl::new();
+        let child_control = inference_control.clone();
+        let drain_control = control.clone();
+        let snapshot_root = resolved.snapshot_root.clone();
+        let model = policy.model().to_owned();
+        let inference = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<Vec<anyhow::Result<Vec<f32>>>> {
+                let mut worker = crate::embed::Embedder::isolated_from_snapshot_controlled(
+                    &snapshot_root,
+                    &model,
+                    deadline,
+                    &child_control,
+                )?;
+                let mut vectors = Vec::with_capacity(inputs.len());
+                for input in inputs {
+                    if std::time::Instant::now() >= deadline || drain_control.give_up().is_some() {
+                        anyhow::bail!("repair inference interrupted or deadline expired");
+                    }
+                    vectors.push(worker.embed_controlled(input.as_ref(), &|| {
+                        std::time::Instant::now() >= deadline || drain_control.give_up().is_some()
+                    }));
+                }
+                Ok(vectors)
+            },
+        );
+        let outcomes = await_controlled_model_task(
+            inference,
+            &inference_control,
+            control,
+            deadline,
+            "repair inference",
+        )
+        .await?;
+        for (input, result) in prepared.batch.inputs.iter().zip(outcomes) {
+            if control.give_up().is_some() {
+                return Err(ConstellationError::IndexBusy {
+                    detail: "vector repair interrupted".into(),
+                });
+            }
+            if Instant::now() >= deadline {
+                return Err(ConstellationError::IndexBusy {
+                    detail: "vector repair deadline expired before completion".into(),
+                });
+            }
+            let succeeded = result.is_ok();
+            let attempt = match result {
+                Ok(vector) => RepairAttempt::Vector(vector),
+                Err(_) => RepairAttempt::Failed,
+            };
+            complete_repair_attempt(capability, &prepared.batch, input, attempt, deadline).await?;
+            if succeeded {
+                completed += 1;
+            }
+        }
+    }
+}
 
 /// Rapid successive saves are one scan. **A chosen project bound, not a
 /// measured SLA**: fast enough that a human's second edit is folded into the
@@ -869,11 +2004,20 @@ mod imp {
         gate: CallGate,
         /// The batch any submission made now belongs to.
         batch: std::sync::Arc<std::sync::atomic::AtomicU64>,
-        /// Set by the worker thread as it returns, including on panic. A
-        /// supervisor that parks a worker whose thread has already exited is
-        /// parking a handle that can never answer again, so this is what
-        /// decides whether a worker may be reused.
+        /// Set by the worker thread as it returns, including on panic. It is
+        /// what tells a handle whose thread has already exited from one still
+        /// running — an exited thread can never answer again.
         stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        control: Option<crate::embed::ModelWorkerControl>,
+        isolated_binding: Option<(
+            crate::constellation::jobs::EmbeddingProfile,
+            String,
+            std::path::PathBuf,
+            String,
+            std::time::Instant,
+        )>,
+        #[cfg(test)]
+        injected_test: bool,
     }
 
     /// Whether the channel has something, is merely empty, or is gone.
@@ -910,9 +2054,8 @@ mod imp {
 
     /// Marks the thread finished on **every** exit, including a panic.
     ///
-    /// Without this, a panicking worker leaves `stopped` false and a
-    /// supervisor that checks it will park a handle whose thread is gone —
-    /// the exact defect that made a failed worker permanent.
+    /// Without this, a panicking worker leaves `stopped` false, so the flag
+    /// would report a live thread after none exists.
     struct StoppedOnExit(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
     impl Drop for StoppedOnExit {
@@ -984,6 +2127,61 @@ mod imp {
             Self::spawn_with(move || Embedder::from_snapshot(&snapshot_root, &model_name))
         }
 
+        /// Open the verified snapshot in a deadline-contained child process.
+        pub fn spawn_isolated_resolved(
+            model_name: &str,
+            resolved: &crate::constellation::jobs::ResolvedProfile,
+            deadline: std::time::Instant,
+        ) -> Result<Self, ConstellationError> {
+            if std::time::Instant::now() >= deadline {
+                return Err(ConstellationError::IndexBusy {
+                    detail: "inference deadline expired before worker creation".into(),
+                });
+            }
+            if crate::embed::resolve_repo(model_name) != Some(resolved.profile.model_repo.as_str())
+            {
+                return Err(ConstellationError::ModelUnavailable {
+                    detail: "worker model does not match its profile repository".into(),
+                });
+            }
+            let verified = crate::constellation::jobs::ResolvedProfile::open(
+                &crate::embed::resolve_cache_dir(),
+                &resolved.profile.model_repo,
+                &resolved.profile.engine_version,
+                resolved.profile.body_prefix_chars,
+            )?;
+            if verified.profile != resolved.profile
+                || verified.snapshot_root != resolved.snapshot_root
+                || verified.snapshot_id != resolved.snapshot_id
+            {
+                return Err(ConstellationError::ModelUnavailable {
+                    detail: "worker snapshot does not match its verified profile".into(),
+                });
+            }
+            let snapshot_root = resolved.snapshot_root.clone();
+            let binding = (
+                resolved.profile.clone(),
+                model_name.to_string(),
+                snapshot_root.clone(),
+                resolved.snapshot_id.clone(),
+                deadline,
+            );
+            let model_name = model_name.to_string();
+            let control = crate::embed::ModelWorkerControl::new();
+            let worker_control = control.clone();
+            let mut worker = Self::spawn_with(move || {
+                Embedder::isolated_from_snapshot_controlled(
+                    &snapshot_root,
+                    &model_name,
+                    deadline,
+                    &worker_control,
+                )
+            })?;
+            worker.control = Some(control);
+            worker.isolated_binding = Some(binding);
+            Ok(worker)
+        }
+
         /// Spawn the thread around one engine constructor.
         ///
         /// The engine is built lazily on the first job so `spawn` reports
@@ -1049,8 +2247,8 @@ mod imp {
                 .name(name.to_string())
                 .spawn(move || -> Result<(), String> {
                     // Set on every exit, including a panic: a worker that
-                    // panicked has no thread left to join, and a supervisor
-                    // that does not learn this will park a dead handle.
+                    // panicked has no thread left to join, and the flag must
+                    // not report a live thread after none exists.
                     let _stopped = StoppedOnExit(thread_stopped);
                     let gate = thread_gate;
                     while let Ok(queued) = jobs_rx.recv() {
@@ -1146,6 +2344,10 @@ mod imp {
                 gate: flags.gate,
                 batch: flags.batch,
                 stopped: flags.stopped,
+                control: None,
+                isolated_binding: None,
+                #[cfg(test)]
+                injected_test: false,
             })
         }
 
@@ -1213,10 +2415,9 @@ mod imp {
 
         /// Whether this worker's thread has returned.
         ///
-        /// A stopped worker cannot answer anything, so a caller that parks one
-        /// — to reuse its engine — is parking a handle that will silently
-        /// reject every submission until the process restarts. Check this
-        /// before reusing.
+        /// A stopped worker cannot answer anything: every submission comes
+        /// back [`SubmitOutcome::WorkerStopped`]. This is the check that
+        /// tells a slow worker from a dead one.
         pub fn is_stopped(&self) -> bool {
             self.stopped.load(std::sync::atomic::Ordering::SeqCst)
         }
@@ -1260,10 +2461,109 @@ mod imp {
             F: FnMut(&str) -> Result<Vec<f32>, String> + Send + 'static,
         {
             let mut engine = engine;
-            Self::spawn_thread("forgeplan-inference-test", move |job| {
+            let worker = Self::spawn_thread("forgeplan-inference-test", move |job| {
                 engine(&job.input_text)
                     .map_err(|e| format!("inference failed for {}: {e}", job.job.canonical_key))
-            })
+            })?;
+            #[cfg(test)]
+            let worker = {
+                let mut worker = worker;
+                worker.injected_test = true;
+                worker
+            };
+            Ok(worker)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn is_injected_test_worker(&self) -> bool {
+            self.injected_test
+        }
+
+        /// Check the controlled worker belongs to this exact verified profile
+        /// and cannot outlive the caller's invocation deadline.
+        pub fn verify_isolated_binding(
+            &self,
+            profile: &crate::constellation::jobs::EmbeddingProfile,
+            deadline: std::time::Instant,
+        ) -> Result<(), ConstellationError> {
+            let Some((bound_profile, _, snapshot, _, worker_deadline)) = &self.isolated_binding
+            else {
+                return Err(ConstellationError::ModelUnavailable {
+                    detail: "inference worker has no isolated verified snapshot".into(),
+                });
+            };
+            if self.control.is_none()
+                || bound_profile != profile
+                || snapshot.as_os_str().is_empty()
+                || *worker_deadline != deadline
+                || std::time::Instant::now() >= *worker_deadline
+            {
+                return Err(ConstellationError::ModelUnavailable {
+                    detail: "inference worker profile or deadline does not match".into(),
+                });
+            }
+            Ok(())
+        }
+
+        /// Close admission, fence outstanding results, reap the owned child,
+        /// then join the now-unblocked compute thread.
+        pub fn cancel_and_join(&mut self) -> Result<(), ConstellationError> {
+            self.begin_batch();
+            self.gate.close();
+            let (dead_tx, dead_rx) = std::sync::mpsc::sync_channel::<QueuedJob>(0);
+            drop(dead_rx);
+            self.jobs = dead_tx;
+            #[cfg(test)]
+            if self.injected_test {
+                return Ok(());
+            }
+            let control =
+                self.control
+                    .as_ref()
+                    .ok_or_else(|| ConstellationError::ModelUnavailable {
+                        detail: "inference worker is not backed by a controllable child".into(),
+                    })?;
+            control
+                .cancel_and_reap()
+                .map_err(|error| ConstellationError::ModelUnavailable {
+                    detail: format!("cannot cancel and reap inference child: {error}"),
+                })?;
+            if let Some(handle) = self.handle.take() {
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(detail)) => {
+                        tracing::warn!("inference thread ended after reporting failure: {detail}")
+                    }
+                    Err(_) => {
+                        return Err(ConstellationError::ModelUnavailable {
+                            detail: "inference thread panicked".into(),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+        /// Restart the same verified snapshot after a recorded transient failure.
+        pub fn restart_isolated(
+            &mut self,
+            profile: &crate::constellation::jobs::EmbeddingProfile,
+            deadline: std::time::Instant,
+        ) -> Result<(), ConstellationError> {
+            self.verify_isolated_binding(profile, deadline)?;
+            let (bound, model, snapshot, snapshot_id, original_deadline) = self
+                .isolated_binding
+                .clone()
+                .ok_or_else(|| ConstellationError::ModelUnavailable {
+                    detail: "inference worker has no restart binding".into(),
+                })?;
+            self.cancel_and_join()?;
+            let resolved = crate::constellation::jobs::ResolvedProfile {
+                profile: bound,
+                snapshot_root: snapshot,
+                snapshot_id,
+            };
+            *self = Self::spawn_isolated_resolved(&model, &resolved, original_deadline)?;
+            Ok(())
         }
 
         /// Stop admission, drop the sender so the receiver disconnects, and
@@ -1299,6 +2599,10 @@ mod imp {
         /// worker gets a worker that *waits* rather than a second concurrent
         /// native call.
         pub fn shutdown(mut self) -> Result<ShutdownOutcome, ConstellationError> {
+            if self.control.is_some() {
+                self.cancel_and_join()?;
+                return Ok(ShutdownOutcome::Joined);
+            }
             // Closing admission and learning whether a call was in flight are
             // one atomic step, so the answer cannot be overtaken by a worker
             // entering a call in between. That is what makes the join below
@@ -1326,6 +2630,17 @@ mod imp {
                 Err(_) => Err(ConstellationError::ModelUnavailable {
                     detail: "the inference thread panicked".to_string(),
                 }),
+            }
+        }
+    }
+
+    impl Drop for InferenceWorker {
+        fn drop(&mut self) {
+            if self.control.is_some()
+                && self.handle.is_some()
+                && let Err(error) = self.cancel_and_join()
+            {
+                tracing::error!("cannot cancel owned inference worker on drop: {error}");
             }
         }
     }
@@ -1572,6 +2887,147 @@ fn registry() -> &'static std::sync::Mutex<
     &REGISTRY
 }
 
+/// Immutable source and profile identity the requester wants the driver to
+/// prove, captured before it asks for a new pass.
+#[cfg(feature = "semantic-search")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadinessTarget {
+    pub workspace_identity: String,
+    pub source_digest: String,
+    pub config_digest: String,
+    pub profile_id: String,
+}
+
+/// Describe the held source in the digest and profile domain of its index.
+#[cfg(feature = "semantic-search")]
+pub async fn semantic_readiness_target(
+    authorization: &super::authority::AuthorizedWorkspace,
+    census: &super::capture::CanonicalSourceCapture,
+    deadline: std::time::Instant,
+) -> Result<ReadinessTarget, ConstellationError> {
+    semantic_readiness_target_with_control(authorization, census, deadline, &DrainControl::never())
+        .await
+}
+
+#[cfg(feature = "semantic-search")]
+async fn semantic_readiness_target_with_control(
+    authorization: &super::authority::AuthorizedWorkspace,
+    census: &super::capture::CanonicalSourceCapture,
+    deadline: std::time::Instant,
+    control: &DrainControl,
+) -> Result<ReadinessTarget, ConstellationError> {
+    use super::capture::CaptureBudget;
+    use super::read_selection::{DerivedIndexClass, classify_derived_index_at};
+    let capability = authorization.maintenance_capability();
+    let root = capability.opened_root()?;
+    if !census.is_complete() || !census.matches_root(root) {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "readiness target does not match the authorized source".into(),
+        });
+    }
+    let class = classify_derived_index_at(
+        root,
+        capability.workspace(),
+        &CaptureBudget::until(deadline),
+    )?;
+    let (config_digest, source_digest, profile_id) = match class {
+        DerivedIndexClass::Managed | DerivedIndexClass::Missing => {
+            let resolved =
+                resolve_authorized_profile_controlled(authorization, deadline, control).await?;
+            let (config, source) =
+                census.managed_digests(&resolved.profile.section_layout_fingerprint);
+            (config, source, resolved.profile.profile_id())
+        }
+        DerivedIndexClass::LegacyV5 => {
+            let source =
+                crate::db::migrate::identity_v5_source_from_capture(census).map_err(|error| {
+                    ConstellationError::SourceUnavailable {
+                        detail: format!("v5 readiness source unavailable: {error}"),
+                    }
+                })?;
+            let profile = crate::db::migrate::resolve_identity_profile_controlled(
+                authorization.model_policy(),
+                capability.workspace(),
+                deadline,
+                control,
+            )
+            .await
+            .map_err(|error| {
+                error
+                    .downcast::<ConstellationError>()
+                    .unwrap_or_else(|error| ConstellationError::ModelUnavailable {
+                        detail: format!("v5 readiness profile unavailable: {error}"),
+                    })
+            })?;
+            (
+                census.config_digest().to_owned(),
+                source.source_digest,
+                profile.profile_digest,
+            )
+        }
+        DerivedIndexClass::LegacyPreV5 => {
+            return Err(ConstellationError::IndexProtocolMismatch {
+                detail: "pre-v5 legacy index requires separately authorized migration".into(),
+            });
+        }
+    };
+    Ok(ReadinessTarget {
+        workspace_identity: authorization.workspace_identity().to_owned(),
+        source_digest,
+        config_digest,
+        profile_id,
+    })
+}
+
+#[cfg(feature = "semantic-search")]
+struct ReadyRequest {
+    sequence: u64,
+    authorization: super::authority::AuthorizedWorkspace,
+    target: ReadinessTarget,
+    deadline: std::time::Instant,
+    reply: tokio::sync::oneshot::Sender<Result<SemanticSettle, ConstellationError>>,
+}
+
+/// One driver's acknowledgment for one accepted request, never an older pass.
+#[cfg(feature = "semantic-search")]
+pub struct ReadinessTicket {
+    pub sequence: u64,
+    deadline: std::time::Instant,
+    reply: tokio::sync::oneshot::Receiver<Result<SemanticSettle, ConstellationError>>,
+}
+
+#[cfg(feature = "semantic-search")]
+impl ReadinessTicket {
+    pub async fn wait(self) -> Result<SemanticSettle, ConstellationError> {
+        tokio::time::timeout_at(self.deadline.into(), self.reply)
+            .await
+            .map_err(|_| ConstellationError::IndexBusy {
+                detail: "readiness ticket deadline expired".into(),
+            })?
+            .map_err(|_| ConstellationError::IndexBusy {
+                detail: "readiness driver stopped".into(),
+            })?
+    }
+}
+
+#[cfg(feature = "semantic-search")]
+fn readiness_matches(target: &ReadinessTarget, proof: &SemanticSettle) -> bool {
+    match proof {
+        SemanticSettle::Managed(proof) => {
+            proof.workspace_identity == target.workspace_identity
+                && proof.source_set_digest == target.source_digest
+                && proof.config_digest == target.config_digest
+                && proof.profile_id == target.profile_id
+        }
+        SemanticSettle::LegacyV5(proof) => {
+            proof.workspace_identity() == target.workspace_identity
+                && proof.source_digest() == target.source_digest
+                && proof.config_digest() == target.config_digest
+                && proof.profile_digest() == target.profile_id
+        }
+    }
+}
+
 /// One live runtime's mutable state, shared by every handle to it.
 struct SupervisorState {
     /// The dirty bit [`mark_dirty`] sets and a pass clears.
@@ -1586,23 +3042,24 @@ struct SupervisorState {
     /// on every event turns a clear `unavailable` into a busy loop.
     #[cfg_attr(not(feature = "semantic-search"), allow(dead_code))]
     model_unavailable_until: std::sync::Mutex<Option<std::time::Instant>>,
-    /// The one inference worker for this runtime, parked here between passes.
-    ///
-    /// Taken out for the duration of a drain and put back afterwards, rather
-    /// than borrowed across the `await`: a `MutexGuard` held across an await is
-    /// not `Send`, and the drain has to be. `draining` is what stops two
-    /// callers from each taking the empty slot and constructing an engine of
-    /// their own.
-    #[cfg(feature = "semantic-search")]
-    worker: std::sync::Mutex<Option<(String, InferenceWorker)>>,
-    /// Held for the length of one drain. Set before the worker is taken and
-    /// cleared after it is parked, so "one inference at a time on this index"
-    /// is a property of this flag rather than a comment.
+    /// Held for the length of one drain. Set when a drain claims admission and
+    /// cleared when it ends — including on cancellation — so "one inference at
+    /// a time on this index" is a property of this flag rather than a comment.
     #[cfg(feature = "semantic-search")]
     draining: std::sync::atomic::AtomicBool,
     /// Serialises passes for this index, so a debounce batch, a 30-second
     /// timer and a signal cannot run two captures at once.
     pass_lock: tokio::sync::Mutex<()>,
+    #[cfg(feature = "semantic-search")]
+    tickets: std::sync::Mutex<std::collections::VecDeque<ReadyRequest>>,
+    #[cfg(feature = "semantic-search")]
+    ticket_sequence: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "semantic-search")]
+    ticket_notify: tokio::sync::Notify,
+    #[cfg(feature = "semantic-search")]
+    driver_alive: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "semantic-search")]
+    driver_identity: std::sync::Mutex<Option<String>>,
 }
 
 impl SupervisorState {
@@ -1613,10 +3070,40 @@ impl SupervisorState {
             queue: std::sync::Mutex::new(ReadyQueue::new(READY_QUEUE_CAPACITY)),
             model_unavailable_until: std::sync::Mutex::new(None),
             #[cfg(feature = "semantic-search")]
-            worker: std::sync::Mutex::new(None),
-            #[cfg(feature = "semantic-search")]
             draining: std::sync::atomic::AtomicBool::new(false),
             pass_lock: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "semantic-search")]
+            tickets: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            #[cfg(feature = "semantic-search")]
+            ticket_sequence: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "semantic-search")]
+            ticket_notify: tokio::sync::Notify::new(),
+            #[cfg(feature = "semantic-search")]
+            driver_alive: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "semantic-search")]
+            driver_identity: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+#[cfg(feature = "semantic-search")]
+struct ReadinessDriverLease(std::sync::Arc<SupervisorState>);
+
+#[cfg(feature = "semantic-search")]
+impl Drop for ReadinessDriverLease {
+    fn drop(&mut self) {
+        self.0
+            .driver_alive
+            .store(false, std::sync::atomic::Ordering::Release);
+        if let Ok(mut requests) = self.0.tickets.lock() {
+            for request in requests.drain(..) {
+                let _ = request.reply.send(Err(ConstellationError::IndexBusy {
+                    detail: format!(
+                        "readiness driver stopped before request {}",
+                        request.sequence
+                    ),
+                }));
+            }
         }
     }
 }
@@ -1732,6 +3219,93 @@ impl MaintenanceSupervisor {
         })
     }
 
+    /// Enqueue a new, bounded readiness request for this live driver.
+    #[cfg(feature = "semantic-search")]
+    pub fn request_ready(
+        &self,
+        authorization: super::authority::AuthorizedWorkspace,
+        target: ReadinessTarget,
+        deadline: std::time::Instant,
+    ) -> Result<ReadinessTicket, ConstellationError> {
+        use std::sync::atomic::Ordering;
+        if std::time::Instant::now() >= deadline {
+            return Err(ConstellationError::IndexBusy {
+                detail: "readiness request deadline expired".into(),
+            });
+        }
+        authorization
+            .authorize(super::authority::Operation::CachedMaintenance)
+            .map_err(|error| ConstellationError::SourceUnavailable {
+                detail: error.to_string(),
+            })?;
+        if authorization.maintenance_capability().workspace() != self.workspace
+            || authorization.workspace_identity() != target.workspace_identity
+            || target.source_digest.is_empty()
+            || target.config_digest.is_empty()
+            || target.profile_id.is_empty()
+        {
+            return Err(ConstellationError::SourceUnavailable {
+                detail: "readiness target does not match the authorized workspace".into(),
+            });
+        }
+        let identity = self
+            .state
+            .driver_identity
+            .lock()
+            .map_err(|_| ConstellationError::Io {
+                detail: "readiness driver identity lock poisoned".into(),
+            })?;
+        if identity.as_deref() != Some(target.workspace_identity.as_str()) {
+            return Err(ConstellationError::SourceUnavailable {
+                detail: "readiness driver has a different physical workspace".into(),
+            });
+        }
+        let mut requests = self
+            .state
+            .tickets
+            .lock()
+            .map_err(|_| ConstellationError::Io {
+                detail: "readiness request queue poisoned".into(),
+            })?;
+        if !self.state.driver_alive.load(Ordering::Acquire) {
+            return Err(ConstellationError::IndexBusy {
+                detail: "readiness driver is not running".into(),
+            });
+        }
+        requests.retain(|request| !request.reply.is_closed());
+        if requests.len() >= 64 {
+            return Err(ConstellationError::IndexBusy {
+                detail: "readiness request queue is full".into(),
+            });
+        }
+        let sequence = self
+            .state
+            .ticket_sequence
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| ConstellationError::IndexBusy {
+                detail: "readiness sequence exhausted".into(),
+            })?
+            + 1;
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        requests.push_back(ReadyRequest {
+            sequence,
+            authorization,
+            target,
+            deadline,
+            reply,
+        });
+        drop(requests);
+        drop(identity);
+        self.state.ticket_notify.notify_one();
+        Ok(ReadinessTicket {
+            sequence,
+            deadline,
+            reply: receiver,
+        })
+    }
+
     /// The workspace this runtime maintains.
     pub fn workspace(&self) -> &std::path::Path {
         &self.workspace
@@ -1789,8 +3363,8 @@ impl MaintenanceSupervisor {
     ///
     /// Idempotent, and it only removes an entry that is still this runtime's:
     /// a handle to an old state cannot evict the runtime that replaced it.
-    /// The inference worker is **not** shut down here — [`Self::shutdown`]
-    /// does that, and does it by joining.
+    /// There is no parked worker here to stop — each drain spawns its own
+    /// isolated worker and joins it before returning.
     pub fn unregister(&self) {
         let Ok(mut registered) = registry().lock() else {
             return;
@@ -1803,30 +3377,19 @@ impl MaintenanceSupervisor {
         }
     }
 
-    /// Stop being reachable and stop the inference worker.
+    /// Stop being reachable.
     ///
     /// The registry entry goes first, so a concurrent [`mark_dirty`] cannot
     /// hand work to a runtime that is stopping.
     ///
-    /// Whether the worker's thread is **joined** or **detached** is decided by
-    /// the worker, from whether a native call is actually in flight — see
-    /// [`InferenceWorker::shutdown`]. A watcher that stopped for any reason
-    /// other than a hung model gets `Joined`, which is the strong statement; a
-    /// watcher interrupted by Ctrl+C during a call that has not returned gets
-    /// `Detached`, which is the truthful one. Neither blocks the process.
+    /// The supervisor parks no worker between drains — each drain owns its
+    /// isolated worker for the length of that drain and cancels and joins it
+    /// before returning — so there is nothing here left to join or detach,
+    /// and the outcome is always [`ShutdownOutcome::Joined`].
     #[cfg(feature = "semantic-search")]
     pub fn shutdown(self) -> Result<ShutdownOutcome, ConstellationError> {
         self.unregister();
-        let worker = self
-            .state
-            .worker
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
-        match worker {
-            Some((_model, worker)) => worker.shutdown(),
-            None => Ok(ShutdownOutcome::Joined),
-        }
+        Ok(ShutdownOutcome::Joined)
     }
 
     /// Stop being reachable. Feature-off has no worker to join.
@@ -1844,13 +3407,13 @@ impl MaintenanceSupervisor {
     ///
     /// # Why shutdown needs it
     ///
-    /// [`Self::shutdown`] removes the registry entry and stops the inference
-    /// worker. Doing that while a pass is between "stage written" and "CURRENT
-    /// replaced" releases publication ownership underneath a writer: the next
-    /// process can take the owner lock and publish from the same index root
-    /// while this pass is still committing. That is the split-brain the owner
-    /// protocol exists to prevent, and it is invisible — both publishers
-    /// succeed and the last one wins.
+    /// [`Self::shutdown`] removes the registry entry. Doing that while a pass
+    /// is between "stage written" and "CURRENT replaced" releases publication
+    /// ownership underneath a writer: the next process can take the owner
+    /// lock and publish from the same index root while this pass is still
+    /// committing. That is the split-brain the owner protocol exists to
+    /// prevent, and it is invisible — both publishers succeed and the last
+    /// one wins.
     ///
     /// It is `async` because the wait has to suspend: blocking a runtime thread
     /// on a `tokio::sync::Mutex` is how a shutdown deadlocks its own executor.
@@ -1937,32 +3500,54 @@ impl MaintenanceSupervisor {
         capability: &super::facade::MaintainCapability,
         deadline: std::time::Instant,
     ) -> Result<(usize, usize, Vec<(String, RecoveryGap)>), ConstellationError> {
-        if std::time::Instant::now() >= deadline {
-            return Ok((0, 0, Vec::new()));
-        }
-        let index_root = capability.index_root().to_path_buf();
-        let Some(descriptor) = super::storage::read_current(&index_root)? else {
-            // Nothing published: there is no pending set to recover from, and
-            // inventing one would report work that does not exist.
+        use super::capture::{
+            CaptureBudget, CaptureLimits, CaptureRequest, FilesystemSupport,
+            capture_source_at_with_budget,
+        };
+        use super::publisher::RootedIndexPublisher;
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .ok_or_else(|| ConstellationError::IndexBusy {
+                detail: "pending recovery deadline expired".into(),
+            })?;
+        let root = capability.opened_root()?;
+        let owner = RootedIndexPublisher::acquire(root, capability.workspace(), remaining)?;
+        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+            .await
+            .map_err(|error| ConstellationError::Io {
+                detail: error.to_string(),
+            })?;
+        let Some((descriptor, manifest)) = owner.current()? else {
             return Ok((0, 0, Vec::new()));
         };
-        let manifest = super::storage::read_manifest(&index_root, &descriptor)?;
         manifest.require_addressable()?;
         if manifest.pending_jobs.is_empty() {
             return Ok((0, 0, Vec::new()));
         }
-        let body_prefix_chars = crate::workspace::init::load_config(capability.workspace())
-            .ok()
-            .and_then(|config| config.embedding.map(|embedding| embedding.chunk_size))
-            .unwrap_or(super::jobs::DEFAULT_BODY_PREFIX_CHARS);
-
-        let captured = super::publisher::capture_under_workspace_lock(
-            capability.workspace(),
-            super::capture::CaptureLimits::default(),
-            Some(std::sync::Arc::new(manifest.clone())),
+        let manifest = std::sync::Arc::new(manifest);
+        let request =
+            CaptureRequest::new(capability.workspace()).with_published_manifest(manifest.clone());
+        let captured = capture_source_at_with_budget(
+            &request,
+            CaptureLimits::default(),
+            &mut CaptureBudget::until(deadline),
+            root,
+            &descriptor.checkout_id,
+            descriptor.index_epoch,
+            FilesystemSupport::Supported,
         )
         .await?;
-        let (jobs, gaps) = recover_pending(&manifest, &captured, body_prefix_chars);
+        if !captured.is_complete()
+            || captured.source_set_digest != descriptor.source_set_digest
+            || captured.config_digest != descriptor.config_digest
+            || owner.current()?.as_ref().map(|(current, _)| current) != Some(&descriptor)
+        {
+            return Err(ConstellationError::SourceUnavailable {
+                detail: "pending recovery capture does not match CURRENT".into(),
+            });
+        }
+        let (jobs, gaps) = recover_pending(&manifest, &captured, captured.body_prefix_chars);
+        drop(guard);
 
         let mut queued = 0usize;
         let mut declined = 0usize;
@@ -2012,10 +3597,11 @@ impl MaintenanceSupervisor {
     ///
     /// # One worker, one call
     ///
-    /// The worker is parked in the supervisor between drains and is taken out
-    /// for the duration of one. A drain that arrives while another is running
-    /// finds the slot empty and skips — which is what makes "one inference at a
-    /// time on this index" a property of the slot rather than a comment.
+    /// Each drain spawns its own isolated worker for this invocation's
+    /// deadline and cancels and joins it before returning; nothing is parked
+    /// between drains. A drain that arrives while another is running finds
+    /// the `draining` flag set and skips — which is what makes "one inference
+    /// at a time on this index" a property of the flag rather than a comment.
     ///
     /// # `control`
     ///
@@ -2061,19 +3647,7 @@ impl MaintenanceSupervisor {
             }
         }
         let _drain_reset = DrainReset(&self.state.draining);
-        let mut worker = match self.take_worker(model_name, resolved) {
-            Some(worker) => worker,
-            None => {
-                self.note_model_unavailable();
-                return Err(ConstellationError::ModelUnavailable {
-                    detail: format!(
-                        "no usable cached embedding model for `{model_name}` at {}; the queue \
-                         stays pending and nothing is downloaded",
-                        resolved.snapshot_root.display()
-                    ),
-                });
-            }
-        };
+        let mut worker = InferenceWorker::spawn_isolated_resolved(model_name, resolved, deadline)?;
         let result = super::facade::drain_embedding_queue(
             capability,
             &resolved.profile,
@@ -2092,94 +3666,8 @@ impl MaintenanceSupervisor {
         if matches!(result, Err(ConstellationError::ModelUnavailable { .. })) {
             self.note_model_unavailable();
         }
-        // Abandon whatever batch the drain left open. A drain that ended on its
-        // deadline — or on a worker that stopped — may have left jobs queued and
-        // a call in flight; both belong to a batch nobody is waiting for any
-        // more. Opening the next batch here means their late answers are
-        // discarded where they are recognised instead of arriving at the next
-        // drain, which never issued them.
-        worker.begin_batch();
-        self.put_worker(model_name, resolved, worker);
+        worker.cancel_and_join()?;
         result.map(Some)
-    }
-
-    /// Take the parked worker, constructing it if this runtime has none.
-    ///
-    /// Three things disqualify a parked worker, and all three are the same
-    /// kind of thing: it cannot answer.
-    ///
-    /// A **different embedding space** — the key is the resolved snapshot
-    /// root plus the full `profile_id`, so a changed revision **and** a changed
-    /// `body_prefix_chars` both disqualify reuse. Keying on the model *name*
-    /// alone let a chunk-size change reuse an engine whose vectors belong to a
-    /// different prefix: both are 1024 unit-length floats, so the drain would
-    /// publish rows whose `input_digest` was never embedded. A **stopped
-    /// thread** — the engine failed to construct, or `embed` errored, or the
-    /// thread panicked, and the thread returned; reusing it would park a handle
-    /// whose submissions all fail, which is the defect that made repairing a
-    /// cached model take a process restart to take effect. And a worker parked
-    /// under the same key whose call is still in flight cannot be parked twice
-    /// anyway, because the `draining` flag above is still set for the drain
-    /// that holds it.
-    ///
-    /// Dropping a parked worker detaches a thread that can no longer publish
-    /// anything, because the only handle that could write is the one going away.
-    #[cfg(feature = "semantic-search")]
-    fn take_worker(
-        &self,
-        model_name: &str,
-        resolved: &super::jobs::ResolvedProfile,
-    ) -> Option<InferenceWorker> {
-        let wanted = worker_reuse_key(resolved);
-        let mut slot = self.state.worker.lock().ok()?;
-        let parked = slot.take();
-        let reusable = matches!(
-            &parked,
-            Some((parked_key, worker)) if parked_key == &wanted && !worker.is_stopped()
-        );
-        if reusable {
-            return parked.map(|(_, worker)| worker);
-        }
-        drop(parked);
-        match InferenceWorker::spawn_resolved(model_name, resolved) {
-            Ok(worker) => Some(worker),
-            Err(e) => {
-                tracing::warn!(
-                    "inference worker unavailable for `{model_name}` at {}: {e}",
-                    resolved.snapshot_root.display()
-                );
-                None
-            }
-        }
-    }
-
-    /// Park the worker again for the next pass — **unless it is finished**.
-    ///
-    /// A worker whose thread has returned is not parked. Parking it would keep
-    /// a dead handle in the hot path: the next pass would take it, its key
-    /// would match, and every submission would come back
-    /// [`SubmitOutcome::WorkerStopped`] until the process restarted. Repairing
-    /// the model would change nothing, which is exactly the recovery this
-    /// refuses to deny.
-    #[cfg(feature = "semantic-search")]
-    fn put_worker(
-        &self,
-        model_name: &str,
-        resolved: &super::jobs::ResolvedProfile,
-        worker: InferenceWorker,
-    ) {
-        if worker.is_stopped() {
-            // Already dead: dropping it costs nothing, because its thread has
-            // returned and there is nothing to detach.
-            return;
-        }
-        let key = worker_reuse_key(resolved);
-        // The name is kept beside the key purely so the warning a future
-        // reader sees names the configuration a human can act on.
-        tracing::debug!("parked inference worker for `{model_name}` under {key}");
-        if let Ok(mut slot) = self.state.worker.lock() {
-            *slot = Some((key, worker));
-        }
     }
 
     /// Start the post-failure cooldown.
@@ -2202,38 +3690,23 @@ impl MaintenanceSupervisor {
     }
 }
 
-/// The identity an inference engine may be reused under.
-///
-/// Two parts, and both are load-bearing.
-///
-/// The **snapshot root and revision** say *which weights* the resident engine
-/// holds. `refs/main` can move under a long-running host; a profile resolved
-/// before the move and a profile resolved after it have the same repo and two
-/// different sets of bytes, and both hash to 1024 unit-length float vectors.
-///
-/// The **full `profile_id`** says *what text was embedded*. `profile_id`
-/// covers `body_prefix_chars` along with pooling, normalisation, prefixes,
-/// truncation and chunking, so a chunk-size edit changes it — which is the
-/// point: reusing the engine across it would publish vectors computed from a
-/// prefix the rows' `input_digest` does not describe.
-///
-/// This is deliberately **not** the model name. Two model names that resolve
-/// to the same repo would produce two engines for one space; one name whose
-/// snapshot changed must not reuse the engine it had a minute ago.
-#[cfg(feature = "semantic-search")]
-fn worker_reuse_key(resolved: &super::jobs::ResolvedProfile) -> String {
-    format!(
-        "{}@{}#{}",
-        resolved.snapshot_root.display(),
-        resolved.snapshot_id,
-        resolved.profile.profile_id()
-    )
-}
-
 #[cfg(test)]
 mod queue_tests {
     use super::ReadyQueue;
     use crate::constellation::runtime::READY_QUEUE_CAPACITY;
+    fn rooted_test_capability(
+        workspace: &std::path::Path,
+    ) -> crate::constellation::facade::MaintainCapability {
+        let canonical = workspace.canonicalize().unwrap();
+        let mut budget = crate::constellation::capture::CaptureBudget::default();
+        let opened = crate::constellation::source_root::OpenedSourceRoot::open_registered(
+            &canonical,
+            &mut budget,
+        )
+        .unwrap();
+        crate::constellation::facade::MaintainCapability::from_opened_root(canonical, opened)
+            .unwrap()
+    }
 
     /// L14 — five notifications for one key admit **once**.
     ///
@@ -2450,9 +3923,7 @@ mod queue_tests {
         // under the `/var` alias on macOS, and the assertion below is about
         // WHICH workspace the host watches, not about it rewriting the
         // spelling it was handed.
-        let capability = crate::constellation::facade::MaintainCapability::for_strict_maintenance(
-            target.path().canonicalize().unwrap(),
-        );
+        let capability = rooted_test_capability(target.path());
         let host = MaintenanceHost::start(capability, ReportSink::Foreground)
             .await
             .expect("the target has artifact directories");
@@ -2483,9 +3954,7 @@ mod queue_tests {
         crate::constellation::facade::resume_admission();
 
         let (target, _sibling) = two_workspaces();
-        let capability = crate::constellation::facade::MaintainCapability::for_strict_maintenance(
-            target.path().to_path_buf(),
-        );
+        let capability = rooted_test_capability(target.path());
         let first = MaintenanceHost::start(capability.clone(), ReportSink::Foreground)
             .await
             .expect("the target has artifact directories");
@@ -2515,9 +3984,7 @@ mod queue_tests {
         use crate::constellation::runtime::{MaintenanceHost, ReportSink};
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let capability = crate::constellation::facade::MaintainCapability::for_strict_maintenance(
-            tmp.path().to_path_buf(),
-        );
+        let capability = rooted_test_capability(tmp.path());
         // Pattern-match rather than `expect_err`: a `Debug` bound on
         // `MaintenanceHost` would exist only to satisfy this assertion.
         let Err(err) = MaintenanceHost::start(capability, ReportSink::Foreground).await else {
@@ -2637,8 +4104,7 @@ mod queue_tests {
         )
         .unwrap();
         let supervisor = MaintenanceSupervisor::register(&root);
-        let capability =
-            crate::constellation::facade::MaintainCapability::for_strict_maintenance(root.clone());
+        let capability = rooted_test_capability(&root);
         let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(120);
 
         assert!(
@@ -2769,8 +4235,11 @@ pub fn recover_pending(
     let mut admitted = Vec::new();
     let mut gaps = Vec::new();
 
-    if let Err(error) = manifest.validate_pending_jobs() {
-        let reason = format!("the pending artifact groups are malformed: {error}");
+    if let Err(error) = manifest
+        .validate_pending_jobs()
+        .and_then(|()| manifest.validate_vector_repair())
+    {
+        let reason = format!("pending jobs or vector repair progress are malformed: {error}");
         for (parent_key, group) in &manifest.pending_jobs {
             if group.inputs.is_empty() {
                 gaps.push((
@@ -2797,6 +4266,21 @@ pub fn recover_pending(
         let parent_key = parent_key.as_str();
         for (input_key, job) in &group.inputs {
             let key = input_key.as_str();
+            if key == parent_key
+                && manifest.vector_repair_v1.as_ref().is_some_and(|repair| {
+                    repair.state == super::manifest::VectorRepairState::Quarantined
+                        && repair.members.contains_key(key)
+                })
+            {
+                gaps.push((
+                    key.to_string(),
+                    RecoveryGap::Unjudgeable {
+                        reason: "vector repair members require the repair-scoped worker"
+                            .to_string(),
+                    },
+                ));
+                continue;
+            }
             let input_text = if key == parent_key {
                 let Some(artifact) = capture.artifact(key) else {
                     gaps.push((
@@ -2979,6 +4463,461 @@ mod tests {
     #[cfg(feature = "semantic-search")]
     use super::imp::Poll;
     use super::*;
+
+    #[test]
+    fn semantic_home_uses_existing_home_convention_without_creating_state() {
+        match dirs::home_dir().as_deref().map(physical_semantic_home) {
+            Some(Ok(home)) => assert_eq!(semantic_user_home().unwrap(), home),
+            _ => assert!(semantic_user_home().is_err()),
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_refuses_an_absent_generation_without_creating_current() {
+        use super::super::capture::CaptureBudget;
+        use super::super::facade::MaintainCapability;
+        use super::super::source_root::OpenedSourceRoot;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir_all(workspace.join("lance")).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let capability = MaintainCapability::from_opened_root(&workspace, root).unwrap();
+        let result = repair_vectors(
+            &capability,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .await;
+        if cfg!(windows) {
+            assert!(matches!(
+                result,
+                Err(ConstellationError::UnsupportedIndexFilesystem { .. })
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(ConstellationError::IndexGenerationUnavailable { .. })
+            ));
+        }
+        assert!(!workspace.join("lance/CURRENT.json").exists());
+    }
+
+    #[cfg(feature = "semantic-search")]
+    #[tokio::test]
+    async fn controlled_model_task_stop_waits_for_worker_completion() {
+        let drain = DrainControl::never();
+        drain.request_stop();
+        let worker = crate::embed::ModelWorkerControl::new();
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child_completed = completed.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            child_completed.store(true, std::sync::atomic::Ordering::Release);
+            Ok::<_, anyhow::Error>(())
+        });
+        let result = await_controlled_model_task(
+            task,
+            &worker,
+            &drain,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            "test worker",
+        )
+        .await;
+        assert!(matches!(result, Err(ConstellationError::IndexBusy { .. })));
+        assert!(completed.load(std::sync::atomic::Ordering::Acquire));
+        assert!(worker.is_cancelled());
+    }
+    #[cfg(feature = "semantic-search")]
+    #[tokio::test]
+    async fn dropping_a_blocked_profile_verification_kills_and_reaps_its_worker() {
+        let temp = tempfile::tempdir().unwrap();
+        let snapshot = temp.path().join("snapshot");
+        std::fs::create_dir(&snapshot).unwrap();
+        let worker =
+            crate::embed::ModelWorkerControl::new().with_test_mode("blocked_snapshot_digest");
+        let task_worker = worker.clone();
+        let task_snapshot = snapshot.clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let task = tokio::task::spawn_blocking(move || {
+            crate::embed::identity_snapshot_digest_controlled(
+                &task_snapshot,
+                deadline,
+                &task_worker,
+                &|| false,
+            )
+        });
+        let drain = DrainControl::never();
+        let wait_worker = worker.clone();
+        let wait = tokio::spawn(async move {
+            await_controlled_model_task(
+                task,
+                &wait_worker,
+                &drain,
+                deadline,
+                "identity-v5 profile verification",
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !snapshot.join("digest-admitted").is_file() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("actual snapshot verifier must reach its blocked read");
+        wait.abort();
+        let _ = wait.await;
+        assert!(
+            worker.is_cancelled(),
+            "dropping the waiter cancels admission"
+        );
+        assert!(
+            worker.was_reaped(),
+            "dropping the waiter reaps the verifier child"
+        );
+    }
+    #[cfg(feature = "tract-engine")]
+    #[tokio::test]
+    async fn semantic_setup_provisions_private_state_without_rewriting_workspace() {
+        use super::super::authority::Operation;
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let checkout = base.join("checkout");
+        let home = base.join("home");
+        let workspace = checkout.join(".forgeplan");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        let config = b"embedding:\n  model: bge-m3\n  chunk_size: 2400\n";
+        std::fs::write(workspace.join("config.yaml"), config).unwrap();
+        assert!(
+            load_semantic_authority(
+                &workspace,
+                &home,
+                Operation::CachedMaintenance,
+                std::time::Instant::now() + std::time::Duration::from_secs(5)
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            load_optional_semantic_authority(
+                &workspace,
+                &home,
+                Operation::CachedMaintenance,
+                std::time::Instant::now() + std::time::Duration::from_secs(5)
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(!home.join(SEMANTIC_STATE_PARENT).exists());
+        let authorization = setup_semantic_authority(
+            &workspace,
+            &home,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(
+            load_optional_semantic_authority_for(
+                authorization.maintenance_capability().clone(),
+                &home,
+                Operation::CachedMaintenance,
+                std::time::Instant::now() + std::time::Duration::from_secs(5)
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        let loaded = load_semantic_authority(
+            &workspace,
+            &home,
+            Operation::CachedMaintenance,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(
+            load_optional_semantic_authority(
+                &workspace,
+                &home,
+                Operation::CachedMaintenance,
+                std::time::Instant::now() + std::time::Duration::from_secs(5)
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        assert_eq!(
+            loaded.workspace_identity(),
+            authorization.workspace_identity()
+        );
+        assert!(authorization.authorize(Operation::ModelObtain).is_ok());
+        #[cfg(feature = "semantic-search")]
+        assert!(matches!(
+            resolve_authorized_profile(&authorization, std::time::Instant::now()),
+            Err(ConstellationError::IndexBusy { .. })
+        ));
+        #[cfg(feature = "semantic-search")]
+        assert!(matches!(
+            resolve_authorized_profile_controlled(
+                &authorization,
+                std::time::Instant::now(),
+                &DrainControl::never()
+            )
+            .await,
+            Err(ConstellationError::IndexBusy { .. }),
+        ));
+        #[cfg(feature = "semantic-search")]
+        {
+            let stopped = DrainControl::never();
+            stopped.request_stop();
+            assert!(matches!(
+                resolve_authorized_profile_controlled(
+                    &authorization,
+                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+                    &stopped,
+                )
+                .await,
+                Err(ConstellationError::IndexBusy { .. }),
+            ));
+        }
+        #[cfg(feature = "semantic-search")]
+        assert!(matches!(
+            verify_semantic_readiness(&authorization, std::time::Instant::now()).await,
+            Err(ConstellationError::IndexBusy { .. })
+        ));
+        #[cfg(feature = "semantic-search")]
+        assert!(matches!(
+            settle_managed_semantics(&authorization, std::time::Instant::now()).await,
+            Err(ConstellationError::IndexBusy { .. })
+        ));
+        #[cfg(feature = "semantic-search")]
+        assert!(matches!(
+            settle_semantics(&authorization, std::time::Instant::now()).await,
+            Err(ConstellationError::IndexBusy { .. })
+        ));
+        #[cfg(feature = "semantic-search")]
+        assert!(
+            !resume_existing_vector_repair(
+                &authorization,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                &DrainControl::never(),
+            )
+            .await
+            .unwrap()
+        );
+        #[cfg(feature = "semantic-search")]
+        {
+            let stopped = DrainControl::never();
+            stopped.request_stop();
+            assert!(matches!(
+                resume_existing_vector_repair(
+                    &authorization,
+                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+                    &stopped,
+                )
+                .await,
+                Err(ConstellationError::IndexBusy { .. }),
+            ));
+        }
+        #[cfg(feature = "semantic-search")]
+        {
+            let supervisor = MaintenanceSupervisor::register(&workspace);
+            *supervisor.state.driver_identity.lock().unwrap() =
+                Some(authorization.workspace_identity().to_owned());
+            let target = ReadinessTarget {
+                workspace_identity: authorization.workspace_identity().to_owned(),
+                source_digest: "source".into(),
+                config_digest: "config".into(),
+                profile_id: "profile".into(),
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            assert!(matches!(
+                supervisor.request_ready(authorization.clone(), target.clone(), deadline),
+                Err(ConstellationError::IndexBusy { .. })
+            ));
+            supervisor
+                .state
+                .driver_alive
+                .store(true, std::sync::atomic::Ordering::Release);
+            let lease = ReadinessDriverLease(supervisor.state.clone());
+            let first = supervisor
+                .request_ready(authorization.clone(), target.clone(), deadline)
+                .unwrap();
+            let second = supervisor
+                .request_ready(authorization.clone(), target, deadline)
+                .unwrap();
+            assert!(second.sequence > first.sequence);
+            drop(lease);
+            assert!(matches!(
+                first.wait().await,
+                Err(ConstellationError::IndexBusy { .. })
+            ));
+            assert!(matches!(
+                second.wait().await,
+                Err(ConstellationError::IndexBusy { .. })
+            ));
+            supervisor.unregister();
+        }
+        assert!(authorization.authorize(Operation::LayoutMigration).is_err());
+        assert_eq!(authorization.model_policy().chunk_size(), 2400);
+        assert_eq!(
+            std::fs::read(workspace.join("config.yaml")).unwrap(),
+            config
+        );
+        assert!(!workspace.join("lance").exists());
+        #[cfg(feature = "semantic-search")]
+        {
+            std::fs::create_dir_all(workspace.join("lance/artifacts.lance")).unwrap();
+            let result = settle_semantics(
+                &authorization,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(ConstellationError::IndexProtocolMismatch { .. })
+            ));
+            assert!(workspace.join("lance/artifacts.lance").is_dir());
+            assert!(!workspace.join("lance/CURRENT.json").exists());
+        }
+        assert!(home.join(SEMANTIC_STATE_PARENT).is_dir());
+        assert!(
+            setup_semantic_authority(
+                &workspace,
+                &checkout,
+                std::time::Instant::now() + std::time::Duration::from_secs(5)
+            )
+            .await
+            .is_err()
+        );
+        assert!(!checkout.join(SEMANTIC_STATE_PARENT).exists());
+    }
+
+    #[cfg(all(feature = "tract-engine", unix))]
+    #[tokio::test]
+    async fn semantic_setup_and_load_accept_a_home_ancestor_alias() {
+        use super::super::authority::Operation;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let checkout = base.join("checkout");
+        let home = base.join("home");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        let workspace = crate::workspace::init::init_workspace(&checkout, "fixture").unwrap();
+        let config = std::fs::read(workspace.join("config.yaml")).unwrap();
+        let alias = base.join("alias");
+        symlink(&base, &alias).unwrap();
+        let aliased_home = alias.join("home");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        assert!(
+            load_optional_semantic_authority(
+                &workspace,
+                &aliased_home,
+                Operation::CachedMaintenance,
+                deadline,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(!home.join(SEMANTIC_STATE_PARENT).exists());
+        let setup = setup_semantic_authority(&workspace, &aliased_home, deadline)
+            .await
+            .unwrap();
+        let loaded =
+            load_semantic_authority(&workspace, &aliased_home, Operation::ModelObtain, deadline)
+                .await
+                .unwrap();
+        assert_eq!(setup.workspace_identity(), loaded.workspace_identity());
+        assert!(loaded.authorize(Operation::CachedMaintenance).is_ok());
+        assert!(loaded.authorize(Operation::LayoutMigration).is_err());
+        assert!(home.join(SEMANTIC_STATE_PARENT).is_dir());
+        assert_eq!(
+            std::fs::read(workspace.join("config.yaml")).unwrap(),
+            config
+        );
+        assert!(!workspace.join("lance").exists());
+    }
+
+    #[cfg(all(feature = "tract-engine", unix))]
+    #[tokio::test]
+    async fn semantic_setup_and_load_refuse_unsafe_home_or_state() {
+        use super::super::authority::Operation;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let workspace = base.join("checkout/.forgeplan");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let home = base.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let linked_home = base.join("linked-home");
+        symlink(&home, &linked_home).unwrap();
+        let file_home = base.join("file-home");
+        std::fs::write(&file_home, b"file").unwrap();
+        let writable_home = base.join("writable-home");
+        std::fs::create_dir(&writable_home).unwrap();
+        std::fs::set_permissions(&writable_home, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let checkout = workspace.parent().unwrap();
+        let checkout_home = checkout.join("home");
+        std::fs::create_dir(&checkout_home).unwrap();
+        let linked_checkout = base.join("linked-checkout");
+        symlink(checkout, &linked_checkout).unwrap();
+        let aliased_checkout_home = linked_checkout.join("home");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        for bad_home in [
+            &linked_home,
+            &file_home,
+            &writable_home,
+            &aliased_checkout_home,
+        ] {
+            assert!(
+                setup_semantic_authority(&workspace, bad_home, deadline)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                load_optional_semantic_authority(
+                    &workspace,
+                    bad_home,
+                    Operation::CachedMaintenance,
+                    deadline,
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(!home.join(SEMANTIC_STATE_PARENT).exists());
+        assert!(!writable_home.join(SEMANTIC_STATE_PARENT).exists());
+        assert!(!checkout_home.join(SEMANTIC_STATE_PARENT).exists());
+
+        let foreign_state = base.join("foreign-state");
+        std::fs::create_dir(&foreign_state).unwrap();
+        std::fs::set_permissions(&foreign_state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&foreign_state, home.join(SEMANTIC_STATE_PARENT)).unwrap();
+        assert!(
+            setup_semantic_authority(&workspace, &home, deadline)
+                .await
+                .is_err()
+        );
+        assert!(
+            load_optional_semantic_authority(
+                &workspace,
+                &home,
+                Operation::CachedMaintenance,
+                deadline
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::read_dir(foreign_state).unwrap().count(), 0);
+    }
 
     // -----------------------------------------------------------------------
     // Native-call observation.
@@ -3245,22 +5184,19 @@ mod tests {
         flag.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// The identity an inference engine is reused under must be the whole
-    /// embedding space, not the model name.
+    /// The isolated worker honours its invocation deadline, refuses a profile
+    /// it was not bound to, and joins when idle.
     ///
-    /// The failure this prevents is quiet. A chunk-size edit leaves the model
-    /// name, the repo and the revision untouched and changes only what text
-    /// gets embedded. A key that ignored it would hand the next drain the
-    /// engine loaded for the **old** prefix, and every vector it published
-    /// would be consistent in shape — 1024 unit-length floats — while
-    /// describing text no row's `input_digest` matches.
-    ///
-    /// The other half matters just as much: the same profile twice must produce
-    /// the *same* key, or every pass would reload two gigabytes and the reuse
-    /// the supervisor exists for would never happen.
+    /// Three facts a drain depends on, each asserted against a real worker:
+    /// a deadline that has already passed refuses creation outright
+    /// (`IndexBusy`), so no engine starts outside its invocation's budget; a
+    /// worker with no isolated binding fails verification for any profile, so
+    /// a drain can never publish through a worker opened for something else;
+    /// and an idle worker's shutdown **joins**, so `Joined` still means the
+    /// thread is gone.
     #[cfg(feature = "semantic-search")]
     #[test]
-    fn an_engine_is_reused_only_for_the_same_snapshot_and_the_same_chunk_size() {
+    fn an_expired_deadline_refuses_creation_an_unbound_worker_is_refused_and_shutdown_joins() {
         use crate::constellation::jobs::{
             DEFAULT_MAX_TOKENS, DEFAULT_MODEL_REPO, EmbeddingProfile, ResolvedProfile,
         };
@@ -3291,22 +5227,19 @@ mod tests {
         }
 
         let base = resolved(512, "rev1");
-        assert_eq!(
-            worker_reuse_key(&base),
-            worker_reuse_key(&resolved(512, "rev1")),
-            "the same snapshot and the same chunk size must reuse the engine, or every pass \
-             reloads the model"
+        assert!(matches!(
+            InferenceWorker::spawn_isolated_resolved("bge-m3", &base, std::time::Instant::now()),
+            Err(ConstellationError::IndexBusy { .. })
+        ));
+        let fake = InferenceWorker::spawn_with_engine(|_| Ok(vec![1.0])).unwrap();
+        assert!(
+            fake.verify_isolated_binding(
+                &base.profile,
+                std::time::Instant::now() + std::time::Duration::from_secs(5)
+            )
+            .is_err()
         );
-        assert_ne!(
-            worker_reuse_key(&base),
-            worker_reuse_key(&resolved(4096, "rev1")),
-            "a chunk-size change is a different embedding space and must not reuse the engine"
-        );
-        assert_ne!(
-            worker_reuse_key(&base),
-            worker_reuse_key(&resolved(512, "rev2")),
-            "a moved refs/main must not reuse the engine loaded from the previous revision"
-        );
+        assert!(matches!(fake.shutdown(), Ok(ShutdownOutcome::Joined)));
     }
 
     #[cfg(feature = "semantic-search")]
@@ -3460,8 +5393,8 @@ mod tests {
         }
         assert!(
             worker.is_stopped(),
-            "the failing thread must report itself stopped — a supervisor that cannot see this \
-             will park a dead handle and refuse every submission until the process restarts"
+            "the failing thread must report itself stopped — a caller that cannot see this \
+             holds a dead handle that refuses every submission"
         );
 
         assert_eq!(
@@ -3951,7 +5884,7 @@ mod tests {
             byte_end: section_content.len(),
             heading: Some("Problem".to_string()),
             level: Some(2),
-            content: std::sync::Arc::from(section_content),
+            content: super::super::capture::CapturedText::try_copy_from(section_content).unwrap(),
             input_digest: super::super::jobs::section_input_digest(
                 &tokenizer,
                 &budgets,
@@ -3984,6 +5917,7 @@ mod tests {
             evaluated_at: "2026-10-17T00:00:00.000Z".to_string(),
             source_set_digest: "ss".to_string(),
             config_digest: "cd".to_string(),
+            config_disposition: super::super::capture::ConfigDisposition::Present,
             layout: tokenizer.layout().clone(),
             tokenizer: Some(std::sync::Arc::clone(&tokenizer)),
             body_prefix_chars: super::super::jobs::DEFAULT_BODY_PREFIX_CHARS,
@@ -4027,6 +5961,50 @@ mod tests {
             .or_default()
             .inputs
             .insert("PRD-001#s1".to_string(), durable_job.clone());
+
+        // Generic restart recovery must not dispatch repair-cohort artifact
+        // jobs to the ordinary worker, while unrelated section jobs survive.
+        let mut repairing = manifest.clone();
+        let mut artifact_job = durable_job.clone();
+        artifact_job.canonical_key = "PRD-001".into();
+        artifact_job.captured_input_ref = "repair-1:PRD-001".into();
+        artifact_job.input_digest = "parent-input-digest".into();
+        repairing
+            .pending_jobs
+            .get_mut("PRD-001")
+            .unwrap()
+            .inputs
+            .insert("PRD-001".into(), artifact_job.clone());
+        let baseline = super::super::manifest::CurrentDescriptor::for_manifest(
+            &manifest,
+            1,
+            "generations/gen-1.json",
+            "a".repeat(64),
+            Some("pid"),
+        );
+        repairing.vector_repair_v1 = Some(super::super::manifest::VectorRepairRecord {
+            version: 1,
+            repair_id: "repair-1".into(),
+            baseline,
+            baseline_versions: TableVersions::new(1, 1, 1),
+            state: super::super::manifest::VectorRepairState::Quarantined,
+            members: [(
+                "PRD-001".into(),
+                super::super::manifest::VectorRepairMember {
+                    observed: Default::default(),
+                    state: super::super::manifest::VectorRepairMemberState::Pending,
+                    job_token: Some(artifact_job.captured_input_ref),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        });
+        let (repair_admitted, repair_gaps) =
+            recover_pending(&repairing, &capture, DEFAULT_BODY_PREFIX_CHARS);
+        assert_eq!(repair_admitted.len(), 1);
+        assert_eq!(repair_admitted[0].job, durable_job);
+        assert_eq!(repair_gaps.len(), 1);
+        assert_eq!(repair_gaps[0].0, "PRD-001");
 
         let (admitted, gaps) = recover_pending(&manifest, &capture, DEFAULT_BODY_PREFIX_CHARS);
         assert!(gaps.is_empty(), "a resolvable section job is not a gap");
@@ -4096,7 +6074,8 @@ mod tests {
         let mut changed_capture = capture.clone();
         changed_capture.sections[0] = CapturedSection {
             input_digest: "changed-section-digest".to_string(),
-            content: std::sync::Arc::from("changed section body"),
+            content: super::super::capture::CapturedText::try_copy_from("changed section body")
+                .unwrap(),
             ..section.clone()
         };
         let (admitted, gaps) =
@@ -4263,9 +6242,14 @@ mod tests {
             "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Auth\n---\n\nBody.\n",
         )
         .unwrap();
-        let capability = super::super::facade::MaintainCapability::for_strict_maintenance(
-            tmp.path().canonicalize().unwrap(),
-        );
+        let workspace = tmp.path().canonicalize().unwrap();
+        let root = super::super::source_root::OpenedSourceRoot::open_registered(
+            &workspace,
+            &mut super::super::capture::CaptureBudget::default(),
+        )
+        .unwrap();
+        let capability =
+            super::super::facade::MaintainCapability::from_opened_root(&workspace, root).unwrap();
         super::super::facade::maintain_index(
             &capability,
             super::super::capture::CaptureLimits::default(),
@@ -4276,10 +6260,19 @@ mod tests {
         (tmp, capability)
     }
 
-    /// A profile no real model produces, used only so admission has an
-    /// identity to admit against. No weights are involved.
+    /// Bind the injected worker's profile to the real workspace layout without
+    /// loading model weights.
     #[cfg(all(feature = "semantic-search", feature = "test-helpers"))]
-    fn synthetic_profile() -> super::super::jobs::EmbeddingProfile {
+    async fn synthetic_profile(
+        capability: &super::super::facade::MaintainCapability,
+    ) -> super::super::jobs::EmbeddingProfile {
+        let workspace = capability.workspace();
+        let guard = crate::workspace::lock::acquire_workspace_lock(workspace)
+            .await
+            .unwrap();
+        let captured = super::super::facade::capture_full_workspace_with_permit(workspace, &guard)
+            .await
+            .unwrap();
         super::super::jobs::EmbeddingProfile {
             model_repo: super::super::jobs::DEFAULT_MODEL_REPO.to_string(),
             weights_revision: "test-revision".to_string(),
@@ -4292,14 +6285,11 @@ mod tests {
             normalization: "l2".to_string(),
             query_prefix: String::new(),
             document_prefix: String::new(),
-            body_prefix_chars: 2000,
+            body_prefix_chars: captured.body_prefix_chars,
             max_tokens: 512,
             padding: "none".to_string(),
             truncation: "longest_first".to_string(),
-            // No capture is in play here: this profile exists only to give
-            // admission an identity to admit against, so the layout it claims
-            // is a fixed fixture value rather than a measured one.
-            section_layout_fingerprint: "layout-fixture".to_string(),
+            section_layout_fingerprint: captured.layout.fingerprint(),
         }
     }
 
@@ -4316,7 +6306,7 @@ mod tests {
     async fn a_stop_ends_a_drain_that_is_waiting_on_a_blocked_native_call() {
         use super::super::facade;
         let (_tmp, capability) = published_workspace().await;
-        let profile = synthetic_profile();
+        let profile = synthetic_profile(&capability).await;
         let (engine, entered, release, finished) = BlockingEngine::new();
         let mut worker = InferenceWorker::spawn_with_engine(engine.closure())
             .expect("the test worker must spawn");
@@ -4345,7 +6335,8 @@ mod tests {
                 tokio::select! {
                     biased;
                     entered = entered => {
-                        assert!(entered.is_ok(), "the drain must have submitted a job to the worker");
+                        entered.expect("the entry waiter must finish")
+                            .expect("the encoder must have received an input");
                         control.request_stop();
                     }
                     result = &mut drain => {
@@ -4436,7 +6427,7 @@ mod tests {
                 .is_empty(),
             "startup must discover work that has not been admitted"
         );
-        let profile = synthetic_profile();
+        let profile = synthetic_profile(&capability).await;
         let (engine, entered, release, finished) = BlockingEngine::new();
         let mut worker = InferenceWorker::spawn_with_engine(engine.closure()).unwrap();
         let control = DrainControl::never();
@@ -4462,6 +6453,7 @@ mod tests {
             stop_tx,
             handle,
             control: control.clone(),
+            ready: None,
         };
         tokio::time::timeout(
             std::time::Duration::from_secs(120),
@@ -4517,7 +6509,7 @@ mod tests {
     async fn a_due_control_scan_yields_a_drain_that_is_waiting_on_a_blocked_native_call() {
         use super::super::facade;
         let (_tmp, capability) = published_workspace().await;
-        let profile = synthetic_profile();
+        let profile = synthetic_profile(&capability).await;
         let (engine, entered, release, finished) = BlockingEngine::new();
         let mut worker = InferenceWorker::spawn_with_engine(engine.closure())
             .expect("the test worker must spawn");
@@ -4539,7 +6531,8 @@ mod tests {
                 tokio::select! {
                     biased;
                     entered = entered => {
-                        assert!(entered.is_ok(), "the drain must have submitted a job to the worker");
+                        entered.expect("the entry waiter must finish")
+                            .expect("the encoder must have received an input");
                         // What `run_pass` arms once a pass has run.
                         control.arm_scan(std::time::Instant::now());
                     }
@@ -4642,13 +6635,6 @@ pub use imp::Poll;
 /// that floor if the loop actually wakes up to notice the clock.
 const HOST_TICK: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// How long one capture pass may take before it gives up and reports.
-///
-/// The same bound as [`INFERENCE_SOFT_DEADLINE_MS`] and deliberately the same
-/// *kind* of thing: a bound on how long the host waits, never a cancellation of
-/// the pass itself.
-const PASS_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
-
 /// How long a drain may hold the loop after a pass before the control scan is
 /// owed again.
 ///
@@ -4656,6 +6642,7 @@ const PASS_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 /// supervisor's own clock, not a second one. The drain is therefore bounded by
 /// the *earlier* of "the model is slow" and "the scan is due", and the scan
 /// keeps its period whether or not a model is configured.
+#[cfg(feature = "semantic-search")]
 const SCAN_BOUND: std::time::Duration = std::time::Duration::from_millis(FULL_SCAN_PERIOD_MS);
 
 /// Where a host reports what it did.
@@ -4737,9 +6724,26 @@ pub struct MaintenanceRunner {
     handle: tokio::task::JoinHandle<()>,
     // Also reachable before startup has installed the receiver bridge.
     control: DrainControl,
+    ready: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
 }
 
 impl MaintenanceRunner {
+    /// Wait until watcher setup, startup settle, and the driver loop are live.
+    pub async fn wait_ready(&mut self) -> Result<(), ConstellationError> {
+        let receiver = self
+            .ready
+            .take()
+            .ok_or_else(|| ConstellationError::IndexBusy {
+                detail: "driver readiness has already been consumed".into(),
+            })?;
+        receiver
+            .await
+            .map_err(|_| ConstellationError::IndexBusy {
+                detail: "maintenance driver stopped before startup".into(),
+            })?
+            .map_err(|detail| ConstellationError::IndexBusy { detail })
+    }
+
     /// Ask the host to stop and wait for the task to finish.
     ///
     /// Bounded by what the host's own shutdown is bounded by: the watcher is
@@ -4861,11 +6865,24 @@ impl MaintenanceHost {
             watched,
             sink,
         };
-        // Startup capture. A failure here is reported and the host still
-        // starts: what it may not do is stop the watcher from ever bringing the
-        // index up to date afterwards.
-        if let Err(e) = host.run_pass("startup").await {
-            host.sink.problem(&e.to_string());
+        if let Err(error) = host.run_pass("startup").await {
+            host.supervisor.unregister();
+            return Err(error);
+        }
+        #[cfg(feature = "semantic-search")]
+        {
+            let identity = host
+                .capability
+                .opened_root()?
+                .persistent_identity()
+                .map_err(|error| ConstellationError::SourceUnavailable {
+                    detail: error.to_string(),
+                })?;
+            *host.supervisor.state.driver_identity.lock().map_err(|_| {
+                ConstellationError::Io {
+                    detail: "readiness driver identity lock poisoned".into(),
+                }
+            })? = Some(identity);
         }
         Ok(host)
     }
@@ -4884,8 +6901,28 @@ impl MaintenanceHost {
     pub fn drive(self) -> MaintenanceRunner {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let control = self.control.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
             let mut host = self;
+            #[cfg(feature = "semantic-search")]
+            let _lease = {
+                let state = host.supervisor.state.clone();
+                if state
+                    .driver_alive
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    let _ = ready_tx.send(Err("a readiness driver is already active".into()));
+                    return;
+                }
+                ReadinessDriverLease(state)
+            };
+            let _ = ready_tx.send(Ok(()));
             if let Err(e) = host.run_until(stop_rx).await {
                 host.sink.problem(&e.to_string());
             }
@@ -4898,6 +6935,7 @@ impl MaintenanceHost {
             stop_tx,
             handle,
             control,
+            ready: Some(ready_rx),
         }
     }
 
@@ -4921,32 +6959,10 @@ impl MaintenanceHost {
         capability: super::facade::MaintainCapability,
         sink: ReportSink,
     ) -> Result<MaintenanceRunner, ConstellationError> {
-        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-        let control = DrainControl::never();
-        let host_control = control.clone();
-        let handle = tokio::spawn(async move {
-            let mut host = match Self::start_with_control(capability, sink, host_control).await {
-                Ok(host) => host,
-                Err(e) => {
-                    // Reported, not swallowed: the server still serves reads
-                    // from whatever generation is published, and the operator
-                    // needs to know the index will not be kept current.
-                    eprintln!("maintenance host did not start: {e}");
-                    return;
-                }
-            };
-            if let Err(e) = host.run_until(stop_rx).await {
-                host.sink.problem(&e.to_string());
-            }
-            if let Err(e) = host.shutdown().await {
-                sink.note(&format!("maintenance host did not stop cleanly: {e}"));
-            }
-        });
-        Ok(MaintenanceRunner {
-            stop_tx,
-            handle,
-            control,
-        })
+        let host = Self::start_with_control(capability, sink, DrainControl::never()).await?;
+        let mut runner = host.drive();
+        runner.wait_ready().await?;
+        Ok(runner)
     }
 
     /// Wait for work, then do at most one capture pass.
@@ -5006,14 +7022,23 @@ impl MaintenanceHost {
             // The control is raced in so a stop does not wait for this tick to
             // finish: the pass observes the same flag from inside, and yields
             // within its result poll rather than at the 120 s deadline.
+            let ticket_notification = async {
+                #[cfg(feature = "semantic-search")]
+                self.supervisor.state.ticket_notify.notified().await;
+                #[cfg(not(feature = "semantic-search"))]
+                std::future::pending::<()>().await;
+            };
             tokio::select! {
                 biased;
                 () = self.control.cancelled() => {}
+                () = ticket_notification => {}
                 () = tokio::time::sleep(HOST_TICK) => {}
             }
             if self.control.stop_requested() {
                 break;
             }
+            #[cfg(feature = "semantic-search")]
+            self.service_readiness_tickets().await?;
             if let Err(e) = self.tick().await {
                 self.sink.problem(&e.to_string());
             }
@@ -5024,8 +7049,8 @@ impl MaintenanceHost {
         Ok(())
     }
 
-    /// Stop the host: stop signalling, let the in-flight pass finish,
-    /// unregister, and stop the worker.
+    /// Stop the host: stop signalling, let the in-flight pass finish, and
+    /// unregister.
     ///
     /// # Four orders, all of them load-bearing
     ///
@@ -5039,18 +7064,18 @@ impl MaintenanceHost {
     ///    runtime that is stopping.
     /// 2. **An in-flight pass is awaited before the supervisor unregisters.**
     ///    [`MaintenanceSupervisor::shutdown`] is **synchronous** — it removes
-    ///    the registry entry and shuts the worker down — and treating it as if
-    ///    it were `async` is how "shutdown returned while a pass was still
-    ///    publishing" happens. [`MaintenanceSupervisor::pass_finished`] is the
-    ///    explicit wait for a pass that owns storage commits, so publication
-    ///    ownership is never released underneath one.
-    /// 3. **The registry entry goes before the worker stops.** A concurrent
-    ///    `mark_dirty` cannot hand work to a runtime nobody is driving.
+    ///    the registry entry — and treating it as if it were `async` is how
+    ///    "shutdown returned while a pass was still publishing" happens.
+    ///    [`MaintenanceSupervisor::pass_finished`] is the explicit wait for a
+    ///    pass that owns storage commits, so publication ownership is never
+    ///    released underneath one.
+    /// 3. **The registry entry goes first.** A concurrent `mark_dirty` cannot
+    ///    hand work to a runtime nobody is driving.
     ///
-    /// A native inference call still in flight is **detached**, not waited on —
-    /// the supervisor's `ShutdownOutcome` reports which happened, and a
-    /// detached thread holds no write capability, so its late result cannot be
-    /// published.
+    /// The supervisor owns no worker between drains: each drain spawns its
+    /// isolated worker for that invocation's deadline and cancels and joins
+    /// it before returning, so the supervisor's `ShutdownOutcome` is
+    /// `Joined` and its shutdown never waits on a native call.
     pub async fn shutdown(self) -> Result<(), ConstellationError> {
         // (0). A stop requested here must reach a drain that is already
         // waiting on a native call, or `pass_finished` below would wait out
@@ -5095,6 +7120,98 @@ impl MaintenanceHost {
         }
     }
 
+    #[cfg(feature = "semantic-search")]
+    async fn service_readiness_tickets(&mut self) -> Result<(), ConstellationError> {
+        loop {
+            if self.control.stop_requested() {
+                return Ok(());
+            }
+            let request = self
+                .supervisor
+                .state
+                .tickets
+                .lock()
+                .map_err(|_| ConstellationError::Io {
+                    detail: "readiness queue lock poisoned".into(),
+                })?
+                .pop_front();
+            let Some(request) = request else {
+                return Ok(());
+            };
+            if request.reply.is_closed() {
+                continue;
+            }
+            let result = if std::time::Instant::now() >= request.deadline {
+                Err(ConstellationError::IndexBusy {
+                    detail: "readiness ticket expired".into(),
+                })
+            } else {
+                let _pass = self.supervisor.state.pass_lock.lock().await;
+                let mut target = request.target.clone();
+                loop {
+                    if self.control.stop_requested() {
+                        break Err(ConstellationError::IndexBusy {
+                            detail: "readiness ticket stopped".into(),
+                        });
+                    }
+                    if std::time::Instant::now() >= request.deadline {
+                        break Err(ConstellationError::IndexBusy {
+                            detail: "readiness ticket expired".into(),
+                        });
+                    }
+                    let proof = match settle_semantics_with_control(
+                        &request.authorization,
+                        request.deadline,
+                        &self.control,
+                    )
+                    .await
+                    {
+                        Ok(proof) => proof,
+                        Err(error) => break Err(error),
+                    };
+                    if readiness_matches(&target, &proof) {
+                        break Ok(proof);
+                    }
+                    let capability = request.authorization.maintenance_capability();
+                    let mut budget = super::capture::CaptureBudget::until(request.deadline);
+                    let capture = match super::capture::capture_canonical_census_at_with_budget(
+                        &super::capture::CaptureRequest::new(capability.workspace()),
+                        super::capture::CaptureLimits::default(),
+                        &mut budget,
+                        capability.opened_root()?,
+                    )
+                    .await
+                    {
+                        Ok(capture) if capture.is_complete() => capture,
+                        Ok(_) => {
+                            break Err(ConstellationError::SourceUnavailable {
+                                detail: "readiness ticket recapture is incomplete".into(),
+                            });
+                        }
+                        Err(error) => break Err(error),
+                    };
+                    match proof.matches_capture(&request.authorization, &capture) {
+                        Ok(true) => break Ok(proof),
+                        Ok(false) => {}
+                        Err(error) => break Err(error),
+                    }
+                    target = match semantic_readiness_target_with_control(
+                        &request.authorization,
+                        &capture,
+                        request.deadline,
+                        &self.control,
+                    )
+                    .await
+                    {
+                        Ok(target) => target,
+                        Err(error) => break Err(error),
+                    };
+                }
+            };
+            let _ = request.reply.send(result);
+        }
+    }
+
     /// Watch artifact directories that appeared after startup.
     ///
     /// The set starts as what is already watched, so an unchanged directory is
@@ -5114,63 +7231,814 @@ impl MaintenanceHost {
     /// it reports. A failed pass leaves the published generation untouched, so
     /// the index degrades to stale rather than to torn.
     async fn run_pass(&mut self, trigger_label: &str) -> Result<Tick, ConstellationError> {
-        let pass = self
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(INFERENCE_SOFT_DEADLINE_MS);
+        let pass = match self
             .supervisor
             .capture_pass(
                 &self.capability,
                 super::capture::CaptureLimits::default(),
-                std::time::Instant::now() + PASS_BUDGET,
+                deadline,
             )
-            .await?;
-        if !pass.ran {
-            return Ok(Tick::Idle);
-        }
+            .await
+        {
+            Ok(pass) if pass.ran => pass,
+            Ok(_) => return Ok(Tick::Idle),
+            Err(error) => {
+                self.supervisor
+                    .state
+                    .dirty
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(error);
+            }
+        };
         self.sink.pass(&pass);
         for (key, gap) in &pass.gaps {
             self.sink.gap(key, gap);
         }
-        if pass.declined > 0 {
-            self.sink.note(&format!(
-                "note: {} pending key(s) deferred by the bounded queue; the next full scan \
-                 picks them up",
-                pass.declined
-            ));
-        }
 
-        // Recovery sees only already-admitted jobs. A CLI may have published
-        // changed rows before this host started, leaving no job or signal.
-        // Full scans must therefore check row eligibility too. The shared
-        // drain skips model construction when every row is already current.
-        // Yield when the next control scan is owed, even if inference hangs.
-        self.control
-            .arm_scan(std::time::Instant::now() + SCAN_BOUND);
-        let _ = drain_queue_if_configured(
-            &self.capability,
-            std::time::Instant::now()
-                + std::time::Duration::from_millis(INFERENCE_SOFT_DEADLINE_MS),
-            trigger_label,
-            &self.control,
-        )
-        .await;
-        self.control.disarm_scan();
-        Ok(Tick::Passed)
+        #[cfg(not(feature = "semantic-search"))]
+        {
+            let _ = trigger_label;
+            self.sink.note(
+                "structural index capture completed; semantic vectors remain pending without semantic-search",
+            );
+            Ok(Tick::Passed)
+        }
+        #[cfg(feature = "semantic-search")]
+        {
+            use std::sync::atomic::Ordering;
+
+            let result = async {
+                let home = semantic_user_home()?;
+                let Some(authorization) = load_optional_semantic_authority_for(
+                    self.capability.clone(),
+                    &home,
+                    super::authority::Operation::CachedMaintenance,
+                    deadline,
+                )
+                .await?
+                else {
+                    self.sink
+                        .note("structural index capture completed; semantic vectors remain pending without an existing grant");
+                    return Ok(false);
+                };
+
+                self.control
+                    .arm_scan(std::time::Instant::now() + SCAN_BOUND);
+                settle_semantics_with_control(&authorization, deadline, &self.control).await?;
+                Ok(true)
+            }
+            .await;
+            self.control.disarm_scan();
+            match result {
+                Ok(true) => {
+                    if let Ok(mut last) = self.supervisor.state.last_full_scan.lock() {
+                        *last = Some(std::time::Instant::now());
+                    }
+                    self.sink
+                        .note(&format!("{trigger_label}: semantic readiness verified"));
+                    Ok(Tick::Passed)
+                }
+                Ok(false) => Ok(Tick::Passed),
+                Err(error) => {
+                    self.supervisor.state.dirty.store(true, Ordering::SeqCst);
+                    Err(error)
+                }
+            }
+        }
     }
 }
 
-/// Drain the pending embedding queue **only when** a cached model is
-/// configured and resolvable.
+/// A drain observation is not itself a proof of a fresh semantic view.
+#[derive(Debug)]
+pub enum DrainProgress {
+    NoEligible {
+        profile_id: String,
+        eligibility: super::jobs::EligibilityReport,
+    },
+    Drained(super::facade::EmbeddingQueueOutcome),
+}
+
+/// Resolve a verified cached profile, obtaining its configured model only when
+/// the workspace grant explicitly authorizes model acquisition.
+#[cfg(feature = "semantic-search")]
+pub fn resolve_authorized_profile(
+    authorization: &super::authority::AuthorizedWorkspace,
+    deadline: std::time::Instant,
+) -> Result<super::jobs::ResolvedProfile, ConstellationError> {
+    use super::facade;
+    if std::time::Instant::now() >= deadline {
+        return Err(ConstellationError::IndexBusy {
+            detail: "deadline expired before model resolution".into(),
+        });
+    }
+    authorization
+        .authorize(super::authority::Operation::CachedMaintenance)
+        .map_err(|error| ConstellationError::SourceUnavailable {
+            detail: error.to_string(),
+        })?;
+    let policy = authorization.model_policy();
+    let cache_dir = crate::embed::resolve_cache_dir();
+    match resolve_cached_profile(
+        &cache_dir,
+        policy.repository(),
+        facade::ENGINE_VERSION,
+        policy.chunk_size(),
+        deadline,
+    ) {
+        Ok(profile) => Ok(profile),
+        Err(ConstellationError::ModelUnavailable { .. }) => {
+            authorization
+                .authorize(super::authority::Operation::ModelObtain)
+                .map_err(|error| ConstellationError::ModelUnavailable {
+                    detail: format!("model cache is missing and obtain is not authorized: {error}"),
+                })?;
+            if std::time::Instant::now() >= deadline {
+                return Err(ConstellationError::IndexBusy {
+                    detail: "deadline expired before model obtain".into(),
+                });
+            }
+            crate::embed::obtain_model_until(policy.model(), deadline).map_err(|error| {
+                ConstellationError::ModelUnavailable {
+                    detail: format!("cannot obtain configured model: {error}"),
+                }
+            })?;
+            if std::time::Instant::now() >= deadline {
+                return Err(ConstellationError::IndexBusy {
+                    detail: "deadline expired during model obtain".into(),
+                });
+            }
+            resolve_cached_profile(
+                &cache_dir,
+                policy.repository(),
+                facade::ENGINE_VERSION,
+                policy.chunk_size(),
+                deadline,
+            )
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(feature = "semantic-search")]
+fn resolve_cached_profile(
+    cache: &std::path::Path,
+    repository: &str,
+    engine: &str,
+    body_prefix_chars: usize,
+    deadline: std::time::Instant,
+) -> Result<super::jobs::ResolvedProfile, ConstellationError> {
+    if std::time::Instant::now() >= deadline {
+        return Err(ConstellationError::IndexBusy {
+            detail: "deadline expired before profile verification".into(),
+        });
+    }
+    let control = crate::embed::ModelWorkerControl::new();
+    crate::embed::resolve_profile_controlled(
+        cache,
+        repository,
+        engine,
+        body_prefix_chars,
+        deadline,
+        &control,
+    )
+    .map_err(|error| {
+        if std::time::Instant::now() >= deadline {
+            ConstellationError::IndexBusy {
+                detail: "deadline expired during profile verification".into(),
+            }
+        } else {
+            ConstellationError::ModelUnavailable {
+                detail: format!("cached profile verification failed: {error:#}"),
+            }
+        }
+    })
+}
+
+#[cfg(feature = "semantic-search")]
+pub(crate) async fn await_controlled_model_task<T: Send + 'static>(
+    mut task: tokio::task::JoinHandle<anyhow::Result<T>>,
+    worker: &crate::embed::ModelWorkerControl,
+    drain: &DrainControl,
+    deadline: std::time::Instant,
+    label: &str,
+) -> Result<T, ConstellationError> {
+    struct CancelWorkerOnDrop<'a>(&'a crate::embed::ModelWorkerControl);
+    impl Drop for CancelWorkerOnDrop<'_> {
+        fn drop(&mut self) {
+            if let Err(error) = self.0.cancel_and_reap() {
+                tracing::error!("failed to stop controlled model task on drop: {error}");
+            }
+        }
+    }
+    let _cancel_on_drop = CancelWorkerOnDrop(worker);
+    loop {
+        if let Some(reason) = drain.give_up() {
+            worker
+                .cancel_and_reap()
+                .map_err(|error| ConstellationError::ModelUnavailable {
+                    detail: format!("{label} worker could not be reaped: {error}"),
+                })?;
+            let _ = task.await;
+            return Err(ConstellationError::IndexBusy {
+                detail: format!("{label} interrupted: {}", DrainControl::describe(reason)),
+            });
+        }
+        if std::time::Instant::now() >= deadline {
+            worker
+                .cancel_and_reap()
+                .map_err(|error| ConstellationError::ModelUnavailable {
+                    detail: format!("{label} worker could not be reaped: {error}"),
+                })?;
+            let _ = task.await;
+            return Err(ConstellationError::IndexBusy {
+                detail: format!("{label} deadline expired"),
+            });
+        }
+        tokio::select! {
+            result = &mut task => {
+                if let Some(reason) = drain.give_up() {
+                    worker.cancel_and_reap().map_err(|error| ConstellationError::ModelUnavailable {
+                        detail: format!("{label} worker could not be reaped: {error}"),
+                    })?;
+                    return Err(ConstellationError::IndexBusy {
+                        detail: format!("{label} interrupted: {}", DrainControl::describe(reason)),
+                    });
+                }
+                return match result {
+                    Ok(Ok(value)) if std::time::Instant::now() < deadline => Ok(value),
+                    Ok(Ok(_)) =>
+                        Err(ConstellationError::IndexBusy { detail: format!("{label} result arrived after deadline") }),
+                    Ok(Err(error)) if std::time::Instant::now() >= deadline =>
+                        Err(ConstellationError::IndexBusy { detail: format!("{label} deadline expired: {error}") }),
+                    Ok(Err(error)) =>
+                        Err(ConstellationError::ModelUnavailable { detail: format!("{label} failed: {error:#}") }),
+                    Err(error) =>
+                        Err(ConstellationError::ModelUnavailable { detail: format!("{label} task failed: {error}") }),
+                };
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+    }
+}
+
+/// Resolve or explicitly obtain the authorized profile while the host stop and
+/// control-scan signals remain able to kill and reap the active child.
+#[cfg(feature = "semantic-search")]
+pub async fn resolve_authorized_profile_controlled(
+    authorization: &super::authority::AuthorizedWorkspace,
+    deadline: std::time::Instant,
+    drain: &DrainControl,
+) -> Result<super::jobs::ResolvedProfile, ConstellationError> {
+    use super::facade;
+    authorization
+        .authorize(super::authority::Operation::CachedMaintenance)
+        .map_err(|error| ConstellationError::SourceUnavailable {
+            detail: error.to_string(),
+        })?;
+    let policy = authorization.model_policy();
+    let cache = crate::embed::resolve_cache_dir();
+    let prefix = policy.chunk_size();
+    let engine = facade::ENGINE_VERSION;
+    let resolve = |control: &crate::embed::ModelWorkerControl| {
+        let worker_control = control.clone();
+        let cache = cache.clone();
+        let repository = policy.repository().to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::embed::resolve_profile_controlled(
+                &cache,
+                &repository,
+                engine,
+                prefix,
+                deadline,
+                &worker_control,
+            )
+        })
+    };
+    let profile_control = crate::embed::ModelWorkerControl::new();
+    match await_controlled_model_task(
+        resolve(&profile_control),
+        &profile_control,
+        drain,
+        deadline,
+        "cached profile verification",
+    )
+    .await
+    {
+        Ok(profile) => Ok(profile),
+        Err(ConstellationError::ModelUnavailable { .. }) => {
+            authorization
+                .authorize(super::authority::Operation::ModelObtain)
+                .map_err(|error| ConstellationError::ModelUnavailable {
+                    detail: format!("model cache is missing and obtain is not authorized: {error}"),
+                })?;
+            let obtain_control = crate::embed::ModelWorkerControl::new();
+            let obtain_worker = obtain_control.clone();
+            let model = policy.model().to_owned();
+            let task = tokio::task::spawn_blocking(move || {
+                crate::embed::obtain_model_until_controlled(&model, deadline, &obtain_worker)
+            });
+            await_controlled_model_task(
+                task,
+                &obtain_control,
+                drain,
+                deadline,
+                "authorized model obtain",
+            )
+            .await?;
+            let profile_control = crate::embed::ModelWorkerControl::new();
+            await_controlled_model_task(
+                resolve(&profile_control),
+                &profile_control,
+                drain,
+                deadline,
+                "cached profile verification",
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The exact published generation and profile proven current at verification.
+#[cfg(feature = "semantic-search")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticReadiness {
+    pub generation_id: String,
+    pub profile_id: String,
+    pub(crate) section_layout_fingerprint: String,
+    pub source_set_digest: String,
+    pub workspace_identity: String,
+    pub config_digest: String,
+    pub manifest_sha256: String,
+    pub artifacts_version: u64,
+    pub relations_version: u64,
+    pub sections_version: u64,
+}
+
+/// Verify readiness against confined pinned tables, not queue progress.
+/// Callers must revalidate their read basis after this point.
+#[cfg(feature = "semantic-search")]
+pub async fn verify_semantic_readiness(
+    authorization: &super::authority::AuthorizedWorkspace,
+    deadline: std::time::Instant,
+) -> Result<SemanticReadiness, ConstellationError> {
+    verify_semantic_readiness_with_control(authorization, deadline, &DrainControl::never()).await
+}
+
+#[cfg(feature = "semantic-search")]
+async fn verify_semantic_readiness_with_control(
+    authorization: &super::authority::AuthorizedWorkspace,
+    deadline: std::time::Instant,
+    control: &DrainControl,
+) -> Result<SemanticReadiness, ConstellationError> {
+    use super::capture::{
+        CaptureBudget, CaptureLimits, CaptureRequest, FilesystemSupport,
+        capture_source_at_with_budget,
+    };
+    use super::lance_tables::{ConfinedReadTables, open_table_at_version_confined};
+    use super::publisher::{
+        RootedIndexPublisher, SectionsExpectation, VerificationRequest, verify_confined_pins,
+    };
+    use super::read_backend::{ConfinedReadBackend, ReadStage};
+    use std::sync::Arc;
+    use std::time::Instant;
+    if control.give_up().is_some() {
+        return Err(ConstellationError::IndexBusy {
+            detail: "semantic readiness verification interrupted".into(),
+        });
+    }
+    authorization
+        .authorize(super::authority::Operation::CachedMaintenance)
+        .map_err(|error| ConstellationError::SourceUnavailable {
+            detail: error.to_string(),
+        })?;
+    let resolved = resolve_authorized_profile_controlled(authorization, deadline, control).await?;
+    let profile_id = resolved.profile.profile_id();
+    let capability = authorization.maintenance_capability();
+    let root = capability.opened_root()?;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| ConstellationError::IndexBusy {
+            detail: "semantic readiness verification deadline expired".into(),
+        })?;
+    let owner = RootedIndexPublisher::acquire(root, capability.workspace(), remaining)?;
+    let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+        .await
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+    let (descriptor, manifest) =
+        owner
+            .current()?
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "semantic readiness requires a published generation".into(),
+            })?;
+    let marker = match owner.marker()? {
+        super::storage::IndexProtocolState::Active(marker) => marker,
+        _ => {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "semantic readiness requires an active marker".into(),
+            });
+        }
+    };
+    if marker.checkout_id != descriptor.checkout_id
+        || marker.index_epoch != descriptor.index_epoch
+        || descriptor.profile_id.as_deref() != Some(profile_id.as_str())
+        || !manifest.pending_jobs.is_empty()
+        || manifest
+            .vector_repair_v1
+            .as_ref()
+            .is_some_and(|repair| repair.state != super::manifest::VectorRepairState::Completed)
+    {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "published profile or durable semantic work is incomplete".into(),
+        });
+    }
+    let manifest = Arc::new(manifest);
+    let request =
+        CaptureRequest::new(capability.workspace()).with_published_manifest(manifest.clone());
+    let mut budget = CaptureBudget::until(deadline);
+    let capture = capture_source_at_with_budget(
+        &request,
+        CaptureLimits::default(),
+        &mut budget,
+        root,
+        &descriptor.checkout_id,
+        descriptor.index_epoch,
+        FilesystemSupport::Supported,
+    )
+    .await?;
+    if !capture.is_complete()
+        || capture.config_digest != descriptor.config_digest
+        || capture.source_set_digest != descriptor.source_set_digest
+        || resolved.profile.section_layout_fingerprint != capture.layout.fingerprint()
+        || resolved.profile.body_prefix_chars != capture.body_prefix_chars
+    {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "semantic capture does not match the published profile and generation".into(),
+        });
+    }
+    let index = guard.index_dir().map_err(|error| ConstellationError::Io {
+        detail: error.to_string(),
+    })?;
+    let read_index = index
+        .as_read_dir()
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+    let backend = Arc::new(ConfinedReadBackend::from_index(
+        root,
+        capability.workspace(),
+        &read_index,
+        Arc::new(ReadStage::new(deadline)),
+    )?);
+    let index_path = capability.workspace().join("lance");
+    let versions = manifest.table_versions;
+    let tables = ConfinedReadTables {
+        artifacts: open_table_at_version_confined(
+            &index_path,
+            &marker,
+            "artifacts",
+            versions.artifacts,
+            &backend,
+        )
+        .await?,
+        relations: open_table_at_version_confined(
+            &index_path,
+            &marker,
+            "relations",
+            versions.relations,
+            &backend,
+        )
+        .await?,
+        sections: open_table_at_version_confined(
+            &index_path,
+            &marker,
+            "sections",
+            versions.sections,
+            &backend,
+        )
+        .await?,
+    };
+    let expected: std::collections::BTreeMap<_, _> = capture
+        .entries
+        .iter()
+        .map(|entry| (entry.canonical_key.clone(), entry.source_digest.clone()))
+        .collect();
+    if expected.len() != capture.entries.len() {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "duplicate captured artifact key".into(),
+        });
+    }
+    let mut sections = std::collections::BTreeMap::new();
+    for section in &capture.sections {
+        let digest = expected.get(&section.parent_key).ok_or_else(|| {
+            ConstellationError::IndexGenerationUnavailable {
+                detail: "captured section has no parent".into(),
+            }
+        })?;
+        if sections
+            .insert(section.canonical_key.clone(), digest.clone())
+            .is_some()
+        {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "duplicate captured section key".into(),
+            });
+        }
+    }
+    let section_expectation = SectionsExpectation {
+        version: versions.sections,
+        digests: sections,
+    };
+    verify_confined_pins(
+        &VerificationRequest {
+            index_root: &index_path,
+            marker: &marker,
+            expected_version: versions.artifacts,
+            expected: &expected,
+            expected_relations_version: versions.relations,
+            expected_edges: capture
+                .artifacts
+                .iter()
+                .map(|artifact| artifact.outgoing.len())
+                .sum(),
+            expected_capture: Some(&capture),
+            expected_sections: &section_expectation,
+        },
+        &tables,
+    )
+    .await
+    .map_err(|error| ConstellationError::IndexGenerationUnavailable {
+        detail: format!("semantic pinned verification failed: {error}"),
+    })?;
+    let eligibility = tables.semantic_eligibility(&capture, &profile_id).await?;
+    let (eligible, unknown) = eligibility.outstanding_counts();
+    if eligible != 0
+        || unknown != 0
+        || eligibility.current_keys().len() != capture.entries.len() + capture.sections.len()
+    {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "pinned semantic rows are incomplete or unjudgeable".into(),
+        });
+    }
+    let recheck = capture_source_at_with_budget(
+        &request,
+        CaptureLimits::default(),
+        &mut budget,
+        root,
+        &descriptor.checkout_id,
+        descriptor.index_epoch,
+        FilesystemSupport::Supported,
+    )
+    .await?;
+    let current_profile =
+        resolve_authorized_profile_controlled(authorization, deadline, control).await?;
+    if let Some(reason) = control.give_up() {
+        return Err(ConstellationError::IndexBusy {
+            detail: format!(
+                "semantic readiness verification interrupted: {}",
+                DrainControl::describe(reason)
+            ),
+        });
+    }
+    if !recheck.is_complete()
+        || recheck.source_set_digest != capture.source_set_digest
+        || recheck.config_digest != capture.config_digest
+        || current_profile.profile != resolved.profile
+        || current_profile.snapshot_root != resolved.snapshot_root
+        || current_profile.snapshot_id != resolved.snapshot_id
+        || owner.current()?.as_ref().map(|(current, _)| current) != Some(&descriptor)
+        || owner.marker()?.marker() != Some(&marker)
+    {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "semantic readiness basis changed during verification".into(),
+        });
+    }
+    Ok(SemanticReadiness {
+        generation_id: descriptor.generation_id,
+        profile_id,
+        section_layout_fingerprint: resolved.profile.section_layout_fingerprint,
+        source_set_digest: descriptor.source_set_digest,
+        workspace_identity: authorization.workspace_identity().to_owned(),
+        config_digest: descriptor.config_digest,
+        manifest_sha256: descriptor.manifest_sha256,
+        artifacts_version: versions.artifacts,
+        relations_version: versions.relations,
+        sections_version: versions.sections,
+    })
+}
+
+/// Readiness proof for the selected local index layout.
+#[cfg(feature = "semantic-search")]
+#[derive(Debug, Clone)]
+pub enum SemanticSettle {
+    Managed(SemanticReadiness),
+    LegacyV5(Box<crate::db::store::IdentitySemanticReadiness>),
+}
+
+#[cfg(feature = "semantic-search")]
+impl SemanticSettle {
+    /// Match a fresh held census in the proof's own digest domain.
+    /// Exact published tables are checked separately at selection.
+    pub fn matches_capture(
+        &self,
+        authorization: &super::authority::AuthorizedWorkspace,
+        census: &super::capture::CanonicalSourceCapture,
+    ) -> Result<bool, ConstellationError> {
+        let root = authorization.maintenance_capability().opened_root()?;
+        if !census.is_complete() || !census.matches_root(root) {
+            return Ok(false);
+        }
+        match self {
+            Self::Managed(proof) => {
+                let (config, source) = census.managed_digests(&proof.section_layout_fingerprint);
+                Ok(
+                    proof.workspace_identity == authorization.workspace_identity()
+                        && proof.config_digest == config
+                        && proof.source_set_digest == source,
+                )
+            }
+            Self::LegacyV5(proof) => {
+                if proof.workspace_identity() != authorization.workspace_identity() {
+                    return Ok(false);
+                }
+                proof.matches_capture(census).map_err(|error| {
+                    ConstellationError::SourceUnavailable {
+                        detail: format!("v5 readiness source unavailable: {error}"),
+                    }
+                })
+            }
+        }
+    }
+}
+
+/// Settle the authorized local layout without migrating it. Callers must
+/// recapture using the returned proof and pin its exact versions before reads.
+#[cfg(feature = "semantic-search")]
+pub async fn settle_semantics(
+    authorization: &super::authority::AuthorizedWorkspace,
+    deadline: std::time::Instant,
+) -> Result<SemanticSettle, ConstellationError> {
+    settle_semantics_with_control(authorization, deadline, &DrainControl::never()).await
+}
+
+#[cfg(feature = "semantic-search")]
+async fn settle_semantics_with_control(
+    authorization: &super::authority::AuthorizedWorkspace,
+    deadline: std::time::Instant,
+    control: &DrainControl,
+) -> Result<SemanticSettle, ConstellationError> {
+    use super::capture::CaptureBudget;
+    use super::read_selection::{DerivedIndexClass, classify_derived_index_at};
+    if std::time::Instant::now() >= deadline {
+        return Err(ConstellationError::IndexBusy {
+            detail: "semantic settle deadline expired".into(),
+        });
+    }
+    authorization
+        .authorize(super::authority::Operation::CachedMaintenance)
+        .map_err(|error| ConstellationError::SourceUnavailable {
+            detail: error.to_string(),
+        })?;
+    let capability = authorization.maintenance_capability();
+    let budget = CaptureBudget::until(deadline);
+    let class =
+        classify_derived_index_at(capability.opened_root()?, capability.workspace(), &budget)?;
+    match class {
+        DerivedIndexClass::Managed | DerivedIndexClass::Missing => {
+            settle_managed_semantics_with_control(authorization, deadline, control)
+                .await
+                .map(SemanticSettle::Managed)
+        }
+        DerivedIndexClass::LegacyV5 => {
+            crate::db::store::LanceStore::drain_identity_semantic_backlog_controlled(
+                authorization,
+                deadline,
+                control,
+            )
+            .await
+            .map_err(|error| {
+                if control.give_up().is_some() || std::time::Instant::now() >= deadline {
+                    ConstellationError::IndexBusy {
+                        detail: format!("v5 semantic drain interrupted or expired: {error}"),
+                    }
+                } else {
+                    ConstellationError::SourceUnavailable {
+                        detail: format!("v5 semantic drain failed: {error}"),
+                    }
+                }
+            })?;
+            let proof = crate::db::store::LanceStore::verify_identity_semantic_ready(
+                authorization,
+                deadline,
+            )
+            .await
+            .map_err(|error| ConstellationError::SourceUnavailable {
+                detail: format!("v5 semantic readiness failed: {error}"),
+            })?;
+            Ok(SemanticSettle::LegacyV5(Box::new(proof)))
+        }
+        DerivedIndexClass::LegacyPreV5 => Err(ConstellationError::IndexProtocolMismatch {
+            detail: "pre-v5 legacy index requires separately authorized migration".into(),
+        }),
+    }
+}
+
+/// Settle a caller-verified managed or missing-derived workspace in one
+/// invocation. A v5 workspace must be routed through its own v5 maintainer.
+#[cfg(all(feature = "semantic-search", test))]
+pub(crate) async fn settle_managed_semantics(
+    authorization: &super::authority::AuthorizedWorkspace,
+    deadline: std::time::Instant,
+) -> Result<SemanticReadiness, ConstellationError> {
+    settle_managed_semantics_with_control(authorization, deadline, &DrainControl::never()).await
+}
+
+#[cfg(feature = "semantic-search")]
+async fn settle_managed_semantics_with_control(
+    authorization: &super::authority::AuthorizedWorkspace,
+    deadline: std::time::Instant,
+    control: &DrainControl,
+) -> Result<SemanticReadiness, ConstellationError> {
+    use super::capture::{
+        CaptureBudget, CaptureLimits, CaptureRequest, capture_canonical_census_at_with_budget,
+    };
+    use std::time::{Duration, Instant};
+    if Instant::now() >= deadline {
+        return Err(ConstellationError::IndexBusy {
+            detail: "semantic settle deadline expired".into(),
+        });
+    }
+    authorization
+        .authorize(super::authority::Operation::CachedMaintenance)
+        .map_err(|error| ConstellationError::SourceUnavailable {
+            detail: error.to_string(),
+        })?;
+    let profile = resolve_authorized_profile_controlled(authorization, deadline, control).await?;
+    let capability = authorization.maintenance_capability();
+    loop {
+        if control.give_up().is_some() {
+            return Err(ConstellationError::IndexBusy {
+                detail: "semantic settle interrupted".into(),
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(ConstellationError::IndexBusy {
+                detail: "semantic settle deadline expired".into(),
+            });
+        }
+        let result = async {
+            let census = capture_canonical_census_at_with_budget(
+                &CaptureRequest::new(capability.workspace()),
+                CaptureLimits::default(),
+                &mut CaptureBudget::until(deadline),
+                capability.opened_root()?,
+            )
+            .await?;
+            let policy = super::authority::ModelPolicy::from_capture(&census).map_err(|error| {
+                ConstellationError::SourceUnavailable {
+                    detail: error.to_string(),
+                }
+            })?;
+            if &policy != authorization.model_policy() {
+                return Err(ConstellationError::SourceUnavailable {
+                    detail: "configured model policy changed since authorization".into(),
+                });
+            }
+            super::facade::maintain_index(capability, CaptureLimits::default(), deadline).await?;
+            super::facade::claim_initial_embedding_profile(capability, &profile.profile, deadline)
+                .await?;
+            resume_existing_vector_repair(authorization, deadline, control).await?;
+            drain_queue_if_configured(authorization, deadline, "semantic settle", control).await?;
+            verify_semantic_readiness_with_control(authorization, deadline, control).await
+        }
+        .await;
+        match result {
+            Err(ConstellationError::IndexBusy { .. } | ConstellationError::SourceBusy { .. }) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(ConstellationError::IndexBusy {
+                        detail: "semantic settle deadline expired".into(),
+                    });
+                };
+                if remaining.is_zero() {
+                    return Err(ConstellationError::IndexBusy {
+                        detail: "semantic settle deadline expired".into(),
+                    });
+                }
+                tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Drain the configured embedding queue under a verified local grant.
 ///
-/// This is the "no manual `forgeplan embed`" half of maintenance, and it is
-/// reachable from four places — a [`MaintenanceHost`] pass, the CLI's
-/// post-mutation upkeep, a git hook and a serve tick. They all come through
-/// here so they cannot disagree about what "a model is configured" means.
-///
-/// **Cached snapshot only, on every one of those paths.** A watch event, a
-/// serve tick or a git hook must never pull gigabytes, and a model that is
-/// absent has to stay visibly absent rather than turning every event into a
-/// download attempt. Feature-off or unconfigured is a silent no-op: the queue
-/// drains through binding-predicated completion, so a skipped drain means
-/// pending rows stay pending — visible in the coverage report, never corrupted.
+/// Missing model data may be obtained only when the same grant permits it.
+/// Returned progress is not a fresh-view readiness proof; callers must still
+/// select and verify the actual source/profile basis.
 ///
 /// `label` prefixes the stderr report so `watch`, `serve`, `hook` and
 /// `maintenance` lines are distinguishable.
@@ -5183,149 +8051,165 @@ impl MaintenanceHost {
 /// native call.
 #[cfg(feature = "semantic-search")]
 pub async fn drain_queue_if_configured(
-    capability: &super::facade::MaintainCapability,
+    authorization: &super::authority::AuthorizedWorkspace,
     deadline: std::time::Instant,
     label: &str,
     control: &DrainControl,
-) -> Result<(), ConstellationError> {
-    use super::{facade, jobs, storage};
+) -> Result<DrainProgress, ConstellationError> {
+    use super::facade;
 
-    // The workspace under maintenance, not the process cwd. A background pass
-    // may be serving a workspace the caller never `cd`-ed into, and the cwd's
-    // config would then describe a different project's chunk size — the same
-    // class of bug as resolving a profile for the wrong repository.
-    //
-    // A config that cannot be read is **not** silently replaced with the
-    // default. The default chunk size would resolve a different `profile_id`
-    // than admission uses, so every row would look stale and the drain would
-    // re-embed the corpus into a space nothing else agrees with. Say so and
-    // leave the rows pending, which is the honest state.
+    authorization
+        .authorize(super::authority::Operation::CachedMaintenance)
+        .map_err(|error| ConstellationError::SourceUnavailable {
+            detail: format!("{label}: {error}"),
+        })?;
+    let capability = authorization.maintenance_capability();
     if control.stop_requested() {
-        return Ok(());
+        return Err(ConstellationError::IndexBusy {
+            detail: format!("{label}: queue drain stopped before completion"),
+        });
     }
-    let config = match crate::workspace::load_config(capability.workspace()) {
-        Ok(config) => config,
-        Err(e) => {
-            eprintln!(
-                "{label}: workspace config unreadable — queue skipped, rows stay pending: {e}"
-            );
-            return Ok(());
-        }
-    };
-    let Some(model) = config.embedding.as_ref().map(|e| e.model.clone()) else {
-        return Ok(());
-    };
-    let chunk_size = config
-        .embedding
-        .as_ref()
-        .map(|e| e.chunk_size)
-        .unwrap_or(jobs::DEFAULT_BODY_PREFIX_CHARS);
-    let Some(repo) = crate::embed::resolve_repo(&model) else {
-        eprintln!("{label}: embedding model `{model}` unsupported — queue skipped");
-        return Ok(());
-    };
-    // The profile comes from the cached snapshot's own content, read **once**
-    // and carried alongside the engine that same snapshot opens. A snapshot
-    // that is not cached leaves the rows pending and says so — it never
-    // resolves to a guessed profile.
-    let cache_dir = crate::embed::resolve_cache_dir();
-    let resolved =
-        match jobs::ResolvedProfile::open(&cache_dir, repo, facade::ENGINE_VERSION, chunk_size) {
-            Ok(resolved) => resolved,
-            Err(e) => {
-                eprintln!("{label}: profile for `{model}` unresolved — queue skipped: {e}");
-                return Ok(());
-            }
-        };
+    let model = authorization.model_policy().model();
+    let resolved = resolve_authorized_profile_controlled(authorization, deadline, control).await?;
     let profile = resolved.profile.clone();
-    if storage::read_current(capability.index_root()).is_ok_and(|c| c.is_none()) {
-        eprintln!("{label}: no published generation — queue skipped");
-        return Ok(());
-    }
+    // Admission and readiness inspect the held-root CURRENT under the owner.
 
-    // A periodic scan can owe vectors without durable jobs. Check the same
+    // Check stored eligibility before starting inference.
     // bindings admission uses before loading a model. Admission checks again
     // after model loading because the source may change while no owner is held.
     let eligibility =
-        match facade::tables_eligibility_report(capability, &profile.profile_id()).await {
-            Ok(report) => report,
-            Err(error) => {
-                eprintln!("{label}: eligibility check failed — queue skipped: {error}");
-                return Ok(());
-            }
-        };
+        facade::tables_eligibility_report(capability, &profile.profile_id(), deadline).await?;
     if !eligibility.has_eligible() {
-        for (key, reason) in eligibility.cannot_judge() {
-            eprintln!("{label}: cannot judge embedding eligibility for `{key}`: {reason}");
+        let (_, unjudgeable) = eligibility.outstanding_counts();
+        if unjudgeable > 0 {
+            return Err(ConstellationError::SourceUnavailable {
+                detail: format!(
+                    "{label}: embedding eligibility cannot be judged for {unjudgeable} input(s)"
+                ),
+            });
         }
-        return Ok(());
+        return Ok(DrainProgress::NoEligible {
+            profile_id: profile.profile_id(),
+            eligibility,
+        });
     }
     if control.stop_requested() {
-        return Ok(());
+        return Err(ConstellationError::IndexBusy {
+            detail: format!("{label}: queue drain stopped before completion"),
+        });
     }
 
-    // A live runtime owns the one inference worker for this index and reuses it
-    // across passes. Registering nothing (a git hook, a one-shot CLI pass)
-    // still constructs and joins its own: the difference is a parked engine
-    // versus a fresh one, never a second engine running at once.
+    // A registered supervisor serializes drains. Wait for its current drain or
+    // cooldown within this invocation rather than treating a skip as readiness.
     if let Some(supervisor) = MaintenanceSupervisor::registered(capability.workspace()) {
-        match supervisor
-            .drain_inference(capability, &model, &resolved, deadline, control)
-            .await
-        {
-            Ok(Some(outcome)) => eprintln!(
-                "{label}: queue drained — {} embedded, {} stale, {} failed, {} still eligible",
-                outcome.embedded,
-                outcome.stale_completions,
-                outcome.failed,
-                outcome.after.eligible_keys().len()
-            ),
-            Ok(None) => eprintln!(
-                "{label}: queue drain skipped — the model is in its post-failure cooldown"
-            ),
-            Err(e) => eprintln!("{label}: queue drain failed: {e}"),
+        loop {
+            if let Some(outcome) = supervisor
+                .drain_inference(capability, model, &resolved, deadline, control)
+                .await?
+            {
+                report_drain_outcome(label, &outcome)?;
+                return Ok(DrainProgress::Drained(outcome));
+            }
+            if control.give_up().is_some() {
+                return Err(ConstellationError::IndexBusy {
+                    detail: format!("{label}: semantic drain was interrupted"),
+                });
+            }
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .ok_or_else(|| ConstellationError::IndexBusy {
+                    detail: format!("{label}: semantic drain deadline expired"),
+                })?;
+            if remaining.is_zero() {
+                return Err(ConstellationError::IndexBusy {
+                    detail: format!("{label}: semantic drain deadline expired"),
+                });
+            }
+            tokio::time::sleep(remaining.min(std::time::Duration::from_millis(25))).await;
         }
-        return Ok(());
     }
 
-    let mut worker = match InferenceWorker::spawn_resolved(&model, &resolved) {
-        Ok(worker) => worker,
-        Err(e) => {
-            eprintln!("{label}: embedding model `{model}` unavailable — queue skipped: {e}");
-            return Ok(());
-        }
-    };
+    let mut worker = InferenceWorker::spawn_isolated_resolved(model, &resolved, deadline)?;
     let outcome =
         facade::drain_embedding_queue(capability, &profile, &mut worker, deadline, control).await;
-    let shutdown = worker.shutdown();
-    if matches!(&shutdown, Ok(ShutdownOutcome::Detached)) {
-        eprintln!("{label}: in-flight inference thread detached; native call has not finished");
-    }
-    match (outcome, shutdown) {
-        (Ok(outcome), Ok(_)) => eprintln!(
-            "{label}: queue drained — {} embedded, {} stale, {} failed, {} still eligible",
-            outcome.embedded,
-            outcome.stale_completions,
-            outcome.failed,
-            outcome.after.eligible_keys().len()
-        ),
-        (Err(e), _) => eprintln!("{label}: queue drain failed: {e}"),
-        (Ok(_), Err(e)) => eprintln!("{label}: inference worker did not stop cleanly: {e}"),
+    worker.cancel_and_join()?;
+    let outcome = outcome?;
+    report_drain_outcome(label, &outcome)?;
+    Ok(DrainProgress::Drained(outcome))
+}
+
+#[cfg(feature = "semantic-search")]
+fn report_drain_outcome(
+    label: &str,
+    outcome: &super::facade::EmbeddingQueueOutcome,
+) -> Result<(), ConstellationError> {
+    let (eligible, unjudgeable) = outcome.after.outstanding_counts();
+    eprintln!(
+        "{label}: queue progress — {} embedded, {} stale, {} failed, {} still eligible, {} unjudgeable",
+        outcome.embedded, outcome.stale_completions, outcome.failed, eligible, unjudgeable,
+    );
+    if outcome.failed > 0 || eligible > 0 || unjudgeable > 0 {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: format!("{label}: semantic queue remains incomplete"),
+        });
     }
     Ok(())
 }
 
-/// Feature-off has no embedder and no queue: a no-op that says so once, rather
-/// than an error every maintenance pass would have to handle.
+#[cfg(all(test, feature = "semantic-search"))]
+#[test]
+fn drain_report_refuses_failed_and_unjudgeable_work() {
+    use super::jobs::{Eligibility, EligibilityReport};
+    let mut outcome = super::facade::EmbeddingQueueOutcome {
+        generation_id: "gen-1".into(),
+        profile_id: "profile".into(),
+        before: EligibilityReport::default(),
+        embedded: 0,
+        stale_completions: 0,
+        failed: 0,
+        after: EligibilityReport::default(),
+    };
+    assert!(report_drain_outcome("test", &outcome).is_ok());
+    outcome.failed = 1;
+    assert!(report_drain_outcome("test", &outcome).is_err());
+    outcome.failed = 0;
+    outcome.after.record(
+        "PRD-001",
+        Eligibility::CannotJudge {
+            reason: "missing digest".into(),
+        },
+    );
+    assert!(report_drain_outcome("test", &outcome).is_err());
+    outcome.after.record("PRD-001", Eligibility::Eligible);
+    assert!(report_drain_outcome("test", &outcome).is_err());
+}
+
+/// A feature-off build cannot complete semantic work.
 #[cfg(not(feature = "semantic-search"))]
 pub async fn drain_queue_if_configured(
-    _capability: &super::facade::MaintainCapability,
+    _authorization: &super::authority::AuthorizedWorkspace,
     _deadline: std::time::Instant,
     label: &str,
     _control: &DrainControl,
-) -> Result<(), ConstellationError> {
-    tracing::debug!("{label}: no semantic-search feature in this build — queue not drained");
-    Ok(())
+) -> Result<DrainProgress, ConstellationError> {
+    Err(semantic_build_unavailable(label))
+}
+
+#[cfg(not(feature = "semantic-search"))]
+fn semantic_build_unavailable(label: &str) -> ConstellationError {
+    ConstellationError::ModelUnavailable {
+        detail: format!("{label}: this build has no semantic-search feature"),
+    }
+}
+
+#[cfg(all(test, not(feature = "semantic-search")))]
+#[test]
+fn feature_off_drain_reports_unavailable_instead_of_ready() {
+    let result = semantic_build_unavailable("test");
+    assert!(matches!(
+        result,
+        ConstellationError::ModelUnavailable { .. }
+    ));
 }
 
 /// Watch every artifact directory that exists, and only those.

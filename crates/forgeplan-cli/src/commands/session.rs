@@ -6,7 +6,7 @@ use forgeplan_core::hints::{self, Hint};
 use crate::commands::common;
 
 /// Show current session state.
-pub fn run_status(json: bool) {
+pub fn run_status(json: bool) -> anyhow::Result<()> {
     let session = common::load_session();
 
     if json {
@@ -22,8 +22,8 @@ pub fn run_status(json: bool) {
             "phase_started_at": session.phase_started_at,
             "history_count": session.history.len(),
         });
-        println!("{payload}");
-        return;
+        crate::json_envelope::emit_result(&payload)?;
+        return Ok(());
     }
 
     println!();
@@ -112,6 +112,7 @@ pub fn run_status(json: bool) {
         },
     };
     print!("{}", hints::render_next_action_line(&next_hints));
+    Ok(())
 }
 
 /// Reset session to Idle.

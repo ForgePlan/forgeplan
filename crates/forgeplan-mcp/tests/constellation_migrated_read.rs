@@ -45,6 +45,60 @@ fn legacy_tables(ws: &Path) -> Vec<String> {
         .map(str::to_string)
         .collect()
 }
+fn opened_maintenance_capability(
+    workspace: &Path,
+    deadline: std::time::Instant,
+) -> MaintainCapability {
+    let canonical = workspace.canonicalize().expect("canonical workspace");
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .expect("open fixture source root");
+    MaintainCapability::from_opened_root(canonical, root).expect("bind fixture source root")
+}
+
+fn workspace_snapshot(workspace: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut dirs = vec![workspace.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path.strip_prefix(workspace).unwrap().to_path_buf();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                files.insert(relative, None);
+                dirs.push(path);
+            } else {
+                assert!(kind.is_file(), "unexpected fixture entry: {path:?}");
+                files.insert(relative, Some(std::fs::read(path).unwrap()));
+            }
+        }
+    }
+    files
+}
+
+fn assert_incomplete_capture(
+    result: &common::CallToolEnvelope,
+    workspace: &Path,
+    relative_path: &str,
+) {
+    assert!(result.is_error, "{}", result.raw_text);
+    let body = result.json.as_ref().expect("typed incomplete-census error");
+    assert_eq!(body["error"], "incomplete_capture");
+    assert_eq!(body["code"], "incomplete_capture");
+    assert_eq!(body["input"], "");
+    assert_eq!(body["candidates"], json!([]));
+    assert_eq!(body["candidates_text"], "");
+    assert!(body["_next_action"].is_string());
+    assert!(
+        body["message"].as_str().unwrap().contains(relative_path),
+        "{body}"
+    );
+    assert!(!result.raw_text.contains(workspace.to_str().unwrap()));
+}
 
 fn write_artifact(ws: &Path, dir: &str, name: &str, contents: &str) {
     let path = ws.join(dir).join(name);
@@ -75,14 +129,12 @@ async fn publish_workspace(root: &Path, title_token: &str) -> PathBuf {
         "---\nid: EVID-001\nkind: evidence\nstatus: active\ntitle: Stress run\ndepth: standard\nlinks:\n  - target: PRD-001\n    relation: informs\n---\n\nverdict: supports\ncongruence_level: 3\nevidence_type: measurement\n",
     );
 
-    let capability = MaintainCapability::for_strict_maintenance(
-        ws.canonicalize()
-            .expect("workspace directory canonicalizes"),
-    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let capability = opened_maintenance_capability(&ws, deadline);
     forgeplan_core::constellation::facade::maintain_index(
         &capability,
         CaptureLimits::default(),
-        std::time::Instant::now() + Duration::from_secs(120),
+        deadline,
     )
     .await
     .expect("bootstrap the Constellation index");
@@ -127,6 +179,75 @@ async fn migrated_get_returns_the_capture_and_creates_no_legacy_tables() {
         "a migrated read must not create legacy tables, found {:?}",
         legacy_tables(&ws)
     );
+}
+
+#[tokio::test]
+async fn full_mcp_get_and_list_publish_stale_managed_sources_before_answering() {
+    use forgeplan_core::constellation::{facade, storage};
+
+    let tmp = TempDir::new().unwrap();
+    let ws = publish_workspace(tmp.path(), "before direct edit").await;
+    let lance = ws.join("lance");
+    let initial = storage::read_current(&lance).unwrap().unwrap();
+    let server = server_at(tmp.path()).await;
+    let artifact = ws.join("prds/PRD-001-auth.md");
+    let edited = std::fs::read_to_string(&artifact)
+        .unwrap()
+        .replace("before direct edit", "after direct edit");
+    std::fs::write(&artifact, edited).unwrap();
+
+    let missing = server
+        .call_tool_json("forgeplan_get", json!({"id": "PRD-999"}))
+        .await;
+    assert!(missing.is_error, "{}", missing.raw_text);
+    assert_eq!(storage::read_current(&lance).unwrap().unwrap(), initial);
+
+    let got = server
+        .call_tool_json("forgeplan_get", json!({"id": "PRD-001"}))
+        .await;
+    assert!(
+        got.assert_ok()["body"]
+            .as_str()
+            .unwrap()
+            .contains("after direct edit")
+    );
+    let observed = facade::open_rooted_canonical_read(&ws, CaptureLimits::default())
+        .await
+        .unwrap();
+    assert!(
+        observed.is_persisted(),
+        "get answered without publishing the edited census"
+    );
+    assert_ne!(observed.descriptor(), Some(&initial));
+    drop(observed);
+
+    let after_get = storage::read_current(&lance).unwrap().unwrap();
+    let unchanged = server
+        .call_tool_json("forgeplan_get", json!({"id": "PRD-001"}))
+        .await;
+    unchanged.assert_ok();
+    assert_eq!(storage::read_current(&lance).unwrap().unwrap(), after_get);
+
+    write_artifact(
+        &ws,
+        "notes",
+        "NOTE-001-new.md",
+        "---\nid: NOTE-001\nkind: note\nstatus: draft\ntitle: Local addition\n---\n\nAdded outside MCP.\n",
+    );
+    std::fs::remove_file(artifact).unwrap();
+    let listed = server.call_tool_json("forgeplan_list", json!({})).await;
+    let records = listed.assert_ok()["artifacts"].as_array().unwrap();
+    assert!(records.iter().any(|row| row["id"] == "NOTE-001"));
+    assert!(!records.iter().any(|row| row["id"] == "PRD-001"));
+    let observed = facade::open_rooted_canonical_read(&ws, CaptureLimits::default())
+        .await
+        .unwrap();
+    assert!(
+        observed.is_persisted(),
+        "list answered without publishing additions and removals"
+    );
+    assert_ne!(observed.descriptor(), Some(&after_get));
+    assert!(legacy_tables(&ws).is_empty());
 }
 
 #[tokio::test]
@@ -392,14 +513,12 @@ async fn publish_scored_workspace(root: &Path, superseded_pack: bool) -> PathBuf
         "---\nid: EVID-003\nkind: evidence\nstatus: active\ntitle: External audit\ndepth: standard\nlinks:\n  - target: ADR-001\n    relation: informs\n---\n\n## Structured Fields\n\nverdict: weakens\ncongruence_level: 3\nevidence_type: audit\n",
     );
 
-    let capability = MaintainCapability::for_strict_maintenance(
-        ws.canonicalize()
-            .expect("workspace directory canonicalizes"),
-    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let capability = opened_maintenance_capability(&ws, deadline);
     forgeplan_core::constellation::facade::maintain_index(
         &capability,
         CaptureLimits::default(),
-        std::time::Instant::now() + Duration::from_secs(120),
+        deadline,
     )
     .await
     .expect("bootstrap the Constellation index");
@@ -667,14 +786,23 @@ async fn migrated_get_uses_collision_inventory_but_list_and_search_refuse_it() {
             .is_error
     );
     write_artifact(&ws, "prds", "broken.md", "---\nid: [unclosed\n");
-    let result = server
-        .call_tool_json("forgeplan_get", json!({"id": "PRD-001"}))
-        .await;
-    assert!(
-        result.is_error && result.raw_text.contains("incomplete_capture"),
-        "{}",
-        result.raw_text
-    );
+    let before = workspace_snapshot(&ws);
+    for (tool, args) in [
+        ("forgeplan_get", json!({"id": "PRD-001"})),
+        ("forgeplan_get", json!({"id": "prd-contested"})),
+        ("forgeplan_list", json!({})),
+        (
+            "forgeplan_search",
+            json!({"query": "unique", "mode": "keyword"}),
+        ),
+        ("forgeplan_constellation_get", json!({"key": "PRD-001"})),
+        ("forgeplan_constellation_status", json!({})),
+        ("forgeplan_constellation_search", json!({"query": "unique"})),
+    ] {
+        let result = server.call_tool_json(tool, args).await;
+        assert_incomplete_capture(&result, &ws, "prds/broken.md");
+    }
+    assert_eq!(workspace_snapshot(&ws), before);
 }
 
 #[tokio::test]
@@ -721,36 +849,22 @@ async fn selector_get_checks_managed_index_integrity_before_success_or_absence()
                 }
                 _ => unreachable!(),
             }
-            for selector in ["PRD-001", "PRD-999"] {
+            let damaged = workspace_snapshot(&ws);
+            let mut selectors = vec!["PRD-001", "PRD-999"];
+            if collision {
+                selectors.extend(["PRD-020", "prd-contested"]);
+            }
+            for selector in selectors {
                 let result = server
                     .call_tool_json("forgeplan_get", json!({"id": selector}))
                     .await;
                 assert!(
-                    result.is_error,
-                    "{damage}, collision={collision}, {selector}: {}",
-                    result.raw_text
-                );
-                assert!(
-                    !result.raw_text.contains("not_found"),
+                    result.is_error && result.raw_text.contains("index_generation_unavailable"),
                     "{damage}, collision={collision}, {selector}: {}",
                     result.raw_text
                 );
             }
-            if collision {
-                let result = server
-                    .call_tool_json("forgeplan_get", json!({"id": "prd-contested"}))
-                    .await;
-                assert!(
-                    result.is_error && result.raw_text.contains("conflicting_canonical_key"),
-                    "{}",
-                    result.raw_text
-                );
-                assert!(
-                    result.raw_text.contains("Alpha") && result.raw_text.contains("Beta"),
-                    "{}",
-                    result.raw_text
-                );
-            }
+            assert_eq!(workspace_snapshot(&ws), damaged);
         }
     }
 }
@@ -846,15 +960,15 @@ async fn phase_and_targeted_validate_use_selector_capture_without_partial_writes
     assert!(legacy_tables(&ws).is_empty());
 
     write_artifact(&ws, "prds", "broken.md", "---\nid: [unclosed\n");
+    let incomplete = workspace_snapshot(&ws);
     for tool in ["forgeplan_phase", "forgeplan_validate"] {
-        let result = server.call_tool_json(tool, json!({"id": "NOTE-001"})).await;
-        assert!(
-            result.is_error && result.raw_text.contains("incomplete_capture"),
-            "{tool}: {}",
-            result.raw_text
-        );
+        for selector in ["NOTE-001", "prd-contested", "PRD-030"] {
+            let result = server.call_tool_json(tool, json!({"id": selector})).await;
+            assert_incomplete_capture(&result, &ws, "prds/broken.md");
+        }
     }
     assert_eq!(std::fs::read(state_path).unwrap(), before);
+    assert_eq!(workspace_snapshot(&ws), incomplete);
 }
 
 #[tokio::test]

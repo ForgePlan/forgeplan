@@ -525,6 +525,305 @@ pub fn read_manifest(
     })
 }
 
+/// Index metadata opened and modified relative to a held workspace root.
+/// The caller must separately establish local write authority and owner lock.
+pub(crate) struct RootedIndexStorage {
+    index: super::source_root::WriteDir,
+}
+
+impl RootedIndexStorage {
+    pub(crate) fn open_existing(
+        root: &super::source_root::OpenedSourceRoot,
+        workspace: &Path,
+    ) -> Result<Self, ConstellationError> {
+        if !root.matches_request(workspace) {
+            return Err(ConstellationError::SourceUnavailable {
+                detail: "index metadata root does not match the workspace".into(),
+            });
+        }
+        let parent = root.write_dir().map_err(rooted_metadata_error)?;
+        let index = parent
+            .open_dir(std::ffi::OsStr::new("lance"))
+            .map_err(rooted_metadata_error)?
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "rooted index directory is absent".into(),
+            })?;
+        Ok(Self { index })
+    }
+
+    pub(crate) fn index_identity(
+        &self,
+    ) -> Result<super::source_root::PhysicalIdentity, ConstellationError> {
+        self.index.identity().map_err(rooted_metadata_error)
+    }
+
+    pub(crate) fn legacy_exists(
+        &self,
+        name: &std::ffi::OsStr,
+        directory: bool,
+    ) -> Result<bool, ConstellationError> {
+        if directory {
+            Ok(self
+                .index
+                .open_dir(name)
+                .map_err(rooted_metadata_error)?
+                .is_some())
+        } else {
+            Ok(self
+                .index
+                .open_file(name, false)
+                .map_err(rooted_metadata_error)?
+                .is_some())
+        }
+    }
+
+    pub(crate) fn read_legacy_file(
+        &self,
+        name: &str,
+    ) -> Result<Option<Vec<u8>>, ConstellationError> {
+        rooted_read(&self.index, name)
+    }
+
+    pub(crate) fn archive_legacy(
+        &self,
+        from: &std::ffi::OsStr,
+        to: &std::ffi::OsStr,
+        directory: bool,
+    ) -> Result<(), ConstellationError> {
+        if directory {
+            self.index.rename_dir_to(from, &self.index, to, false)
+        } else {
+            self.index.rename_to(from, &self.index, to, false)
+        }
+        .map_err(rooted_metadata_error)?;
+        self.index.sync().map_err(rooted_metadata_error)
+    }
+
+    pub(crate) fn sync_index(&self) -> Result<(), ConstellationError> {
+        self.index.sync().map_err(rooted_metadata_error)
+    }
+
+    pub(crate) fn read_current(&self) -> Result<Option<CurrentDescriptor>, ConstellationError> {
+        let Some(bytes) = rooted_read(&self.index, CURRENT_FILE_NAME)? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+            ConstellationError::IndexGenerationUnavailable {
+                detail: format!("rooted CURRENT.json does not parse: {error}"),
+            }
+        })
+    }
+
+    pub(crate) fn read_marker(&self) -> Result<IndexProtocolState, ConstellationError> {
+        let Some(directory) = self
+            .index
+            .open_dir(std::ffi::OsStr::new("constellation"))
+            .map_err(rooted_metadata_error)?
+        else {
+            return Ok(IndexProtocolState::Uninitialized);
+        };
+        let Some(bytes) = rooted_read(&directory, "PROTOCOL.json")? else {
+            return Ok(IndexProtocolState::Uninitialized);
+        };
+        let marker: ProtocolMarker = serde_json::from_slice(&bytes).map_err(|error| {
+            ConstellationError::IndexProtocolMismatch {
+                detail: format!("rooted PROTOCOL.json does not parse: {error}"),
+            }
+        })?;
+        marker.validate()?;
+        Ok(match marker.state {
+            BootstrapState::Active => IndexProtocolState::Active(marker),
+            _ => IndexProtocolState::Initializing(marker),
+        })
+    }
+
+    pub(crate) fn write_marker(&self, marker: &ProtocolMarker) -> Result<(), ConstellationError> {
+        marker.validate()?;
+        let bytes = serde_json::to_vec_pretty(marker).map_err(|error| ConstellationError::Io {
+            detail: format!("cannot encode rooted PROTOCOL.json: {error}"),
+        })?;
+        let directory = self
+            .index
+            .create_dir(std::ffi::OsStr::new("constellation"))
+            .map_err(rooted_metadata_error)?;
+        self.index.sync().map_err(rooted_metadata_error)?;
+        rooted_publish(&directory, "PROTOCOL.json", &bytes, RootedMetadata::Marker)
+    }
+
+    pub(crate) fn read_manifest(
+        &self,
+        descriptor: &CurrentDescriptor,
+    ) -> Result<GenerationManifest, ConstellationError> {
+        if descriptor.generation_id.is_empty()
+            || descriptor.manifest_path
+                != format!("{GENERATIONS_DIR}/{}.json", descriptor.generation_id)
+        {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "CURRENT names an invalid generation manifest".into(),
+            });
+        }
+        let directory = self
+            .index
+            .open_dir(std::ffi::OsStr::new(GENERATIONS_DIR))
+            .map_err(rooted_metadata_error)?
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "generation directory is absent".into(),
+            })?;
+        let name = format!("{}.json", descriptor.generation_id);
+        let bytes = rooted_read(&directory, &name)?.ok_or_else(|| {
+            ConstellationError::IndexGenerationUnavailable {
+                detail: "generation manifest is absent".into(),
+            }
+        })?;
+        if sha256_hex(&bytes) != descriptor.manifest_sha256 {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "generation manifest checksum mismatch".into(),
+            });
+        }
+        serde_json::from_slice(&bytes).map_err(|error| {
+            ConstellationError::IndexGenerationUnavailable {
+                detail: format!("generation manifest does not parse: {error}"),
+            }
+        })
+    }
+
+    pub(crate) fn write_manifest(
+        &self,
+        manifest: &GenerationManifest,
+    ) -> Result<String, ConstellationError> {
+        manifest.validate_for_publication()?;
+        let bytes =
+            serde_json::to_vec_pretty(manifest).map_err(|error| ConstellationError::Io {
+                detail: format!("cannot encode generation manifest: {error}"),
+            })?;
+        let dir = self
+            .index
+            .create_dir(std::ffi::OsStr::new(GENERATIONS_DIR))
+            .map_err(rooted_metadata_error)?;
+        self.index.sync().map_err(rooted_metadata_error)?;
+        rooted_publish(
+            &dir,
+            &format!("{}.json", manifest.generation_id),
+            &bytes,
+            RootedMetadata::Manifest,
+        )?;
+        Ok(sha256_hex(&bytes))
+    }
+
+    pub(crate) fn publish_current(
+        &self,
+        descriptor: &CurrentDescriptor,
+    ) -> Result<(), ConstellationError> {
+        let bytes =
+            serde_json::to_vec_pretty(descriptor).map_err(|error| ConstellationError::Io {
+                detail: format!("cannot encode CURRENT.json: {error}"),
+            })?;
+        rooted_publish(
+            &self.index,
+            CURRENT_FILE_NAME,
+            &bytes,
+            RootedMetadata::Current,
+        )
+    }
+}
+
+fn rooted_metadata_error(error: std::io::Error) -> ConstellationError {
+    ConstellationError::Io {
+        detail: format!("rooted index metadata: {error}"),
+    }
+}
+
+fn rooted_read(
+    dir: &super::source_root::WriteDir,
+    name: &str,
+) -> Result<Option<Vec<u8>>, ConstellationError> {
+    use std::io::Read;
+    let Some(mut file) = dir
+        .open_file(std::ffi::OsStr::new(name), false)
+        .map_err(rooted_metadata_error)?
+    else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(rooted_metadata_error)?;
+    Ok(Some(bytes))
+}
+
+enum RootedMetadata {
+    Marker,
+    Manifest,
+    Current,
+}
+
+fn rooted_publish(
+    dir: &super::source_root::WriteDir,
+    name: &str,
+    bytes: &[u8],
+    metadata: RootedMetadata,
+) -> Result<(), ConstellationError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let visibility_point = matches!(metadata, RootedMetadata::Current);
+    let immutable = matches!(metadata, RootedMetadata::Manifest);
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let stage_name = format!(
+        ".forgeplan-stage-{}-{}",
+        std::process::id(),
+        NONCE.fetch_add(1, Ordering::Relaxed)
+    );
+    let stage = dir
+        .create_dir_new(std::ffi::OsStr::new(&stage_name))
+        .map_err(rooted_metadata_error)?;
+    let result = (|| {
+        let mut file = stage
+            .create_file_new(std::ffi::OsStr::new("object"))
+            .map_err(rooted_metadata_error)?;
+        file.write_all(bytes).map_err(rooted_metadata_error)?;
+        if immutable {
+            super::fault_barrier_if_selected("before_manifest_sync");
+        }
+        file.sync_all().map_err(rooted_metadata_error)?;
+        drop(file);
+        stage.sync().map_err(rooted_metadata_error)?;
+        if visibility_point {
+            super::fault_barrier_if_selected("before_current_replace");
+        }
+        stage
+            .rename_to(
+                std::ffi::OsStr::new("object"),
+                dir,
+                std::ffi::OsStr::new(name),
+                !immutable,
+            )
+            .map_err(rooted_metadata_error)?;
+        if visibility_point {
+            super::fault_barrier_if_selected("after_current_replace");
+        }
+        dir.sync().map_err(|error| {
+            if visibility_point {
+                ConstellationError::PublicationUncertain {
+                    detail: format!(
+                        "rooted CURRENT is visible but its directory sync failed: {error}"
+                    ),
+                }
+            } else {
+                rooted_metadata_error(error)
+            }
+        })
+    })();
+    if let Err(error) = stage.remove_file(std::ffi::OsStr::new("object"))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, "cannot remove rooted metadata staging file");
+    }
+    drop(stage);
+    if let Err(error) = dir.remove_dir(std::ffi::OsStr::new(&stage_name)) {
+        tracing::warn!(%error, "cannot remove rooted metadata staging directory");
+    }
+    result
+}
+
 // ===========================================================================
 // Pinned reads — a shared OS lock on the manifest file itself
 //
@@ -851,6 +1150,8 @@ pub(crate) fn write_generation_manifest(
     manifest: &GenerationManifest,
     platform: &dyn PlatformDurability,
 ) -> Result<String, ConstellationError> {
+    manifest.validate_pending_jobs()?;
+    manifest.validate_vector_repair()?;
     let dir = index_root.join(GENERATIONS_DIR);
     platform.ensure_dir(&dir)?;
     let bytes = serde_json::to_vec_pretty(manifest).map_err(|e| ConstellationError::Io {
@@ -1064,6 +1365,95 @@ mod tests {
     use super::*;
     use crate::constellation::manifest::BootstrapState;
     use tempfile::TempDir;
+
+    #[test]
+    fn rooted_metadata_replaces_current_but_never_replaces_immutable_files() {
+        use super::super::capture::CaptureBudget;
+        use super::super::source_root::OpenedSourceRoot;
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir_all(workspace.join("lance")).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let storage = RootedIndexStorage::open_existing(&root, &workspace).unwrap();
+        assert!(matches!(
+            storage.read_marker().unwrap(),
+            IndexProtocolState::Uninitialized
+        ));
+        let initial = ProtocolMarker::initializing(3, "local-test", 1);
+        storage.write_marker(&initial).unwrap();
+        assert!(matches!(
+            storage.read_marker().unwrap(),
+            IndexProtocolState::Initializing(_)
+        ));
+        storage.write_marker(&marker()).unwrap();
+        assert!(matches!(
+            storage.read_marker().unwrap(),
+            IndexProtocolState::Active(_)
+        ));
+        rooted_publish(
+            &storage.index,
+            "test.json",
+            b"first",
+            RootedMetadata::Manifest,
+        )
+        .unwrap();
+        assert!(
+            rooted_publish(
+                &storage.index,
+                "test.json",
+                b"second",
+                RootedMetadata::Manifest
+            )
+            .is_err()
+        );
+        assert_eq!(
+            rooted_read(&storage.index, "test.json").unwrap().unwrap(),
+            b"first"
+        );
+        rooted_publish(
+            &storage.index,
+            "test.json",
+            b"second",
+            RootedMetadata::Current,
+        )
+        .unwrap();
+        assert_eq!(
+            rooted_read(&storage.index, "test.json").unwrap().unwrap(),
+            b"second"
+        );
+        let live = std::ffi::OsStr::new("test.json");
+        let backup = std::ffi::OsStr::new("test.backup");
+        assert!(storage.legacy_exists(live, false).unwrap());
+        assert_eq!(
+            storage.read_legacy_file("test.json").unwrap().unwrap(),
+            b"second"
+        );
+        storage.archive_legacy(live, backup, false).unwrap();
+        assert!(!storage.legacy_exists(live, false).unwrap());
+        assert!(storage.legacy_exists(backup, false).unwrap());
+        rooted_publish(
+            &storage.index,
+            "test.json",
+            b"new",
+            RootedMetadata::Manifest,
+        )
+        .unwrap();
+        assert!(storage.archive_legacy(live, backup, false).is_err());
+        assert_eq!(
+            storage.read_legacy_file("test.backup").unwrap().unwrap(),
+            b"second"
+        );
+        assert!(
+            rooted_publish(
+                &storage.index,
+                "../escape",
+                b"bad",
+                RootedMetadata::Manifest
+            )
+            .is_err()
+        );
+    }
 
     fn marker() -> ProtocolMarker {
         ProtocolMarker {

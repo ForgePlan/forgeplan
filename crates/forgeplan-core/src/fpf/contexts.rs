@@ -226,6 +226,131 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn rooted_context_refuses_ambiguous_display_alias() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join(".forgeplan");
+        for directory in crate::workspace::ARTIFACT_DIRS {
+            std::fs::create_dir_all(ws.join(directory)).unwrap();
+        }
+        for (file, slug) in [("first.md", "prd-first"), ("second.md", "prd-second")] {
+            std::fs::write(ws.join("prds").join(file), format!(
+                "---\nid: PRD-001\nslug: {slug}\nkind: prd\ntitle: {slug}\nstatus: draft\n---\n\nbody\n"
+            )).unwrap();
+        }
+        let basis = crate::constellation::facade::open_rooted_canonical_read(
+            &ws,
+            crate::constellation::capture::CaptureLimits::default(),
+        )
+        .await
+        .unwrap();
+        let read = WorkspaceRead::from_rooted_basis(std::sync::Arc::new(basis)).unwrap();
+        let resolution = read.resolve_artifact("PRD-001").unwrap_err();
+        let crate::artifact::canonical_key::ResolveError::Ambiguous { input, candidates } =
+            resolution
+        else {
+            panic!("the shared display alias must remain ambiguous");
+        };
+        assert_eq!(input, "PRD-001");
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| (
+                    candidate.canonical_key.as_str(),
+                    candidate.relative_path.as_path()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("prd-first", std::path::Path::new("prds/first.md")),
+                ("prd-second", std::path::Path::new("prds/second.md")),
+            ]
+        );
+        let error = detect_for_artifact_captured(&read, "PRD-001")
+            .await
+            .unwrap_err();
+        let propagated = error
+            .downcast_ref::<crate::artifact::canonical_key::ResolveError>()
+            .unwrap();
+        assert_eq!(
+            propagated,
+            &crate::artifact::canonical_key::ResolveError::Ambiguous {
+                input: "PRD-001".into(),
+                candidates,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn rooted_context_uses_one_capture_after_source_changes() {
+        use std::sync::Arc;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join(".forgeplan");
+        for directory in crate::workspace::ARTIFACT_DIRS {
+            std::fs::create_dir_all(ws.join(directory)).unwrap();
+        }
+        let first = ws.join("prds/first.md");
+        std::fs::write(&first, "---\nid: PRD-001\nkind: prd\ntitle: First\nstatus: draft\ncustom_check: retained\nlinks:\n  - target: PRD-002\n    relation: based_on\n---\n\nFirst body\n").unwrap();
+        std::fs::write(
+            ws.join("prds/second.md"),
+            "---\nid: PRD-002\nkind: prd\ntitle: Second\nstatus: draft\n---\n\nSecond body\n",
+        )
+        .unwrap();
+        let basis = crate::constellation::facade::open_rooted_canonical_read(
+            &ws,
+            crate::constellation::capture::CaptureLimits::default(),
+        )
+        .await
+        .unwrap();
+        let basis = Arc::new(basis);
+        let guard = crate::workspace::lock::WorkspaceReadAdmission::Rooted(basis.clone());
+        assert!(
+            crate::workspace::lock::WorkspaceReadPermit::matches_workspace(&guard, &ws).is_err()
+        );
+        let read = WorkspaceRead::from_rooted_basis(basis).unwrap();
+        assert_eq!(
+            read.captured_frontmatter("PRD-001")
+                .unwrap()
+                .get("custom_check")
+                .and_then(serde_yaml::Value::as_str),
+            Some("retained")
+        );
+        assert_eq!(
+            read.frontmatter_map_with_links(read.get_record("PRD-001").unwrap())
+                .get("custom_check")
+                .and_then(serde_yaml::Value::as_str),
+            Some("retained")
+        );
+        std::fs::write(
+            &first,
+            "---\nid: PRD-001\nkind: prd\ntitle: Changed\nstatus: draft\n---\n\nChanged body\n",
+        )
+        .unwrap();
+        let old = detect_for_artifact_captured(&read, "PRD-001")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.1, 2);
+        assert_eq!(read.get_record("PRD-001").unwrap().title, "First");
+        let basis = crate::constellation::facade::open_rooted_canonical_read(
+            &ws,
+            crate::constellation::capture::CaptureLimits::default(),
+        )
+        .await
+        .unwrap();
+        let fresh = WorkspaceRead::from_rooted_basis(Arc::new(basis)).unwrap();
+        assert_eq!(
+            detect_for_artifact_captured(&fresh, "PRD-001")
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            "Unlinked"
+        );
+        assert_eq!(fresh.get_record("PRD-001").unwrap().title, "Changed");
+        assert!(!ws.join("lance").exists());
+        assert!(!ws.join(".lock").exists());
+    }
+
+    #[tokio::test]
     async fn captured_artifact_context_matches_legacy_graph_and_unlinked_members() {
         use crate::db::store::{LanceStore, NewArtifact};
 

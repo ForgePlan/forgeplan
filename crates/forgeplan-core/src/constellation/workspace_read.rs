@@ -57,8 +57,33 @@ use crate::graph::knowledge::{ArtifactNode, KnowledgeGraph};
 use crate::scoring::evidence::parse_evidence_from_record;
 use crate::scoring::reff;
 
-use super::capture::{CapturedSourceView, ParsedArtifact};
+use super::capture::{CapturedSourceView, Coverage, ParsedArtifact, UnusableSource};
 use super::view::ReadView;
+
+/// Describe incomplete coverage using only sanitized, workspace-relative diagnostics.
+pub fn incomplete_capture_message(coverage: Coverage, unusable: &[UnusableSource]) -> String {
+    let mut message = format!(
+        "canonical source capture is incomplete: {} of {} enumerated paths produced no current row ({} invalid, {} unavailable, {} excluded)",
+        coverage.expected.saturating_sub(coverage.read),
+        coverage.expected,
+        coverage.invalid,
+        coverage.unavailable,
+        coverage.excluded,
+    );
+    if let Some((first, rest)) = unusable.split_first() {
+        message.push_str("; unusable: ");
+        message.push_str(&crate::artifact::sanitize::sanitize_for_hint(
+            &first.relative_path,
+        ));
+        for source in rest {
+            message.push_str(", ");
+            message.push_str(&crate::artifact::sanitize::sanitize_for_hint(
+                &source.relative_path,
+            ));
+        }
+    }
+    message
+}
 
 /// What a declared relation target turned out to name.
 ///
@@ -123,8 +148,9 @@ impl Edge {
 pub struct WorkspaceRead {
     workspace: PathBuf,
     index_root: PathBuf,
-    view: ReadView,
-    captured: Arc<CapturedSourceView>,
+    view: Option<ReadView>,
+    captured: Option<Arc<CapturedSourceView>>,
+    rooted: Option<Arc<super::read_selection::SelectedSourceBasis>>,
     /// Every captured document, sorted by display id then canonical key — the
     /// store's `list_records` order, made total.
     records: Vec<ArtifactRecord>,
@@ -173,6 +199,22 @@ impl SelectedWorkspaceRead {
             .expect("resolved unique artifact is present in the same capture")
     }
 
+    /// Return this captured record with the same recursive R_eff used by score.
+    pub async fn record_with_assurance(&self) -> anyhow::Result<ArtifactRecord> {
+        let mut record = self.record().clone();
+        record.r_eff_score = reff::assurance_report_captured(&self.canonical_key, &self.read)
+            .await?
+            .r_eff;
+        Ok(record)
+    }
+
+    /// The complete frontmatter observed for this selection, including unknown keys.
+    pub fn captured_frontmatter(&self) -> &crate::artifact::frontmatter::Frontmatter {
+        self.read
+            .captured_frontmatter(&self.canonical_key)
+            .expect("resolved unique artifact is present in the same capture")
+    }
+
     /// Validation projection for the selected artifact, from the same capture.
     pub fn frontmatter_map_with_links(&self) -> BTreeMap<String, serde_yaml::Value> {
         self.read.frontmatter_map_with_links(self.record())
@@ -180,7 +222,7 @@ impl SelectedWorkspaceRead {
 
     /// Whether this capture is a complete ordinary corpus, not diagnostic-only.
     pub fn is_complete_capture(&self) -> bool {
-        self.read.captured().confirmed && self.read.captured().is_complete()
+        self.read.is_complete_capture()
     }
 
     pub fn relations(&self) -> Vec<(String, String)> {
@@ -207,10 +249,7 @@ impl SelectedWorkspaceRead {
         self.read.is_persisted()
     }
     pub fn generation_id(&self) -> Option<&str> {
-        self.read
-            .view()
-            .descriptor()
-            .map(|descriptor| descriptor.generation_id.as_str())
+        self.read.generation_id()
     }
 }
 
@@ -325,8 +364,9 @@ impl WorkspaceRead {
         Self {
             workspace,
             index_root,
-            view,
-            captured,
+            view: Some(view),
+            captured: Some(captured),
+            rooted: None,
             records,
             by_key,
             by_alias,
@@ -334,6 +374,107 @@ impl WorkspaceRead {
             incoming,
             candidates,
         }
+    }
+
+    /// Build a graph and record projection from the exact rooted census.
+    pub fn from_rooted_basis(
+        basis: Arc<super::read_selection::SelectedSourceBasis>,
+    ) -> Result<Self, super::ConstellationError> {
+        if let Some(error) = basis.config_error() {
+            return Err(super::ConstellationError::SourceUnavailable {
+                detail: format!("captured configuration is invalid: {error}"),
+            });
+        }
+        let census = basis.census();
+        let workspace = census.workspace().to_path_buf();
+        let index_root = workspace.join(super::facade::MaintainCapability::INDEX_DIR);
+        let mut entries: Vec<_> = census
+            .artifacts()
+            .iter()
+            .map(|artifact| {
+                (
+                    record_from_canonical(artifact),
+                    ArtifactCandidate {
+                        canonical_key: artifact.canonical_key.clone(),
+                        display_id: artifact.display_id.clone(),
+                        title: artifact.title.clone(),
+                        relative_path: PathBuf::from(&artifact.relative_path),
+                    },
+                )
+            })
+            .collect();
+        entries.sort_by(|(left, _), (right, _)| {
+            left.id
+                .cmp(&right.id)
+                .then_with(|| left.canonical_key.cmp(&right.canonical_key))
+        });
+        let (mut records, mut candidates): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+        candidates.extend(
+            census
+                .conflict_artifacts()
+                .iter()
+                .map(|artifact| ArtifactCandidate {
+                    canonical_key: artifact.canonical_key.clone(),
+                    display_id: artifact.display_id.clone(),
+                    title: artifact.title.clone(),
+                    relative_path: PathBuf::from(&artifact.relative_path),
+                }),
+        );
+        let mut by_key = HashMap::with_capacity(records.len());
+        let mut by_alias: HashMap<String, Vec<usize>> = HashMap::with_capacity(records.len());
+        for (index, record) in records.iter().enumerate() {
+            by_key.insert(record.canonical_key.clone(), index);
+            by_alias
+                .entry(record.id.to_ascii_lowercase())
+                .or_default()
+                .push(index);
+        }
+        let mut outgoing = BTreeMap::new();
+        let mut incoming: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let mut resolved_targets: HashMap<String, EdgeTarget> = HashMap::new();
+        for artifact in census.artifacts() {
+            let mut edges = Vec::with_capacity(artifact.outgoing.len());
+            for edge in &artifact.outgoing {
+                let target = resolved_targets
+                    .entry(edge.target.clone())
+                    .or_insert_with(|| resolve_edge_target(&candidates, &edge.target))
+                    .clone();
+                if let EdgeTarget::Key(key) = &target {
+                    incoming
+                        .entry(key.clone())
+                        .or_default()
+                        .push((artifact.canonical_key.clone(), edge.relation.clone()));
+                }
+                edges.push(Edge {
+                    declared: edge.target.clone(),
+                    relation: edge.relation.clone(),
+                    target,
+                });
+            }
+            outgoing.insert(artifact.canonical_key.clone(), edges);
+        }
+        for sources in incoming.values_mut() {
+            sources.sort();
+        }
+        let scores = compute_r_eff_scores(&records, &outgoing, &incoming);
+        for record in &mut records {
+            if let Some(score) = scores.get(&record.canonical_key) {
+                record.r_eff_score = *score;
+            }
+        }
+        Ok(Self {
+            workspace,
+            index_root,
+            view: None,
+            captured: None,
+            rooted: Some(basis),
+            records,
+            by_key,
+            by_alias,
+            outgoing,
+            incoming,
+            candidates,
+        })
     }
 
     /// The `.forgeplan/` directory this view was captured from.
@@ -348,28 +489,100 @@ impl WorkspaceRead {
 
     /// The view this adapter serves: persisted (published generation) or
     /// ephemeral (confirmed capture).
-    pub fn view(&self) -> &ReadView {
-        &self.view
+    pub fn view(&self) -> Option<&ReadView> {
+        self.view.as_ref()
     }
 
     /// The capture every record, edge and body byte here came from.
-    pub fn captured(&self) -> &CapturedSourceView {
-        &self.captured
+    pub fn captured(&self) -> Option<&CapturedSourceView> {
+        self.captured.as_deref()
+    }
+
+    /// Return original frontmatter from this read's capture, not a record projection.
+    pub fn captured_frontmatter(
+        &self,
+        canonical_key: &str,
+    ) -> Option<&crate::artifact::frontmatter::Frontmatter> {
+        if let Some(rooted) = &self.rooted {
+            rooted
+                .census()
+                .artifact(canonical_key)
+                .map(|artifact| &artifact.frontmatter)
+        } else {
+            self.captured
+                .as_ref()?
+                .artifact(canonical_key)
+                .map(|artifact| &artifact.frontmatter)
+        }
+    }
+
+    pub fn rooted_basis(&self) -> Option<&super::read_selection::SelectedSourceBasis> {
+        self.rooted.as_deref()
+    }
+
+    pub fn select_artifact(
+        self,
+        input: &str,
+    ) -> Result<Option<SelectedWorkspaceRead>, ResolveError> {
+        let selected = self.resolve_artifact(input)?;
+        Ok(selected
+            .map(|resolved| SelectedWorkspaceRead::new(self, resolved.identity.canonical_key)))
+    }
+
+    pub fn is_complete_capture(&self) -> bool {
+        match (&self.rooted, &self.captured) {
+            (Some(rooted), _) => rooted.census().is_complete(),
+            (_, Some(captured)) => captured.confirmed && captured.is_complete(),
+            _ => false,
+        }
+    }
+
+    pub fn generation_id(&self) -> Option<&str> {
+        if let Some(rooted) = &self.rooted {
+            rooted
+                .is_persisted()
+                .then(|| rooted.descriptor().map(|d| d.generation_id.as_str()))
+                .flatten()
+        } else {
+            self.view
+                .as_ref()?
+                .descriptor()
+                .map(|d| d.generation_id.as_str())
+        }
     }
 
     /// Whether a published generation backs this view.
     pub fn is_persisted(&self) -> bool {
-        self.view.is_persisted()
+        self.rooted
+            .as_ref()
+            .map(|basis| basis.is_persisted())
+            .unwrap_or_else(|| self.view.as_ref().is_some_and(ReadView::is_persisted))
     }
 
     /// Stable identity of the snapshot this view answers from.
     pub fn snapshot_id(&self) -> &str {
-        self.view.snapshot_id()
+        self.rooted
+            .as_ref()
+            .map(|basis| basis.census().source_set_digest())
+            .unwrap_or_else(|| {
+                self.view
+                    .as_ref()
+                    .expect("legacy view exists")
+                    .snapshot_id()
+            })
     }
 
     /// Digest of the source set behind this view.
     pub fn source_set_digest(&self) -> &str {
-        self.view.source_set_digest()
+        self.rooted
+            .as_ref()
+            .map(|basis| basis.census().source_set_digest())
+            .unwrap_or_else(|| {
+                self.view
+                    .as_ref()
+                    .expect("legacy view exists")
+                    .source_set_digest()
+            })
     }
 
     /// Every record, sorted by display id then canonical key.
@@ -490,7 +703,16 @@ impl WorkspaceRead {
     /// A partial document set answers nothing: a read that could not see every
     /// document cannot say which of them a name belongs to.
     pub fn resolve_artifact(&self, input: &str) -> Result<Option<ResolvedArtifact>, ResolveError> {
-        if !self.captured.is_complete() && self.captured.diagnostic_inventory().is_none() {
+        let invalid = match (&self.rooted, &self.captured) {
+            (Some(rooted), _) => {
+                !rooted.census().is_complete() && rooted.census().diagnostic_inventory().is_none()
+            }
+            (_, Some(captured)) => {
+                !captured.is_complete() && captured.diagnostic_inventory().is_none()
+            }
+            _ => true,
+        };
+        if invalid {
             return Err(ResolveError::IncompleteCapture {
                 message: self.incomplete_capture_message(),
             });
@@ -511,26 +733,14 @@ impl WorkspaceRead {
     /// Workspace-relative paths only: an absolute path never leaves this
     /// adapter.
     fn incomplete_capture_message(&self) -> String {
-        let coverage = &self.captured.coverage;
-        let mut message = format!(
-            "canonical source capture is incomplete: {} of {} enumerated paths produced no current row ({} invalid, {} unavailable, {} excluded)",
-            coverage.expected.saturating_sub(coverage.read),
-            coverage.expected,
-            coverage.invalid,
-            coverage.unavailable,
-            coverage.excluded,
-        );
-        let unusable: Vec<&str> = self
-            .captured
-            .unusable
-            .iter()
-            .map(|source| source.relative_path.as_str())
-            .collect();
-        if !unusable.is_empty() {
-            message.push_str("; unusable: ");
-            message.push_str(&unusable.join(", "));
-        }
-        message
+        let (coverage, unusable) = if let Some(rooted) = &self.rooted {
+            (rooted.census().coverage(), rooted.census().unusable())
+        } else if let Some(captured) = &self.captured {
+            (captured.coverage, captured.unusable.as_slice())
+        } else {
+            return "canonical source capture is unavailable".into();
+        };
+        incomplete_capture_message(coverage, unusable)
     }
 
     /// Outgoing edges of one artifact: `(target, relation)`, sorted.
@@ -593,6 +803,23 @@ impl WorkspaceRead {
         for (source, edges) in &self.outgoing {
             for edge in edges {
                 out.push((source.clone(), edge.endpoint(), edge.relation.clone()));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Edges whose declared targets resolved to exactly one canonical key.
+    ///
+    /// Use this for coverage calculations; unresolved declarations remain
+    /// available through `get_all_relations` for diagnostics.
+    pub fn get_resolved_relations(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for (source, edges) in &self.outgoing {
+            for edge in edges {
+                if let EdgeTarget::Key(target) = &edge.target {
+                    out.push((source.clone(), target.clone(), edge.relation.clone()));
+                }
             }
         }
         out.sort();
@@ -665,7 +892,15 @@ impl WorkspaceRead {
                     .collect()
             })
             .unwrap_or_default();
-        crate::db::store::frontmatter_map_with_links_from(record, &relations)
+        let mut map = crate::db::store::frontmatter_map_with_links_from(record, &relations);
+        if let Some(frontmatter) = self.captured_frontmatter(&record.canonical_key) {
+            map.extend(
+                frontmatter
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
+        map
     }
 
     /// The graph over exactly this view's records and edges.
@@ -724,30 +959,39 @@ fn resolve_edge_target(candidates: &[ArtifactCandidate], declared: &str) -> Edge
 ///
 /// The record body is the post-frontmatter Markdown body. Canonical source bytes
 /// remain available on the captured artifact and on disk for identity auditing.
+macro_rules! captured_record {
+    ($artifact:expr) => {{
+        let artifact = $artifact;
+        let body = artifact.body.to_string();
+        let body_hash = Some(compute_content_hash(&artifact.title, &body));
+        ArtifactRecord {
+            canonical_key: artifact.canonical_key.clone(),
+            id: artifact.display_id.clone(),
+            kind: artifact.kind.clone(),
+            status: artifact.status.clone(),
+            title: artifact.title.clone(),
+            body,
+            depth: artifact.depth.clone().unwrap_or_default(),
+            author: artifact.author.clone(),
+            parent_epic: artifact.parent_epic.clone(),
+            r_eff_score: 0.0,
+            valid_until: artifact.valid_until.clone(),
+            created_at: artifact.created_at.clone().unwrap_or_default(),
+            updated_at: artifact.updated_at.clone().unwrap_or_default(),
+            tags: artifact.tags.clone(),
+            body_hash,
+            embedding: None,
+        }
+    }};
+}
+
 pub fn record_from_parsed(artifact: &ParsedArtifact) -> ArtifactRecord {
-    let body = artifact.body.to_string();
-    let body_hash = Some(compute_content_hash(&artifact.title, &body));
-    ArtifactRecord {
-        canonical_key: artifact.canonical_key.clone(),
-        id: artifact.display_id.clone(),
-        kind: artifact.kind.clone(),
-        status: artifact.status.clone(),
-        title: artifact.title.clone(),
-        body,
-        depth: artifact.depth.clone().unwrap_or_default(),
-        author: artifact.author.clone(),
-        parent_epic: artifact.parent_epic.clone(),
-        r_eff_score: 0.0,
-        valid_until: artifact.valid_until.clone(),
-        created_at: artifact.created_at.clone().unwrap_or_default(),
-        updated_at: artifact.updated_at.clone().unwrap_or_default(),
-        tags: artifact.tags.clone(),
-        body_hash,
-        // No vector reaches a read through the capture: vectors live in the
-        // pinned tables, and a record claiming one here would be claiming a
-        // binding nothing in this view verified.
-        embedding: None,
-    }
+    captured_record!(artifact)
+}
+
+/// Project a canonical captured artifact without inventing index identity.
+pub fn record_from_canonical(artifact: &super::capture::CanonicalArtifact) -> ArtifactRecord {
+    captured_record!(artifact)
 }
 
 /// Pure R_eff over this view's records and edges.
@@ -903,6 +1147,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn selected_record_uses_the_recursive_captured_assurance_score() {
+        let tmp = TempDir::new().unwrap();
+        for dir in ARTIFACT_DIRS {
+            std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
+        }
+        std::fs::write(
+            tmp.path().join("evidence/EVID-001-measurement.md"),
+            "---\nid: EVID-001\nkind: evidence\nstatus: active\ntitle: Measurement\nslug: evidence-measurement\n---\n\nverdict: weakens\ncongruence_level: 3\nevidence_type: measurement\n",
+        )
+        .unwrap();
+        let read = read_of(tmp.path()).await;
+        let resolved = read.resolve_artifact("EVID-001").unwrap().unwrap();
+        assert_eq!(resolved.identity.canonical_key, "EVID-001");
+        let selected = SelectedWorkspaceRead::new(read, resolved.identity.canonical_key);
+        assert_eq!(selected.record().r_eff_score, 0.0);
+        let scored = selected.record_with_assurance().await.unwrap();
+        assert_eq!(scored.r_eff_score, 0.5);
+        assert_eq!(
+            selected.record().r_eff_score,
+            0.0,
+            "scoring a captured selection must not mutate its pinned record"
+        );
+    }
+    #[tokio::test]
+    async fn captured_frontmatter_preserves_unknown_fields_after_disk_changes() {
+        let tmp = workspace();
+        let path = tmp.path().join("prds/PRD-001-auth.md");
+        std::fs::write(&path, "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Auth\nslug: prd-auth-system\naffected_files:\n  - src/original.rs\n---\nBody\n").unwrap();
+        let read = read_of(tmp.path()).await;
+        std::fs::write(&path, "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Auth\nslug: prd-auth-system\naffected_files:\n  - src/new.rs\n---\nBody\n").unwrap();
+        let fm = read.captured_frontmatter("prd-auth-system").unwrap();
+        assert_eq!(
+            fm["affected_files"].as_sequence().unwrap()[0].as_str(),
+            Some("src/original.rs")
+        );
+        assert!(read.captured_frontmatter("missing").is_none());
+        let selected = SelectedWorkspaceRead::new(read, "prd-auth-system".into());
+        assert_eq!(
+            selected.captured_frontmatter()["affected_files"]
+                .as_sequence()
+                .unwrap()[0]
+                .as_str(),
+            Some("src/original.rs")
+        );
+    }
+
+    #[tokio::test]
+    async fn captured_domain_model_alias_refusal_keeps_both_exact_candidates() {
+        let tmp = workspace();
+        for (file, slug) in [("dm.md", "dm-domain"), ("other.md", "dm-other")] {
+            std::fs::write(tmp.path().join("domain_models").join(file), format!(
+                "---\nid: DM-001\nkind: domain_model\nstatus: draft\ntitle: {slug}\nslug: {slug}\n---\n\n## Composition\n- UC-001\n"
+            )).unwrap();
+        }
+        let read = read_of(tmp.path()).await;
+        let error = read.resolve_artifact("DM-001").unwrap_err();
+        match error {
+            ResolveError::Ambiguous { input, candidates } => {
+                assert_eq!(input, "DM-001");
+                assert_eq!(candidates.len(), 2);
+                assert_eq!(candidates[0].canonical_key, "dm-domain");
+                assert_eq!(candidates[1].canonical_key, "dm-other");
+                assert_eq!(
+                    candidates[0].relative_path,
+                    PathBuf::from("domain_models/dm.md")
+                );
+                assert_eq!(
+                    candidates[1].relative_path,
+                    PathBuf::from("domain_models/other.md")
+                );
+            }
+            other => panic!("expected ambiguous domain model, got {other:?}"),
+        }
+        for key in ["dm-domain", "dm-other"] {
+            let resolved = read.resolve_artifact(key).unwrap().unwrap();
+            assert_eq!(resolved.identity.canonical_key, key);
+            let record = read
+                .get_record_by_key(&resolved.identity.canonical_key)
+                .unwrap();
+            assert_eq!(record.canonical_key, key);
+            assert_eq!(record.id, "DM-001");
+            assert_eq!(record.kind, "domain_model");
+        }
+        assert!(read.resolve_artifact("DM-999").unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn a_read_returns_the_captured_bodies_and_frontmatter() {
         let tmp = workspace();
         let read = read_of(tmp.path()).await;
@@ -914,7 +1245,7 @@ mod tests {
         assert_eq!(record.depth, "standard");
         assert_eq!(record.body.trim(), "## Summary\n\nAuth rewrite.");
         assert!(
-            read.captured().artifacts.iter().any(|artifact| {
+            read.captured().unwrap().artifacts.iter().any(|artifact| {
                 artifact.canonical_key == "prd-auth-system"
                     && artifact
                         .raw_bytes
@@ -1006,6 +1337,95 @@ mod tests {
             )],
             "the edge set is reported with canonical keys, once, sorted"
         );
+    }
+
+    #[tokio::test]
+    async fn resolved_relations_exclude_ambiguous_mixed_legacy_aliases() {
+        let tmp = workspace();
+        for (dir, name, body) in [
+            (
+                "use_cases",
+                "legacy.md",
+                "---\nid: UC-001\nkind: use_case\ntitle: Legacy\n---\n\nLegacy.\n",
+            ),
+            (
+                "use_cases",
+                "slug.md",
+                "---\nid: UC-001\nkind: use_case\ntitle: Slug\nslug: uc-slug\nlinks:\n  - target: SCEN-001\n    relation: demonstrates\n---\n\nSlug.\n",
+            ),
+            (
+                "invariants",
+                "legacy.md",
+                "---\nid: INV-001\nkind: invariant\ntitle: Legacy invariant\n---\n\nLegacy.\n",
+            ),
+            (
+                "invariants",
+                "slug.md",
+                "---\nid: INV-001\nkind: invariant\ntitle: Slug invariant\nslug: inv-slug\nlinks:\n  - target: scen-example\n    relation: contradicts\n---\n\nSlug.\n",
+            ),
+            (
+                "scenarios",
+                "legacy.md",
+                "---\nid: SCEN-001\nkind: scenario\ntitle: Legacy example\n---\n\nLegacy.\n",
+            ),
+            (
+                "scenarios",
+                "scenario.md",
+                "---\nid: SCEN-001\nkind: scenario\ntitle: Example\nslug: scen-example\nlinks:\n  - target: UC-001\n    relation: demonstrates\n  - target: INV-001\n    relation: covers\n  - target: uc-slug\n    relation: covers\n---\n\nExample.\n",
+            ),
+        ] {
+            std::fs::write(tmp.path().join(dir).join(name), body).unwrap();
+        }
+        let read = read_of(tmp.path()).await;
+        let raw = read.get_all_relations();
+        let resolved = read.get_resolved_relations();
+        assert!(
+            raw.iter()
+                .any(|(s, t, r)| s == "scen-example" && t == "UC-001" && r == "demonstrates")
+        );
+        assert!(
+            !resolved
+                .iter()
+                .any(|(s, t, r)| s == "scen-example" && t == "UC-001" && r == "demonstrates")
+        );
+        assert!(
+            resolved
+                .iter()
+                .any(|(s, t, r)| s == "scen-example" && t == "uc-slug" && r == "covers")
+        );
+        assert!(
+            raw.iter()
+                .any(|(s, t, r)| s == "uc-slug" && t == "SCEN-001" && r == "demonstrates")
+        );
+        assert!(
+            !resolved
+                .iter()
+                .any(|(s, t, r)| s == "uc-slug" && t == "SCEN-001" && r == "demonstrates")
+        );
+        assert!(
+            !resolved
+                .iter()
+                .any(|(s, t, r)| s == "scen-example" && t == "INV-001" && r == "covers")
+        );
+        let dm = ArtifactRecord {
+            kind: "domain_model".into(),
+            body: "## Composition\n- UC-001\n- INV-001\n".into(),
+            ..Default::default()
+        };
+        let orphans = crate::brownfield::orphans_report(read.records(), &resolved);
+        assert_eq!(orphans.uncovered_use_cases, vec!["UC-001"]);
+        assert_eq!(orphans.unverified_invariants, vec!["INV-001", "INV-001"]);
+        let coverage = crate::brownfield::coverage_business_report(&dm, read.records(), &resolved);
+        assert_eq!(coverage.scenarios.coverage_rate, 0.5);
+        std::fs::write(tmp.path().join("scenarios/scenario.md"), "---\nid: SCEN-001\nkind: scenario\ntitle: Example\nslug: scen-example\nlinks:\n  - target: UC-001\n    relation: demonstrates\n  - target: INV-001\n    relation: covers\n---\n\nExample.\n").unwrap();
+        let read_without_edge = read_of(tmp.path()).await;
+        let resolved_without_edge = read_without_edge.get_resolved_relations();
+        let coverage = crate::brownfield::coverage_business_report(
+            &dm,
+            read_without_edge.records(),
+            &resolved_without_edge,
+        );
+        assert_eq!(coverage.scenarios.coverage_rate, 0.0);
     }
 
     #[tokio::test]
@@ -1144,8 +1564,11 @@ mod tests {
         let read = read_of(tmp.path()).await;
 
         assert!(!read.is_persisted(), "no CURRENT pointer exists here");
-        assert_eq!(read.snapshot_id(), read.captured().snapshot_id);
-        assert_eq!(read.source_set_digest(), read.captured().source_set_digest);
+        assert_eq!(read.snapshot_id(), read.captured().unwrap().snapshot_id);
+        assert_eq!(
+            read.source_set_digest(),
+            read.captured().unwrap().source_set_digest
+        );
     }
 
     /// A document is addressed by its canonical key, whatever the display id
@@ -1405,8 +1828,8 @@ mod tests {
         std::fs::write(tmp.path().join("prds/PRD-002-beta.md"),
             "---\nid: PRD-002\nkind: prd\nstatus: draft\ntitle: Beta\nslug: prd-shared\n---\nBeta\n").unwrap();
         let read = read_of(tmp.path()).await;
-        let inventory = read.captured().diagnostic_inventory().unwrap();
-        assert!(!read.captured().coverage.is_complete());
+        let inventory = read.captured().unwrap().diagnostic_inventory().unwrap();
+        assert!(!read.captured().unwrap().coverage.is_complete());
         assert_eq!(inventory.len(), 2);
         assert_eq!(
             (
@@ -1435,7 +1858,7 @@ mod tests {
                 other => panic!("expected collision for {selector}: {other:?}"),
             }
         }
-        let manifest = read.captured().to_generation_draft(
+        let manifest = read.captured().unwrap().to_generation_draft(
             "collision",
             super::super::manifest::TableVersions::new(1, 1, 1),
         );
@@ -1464,7 +1887,13 @@ mod tests {
         )
         .unwrap();
         let incomplete = read_of(tmp.path()).await;
-        assert!(incomplete.captured().diagnostic_inventory().is_none());
+        assert!(
+            incomplete
+                .captured()
+                .unwrap()
+                .diagnostic_inventory()
+                .is_none()
+        );
         assert!(matches!(
             incomplete.resolve_artifact("PRD-001"),
             Err(ResolveError::IncompleteCapture { .. })
@@ -1479,7 +1908,7 @@ mod tests {
         let read = read_of(tmp.path()).await;
 
         assert!(
-            !read.captured().is_complete(),
+            !read.captured().unwrap().is_complete(),
             "the fixture must actually be an incomplete capture"
         );
         let error = read
@@ -1506,7 +1935,7 @@ mod tests {
         let tmp = workspace();
         let read = read_of(tmp.path()).await;
 
-        assert!(read.captured().is_complete());
+        assert!(read.captured().unwrap().is_complete());
         let resolved = read
             .resolve_artifact("prd-auth-system")
             .expect("a complete capture resolves")

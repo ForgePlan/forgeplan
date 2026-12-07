@@ -347,10 +347,56 @@ pub(crate) fn embedding_literal(vector: &[f32], dim: usize) -> Result<String, Co
 pub struct IndexTables {
     /// Retained with the writer handles for their database context.
     #[allow(dead_code)]
-    connection: lancedb::Connection,
+    connection: Option<lancedb::Connection>,
     artifacts: lancedb::Table,
     relations: lancedb::Table,
     sections: lancedb::Table,
+}
+
+/// The exact scalar and null observations used by a vector quarantine update.
+#[derive(Debug, Clone)]
+pub(super) struct ObservedVectorRow {
+    pub key: String,
+    pub binding: super::jobs::StoredBinding,
+    pub has_vector: bool,
+}
+
+impl ObservedVectorRow {
+    fn predicate(&self) -> String {
+        fn text(name: &str, value: Option<&str>) -> String {
+            match value {
+                Some(value) => format!(
+                    "{name} = {}",
+                    super::publisher::escape_predicate_literal(value)
+                ),
+                None => format!("{name} IS NULL"),
+            }
+        }
+        fn number(name: &str, value: Option<u64>) -> String {
+            match value {
+                Some(value) => format!("{name} = {value}"),
+                None => format!("{name} IS NULL"),
+            }
+        }
+        let b = &self.binding;
+        [
+            text("canonical_key", Some(&self.key)),
+            number("index_epoch", b.index_epoch),
+            text("checkout_id", b.checkout_id.as_deref()),
+            number("incarnation", b.incarnation),
+            number("row_revision", b.row_revision),
+            text("source_digest", b.source_digest.as_deref()),
+            text("input_digest", b.input_digest.as_deref()),
+            text("profile_id", b.profile_id.as_deref()),
+            text("semantic_state", b.semantic_state.as_deref()),
+            if self.has_vector {
+                "embedding IS NOT NULL".into()
+            } else {
+                "embedding IS NULL".into()
+            },
+        ]
+        .join(" AND ")
+    }
 }
 
 impl std::fmt::Debug for IndexTables {
@@ -371,6 +417,206 @@ impl IndexTables {
 
     fn sections_table(&self) -> &lancedb::Table {
         &self.sections
+    }
+
+    /// Observe every artifact row once before choosing a repair cohort.
+    pub(super) async fn observed_vector_rows(
+        &self,
+    ) -> Result<Vec<ObservedVectorRow>, ConstellationError> {
+        use arrow_array::Array;
+        use futures::TryStreamExt;
+        use lancedb::query::{ExecutableQuery, QueryBase, Select};
+        let mut stream = self
+            .artifacts_table()
+            .query()
+            .select(Select::columns(&[
+                "canonical_key",
+                "index_epoch",
+                "checkout_id",
+                "incarnation",
+                "row_revision",
+                "source_digest",
+                "input_digest",
+                "profile_id",
+                "semantic_state",
+                "embedding",
+            ]))
+            .execute()
+            .await
+            .map_err(|error| ConstellationError::Io {
+                detail: format!("cannot scan vector repair baseline: {error}"),
+            })?;
+        let mut rows = Vec::new();
+        let mut keys = std::collections::BTreeSet::new();
+        while let Some(batch) = stream
+            .try_next()
+            .await
+            .map_err(|error| ConstellationError::Io {
+                detail: format!("cannot read vector repair baseline: {error}"),
+            })?
+        {
+            for (name, expected) in [
+                ("canonical_key", DataType::Utf8),
+                ("checkout_id", DataType::Utf8),
+                ("source_digest", DataType::Utf8),
+                ("input_digest", DataType::Utf8),
+                ("profile_id", DataType::Utf8),
+                ("semantic_state", DataType::Utf8),
+                ("index_epoch", DataType::UInt64),
+                ("incarnation", DataType::UInt64),
+                ("row_revision", DataType::UInt64),
+            ] {
+                if batch
+                    .column_by_name(name)
+                    .is_none_or(|column| column.data_type() != &expected)
+                {
+                    return Err(ConstellationError::IndexGenerationUnavailable {
+                        detail: format!(
+                            "vector repair baseline column `{name}` is missing or has an unsupported type"
+                        ),
+                    });
+                }
+            }
+            let embedding = batch.column_by_name("embedding").ok_or_else(|| {
+                ConstellationError::IndexGenerationUnavailable {
+                    detail: "vector repair baseline lacks embedding column".into(),
+                }
+            })?;
+            if !matches!(
+                embedding.data_type(),
+                DataType::FixedSizeList(_, EMBEDDING_DIM)
+            ) {
+                return Err(ConstellationError::IndexGenerationUnavailable {
+                    detail: "vector repair baseline has an unsupported embedding column".into(),
+                });
+            }
+            for row in 0..batch.num_rows() {
+                if rows.len() >= 2048 {
+                    return Err(ConstellationError::SourceUnavailable {
+                        detail: "vector repair baseline exceeds the 2048-row limit".into(),
+                    });
+                }
+                let key = batch
+                    .column_by_name("canonical_key")
+                    .and_then(|column| Self::read_str_from(column, row))
+                    .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                        detail: "vector repair row has no canonical key".into(),
+                    })?;
+                if !keys.insert(key.clone()) {
+                    return Err(ConstellationError::IndexGenerationUnavailable {
+                        detail: format!("vector repair baseline has duplicate key `{key}`"),
+                    });
+                }
+                rows.push(ObservedVectorRow {
+                    key,
+                    binding: Self::read_binding(&batch, row),
+                    has_vector: !embedding.is_null(row),
+                });
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Atomically mark an exact observed batch non-ready without touching vectors.
+    pub(super) async fn quarantine_vector_rows(
+        &self,
+        rows: &[ObservedVectorRow],
+    ) -> Result<super::publisher::UpdateOutcome, ConstellationError> {
+        if rows.is_empty() || rows.len() > 256 {
+            return Err(ConstellationError::IndexProtocolMismatch {
+                detail: "vector quarantine batch must contain 1..=256 rows".into(),
+            });
+        }
+        let predicate = rows
+            .iter()
+            .map(|row| format!("({})", row.predicate()))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let outcome = self
+            .update_artifacts_columns_where(&predicate, &[("semantic_state", "'pending'".into())])
+            .await?;
+        if outcome.rows_updated != rows.len() as u64 {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: format!(
+                    "vector quarantine expected {} unique rows, updated {}",
+                    rows.len(),
+                    outcome.rows_updated
+                ),
+            });
+        }
+        Ok(outcome)
+    }
+
+    /// Assign a served profile only to the exact quarantined physical row.
+    #[cfg(any(test, feature = "semantic-search"))]
+    pub(super) async fn bind_repair_artifact(
+        &self,
+        observed: &ObservedVectorRow,
+        profile_id: &str,
+    ) -> Result<super::publisher::UpdateOutcome, ConstellationError> {
+        if observed.binding.semantic_state.as_deref() != Some("pending") {
+            return Err(ConstellationError::IndexProtocolMismatch {
+                detail: "repair row is not quarantined".into(),
+            });
+        }
+        self.update_artifacts_columns_where(
+            &observed.predicate(),
+            &[
+                (
+                    "profile_id",
+                    super::publisher::escape_predicate_literal(profile_id),
+                ),
+                ("retry_after", "NULL".into()),
+            ],
+        )
+        .await
+    }
+
+    /// Record a repair failure without replacing a row's unrelated diagnostics.
+    #[cfg(feature = "semantic-search")]
+    pub(super) async fn fail_repair_artifact(
+        &self,
+        binding: &super::jobs::Binding,
+        retry_after: &str,
+    ) -> Result<super::publisher::UpdateOutcome, ConstellationError> {
+        let predicate = format!(
+            "({}) AND semantic_state IN ('pending', 'failed')",
+            binding.predicate()
+        );
+        self.update_artifacts_columns_where(
+            &predicate,
+            &[
+                ("semantic_state", "'failed'".into()),
+                (
+                    "retry_after",
+                    super::publisher::escape_predicate_literal(retry_after),
+                ),
+            ],
+        )
+        .await
+    }
+
+    /// Commit one exact repair vector and clear only its own retry marker.
+    #[cfg(feature = "semantic-search")]
+    pub(super) async fn complete_repair_artifact(
+        &self,
+        binding: &super::jobs::Binding,
+        vector: &[f32],
+    ) -> Result<super::publisher::UpdateOutcome, ConstellationError> {
+        let predicate = format!(
+            "({}) AND semantic_state IN ('pending', 'failed')",
+            binding.predicate()
+        );
+        let embedding = embedding_literal(vector, EMBEDDING_DIM as usize)?;
+        self.update_artifacts_columns_where(
+            &predicate,
+            &[
+                ("embedding", embedding),
+                ("semantic_state", "'ready'".into()),
+                ("retry_after", "NULL".into()),
+            ],
+        )
+        .await
     }
 
     /// The artifacts table's physical head version.
@@ -644,13 +890,12 @@ impl IndexTables {
             // before it is indexed.
             let row_count = batch.num_rows();
             for row in 0..row_count {
-                let Some(key) = batch
+                let key = batch
                     .column_by_name("canonical_key")
                     .and_then(|c| Self::read_str_from(c, row))
-                else {
-                    // No key means no way to name the row in a report.
-                    continue;
-                };
+                    .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                        detail: "artifact eligibility row has no canonical key".into(),
+                    })?;
                 let stored = Self::read_binding(batch, row);
                 let captured_binding = match captured
                     .entries
@@ -663,19 +908,19 @@ impl IndexTables {
                         // The row exists in the index but the capture does not
                         // describe it: it cannot be judged against a binding it
                         // has no counterpart for.
-                        report.record(
+                        report.record_unique(
                             key,
                             super::jobs::Eligibility::CannotJudge {
                                 reason: "the row is not present in the capture".to_string(),
                             },
-                        );
+                        )?;
                         continue;
                     }
                 };
-                report.record(
+                report.record_unique(
                     key,
                     super::jobs::eligibility_for(&stored, &captured_binding),
-                );
+                )?;
             }
         }
         Ok(report)
@@ -727,12 +972,12 @@ impl IndexTables {
         for batch in &batches {
             let row_count = batch.num_rows();
             for row in 0..row_count {
-                let Some(key) = batch
+                let key = batch
                     .column_by_name("canonical_key")
                     .and_then(|c| Self::read_str_from(c, row))
-                else {
-                    continue;
-                };
+                    .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                        detail: "section eligibility row has no canonical key".into(),
+                    })?;
                 let stored = Self::read_binding(batch, row);
                 // The captured section names its parent; the parent's
                 // `SourceEntry` supplies the durable half of the binding.
@@ -750,10 +995,11 @@ impl IndexTables {
                     });
                 match captured_binding {
                     Some(binding) => {
-                        report.record(key, super::jobs::eligibility_for(&stored, &binding));
+                        report
+                            .record_unique(key, super::jobs::eligibility_for(&stored, &binding))?;
                     }
                     None => {
-                        report.record(
+                        report.record_unique(
                             key,
                             super::jobs::Eligibility::CannotJudge {
                                 reason:
@@ -761,7 +1007,7 @@ impl IndexTables {
                                      is not"
                                         .to_string(),
                             },
-                        );
+                        )?;
                     }
                 }
             }
@@ -802,7 +1048,7 @@ impl IndexTables {
         let batches = self
             .semantics_batches(self.artifacts_table(), "artifacts")
             .await?;
-        Ok(Self::semantic_map(&batches))
+        Self::semantic_map(&batches)
     }
 
     /// Read the stored semantic columns of every sections row, keyed by the
@@ -822,7 +1068,7 @@ impl IndexTables {
         let batches = self
             .semantics_batches(self.sections_table(), "sections")
             .await?;
-        Ok(Self::semantic_map(&batches))
+        Self::semantic_map(&batches)
     }
 
     /// Run the semantic-column projection over one active table.
@@ -856,24 +1102,25 @@ impl IndexTables {
 
     /// Decode projected batches into the preserve map.
     ///
-    /// A row with no `canonical_key` is skipped — there would be no way to
-    /// name it, and a map keyed by something else would be spliced onto the
-    /// wrong row. Every other column is read independently, so a row missing
-    /// one field simply lacks that field and fails the identity check,
-    /// rather than aborting the whole readback.
+    /// Every row must have a readable, unique canonical key. Dropping an
+    /// unnameable row or choosing between duplicate claims would silently
+    /// discard its semantic state during the next publication.
     fn semantic_map(
         batches: &[arrow_array::RecordBatch],
-    ) -> std::collections::BTreeMap<String, super::publisher::SemanticColumns> {
+    ) -> Result<
+        std::collections::BTreeMap<String, super::publisher::SemanticColumns>,
+        ConstellationError,
+    > {
         let mut map = std::collections::BTreeMap::new();
         for batch in batches {
             let row_count = batch.num_rows();
             for row in 0..row_count {
-                let Some(key) = batch
+                let key = batch
                     .column_by_name("canonical_key")
                     .and_then(|column| Self::read_str_from(column, row))
-                else {
-                    continue;
-                };
+                    .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                        detail: "semantic row has no readable canonical key".to_string(),
+                    })?;
                 let text = |name: &str| {
                     batch
                         .column_by_name(name)
@@ -884,24 +1131,32 @@ impl IndexTables {
                         .column_by_name(name)
                         .and_then(|column| Self::read_u64_from(column, row))
                 };
-                map.insert(
-                    key,
-                    super::publisher::SemanticColumns {
-                        index_epoch: number("index_epoch"),
-                        checkout_id: text("checkout_id"),
-                        incarnation: number("incarnation"),
-                        input_digest: text("input_digest"),
-                        embedding: batch
-                            .column_by_name("embedding")
-                            .and_then(|column| Self::read_vector_from(column, row)),
-                        profile_id: text("profile_id"),
-                        semantic_state: text("semantic_state"),
-                        retry_after: text("retry_after"),
-                    },
-                );
+                let slot = match map.entry(key) {
+                    std::collections::btree_map::Entry::Vacant(slot) => slot,
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        return Err(ConstellationError::IndexGenerationUnavailable {
+                            detail: format!(
+                                "duplicate semantic row for canonical key `{}`",
+                                entry.key()
+                            ),
+                        });
+                    }
+                };
+                slot.insert(super::publisher::SemanticColumns {
+                    index_epoch: number("index_epoch"),
+                    checkout_id: text("checkout_id"),
+                    incarnation: number("incarnation"),
+                    input_digest: text("input_digest"),
+                    embedding: batch
+                        .column_by_name("embedding")
+                        .and_then(|column| Self::read_vector_from(column, row)),
+                    profile_id: text("profile_id"),
+                    semantic_state: text("semantic_state"),
+                    retry_after: text("retry_after"),
+                });
             }
         }
-        map
+        Ok(map)
     }
 
     /// Decode one `FixedSizeList<Float32>` cell into an owned vector.
@@ -1361,24 +1616,86 @@ impl IndexTables {
         .await
     }
 
-    pub(super) async fn restore_for_repair(
+    /// Restore one table only after verifying the requested pin against CURRENT.
+    pub(super) async fn restore_rooted_role(
         &self,
         role: &str,
-        version: u64,
-        workspace: &std::path::Path,
-        repair: &super::facade::RepairContext<'_>,
+        pinned: u64,
+        owner: &super::publisher::RootedIndexPublisher,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
     ) -> Result<u64, ConstellationError> {
-        let table = match role {
-            "artifacts" => self.artifacts_table(),
-            "relations" => self.relations_table(),
-            "sections" => self.sections_table(),
+        guard
+            .validate_for(owner)
+            .map_err(|error| ConstellationError::Io {
+                detail: error.to_string(),
+            })?;
+        let (_, manifest) =
+            owner
+                .current()?
+                .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                    detail: "cannot restore without a published generation".into(),
+                })?;
+        let (table, expected) = match role {
+            "artifacts" => (self.artifacts_table(), manifest.table_versions.artifacts),
+            "relations" => (self.relations_table(), manifest.table_versions.relations),
+            "sections" => (self.sections_table(), manifest.table_versions.sections),
             _ => {
-                return Err(ConstellationError::Io {
+                return Err(ConstellationError::IndexProtocolMismatch {
                     detail: format!("unknown table role {role}"),
                 });
             }
         };
-        restore_to_published_inner(table, role, version, workspace, Some(repair)).await
+        if pinned != expected {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: format!("{role} restore pin does not match CURRENT"),
+            });
+        }
+        restore_rooted_head(table, role, pinned, owner, guard).await
+    }
+
+    /// Restore divergent physical heads to the generation verified by CURRENT.
+    pub(super) async fn restore_rooted_heads(
+        &self,
+        owner: &super::publisher::RootedIndexPublisher,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    ) -> Result<super::manifest::TableVersions, ConstellationError> {
+        guard
+            .validate_for(owner)
+            .map_err(|error| ConstellationError::Io {
+                detail: error.to_string(),
+            })?;
+        let (_, published) =
+            owner
+                .current()?
+                .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                    detail: "cannot recover table heads without a published generation".into(),
+                })?;
+        let heads = self.head_versions().await?;
+        for (table, role, head, pinned) in [
+            (
+                self.artifacts_table(),
+                "artifacts",
+                heads.artifacts,
+                published.table_versions.artifacts,
+            ),
+            (
+                self.relations_table(),
+                "relations",
+                heads.relations,
+                published.table_versions.relations,
+            ),
+            (
+                self.sections_table(),
+                "sections",
+                heads.sections,
+                published.table_versions.sections,
+            ),
+        ] {
+            if head != pinned {
+                restore_rooted_head(table, role, pinned, owner, guard).await?;
+            }
+        }
+        self.head_versions().await
     }
 
     /// Publish a vector onto an **existing** section row, conditionally.
@@ -1544,6 +1861,143 @@ pub(super) async fn resume_bootstrap_tables(
     create_active_tables_inner(index_root, marker, wrapper, workspace, true).await
 }
 
+/// Resume bootstrap through a held index, its tracked session and its owner.
+pub(super) async fn resume_bootstrap_tables_rooted(
+    owner: &super::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    marker: &super::manifest::ProtocolMarker,
+) -> Result<(IndexTables, bool), ConstellationError> {
+    marker.validate()?;
+    guard
+        .validate_for(owner)
+        .map_err(|error| ConstellationError::Io {
+            detail: format!("invalid rooted bootstrap guard: {error}"),
+        })?;
+    if owner.marker()?.marker() != Some(marker)
+        || marker.state != super::manifest::BootstrapState::Initializing
+        || owner.current()?.is_some()
+    {
+        return Err(ConstellationError::IndexProtocolMismatch {
+            detail: "rooted bootstrap requires its initializing marker and no current generation"
+                .into(),
+        });
+    }
+    let wrapper = owner.tracked_store();
+    let session = owner.rooted_session();
+    let index_root = owner.workspace().join("lance");
+    let wrapper: Arc<dyn lance_io::object_store::WrappingObjectStore> = wrapper;
+    let mut opened = Vec::with_capacity(storage::ACTIVE_TABLES.len());
+    let mut all_created = true;
+    for (role, _) in storage::ACTIVE_TABLES {
+        let uri = storage::table_uri_for_role(marker, role, &index_root)?;
+        storage::assert_not_wrapped_route(&uri)?;
+        let params = lancedb::table::ReadParams {
+            session: Some(session.clone()),
+            ..Default::default()
+        };
+        let existing = match lancedb::table::NativeTable::open_with_params(
+            &uri,
+            role,
+            Vec::new(),
+            Some(wrapper.clone()),
+            Some(params),
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        {
+            Ok(table) => {
+                all_created = false;
+                Some(table)
+            }
+            Err(lancedb::Error::TableNotFound { .. }) => None,
+            Err(error) => {
+                return Err(ConstellationError::IndexGenerationUnavailable {
+                    detail: format!("cannot open rooted {role} bootstrap table: {error}"),
+                });
+            }
+        };
+        let native = match existing {
+            Some(table) => table,
+            None => {
+                guard
+                    .validate_for(owner)
+                    .map_err(|error| ConstellationError::Io {
+                        detail: error.to_string(),
+                    })?;
+                let params = lance::dataset::WriteParams {
+                    session: Some(session.clone()),
+                    ..Default::default()
+                };
+                lancedb::table::NativeTable::create_empty(
+                    &uri,
+                    role,
+                    Vec::new(),
+                    schema_for_role(role)?,
+                    Some(wrapper.clone()),
+                    Some(params),
+                    None,
+                    None,
+                    false,
+                )
+                .await
+                .map_err(|error| ConstellationError::Io {
+                    detail: format!("cannot create rooted {role} bootstrap table: {error}"),
+                })?
+            }
+        };
+        let base: Arc<dyn lancedb::table::BaseTable> = Arc::new(native);
+        let table = lancedb::Table::from(base);
+        let dataset = table
+            .dataset()
+            .ok_or_else(|| ConstellationError::Io {
+                detail: format!("rooted {role} table is not native"),
+            })?
+            .get()
+            .await
+            .map_err(|error| ConstellationError::Io {
+                detail: format!("cannot inspect rooted {role} retention: {error}"),
+            })?;
+        if dataset
+            .manifest()
+            .config
+            .contains_key(AUTO_CLEANUP_INTERVAL_KEY)
+        {
+            guard
+                .validate_for(owner)
+                .map_err(|error| ConstellationError::Io {
+                    detail: error.to_string(),
+                })?;
+            table
+                .as_native()
+                .ok_or_else(|| ConstellationError::Io {
+                    detail: format!("rooted {role} table is not native"),
+                })?
+                .delete_config_keys(&[AUTO_CLEANUP_INTERVAL_KEY])
+                .await
+                .map_err(|error| ConstellationError::Io {
+                    detail: format!("cannot preserve rooted {role} versions: {error}"),
+                })?;
+        }
+        opened.push(table);
+    }
+    let mut tables = opened.into_iter();
+    let missing = || ConstellationError::Io {
+        detail: "rooted bootstrap table set is incomplete".into(),
+    };
+    Ok((
+        IndexTables {
+            connection: None,
+            artifacts: tables.next().ok_or_else(missing)?,
+            relations: tables.next().ok_or_else(missing)?,
+            sections: tables.next().ok_or_else(missing)?,
+        },
+        all_created,
+    ))
+}
+
 async fn create_active_tables_inner(
     index_root: &std::path::Path,
     marker: &super::manifest::ProtocolMarker,
@@ -1650,7 +2104,7 @@ async fn create_active_tables_inner(
     retain_managed_table_versions(&sections, "sections", workspace).await?;
     Ok((
         IndexTables {
-            connection,
+            connection: Some(connection),
             artifacts,
             relations,
             sections,
@@ -1706,14 +2160,71 @@ pub async fn open_active_tables(
     open_active_tables_inner(index_root, marker, wrapper, workspace, None).await
 }
 
-pub(super) async fn open_active_tables_for_repair(
+/// Open only existing writer tables through the supplied confined session.
+/// This path never creates a missing table or changes retention configuration.
+pub(super) async fn open_active_tables_rooted(
     index_root: &std::path::Path,
     marker: &super::manifest::ProtocolMarker,
     wrapper: Arc<DurabilityTrackingStore>,
-    workspace: &std::path::Path,
-    repair: &super::facade::RepairContext<'_>,
+    session: Arc<lance::session::Session>,
 ) -> Result<IndexTables, ConstellationError> {
-    open_active_tables_inner(index_root, marker, wrapper, workspace, Some(repair)).await
+    let wrapper: Arc<dyn lance_io::object_store::WrappingObjectStore> = wrapper;
+    let mut tables = Vec::with_capacity(storage::ACTIVE_TABLES.len());
+    for (role, table_name) in storage::ACTIVE_TABLES {
+        let uri = storage::resolve_table_uri(index_root, marker, role, table_name)?;
+        storage::assert_not_wrapped_route(&uri)?;
+        let params = lancedb::table::ReadParams {
+            session: Some(Arc::clone(&session)),
+            ..Default::default()
+        };
+        let native = lancedb::table::NativeTable::open_with_params(
+            &uri,
+            role,
+            Vec::new(),
+            Some(Arc::clone(&wrapper)),
+            Some(params),
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .map_err(|error| ConstellationError::IndexGenerationUnavailable {
+            detail: format!("cannot open rooted {role} table: {error}"),
+        })?;
+        let base: Arc<dyn lancedb::table::BaseTable> = Arc::new(native);
+        let table = lancedb::Table::from(base);
+        let dataset = table
+            .dataset()
+            .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: format!("rooted {role} table is not native"),
+            })?
+            .get()
+            .await
+            .map_err(|error| ConstellationError::IndexGenerationUnavailable {
+                detail: format!("cannot inspect rooted {role} retention: {error}"),
+            })?;
+        if dataset
+            .manifest()
+            .config
+            .contains_key(AUTO_CLEANUP_INTERVAL_KEY)
+        {
+            return Err(ConstellationError::IndexProtocolMismatch {
+                detail: format!("rooted {role} table has automatic version cleanup enabled"),
+            });
+        }
+        tables.push(table);
+    }
+    let mut tables = tables.into_iter();
+    let missing = || ConstellationError::IndexGenerationUnavailable {
+        detail: "rooted table set is incomplete".into(),
+    };
+    Ok(IndexTables {
+        connection: None,
+        artifacts: tables.next().ok_or_else(missing)?,
+        relations: tables.next().ok_or_else(missing)?,
+        sections: tables.next().ok_or_else(missing)?,
+    })
 }
 
 async fn open_active_tables_inner(
@@ -1850,7 +2361,7 @@ async fn open_active_tables_inner(
     retain_managed_table_versions_inner(&relations, "relations", workspace, repair).await?;
     retain_managed_table_versions_inner(&sections, "sections", workspace, repair).await?;
     Ok(IndexTables {
-        connection,
+        connection: Some(connection),
         artifacts,
         relations,
         sections,
@@ -1945,6 +2456,39 @@ pub(crate) async fn open_existing_native_table(
 /// A table pinned to an exact version, exposing read operations only.
 pub struct OpenedTable {
     table: lancedb::Table,
+}
+
+/// Exact-version table readers sharing one rooted read capability.
+pub(crate) struct ConfinedReadTables {
+    pub(crate) artifacts: OpenedTable,
+    pub(crate) relations: OpenedTable,
+    pub(crate) sections: OpenedTable,
+}
+
+impl ConfinedReadTables {
+    /// Judge exact pinned rows and refuse ready markers without stored vectors.
+    #[cfg(feature = "semantic-search")]
+    pub(super) async fn semantic_eligibility(
+        &self,
+        captured: &super::capture::CapturedSourceView,
+        profile_id: &str,
+    ) -> Result<super::jobs::EligibilityReport, ConstellationError> {
+        if self.artifacts.count_rows_where("embedding IS NULL").await? != 0
+            || self.sections.count_rows_where("embedding IS NULL").await? != 0
+        {
+            return Err(ConstellationError::SourceUnavailable {
+                detail: "a pinned semantic row has no vector".into(),
+            });
+        }
+        let mut report =
+            IndexTables::artifacts_eligibility_for(&self.artifacts.table, captured, profile_id)
+                .await?;
+        report.merge_unique(
+            &IndexTables::sections_eligibility_for(&self.sections.table, captured, profile_id)
+                .await?,
+        )?;
+        Ok(report)
+    }
 }
 
 impl std::fmt::Debug for OpenedTable {
@@ -2141,6 +2685,7 @@ impl OpenedTable {
             .query()
             .select(Select::columns(&[
                 "canonical_key",
+                "relative_path",
                 "title",
                 "body",
                 "id",
@@ -2194,6 +2739,33 @@ impl OpenedTable {
             .await
             .map_err(|e| ConstellationError::Io {
                 detail: format!("reading the filtered pinned stream failed: {e}"),
+            })
+    }
+
+    /// Query fixed scalar columns at the retained version using an escaped predicate.
+    pub async fn query_selected_where(
+        &self,
+        predicate: &str,
+        columns: &[&str],
+    ) -> Result<Vec<arrow_array::RecordBatch>, ConstellationError> {
+        use futures::TryStreamExt;
+        use lancedb::query::{ExecutableQuery, QueryBase, Select};
+
+        let stream = self
+            .table
+            .query()
+            .only_if(predicate)
+            .select(Select::columns(columns))
+            .execute()
+            .await
+            .map_err(|e| ConstellationError::Io {
+                detail: format!("executing the filtered pinned projection failed: {e}"),
+            })?;
+        stream
+            .try_collect()
+            .await
+            .map_err(|e| ConstellationError::Io {
+                detail: format!("reading the filtered pinned projection failed: {e}"),
             })
     }
 
@@ -2365,6 +2937,56 @@ pub async fn open_table_at_version(
     Ok(OpenedTable { table })
 }
 
+/// Open an exact table version through the per-selection capability registry.
+pub(crate) async fn open_table_at_version_confined(
+    index_root: &std::path::Path,
+    marker: &super::manifest::ProtocolMarker,
+    role: &str,
+    version: u64,
+    backend: &Arc<super::read_backend::ConfinedReadBackend>,
+) -> Result<OpenedTable, ConstellationError> {
+    storage::table_uri_for_role(marker, role, index_root)?;
+    let table_name = storage::ACTIVE_TABLES
+        .iter()
+        .find(|(candidate, _)| *candidate == role)
+        .map(|(_, name)| *name)
+        .ok_or_else(|| ConstellationError::IndexProtocolMismatch {
+            detail: format!("unknown table role `{role}`"),
+        })?;
+    let file_uri = reqwest::Url::from_file_path(index_root.join(format!("{table_name}.lance")))
+        .map_err(|_| ConstellationError::IndexGenerationUnavailable {
+            detail: "invalid confined dataset path".into(),
+        })?;
+    let uri = format!("file-object-store:{}", &file_uri.as_str()["file:".len()..]);
+    let params = lancedb::table::ReadParams {
+        session: Some(backend.session()),
+        ..Default::default()
+    };
+    let native = lancedb::table::NativeTable::open_with_params(
+        &uri,
+        role,
+        Vec::new(),
+        None,
+        Some(params),
+        None,
+        None,
+        false,
+        None,
+    )
+    .await
+    .map_err(|error| ConstellationError::IndexGenerationUnavailable {
+        detail: format!("cannot open confined {role} table: {error}"),
+    })?;
+    let base: Arc<dyn lancedb::table::BaseTable> = Arc::new(native);
+    let table = lancedb::Table::from(base);
+    table.checkout(version).await.map_err(|error| {
+        ConstellationError::IndexGenerationUnavailable {
+            detail: format!("the confined {role} table has no version {version}: {error}"),
+        }
+    })?;
+    Ok(OpenedTable { table })
+}
+
 /// Rewind one writer to the published baseline: `checkout(v)` → `restore()` →
 /// `checkout_latest()`.
 ///
@@ -2390,6 +3012,105 @@ async fn restore_to_published(
     workspace: &std::path::Path,
 ) -> Result<u64, ConstellationError> {
     restore_to_published_inner(table, role, published_version, workspace, None).await
+}
+
+pub(super) async fn restore_rooted_head(
+    table: &lancedb::Table,
+    role: &str,
+    published_version: u64,
+    owner: &super::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+) -> Result<u64, ConstellationError> {
+    guard
+        .validate_for(owner)
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+    table.checkout(published_version).await.map_err(|error| {
+        ConstellationError::IndexGenerationUnavailable {
+            detail: format!(
+                "cannot check out published {role} version {published_version}: {error}"
+            ),
+        }
+    })?;
+    let dataset = table
+        .dataset()
+        .ok_or_else(|| ConstellationError::Io {
+            detail: format!("rooted {role} table is not native"),
+        })?
+        .get()
+        .await
+        .map_err(|error| ConstellationError::Io {
+            detail: format!("cannot read rooted {role} dataset: {error}"),
+        })?;
+    let latest = dataset
+        .latest_version_id()
+        .await
+        .map_err(|error| ConstellationError::Io {
+            detail: format!("cannot inspect rooted {role} head: {error}"),
+        })?;
+    let transaction = lance::dataset::transaction::Transaction::new(
+        latest,
+        lance::dataset::transaction::Operation::Restore {
+            version: published_version,
+        },
+        None,
+    );
+    guard
+        .validate_for(owner)
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+    lance::dataset::write::CommitBuilder::new(dataset)
+        .with_skip_auto_cleanup(true)
+        .execute(transaction)
+        .await
+        .map_err(|error| ConstellationError::Io {
+            detail: format!("cannot restore rooted {role} table: {error}"),
+        })?;
+    table
+        .checkout_latest()
+        .await
+        .map_err(|error| ConstellationError::Io {
+            detail: format!("cannot reopen restored {role} head: {error}"),
+        })?;
+    let dataset = table
+        .dataset()
+        .ok_or_else(|| ConstellationError::Io {
+            detail: format!("rooted {role} table is not native"),
+        })?
+        .get()
+        .await
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+    if dataset
+        .manifest()
+        .config
+        .contains_key(AUTO_CLEANUP_INTERVAL_KEY)
+    {
+        guard
+            .validate_for(owner)
+            .map_err(|error| ConstellationError::Io {
+                detail: error.to_string(),
+            })?;
+        table
+            .as_native()
+            .ok_or_else(|| ConstellationError::Io {
+                detail: format!("rooted {role} table is not native"),
+            })?
+            .delete_config_keys(&[AUTO_CLEANUP_INTERVAL_KEY])
+            .await
+            .map_err(|error| ConstellationError::Io {
+                detail: format!("cannot preserve restored {role} versions: {error}"),
+            })?;
+    }
+    table
+        .version()
+        .await
+        .map_err(|error| ConstellationError::Io {
+            detail: format!("cannot read restored {role} version: {error}"),
+        })
 }
 
 async fn restore_to_published_inner(
@@ -2506,6 +3227,30 @@ async fn retain_managed_table_versions_inner(
 mod tests {
     use super::*;
 
+    #[test]
+    fn quarantine_predicate_keeps_nulls_and_escapes_observed_values() {
+        let row = ObservedVectorRow {
+            key: "PRD-'001".into(),
+            binding: super::super::jobs::StoredBinding {
+                index_epoch: Some(7),
+                checkout_id: Some("local-x".into()),
+                incarnation: Some(2),
+                row_revision: Some(3),
+                source_digest: Some("source".into()),
+                input_digest: None,
+                profile_id: None,
+                semantic_state: Some("ready".into()),
+            },
+            has_vector: true,
+        };
+        let predicate = row.predicate();
+        assert!(predicate.contains("canonical_key = 'PRD-''001'"));
+        assert!(predicate.contains("input_digest IS NULL"));
+        assert!(predicate.contains("profile_id IS NULL"));
+        assert!(predicate.contains("embedding IS NOT NULL"));
+        assert!(predicate.contains("semantic_state = 'ready'"));
+    }
+
     fn test_marker() -> super::super::manifest::ProtocolMarker {
         super::super::manifest::ProtocolMarker {
             protocol_version: crate::constellation::FORMAT_VERSION,
@@ -2516,6 +3261,211 @@ mod tests {
             storage_scheme: super::super::manifest::STORAGE_SCHEME_FILE_OBJECT_STORE.to_string(),
             bootstrap_attempt: 1,
         }
+    }
+
+    #[tokio::test]
+    async fn rooted_bootstrap_creates_and_resumes_the_three_tables() {
+        use super::super::capture::CaptureBudget;
+        use super::super::publisher::RootedIndexPublisher;
+        use super::super::source_root::OpenedSourceRoot;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir(&workspace).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let owner = RootedIndexPublisher::acquire_for_bootstrap(
+            &root,
+            &workspace,
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(
+            &owner,
+            std::time::Instant::now() + std::time::Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let marker = owner
+            .announce_bootstrap(&guard, "local-test", 1, 1)
+            .unwrap();
+        let (tables, created) = resume_bootstrap_tables_rooted(&owner, &guard, &marker)
+            .await
+            .unwrap();
+        assert!(created);
+        assert!(tables.head_versions().await.unwrap().is_publishable());
+        let before = tables.artifacts_version().await.unwrap();
+        let unquarantined = ObservedVectorRow {
+            key: "PRD-001".into(),
+            binding: super::super::jobs::StoredBinding {
+                index_epoch: None,
+                checkout_id: None,
+                incarnation: None,
+                row_revision: None,
+                source_digest: None,
+                input_digest: None,
+                profile_id: None,
+                semantic_state: Some("ready".into()),
+            },
+            has_vector: false,
+        };
+        assert!(matches!(
+            tables.bind_repair_artifact(&unquarantined, "profile").await,
+            Err(ConstellationError::IndexProtocolMismatch { .. })
+        ));
+        assert_eq!(tables.artifacts_version().await.unwrap(), before);
+        drop(tables);
+        let (tables, created) = resume_bootstrap_tables_rooted(&owner, &guard, &marker)
+            .await
+            .unwrap();
+        assert!(!created);
+        assert!(tables.head_versions().await.unwrap().is_publishable());
+    }
+
+    #[tokio::test]
+    async fn rooted_writer_refuses_missing_tables_without_creating_them() {
+        use super::super::capture::CaptureBudget;
+        use super::super::durability::rooted::RootedWriteBackend;
+        use super::super::source_root::OpenedSourceRoot;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        let index = workspace.join("lance");
+        std::fs::create_dir_all(&index).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let backend = RootedWriteBackend::open(&root, &workspace).unwrap();
+        let session = backend.session();
+        let inner: Arc<dyn object_store::ObjectStore> = backend;
+        let (wrapper, tracker) = super::super::storage::tracking_pair_with(inner);
+        tracker.begin_stage(1);
+        assert!(
+            open_active_tables_rooted(&index, &test_marker(), wrapper, session)
+                .await
+                .is_err()
+        );
+        assert!(!index.join("constellation_sections_v2.lance").exists());
+    }
+
+    #[cfg(feature = "semantic-search")]
+    #[tokio::test]
+    async fn pinned_semantic_readiness_rejects_null_vectors() {
+        use super::super::capture::{
+            CaptureBudget, CaptureLimits, CaptureRequest, FilesystemSupport,
+            capture_source_at_with_budget,
+        };
+        use super::super::source_root::OpenedSourceRoot;
+        use arrow_array::{Int32Array, RecordBatch};
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir_all(workspace.join("lance")).unwrap();
+        let connection = lancedb::connect(workspace.join("lance").to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "embedding",
+            DataType::Int32,
+            true,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![None]))]).unwrap();
+        let artifacts = connection
+            .create_table("test_artifacts", batch.clone())
+            .execute()
+            .await
+            .unwrap();
+        let sections = connection
+            .create_table("test_sections", batch.clone())
+            .execute()
+            .await
+            .unwrap();
+        let relations = connection
+            .create_table("test_relations", batch)
+            .execute()
+            .await
+            .unwrap();
+        let tables = ConfinedReadTables {
+            artifacts: OpenedTable { table: artifacts },
+            sections: OpenedTable { table: sections },
+            relations: OpenedTable { table: relations },
+        };
+        let mut budget = CaptureBudget::default();
+        let root = OpenedSourceRoot::open_registered(&workspace, &mut budget).unwrap();
+        let capture = capture_source_at_with_budget(
+            &CaptureRequest::new(&workspace),
+            CaptureLimits::default(),
+            &mut budget,
+            &root,
+            "local-test",
+            1,
+            FilesystemSupport::Supported,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            tables.semantic_eligibility(&capture, "profile").await,
+            Err(ConstellationError::SourceUnavailable { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn pinned_filtered_projection_excludes_unselected_columns_and_rows() {
+        use arrow_array::{RecordBatch, StringArray};
+        let temp = tempfile::tempdir().unwrap();
+        let index = temp.path().join("lance");
+        std::fs::create_dir(&index).unwrap();
+        let connection = lancedb::connect(index.to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("body", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["one", "two"])),
+                Arc::new(StringArray::from(vec!["first body", "second body"])),
+            ],
+        )
+        .unwrap();
+        let table = connection
+            .create_table(super::super::manifest::TABLE_ARTIFACTS_V1, batch)
+            .execute()
+            .await
+            .unwrap();
+        let version = table.version().await.unwrap();
+        table
+            .update()
+            .column("key", "'changed'")
+            .execute()
+            .await
+            .unwrap();
+        let pinned = open_table_at_version(&index, &test_marker(), "artifacts", version)
+            .await
+            .unwrap();
+        let batches = pinned
+            .query_selected_where("key = 'one'", &["key"])
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            1
+        );
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.num_columns() == 1 && batch.schema().field(0).name() == "key")
+        );
+        let keys = batches
+            .iter()
+            .find(|batch| batch.num_rows() > 0)
+            .unwrap()
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(keys.value(0), "one");
     }
 
     #[tokio::test]
@@ -2558,6 +3508,38 @@ mod tests {
             .downcast_ref::<StringArray>()
             .unwrap();
         assert_eq!(values.value(0), "before");
+        let workspace = tmp.path().canonicalize().unwrap();
+        let mut budget = super::super::capture::CaptureBudget::default();
+        let opened =
+            super::super::source_root::OpenedSourceRoot::open_registered(&workspace, &mut budget)
+                .unwrap();
+        let stage = Arc::new(super::super::read_backend::ReadStage::new(
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        ));
+        let backend = Arc::new(
+            super::super::read_backend::ConfinedReadBackend::open(&opened, &workspace, stage)
+                .unwrap(),
+        );
+        let confined = open_table_at_version_confined(
+            &workspace.join("lance"),
+            &test_marker(),
+            "artifacts",
+            version,
+            &backend,
+        )
+        .await
+        .unwrap();
+        assert_eq!(confined.version().await.unwrap(), version);
+        let batches = confined.query_batches().await.unwrap();
+        let values = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(values.value(0), "before");
+        drop(confined);
+        drop(backend);
+        drop(opened);
         drop(pinned);
         drop(table);
         drop(connection);
@@ -2986,7 +3968,7 @@ mod tests {
 
     #[test]
     fn the_readback_decodes_identity_input_and_the_whole_semantic_tuple() {
-        let map = IndexTables::semantic_map(&semantic_batches());
+        let map = IndexTables::semantic_map(&semantic_batches()).unwrap();
         assert_eq!(
             map.keys().cloned().collect::<Vec<_>>(),
             vec!["PRD-001".to_string(), "PRD-002".to_string()],
@@ -3016,7 +3998,7 @@ mod tests {
 
     #[test]
     fn a_null_vector_reads_back_as_absent_rather_than_a_zero_fill() {
-        let map = IndexTables::semantic_map(&semantic_batches());
+        let map = IndexTables::semantic_map(&semantic_batches()).unwrap();
         let bare = &map["PRD-002"];
         assert_eq!(
             bare.embedding, None,
@@ -3031,10 +4013,7 @@ mod tests {
     }
 
     #[test]
-    fn a_row_with_no_key_is_skipped_rather_than_mapped() {
-        // The map's key is the merge key. A row whose key cannot be read has
-        // no name to be spliced under, and inventing one would attach a
-        // vector to whatever row happened to sort next.
+    fn an_empty_batch_has_no_semantic_rows() {
         let batch = arrow_array::RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new(
                 "canonical_key",
@@ -3046,8 +4025,35 @@ mod tests {
                     as arrow_array::ArrayRef,
             ],
         )
-        .expect("a one-column null batch");
-        assert!(IndexTables::semantic_map(&[batch]).is_empty());
+        .expect("an empty one-column batch");
+        assert!(IndexTables::semantic_map(&[batch]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn semantic_readback_refuses_duplicate_rows_across_batches() {
+        let batches = semantic_batches();
+        let repeated = vec![batches[0].clone(), batches[0].clone()];
+        assert!(matches!(
+            IndexTables::semantic_map(&repeated),
+            Err(ConstellationError::IndexGenerationUnavailable { .. })
+        ));
+    }
+
+    #[test]
+    fn semantic_readback_refuses_a_null_canonical_key() {
+        let batch = arrow_array::RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "canonical_key",
+                DataType::Utf8,
+                true,
+            )])),
+            vec![Arc::new(arrow_array::StringArray::from(vec![None::<&str>]))],
+        )
+        .unwrap();
+        assert!(matches!(
+            IndexTables::semantic_map(&[batch]),
+            Err(ConstellationError::IndexGenerationUnavailable { .. })
+        ));
     }
 
     #[test]

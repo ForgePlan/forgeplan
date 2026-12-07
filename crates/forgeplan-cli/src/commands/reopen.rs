@@ -71,16 +71,22 @@ async fn run_file_first(
     )
     .await;
 
-    let published = if store.is_none() {
+    if store.is_none() {
         common::note_constellation_owns_index();
         // Lock released before reconcile — see `common::reconcile_after_file_mutation`.
         drop(lock);
-        Some(common::reconcile_after_file_mutation(&ws).await)
+        common::reconcile_after_file_mutation(&ws)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error).context(format!(
+                    "reopen of {canonical} and creation of {} ({}) committed",
+                    result.new_id, result.new_key
+                ))
+            })?;
     } else {
         drop(lock);
         common::drain_legacy_semantic_after_mutation(&ws).await?;
-        None
-    };
+    }
 
     println!("  Reopened {display_id} → deprecated");
     println!(
@@ -99,11 +105,5 @@ async fn run_file_first(
     ];
     print!("{}", hints::render_next_action_line(&next_hints));
 
-    if published
-        .as_ref()
-        .is_some_and(|outcome| !outcome.is_published())
-    {
-        println!("  ! derived index not yet updated");
-    }
     Ok(())
 }

@@ -1,7 +1,12 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use forgeplan_core::config::types::Config;
+use forgeplan_core::constellation::{
+    capture::CanonicalSourceCapture, facade, read_selection::SelectedSourceBasis,
+    workspace_read::WorkspaceRead,
+};
 use forgeplan_core::db::store::{ArtifactRecord, LanceStore};
 use forgeplan_core::session::{Phase, SessionState};
 use forgeplan_core::workspace::{self, lock::WorkspaceLock};
@@ -12,6 +17,7 @@ pub async fn open_store() -> anyhow::Result<(PathBuf, LanceStore)> {
     let cwd = std::env::current_dir()?;
     let ws = workspace::find_workspace(&cwd)
         .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?;
+    workspace::ensure_project_workspace_dir(&ws)?;
     // Load + validate config on every command that opens the store.
     // This ensures IntegrityConfig::validate() runs for all code paths
     // (new, score, list, etc. — not just commands that explicitly load config).
@@ -40,6 +46,7 @@ pub fn config() -> anyhow::Result<Config> {
     let cwd = std::env::current_dir()?;
     let ws = workspace::find_workspace(&cwd)
         .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?;
+    workspace::ensure_project_workspace_dir(&ws)?;
     let config = workspace::load_config(&ws)?;
     if let Some(ref fpf) = config.fpf {
         fpf.validate()
@@ -108,6 +115,7 @@ pub async fn open_store_tolerating_constellation() -> anyhow::Result<(PathBuf, O
             let Some(ws) = workspace::find_workspace(&cwd) else {
                 return Err(e);
             };
+            workspace::ensure_project_workspace_dir(&ws)?;
             if index_migrated(&ws) {
                 Ok((ws, None))
             } else {
@@ -158,6 +166,7 @@ pub async fn open_store_locked() -> anyhow::Result<(PathBuf, WorkspaceLock, Lanc
     let cwd = std::env::current_dir()?;
     let ws = workspace::find_workspace(&cwd)
         .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?;
+    workspace::ensure_project_workspace_dir(&ws)?;
     let lock = forgeplan_core::workspace::lock::acquire_workspace_lock(&ws).await?;
     // Refuse BEFORE opening: same reasoning as `open_store`. The legacy
     // store is retired on this layout, so there is nothing legitimate for
@@ -193,6 +202,7 @@ pub async fn open_store_locked_tolerating_constellation()
     let cwd = std::env::current_dir()?;
     let ws = workspace::find_workspace(&cwd)
         .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?;
+    workspace::ensure_project_workspace_dir(&ws)?;
     // Decide the index owner BEFORE opening. `LanceStore::open` runs schema
     // migrations against a live connection, so "try to open, notice it is
     // retired afterwards" is not a safe way to ask whether this workspace
@@ -219,6 +229,7 @@ pub async fn prepare_store_locked_checked(
     lock: &WorkspaceLock,
     selectors: &[(&str, bool)],
 ) -> anyhow::Result<Option<LanceStore>> {
+    workspace::ensure_project_workspace_dir(ws)?;
     let before = preflight_selectors(ws, selectors).await?;
     ensure_ordinary_mutation_allowed(ws)?;
     let store = if index_migrated(ws) {
@@ -282,14 +293,10 @@ pub(crate) async fn preflight_selectors(
 /// projection re-render) did not run, and who owns the derived index now.
 /// Printed once per command — never faked as a result.
 pub fn note_constellation_owns_index() {
-    eprintln!(
-        "note: legacy index not present — reconciliation owns the derived index (forgeplan index)"
-    );
+    eprintln!("note: derived index reconciliation follows the canonical mutation");
 }
 
-/// The read source a constellation-migrated workspace answers from: one
-/// captured/pinned [`WorkspaceRead`] over `.forgeplan/`, never a
-/// `LanceStore`.
+/// A rooted, read-only canonical source for any supported workspace layout.
 ///
 /// This is the read-after-write answer too. A mutation that then re-opens the
 /// legacy store to recount what it just wrote is reading a snapshot that
@@ -301,170 +308,167 @@ pub fn note_constellation_owns_index() {
 pub async fn workspace_read(
     ws: &Path,
 ) -> anyhow::Result<forgeplan_core::constellation::workspace_read::WorkspaceRead> {
-    forgeplan_core::constellation::facade::open_workspace_read(
+    workspace::ensure_project_workspace_dir(ws)?;
+    let basis = forgeplan_core::constellation::facade::open_rooted_canonical_read(
         ws,
-        None,
         forgeplan_core::constellation::capture::CaptureLimits::default(),
     )
-    .await
+    .await?;
+    forgeplan_core::constellation::workspace_read::WorkspaceRead::from_rooted_basis(
+        std::sync::Arc::new(basis),
+    )
     .map_err(anyhow::Error::new)
 }
 
-/// The read source one report command answers from, chosen ONCE from the
-/// filesystem before any index is opened.
-///
-/// Two variants, no third:
-/// - [`ReadSource::Legacy`] — the workspace still has a legacy `artifacts.lance`
-///   that owns `.forgeplan/lance/`. The report is computed from it exactly as
-///   before the cutover.
-/// - [`ReadSource::Captured`] — the Constellation protocol owns the index, so
-///   one fresh [`WorkspaceRead`] capture answers the question. No `LanceStore`
-///   is opened, no retired table is recreated, no schema migration runs.
-///
-/// The decision is deliberately NOT `try open, then fall back`: `LanceStore::open`
-/// runs migrations against a live connection, so asking the question by opening
-/// is what recreates the tables a migrated workspace must never grow again.
+/// A report source from the exact rooted canonical census.
 pub enum ReadSource {
-    Legacy(LanceStore),
     Captured(forgeplan_core::constellation::workspace_read::WorkspaceRead),
 }
 
-/// SPEC-013 / RFC-021 Phase 1 — lazy sync on read.
-///
-/// Reconcile canonical markdown with the derived Constellation index before
-/// a read command loads its data, so an edited/new/deleted `.md` is never
-/// served stale. Detection runs on content digests inside `capture` — never
-/// mtime or size (Option B in RFC-021 is rejected by the durability rules).
-///
-/// Behavior:
-/// * Legacy layout (no Constellation owner) → return; nothing to reconcile.
-/// * Unchanged tree → one unlocked capture proves digests match the
-///   published manifest and the call returns — the no-op cost is a bounded
-///   scan, never a storage commit.
-/// * Changed tree → one `maintain_index` pass (the same capture → reconcile
-///   → publish pipeline `forgeplan index` runs) publishes the delta, then
-///   stderr reports `reconciled: N file(s)` where N is the reconcile plan's
-///   create+update+delete count — one delta per moved file.
-/// * Failure (busy index, incomplete capture, missing CURRENT) → a warning
-///   on stderr at most; a read degrades to the pinned generation rather
-///   than erroring on a lock it cannot take.
-///
-/// CALLERS MUST invoke this BEFORE acquiring the workspace read lock:
-/// `maintain_index` re-acquires the workspace lock itself per storage
-/// commit, and a still-held shared guard turns that acquisition into a
-/// 30 s timeout.
-pub async fn reconcile_workspace_for_read(ws: &Path) {
-    use forgeplan_core::constellation::{capture, facade, reconciler, storage};
-
-    if !index_migrated(ws) {
-        return;
-    }
-    let canonical = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
-    let index_root = canonical.join("lance");
-
-    // Gate pass: an unlocked capture answers "did the source move?" without
-    // taking the owner or the workspace lock. An incomplete or failed
-    // capture must not trigger a write from a read — the command's own read
-    // path reports the diagnostic corpus honestly.
-    let request = capture::CaptureRequest::new(canonical.clone());
-    let captured = match capture::capture_source(&request, capture::CaptureLimits::default()).await
-    {
-        Ok(captured) if captured.is_complete() => captured,
-        _ => return,
-    };
-
-    let descriptor = match storage::read_current(&index_root) {
-        Ok(Some(descriptor)) => descriptor,
-        // No published generation: bootstrapping belongs to `forgeplan
-        // index`; a read neither writes a first index nor errors.
-        _ => return,
-    };
-    let published = match storage::read_manifest(&index_root, &descriptor) {
-        Ok(manifest) => manifest,
-        Err(_) => return,
-    };
-
-    // Digest equality is the whole no-op question: the source set AND the
-    // config the sections were measured under both match, so the pinned
-    // generation is current and no commit may happen.
-    if published.source_set_digest == captured.source_set_digest
-        && published.config_digest == captured.config_digest
-    {
-        return;
-    }
-
-    let plan = reconciler::plan_reconcile(&captured, Some(&published));
-    let changed = plan.count(reconciler::DeltaAction::Create)
-        + plan.count(reconciler::DeltaAction::Update)
-        + plan.count(reconciler::DeltaAction::Delete);
-
-    let capability = facade::MaintainCapability::for_strict_maintenance(canonical);
+/// Run managed read maintenance and report the changed sources on stderr.
+async fn maintain_stale_managed_read(
+    basis: SelectedSourceBasis,
+) -> anyhow::Result<SelectedSourceBasis> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    match facade::maintain_index(&capability, capture::CaptureLimits::default(), deadline).await {
-        Ok(_) => {
-            eprintln!("reconciled: {changed} file(s)");
-        }
-        Err(forgeplan_core::constellation::ConstellationError::IndexBusy { .. }) => {
-            eprintln!(
-                "  warning: derived index is busy — reading the last published generation; \
-                 run `forgeplan index` to reconcile"
-            );
-        }
-        Err(error) => {
-            eprintln!(
-                "  warning: derived index reconcile failed ({error}) — reading the last \
-                 published generation"
-            );
-        }
+    let (selected, changed) = facade::refresh_stale_managed_read(basis, deadline).await?;
+    if changed != 0 {
+        eprintln!("reconciled: {changed} file(s)");
     }
+    Ok(selected)
 }
 
-/// Open the read source for a reporting command: legacy store or one fresh
-/// capture, decided from the index owner before anything is opened.
-///
-/// A shared permit is returned separately and must outlive the whole report.
-pub async fn open_read_source() -> anyhow::Result<(
+// Preflight projects identities, not bodies or relations. Collision claimants
+// are available here for refusals even though they have no production rows.
+fn read_selector_documents(census: &CanonicalSourceCapture) -> Vec<ArtifactCandidate> {
+    census
+        .artifacts()
+        .iter()
+        .chain(census.conflict_artifacts())
+        .map(|artifact| ArtifactCandidate {
+            canonical_key: artifact.canonical_key.clone(),
+            display_id: artifact.display_id.clone(),
+            title: artifact.title.clone(),
+            relative_path: PathBuf::from(&artifact.relative_path),
+        })
+        .collect()
+}
+
+fn incomplete_report_error(census: &CanonicalSourceCapture, selectors: &[&str]) -> anyhow::Error {
+    // Rooted opening admits an incomplete census only if it has a verified,
+    // collision-only inventory. A selectorless report depends on every key.
+    let corpus_selector = if selectors.is_empty() {
+        census
+            .conflict_artifacts()
+            .iter()
+            .map(|artifact| artifact.canonical_key.as_str())
+            .min()
+    } else {
+        None
+    };
+    let documents = read_selector_documents(census);
+    for &selector in selectors.iter().chain(corpus_selector.as_slice()) {
+        let outcome = resolve_in_document_set(selector, &documents);
+        if matches!(outcome, Resolution::ConflictingCanonicalKey { .. }) {
+            return refuse_resolution(selector, &outcome, &[]);
+        }
+    }
+    anyhow::anyhow!("canonical corpus contains conflicting identities")
+}
+
+fn preflight_read_selectors(
+    basis: &SelectedSourceBasis,
+    selectors: &[&str],
+) -> anyhow::Result<bool> {
+    let census = basis.census();
+    if !census.is_complete() {
+        return Err(incomplete_report_error(census, selectors));
+    }
+    if selectors.is_empty() {
+        return Ok(true);
+    }
+    let documents = read_selector_documents(census);
+    let mut all_found = true;
+    for &selector in selectors {
+        match resolve_in_document_set(selector, &documents) {
+            Resolution::Found(_) => {}
+            Resolution::NotFound => all_found = false,
+            outcome => {
+                let resolution = resolve_over(selector, &documents, outcome);
+                return Err(refuse_resolution(
+                    selector,
+                    &resolution.outcome,
+                    &resolution.candidates,
+                ));
+            }
+        }
+    }
+    Ok(all_found)
+}
+
+/// Open a rooted report source; fresh reads take no workspace lock.
+/// Validate selectors before updating a stale existing managed index. Missing
+/// selectors suppress maintenance and retain the caller's missing-ID handling.
+pub async fn open_read_source(
+    selectors: &[&str],
+) -> anyhow::Result<(
     PathBuf,
     ReadSource,
-    forgeplan_core::workspace::lock::WorkspaceReadLock,
+    forgeplan_core::workspace::lock::WorkspaceReadAdmission,
 )> {
-    let cwd = std::env::current_dir()?;
-    let ws = workspace::find_workspace(&cwd)
-        .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?;
-    // SPEC-013 lazy sync: reconcile BEFORE the shared read lock exists —
-    // the maintenance pass takes the exclusive workspace lock per commit.
-    reconcile_workspace_for_read(&ws).await;
-    let guard = forgeplan_core::workspace::lock::acquire_workspace_read_lock(&ws).await?;
-    let source = read_source_for(&ws, &guard).await?;
-    Ok((ws, source, guard))
+    let ws = find_workspace_path()?;
+    let timing = std::env::var_os("FORGEPLAN_RECONCILE_TIMING")
+        .is_some_and(|value| value == "1")
+        .then(std::time::Instant::now);
+    let mut basis = facade::open_rooted_canonical_read(
+        &ws,
+        forgeplan_core::constellation::capture::CaptureLimits::default(),
+    )
+    .await?;
+    let all_found = basis.config_error().is_none() && preflight_read_selectors(&basis, selectors)?;
+    if all_found {
+        basis = maintain_stale_managed_read(basis).await?;
+    }
+    let basis = Arc::new(basis);
+    let source = ReadSource::Captured(WorkspaceRead::from_rooted_basis(basis.clone())?);
+    if all_found {
+        let elapsed = timing.map(|started| started.elapsed().as_nanos());
+        if basis.manifest().is_some()
+            && basis.config_error().is_none()
+            && let Some(elapsed) = elapsed
+        {
+            eprintln!("forgeplan_reconcile_profile_v1 elapsed_ns={elapsed}");
+        }
+    }
+    Ok((
+        ws,
+        source,
+        forgeplan_core::workspace::lock::WorkspaceReadAdmission::Rooted(basis),
+    ))
 }
 async fn selected_capture(
-    ws: &Path,
-    permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
+    read: forgeplan_core::constellation::workspace_read::WorkspaceRead,
     input: &str,
 ) -> anyhow::Result<forgeplan_core::constellation::workspace_read::SelectedWorkspaceRead> {
-    let outcome = forgeplan_core::constellation::facade::open_workspace_selector_with_permit(
-        ws, permit, input,
-    )
-    .await;
-    let resolution = match outcome {
+    let resolution = match read.select_artifact(input) {
         Ok(Some(selected)) => return Ok(selected),
         Ok(None) => Resolution::NotFound,
-        Err(forgeplan_core::constellation::ConstellationError::Resolve(error)) => Err(error).into(),
-        Err(error) => return Err(error.into()),
+        Err(error) => Err(error).into(),
     };
-    let candidates = match &resolution {
+    Err(selected_resolution_error(input, &resolution))
+}
+
+fn selected_resolution_error(input: &str, resolution: &Resolution) -> anyhow::Error {
+    let candidates = match resolution {
         Resolution::Ambiguous { candidates, .. }
         | Resolution::ConflictingCanonicalKey { candidates, .. } => candidates.as_slice(),
         _ => &[],
     };
-    let failure = resolution_failure(&resolution, input, candidates);
+    let failure = resolution_failure(resolution, input, candidates);
     print_resolution_failure(&failure);
-    Err(resolution_failure_error(&failure))
+    resolution_failure_error(&failure)
 }
 
 pub enum SelectedReadSource {
-    Legacy(LanceStore),
     Captured(forgeplan_core::constellation::workspace_read::SelectedWorkspaceRead),
 }
 
@@ -476,33 +480,33 @@ pub async fn open_selected_source(
     SelectedReadSource,
     String,
     String,
-    forgeplan_core::workspace::lock::WorkspaceReadLock,
+    forgeplan_core::workspace::lock::WorkspaceReadAdmission,
 )> {
-    let cwd = std::env::current_dir()?;
-    let ws = workspace::find_workspace(&cwd)
-        .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?;
-    reconcile_workspace_for_read(&ws).await;
-    let guard = forgeplan_core::workspace::lock::acquire_workspace_read_lock(&ws).await?;
-    let _config = workspace::load_config(&ws)?;
-    if index_migrated(&ws) {
-        let selected = selected_capture(&ws, &guard, input).await?;
-        let key = selected.canonical_key().to_string();
-        let display = selected.record().id.clone();
-        Ok((
-            ws,
-            SelectedReadSource::Captured(selected),
-            key,
-            display,
-            guard,
-        ))
-    } else {
-        let source = read_source_for(&ws, &guard).await?;
-        let (key, display) = resolve_required_identity(&source, &ws, input).await?;
-        let ReadSource::Legacy(store) = source else {
-            unreachable!("legacy workspace source")
-        };
-        Ok((ws, SelectedReadSource::Legacy(store), key, display, guard))
+    let ws = find_workspace_path()?;
+    let mut basis = facade::open_rooted_canonical_read(
+        &ws,
+        forgeplan_core::constellation::capture::CaptureLimits::default(),
+    )
+    .await?;
+    if basis.stale_managed_manifest().is_some() {
+        match resolve_in_document_set(input, &read_selector_documents(basis.census())) {
+            Resolution::Found(_) => {}
+            outcome => return Err(selected_resolution_error(input, &outcome)),
+        }
+        basis = maintain_stale_managed_read(basis).await?;
     }
+    let basis = Arc::new(basis);
+    let read = WorkspaceRead::from_rooted_basis(basis.clone())?;
+    let selected = selected_capture(read, input).await?;
+    let key = selected.canonical_key().to_string();
+    let display = selected.record().id.clone();
+    Ok((
+        ws,
+        SelectedReadSource::Captured(selected),
+        key,
+        display,
+        forgeplan_core::workspace::lock::WorkspaceReadAdmission::Rooted(basis),
+    ))
 }
 
 /// Open a source under an existing read permit, including a writer's exclusive guard.
@@ -510,15 +514,37 @@ pub async fn read_source_for(
     ws: &Path,
     permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
 ) -> anyhow::Result<ReadSource> {
-    let _config = workspace::load_config(ws)?;
-    if index_migrated(ws) {
-        Ok(ReadSource::Captured(
-            forgeplan_core::constellation::facade::open_workspace_read_with_permit(ws, permit)
-                .await?,
-        ))
-    } else {
-        Ok(ReadSource::Legacy(LanceStore::open(ws).await?))
+    read_source_under_permit(ws, permit, None).await
+}
+
+/// Open a complete source, diagnosing a collision involving the requested selector.
+pub(super) async fn read_source_for_selector(
+    ws: &Path,
+    permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
+    selector: &str,
+) -> anyhow::Result<ReadSource> {
+    read_source_under_permit(ws, permit, Some(selector)).await
+}
+
+async fn read_source_under_permit(
+    ws: &Path,
+    permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
+    selector: Option<&str>,
+) -> anyhow::Result<ReadSource> {
+    permit.matches_workspace(ws)?;
+    let read = workspace_read(ws).await?;
+    if !read.is_complete_capture() {
+        // A diagnostic capture may explain a requested collision, but must
+        // never supply an artifact or a definitive miss to the caller.
+        if let Some(selector) = selector
+            && let outcome @ Resolution::ConflictingCanonicalKey { .. } =
+                forgeplan_mcp::convert::resolve_in_capture(&read, selector)
+        {
+            return Err(refuse_resolution(selector, &outcome, &[]));
+        }
+        anyhow::bail!("canonical corpus contains conflicting identities");
     }
+    Ok(ReadSource::Captured(read))
 }
 
 /// The `.forgeplan/` directory for commands that only need workspace state
@@ -529,8 +555,10 @@ pub async fn read_source_for(
 /// on the read path for nothing.
 pub fn find_workspace_path() -> anyhow::Result<PathBuf> {
     let cwd = std::env::current_dir()?;
-    workspace::find_workspace(&cwd)
-        .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))
+    let ws = workspace::find_workspace(&cwd)
+        .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?;
+    workspace::ensure_project_workspace_dir(&ws)?;
+    Ok(ws)
 }
 
 /// Workspace path + the exclusive workspace lock, WITHOUT opening an artifact
@@ -548,67 +576,97 @@ pub async fn open_workspace_locked() -> anyhow::Result<(PathBuf, WorkspaceLock)>
     Ok((ws, lock))
 }
 
-/// Outcome of reconciling canonical file mutations with the derived index.
+/// Outcome of derived maintenance after an already committed file change.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReconcileOutcome {
-    Published,
-    PendingIndexBusy,
-    Failed(String),
+pub enum ReconcilePublication {
+    SkippedNoGrant,
+    Managed {
+        generation_id: String,
+    },
+    LegacyV5 {
+        source_digest: String,
+        artifacts_version: u64,
+    },
 }
 
-impl ReconcileOutcome {
-    pub fn is_published(&self) -> bool {
-        matches!(self, Self::Published)
+/// Reconciliation failure after a mutation attempt; callers track committed writes.
+#[derive(Debug)]
+pub enum PostCommitReconcileError {
+    Busy(forgeplan_core::constellation::ConstellationError),
+    DiagnosticBlocked { generation_id: String },
+    Failed(forgeplan_core::constellation::ConstellationError),
+}
+
+impl std::fmt::Display for PostCommitReconcileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy(error) => write!(f, "index reconciliation remains pending: {error}"),
+            Self::DiagnosticBlocked { generation_id } => {
+                write!(f, "generation {generation_id} is diagnostic-only")
+            }
+            Self::Failed(error) => write!(f, "index reconciliation failed: {error}"),
+        }
     }
 }
 
-/// Run one constellation `maintain_index` pass after a file-first mutation
-/// so the change lands in the `constellation_*_v1` tables immediately — the
-/// same generation pipeline a `forgeplan watch` file edit triggers.
-///
-/// Best-effort: the markdown write already stands. Contention is a pending
-/// publication; other errors remain distinguishable to callers that must
-/// surface them. Every non-published outcome prints the established warning
-/// and `index_pending` diagnostic.
-///
-/// CALLERS MUST have released the [`WorkspaceLock`] before invoking — the
-/// pass re-acquires it per storage commit via `capture_under_workspace_lock`,
-/// and a still-held guard turns the capture into a 30 s timeout.
-pub async fn reconcile_after_file_mutation(ws: &Path) -> ReconcileOutcome {
-    let canonical = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
-    let capability =
-        forgeplan_core::constellation::facade::MaintainCapability::for_strict_maintenance(
-            canonical,
-        );
+impl std::error::Error for PostCommitReconcileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Busy(error) | Self::Failed(error) => Some(error),
+            Self::DiagnosticBlocked { .. } => None,
+        }
+    }
+}
+
+/// Settle derived semantics only when an existing workspace grant authorizes it.
+/// The caller must release its workspace lock before invoking this operation.
+pub async fn reconcile_after_file_mutation(
+    ws: &Path,
+) -> Result<ReconcilePublication, PostCommitReconcileError> {
+    use forgeplan_core::constellation::{authority::Operation, runtime};
+    let canonical = ws.canonicalize().map_err(|error| {
+        PostCommitReconcileError::Failed(forgeplan_core::constellation::ConstellationError::Io {
+            detail: format!("cannot resolve committed workspace: {error}"),
+        })
+    })?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    match forgeplan_core::constellation::facade::maintain_index(
-        &capability,
-        forgeplan_core::constellation::capture::CaptureLimits::default(),
+    let parent = runtime::semantic_user_home().map_err(PostCommitReconcileError::Failed)?;
+    let Some(authorized) = runtime::load_optional_semantic_authority(
+        &canonical,
+        &parent,
+        Operation::CachedMaintenance,
         deadline,
     )
     .await
+    .map_err(PostCommitReconcileError::Failed)?
+    else {
+        return Ok(ReconcilePublication::SkippedNoGrant);
+    };
+    #[cfg(feature = "semantic-search")]
     {
-        Ok((view, outcome)) => {
-            eprintln!(
-                "  reconciled: generation {} ({} commit(s)); index_pending: false",
-                view.manifest.generation_id,
-                outcome.commits.len()
-            );
-            ReconcileOutcome::Published
-        }
-        Err(error) => {
-            eprintln!(
-                "  warning: constellation reconcile failed ({error}) — the file change stands; \
-                 run `forgeplan index` to publish it"
-            );
-            eprintln!("  index_pending: true — derived index not yet updated");
-            match error {
-                forgeplan_core::constellation::ConstellationError::IndexBusy { .. } => {
-                    ReconcileOutcome::PendingIndexBusy
-                }
-                other => ReconcileOutcome::Failed(other.to_string()),
+        use runtime::SemanticSettle;
+        match runtime::settle_semantics(&authorized, deadline).await {
+            Ok(SemanticSettle::Managed(proof)) => Ok(ReconcilePublication::Managed {
+                generation_id: proof.generation_id,
+            }),
+            Ok(SemanticSettle::LegacyV5(proof)) => Ok(ReconcilePublication::LegacyV5 {
+                source_digest: proof.source_digest().to_owned(),
+                artifacts_version: proof.table_version(),
+            }),
+            Err(error @ forgeplan_core::constellation::ConstellationError::IndexBusy { .. }) => {
+                Err(PostCommitReconcileError::Busy(error))
             }
+            Err(error) => Err(PostCommitReconcileError::Failed(error)),
         }
+    }
+    #[cfg(not(feature = "semantic-search"))]
+    {
+        let _ = authorized;
+        Err(PostCommitReconcileError::Failed(
+            forgeplan_core::constellation::ConstellationError::ModelUnavailable {
+                detail: "configured semantic embedding backend is unavailable in this build".into(),
+            },
+        ))
     }
 }
 
@@ -619,11 +677,32 @@ pub fn ensure_ordinary_mutation_allowed(ws: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Drain the legacy semantic backlog after releasing the workspace lock.
+pub async fn authorize_local_semantic(
+    ws: &Path,
+    deadline: std::time::Instant,
+) -> anyhow::Result<forgeplan_core::constellation::authority::AuthorizedWorkspace> {
+    let parent = forgeplan_core::constellation::runtime::semantic_user_home()?;
+    Ok(
+        forgeplan_core::constellation::runtime::load_semantic_authority(
+            ws,
+            &parent,
+            forgeplan_core::constellation::authority::Operation::CachedMaintenance,
+            deadline,
+        )
+        .await?,
+    )
+}
+
+/// Settle the authorized derived index after releasing the workspace lock.
 pub async fn drain_legacy_semantic_after_mutation(ws: &Path) -> anyhow::Result<()> {
-    LanceStore::drain_identity_semantic_backlog(ws)
-        .await
-        .map_err(|e| e.context("canonical committed, semantic backlog pending"))
+    match reconcile_after_file_mutation(ws).await {
+        Ok(
+            ReconcilePublication::SkippedNoGrant
+            | ReconcilePublication::Managed { .. }
+            | ReconcilePublication::LegacyV5 { .. },
+        ) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub fn describe_possible_legacy_partial_commit(
@@ -681,62 +760,85 @@ pub async fn acquire_managed_maintenance_audit_lock(ws: &Path) -> anyhow::Result
     forgeplan_core::workspace::acquire_workspace_lock(&lock_workspace).await
 }
 
+pub(crate) fn open_maintenance_capability(
+    workspace: &Path,
+    deadline: std::time::Instant,
+) -> anyhow::Result<forgeplan_core::constellation::facade::MaintainCapability> {
+    use forgeplan_core::constellation::{
+        capture::CaptureBudget, facade::MaintainCapability, source_root::OpenedSourceRoot,
+    };
+
+    let canonical = workspace.canonicalize()?;
+    let mut budget = CaptureBudget::until(deadline);
+    let root = OpenedSourceRoot::open_registered(&canonical, &mut budget)?;
+    Ok(MaintainCapability::from_opened_root(canonical, root)?)
+}
+
 pub async fn reconcile_and_drain(ws: &Path, label: &str) -> anyhow::Result<()> {
     use forgeplan_core::constellation::manifest::LEGACY_TABLES;
-    use forgeplan_core::constellation::storage::CURRENT_FILE_NAME;
+    use forgeplan_core::constellation::{
+        capture::{CaptureBudget, CaptureLimits},
+        facade::{self, MaintainCapability},
+        source_root::OpenedSourceRoot,
+        storage::CURRENT_FILE_NAME,
+    };
 
-    let canonical = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
+    let canonical = ws.canonicalize()?;
     let index_root = canonical.join("lance");
-    let migrating = !index_root.join(CURRENT_FILE_NAME).exists()
-        && LEGACY_TABLES
-            .iter()
-            .any(|t| index_root.join(format!("{t}.lance")).exists());
-    let capability =
-        forgeplan_core::constellation::facade::MaintainCapability::for_strict_maintenance(
-            canonical,
-        );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    match forgeplan_core::constellation::facade::maintain_index(
-        &capability,
-        forgeplan_core::constellation::capture::CaptureLimits::default(),
-        deadline,
-    )
-    .await
+    let mut budget = CaptureBudget::until(deadline);
+    let root = OpenedSourceRoot::open_registered(&canonical, &mut budget)?;
+    let capability = MaintainCapability::from_opened_root(&canonical, root)?;
+    let (view, _) = facade::maintain_index(&capability, CaptureLimits::default(), deadline)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("{label}: canonical index reconciliation failed: {error}")
+        })?;
+    println!(
+        "  reconciled into generation {}",
+        view.manifest.generation_id
+    );
+
+    #[cfg(feature = "semantic-search")]
     {
-        Ok((view, outcome)) => {
-            if migrating {
-                println!(
-                    "  index migrated to constellation protocol: legacy tables backed up to *.legacy-backup.lance"
-                );
+        use forgeplan_core::constellation::{authority::Operation, runtime};
+        let home = runtime::semantic_user_home()?;
+        if let Some(authorization) = runtime::load_optional_semantic_authority_for(
+            capability.clone(),
+            &home,
+            Operation::CachedMaintenance,
+            deadline,
+        )
+        .await?
+        {
+            match runtime::settle_semantics(&authorization, deadline)
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "{label}: index reconciled, but semantic readiness remains pending: {error}"
+                    )
+                })? {
+                runtime::SemanticSettle::Managed(proof) => println!(
+                    "  semantic readiness verified for generation {}",
+                    proof.generation_id,
+                ),
+                runtime::SemanticSettle::LegacyV5(proof) => println!(
+                    "  identity-v5 semantics settled for source {} (artifacts version {})",
+                    proof.source_digest(),
+                    proof.table_version(),
+                ),
             }
-            println!(
-                "  reconciled into generation {} ({} commit(s))",
-                view.manifest.generation_id,
-                outcome.commits.len()
-            );
-            for legacy in LEGACY_TABLES {
-                let table = index_root.join(format!("{legacy}.lance"));
-                if table.exists() {
-                    eprintln!(
-                        "  warning: retired legacy table {} still present beside {CURRENT_FILE_NAME} — \
-                         reads may misdetect the index owner until it is removed",
-                        table.display()
-                    );
-                }
-            }
-            forgeplan_core::constellation::runtime::drain_queue_if_configured(
-                &capability,
-                std::time::Instant::now() + std::time::Duration::from_secs(60),
-                label,
-                // A one-shot CLI drain has no host loop to serve, so nothing can
-                // interrupt it early; `deadline` is the whole bound.
-                &forgeplan_core::constellation::runtime::DrainControl::never(),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("{label}: embedding drain failed: {e}"))?;
         }
-        Err(e) => {
-            anyhow::bail!("{label}: Constellation reconcile failed: {e}");
+    }
+
+    for legacy in LEGACY_TABLES {
+        let table = index_root.join(format!("{legacy}.lance"));
+        if table.exists() && index_root.join(CURRENT_FILE_NAME).exists() {
+            eprintln!(
+                "  warning: retired legacy table {} still present beside {CURRENT_FILE_NAME} — \
+                 reads may misdetect the index owner until it is removed",
+                table.display()
+            );
         }
     }
     Ok(())
@@ -1160,15 +1262,11 @@ pub struct WorkspaceResolution {
 /// [`resolve_required_identity`] instead.
 pub async fn resolve_identity(
     source: &ReadSource,
-    workspace: &Path,
+    _workspace: &Path,
     input: &str,
 ) -> anyhow::Result<Option<(String, String)>> {
-    let candidates = match source {
-        ReadSource::Legacy(_) => {
-            forgeplan_core::artifact::documents::workspace_candidates(workspace).await?
-        }
-        ReadSource::Captured(read) => forgeplan_core::artifact::documents::capture_candidates(read),
-    };
+    let ReadSource::Captured(read) = source;
+    let candidates = forgeplan_core::artifact::documents::capture_candidates(read);
     Ok(
         match forgeplan_core::artifact::canonical_key::resolve_artifact(input, &candidates) {
             Ok(Some(resolved)) => Some((
@@ -1189,13 +1287,11 @@ pub async fn resolve_identity(
 /// Resolve a selector that must name exactly one existing document.
 pub async fn resolve_required_identity(
     source: &ReadSource,
-    workspace: &Path,
+    _workspace: &Path,
     input: &str,
 ) -> anyhow::Result<(String, String)> {
-    let resolution = match source {
-        ReadSource::Legacy(_) => resolve_against_workspace(workspace, input).await?,
-        ReadSource::Captured(read) => resolve_against_capture(read, input),
-    };
+    let ReadSource::Captured(read) = source;
+    let resolution = resolve_against_capture(read, input);
     require_found_identity(input, &resolution)
 }
 
@@ -1221,13 +1317,11 @@ pub(crate) fn require_found_identity(
 /// so those still refuse.
 pub async fn resolve_advisory_identity(
     source: &ReadSource,
-    workspace: &Path,
+    _workspace: &Path,
     input: &str,
 ) -> anyhow::Result<(String, String)> {
-    let resolution = match source {
-        ReadSource::Legacy(_) => resolve_against_workspace(workspace, input).await?,
-        ReadSource::Captured(read) => resolve_against_capture(read, input),
-    };
+    let ReadSource::Captured(read) = source;
+    let resolution = resolve_against_capture(read, input);
     match &resolution.outcome {
         Resolution::Found(found) => Ok((
             found.identity.canonical_key.clone(),
@@ -1365,6 +1459,10 @@ pub struct ResolutionFailure {
     /// `conflicting_canonical_key`, `invalid_selector` or
     /// `incomplete_capture`.
     pub code: &'static str,
+    /// Original typed resolver outcome, including collision and ambiguity details.
+    pub outcome: Resolution,
+    /// The shared resolver's typed refusal, if the selector was not a miss.
+    pub resolver_error: Option<forgeplan_core::artifact::canonical_key::ResolveError>,
     /// The selector as the caller wrote it.
     pub input: String,
     /// The documents the refusal names.
@@ -1394,6 +1492,26 @@ pub fn resolution_failure(
     candidates: &[ArtifactCandidate],
 ) -> ResolutionFailure {
     let code = forgeplan_mcp::convert::resolution_code(outcome);
+    use forgeplan_core::artifact::canonical_key::ResolveError;
+    let resolver_error = match outcome {
+        Resolution::Ambiguous { input, candidates } => Some(ResolveError::Ambiguous {
+            input: input.clone(),
+            candidates: candidates.clone(),
+        }),
+        Resolution::ConflictingCanonicalKey { key, candidates } => {
+            Some(ResolveError::ConflictingCanonicalKey {
+                key: key.clone(),
+                candidates: candidates.clone(),
+            })
+        }
+        Resolution::InvalidSelector { input } => Some(ResolveError::InvalidSelector {
+            input: input.clone(),
+        }),
+        Resolution::IncompleteCapture { message } => Some(ResolveError::IncompleteCapture {
+            message: message.clone(),
+        }),
+        Resolution::Found(_) | Resolution::NotFound => None,
+    };
     let (named, message) = match outcome {
         Resolution::Ambiguous { candidates, .. } => (
             candidates.clone(),
@@ -1437,6 +1555,8 @@ pub fn resolution_failure(
         }
     };
     ResolutionFailure {
+        outcome: outcome.clone(),
+        resolver_error,
         code,
         input: input.to_string(),
         candidates: named,
@@ -1481,19 +1601,19 @@ pub fn resolution_failure_error(failure: &ResolutionFailure) -> anyhow::Error {
     };
     anyhow::Error::new(ResolutionFailureError {
         exit_code,
-        message: failure.message.clone(),
+        failure: failure.clone(),
     })
 }
 
 #[derive(Debug)]
 struct ResolutionFailureError {
     exit_code: u8,
-    message: String,
+    failure: ResolutionFailure,
 }
 
 impl std::fmt::Display for ResolutionFailureError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
+        formatter.write_str(&self.failure.message)
     }
 }
 
@@ -1503,6 +1623,13 @@ pub fn resolution_exit_code(error: &anyhow::Error) -> Option<u8> {
     error
         .downcast_ref::<ResolutionFailureError>()
         .map(|failure| failure.exit_code)
+}
+
+/// Return typed resolver details without printing or classifying error text.
+pub fn resolution_failure_details(error: &anyhow::Error) -> Option<&ResolutionFailure> {
+    error
+        .downcast_ref::<ResolutionFailureError>()
+        .map(|error| &error.failure)
 }
 
 /// Refuse a reference the shared resolver did not accept.
@@ -1812,6 +1939,8 @@ mod tests {
         ] {
             let failure = ResolutionFailure {
                 code,
+                outcome: Resolution::NotFound,
+                resolver_error: None,
                 input: "selector".to_string(),
                 candidates: Vec::new(),
                 message: "resolution refused".to_string(),
@@ -1824,5 +1953,43 @@ mod tests {
             );
             assert_eq!(error.to_string(), "resolution refused");
         }
+    }
+    #[test]
+    fn typed_resolution_failure_keeps_ambiguity_and_not_found_details() {
+        let candidates = vec![
+            ArtifactCandidate {
+                canonical_key: "prd-first".into(),
+                display_id: "PRD-001".into(),
+                title: "First".into(),
+                relative_path: "prds/first.md".into(),
+            },
+            ArtifactCandidate {
+                canonical_key: "prd-second".into(),
+                display_id: "PRD-001".into(),
+                title: "Second".into(),
+                relative_path: "prds/second.md".into(),
+            },
+        ];
+        let outcome = Resolution::Ambiguous {
+            input: "PRD-001".into(),
+            candidates: candidates.clone(),
+        };
+        let error = resolution_failure_error(&resolution_failure(&outcome, "PRD-001", &candidates));
+        let details = resolution_failure_details(&error).unwrap();
+        assert_eq!(details.code, "ambiguous");
+        assert_eq!(details.input, "PRD-001");
+        assert_eq!(details.candidates, candidates);
+        assert_eq!(details.outcome, outcome);
+        assert!(matches!(
+            &details.resolver_error,
+            Some(forgeplan_core::artifact::canonical_key::ResolveError::Ambiguous { .. })
+        ));
+        let missing =
+            resolution_failure_error(&resolution_failure(&Resolution::NotFound, "PRD-404", &[]));
+        let details = resolution_failure_details(&missing).unwrap();
+        assert_eq!(details.code, "not_found");
+        assert_eq!(details.input, "PRD-404");
+        assert!(details.candidates.is_empty());
+        assert_eq!(details.outcome, Resolution::NotFound);
     }
 }

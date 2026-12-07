@@ -1464,9 +1464,18 @@ mod tests {
         let ws = tmp.path().join(".forgeplan");
         tokio::fs::create_dir_all(&ws).await.unwrap();
         // Publish a real generation so the workspace is genuinely protocol-owned.
-        let root = tmp.path().canonicalize().unwrap();
-        let capability =
-            crate::constellation::facade::MaintainCapability::for_strict_maintenance(root);
+        let canonical_ws = ws.canonicalize().unwrap();
+        let mut budget = crate::constellation::capture::CaptureBudget::default();
+        let opened = crate::constellation::source_root::OpenedSourceRoot::open_registered(
+            &canonical_ws,
+            &mut budget,
+        )
+        .unwrap();
+        let capability = crate::constellation::facade::MaintainCapability::from_opened_root(
+            canonical_ws,
+            opened,
+        )
+        .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         crate::constellation::facade::maintain_index(
             &capability,
@@ -1519,9 +1528,18 @@ mod tests {
         )
         .await
         .unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let capability =
-            crate::constellation::facade::MaintainCapability::for_strict_maintenance(root);
+        let canonical_ws = ws.canonicalize().unwrap();
+        let mut budget = crate::constellation::capture::CaptureBudget::default();
+        let opened = crate::constellation::source_root::OpenedSourceRoot::open_registered(
+            &canonical_ws,
+            &mut budget,
+        )
+        .unwrap();
+        let capability = crate::constellation::facade::MaintainCapability::from_opened_root(
+            canonical_ws,
+            opened,
+        )
+        .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         crate::constellation::facade::maintain_index(
             &capability,

@@ -242,6 +242,596 @@ pub fn plan_commits(plan: &ReconcilePlan) -> CommitPlan {
     commit
 }
 
+/// Writer mechanism for an already authorized local workspace. The caller
+/// must establish the grant before invoking it; a held root alone is not one.
+pub(crate) struct RootedIndexPublisher {
+    root: super::source_root::OpenedSourceRoot,
+    workspace: PathBuf,
+    index_root: PathBuf,
+    owner: super::owner::OwnerGuard,
+    backend: Arc<super::durability::rooted::RootedWriteBackend>,
+    metadata: storage::RootedIndexStorage,
+    tracker: Arc<StageTracker>,
+    store: Arc<super::durability::DurabilityTrackingStore>,
+}
+
+impl RootedIndexPublisher {
+    pub(crate) fn acquire(
+        root: &super::source_root::OpenedSourceRoot,
+        workspace: &Path,
+        budget: Duration,
+    ) -> Result<Self, ConstellationError> {
+        Self::acquire_inner(root, workspace, budget, false)
+    }
+
+    pub(crate) fn acquire_for_bootstrap(
+        root: &super::source_root::OpenedSourceRoot,
+        workspace: &Path,
+        budget: Duration,
+    ) -> Result<Self, ConstellationError> {
+        Self::acquire_inner(root, workspace, budget, true)
+    }
+
+    fn acquire_inner(
+        root: &super::source_root::OpenedSourceRoot,
+        workspace: &Path,
+        budget: Duration,
+        create: bool,
+    ) -> Result<Self, ConstellationError> {
+        root.write_dir()
+            .and_then(|directory| directory.ensure_durable_namespace())
+            .map_err(|error| ConstellationError::UnsupportedIndexFilesystem {
+                detail: format!("rooted workspace namespace is unsupported: {error}"),
+            })?;
+        let owner = super::owner::acquire_owner_rooted(root, workspace, budget)?;
+        super::fault_barrier_if_selected("owner_acquired");
+        let backend = if create {
+            super::durability::rooted::RootedWriteBackend::open_or_create(root, workspace)?
+        } else {
+            super::durability::rooted::RootedWriteBackend::open(root, workspace)?
+        };
+        let metadata = storage::RootedIndexStorage::open_existing(root, workspace)?;
+        if metadata.index_identity()? != backend.index_identity()? {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "rooted index changed while binding publisher".into(),
+            });
+        }
+        let tracker = Arc::new(StageTracker::default());
+        tracker.begin_stage(owner.epoch());
+        let inner: Arc<dyn object_store::ObjectStore> = backend.clone();
+        let store = storage::tracking_pair_with_pair(inner, tracker.clone());
+        Ok(Self {
+            root: root.clone(),
+            workspace: workspace.to_path_buf(),
+            index_root: workspace.join("lance"),
+            owner,
+            backend,
+            metadata,
+            tracker,
+            store,
+        })
+    }
+
+    pub(crate) fn opened_root(&self) -> &super::source_root::OpenedSourceRoot {
+        &self.root
+    }
+
+    pub(crate) fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub(crate) fn index_identity(
+        &self,
+    ) -> Result<super::source_root::PhysicalIdentity, ConstellationError> {
+        self.backend.index_identity()
+    }
+
+    pub(super) fn tracked_store(&self) -> Arc<super::durability::DurabilityTrackingStore> {
+        self.store.clone()
+    }
+
+    pub(super) fn rooted_session(&self) -> Arc<lance::session::Session> {
+        self.backend.session()
+    }
+
+    /// Open the fixed legacy-v5 namespace through the same physical owner.
+    /// A workspace guard and separate authority are required by the caller.
+    pub(crate) async fn open_legacy_writer<'a>(
+        &'a self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    ) -> Result<RootedLegacyWriter<'a>, ConstellationError> {
+        guard
+            .validate_for(self)
+            .map_err(|error| ConstellationError::Io {
+                detail: format!("invalid rooted workspace guard: {error}"),
+            })?;
+        let backend = super::durability::rooted::RootedWriteBackend::open_legacy(
+            &self.root,
+            &self.workspace,
+        )?;
+        if backend.index_identity()? != self.backend.index_identity()? {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "legacy index changed while opening".into(),
+            });
+        }
+        self.open_legacy_backend(backend, &self.index_root).await
+    }
+
+    pub(crate) async fn open_legacy_tree_writer<'a>(
+        &'a self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        held: &super::source_root::WriteDir,
+        transaction: &str,
+        tree: super::read_backend::LegacyRebuildTree,
+    ) -> Result<RootedLegacyWriter<'a>, ConstellationError> {
+        use super::read_backend::LegacyRebuildTree;
+        guard
+            .validate_for(self)
+            .map_err(|error| ConstellationError::Io {
+                detail: format!("invalid rooted workspace guard: {error}"),
+            })?;
+        let backend = super::durability::rooted::RootedWriteBackend::open_legacy_tree(
+            &self.root,
+            &self.workspace,
+            &self.backend.index_identity()?,
+            held,
+            transaction,
+            tree,
+        )?;
+        let path = match tree {
+            LegacyRebuildTree::UnpublishedStage => self
+                .index_root
+                .join(format!(".semantic-rebuild-{transaction}"))
+                .join("staged"),
+            LegacyRebuildTree::PublishedBackup => self
+                .index_root
+                .join("legacy-semantic-rebuild")
+                .join(transaction)
+                .join("backup"),
+        };
+        self.open_legacy_backend(backend, &path).await
+    }
+
+    /// Open an explicitly admitted repair tree under the held index owner.
+    pub(crate) async fn open_legacy_repair_tree_writer<'a>(
+        &'a self,
+        guard: &'a crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        held: &super::source_root::WriteDir,
+        plan_dir: &str,
+        child: &str,
+        inventory_digest: &str,
+    ) -> Result<RootedLegacyWriter<'a>, ConstellationError> {
+        guard
+            .validate_legacy_repair_plan(self, plan_dir, inventory_digest)
+            .map_err(|error| ConstellationError::IndexGenerationUnavailable {
+                detail: format!("invalid rooted legacy repair admission: {error}"),
+            })?;
+        let backend = super::durability::rooted::RootedWriteBackend::open_legacy_repair_tree(
+            &self.root,
+            &self.workspace,
+            &self.backend.index_identity()?,
+            held,
+            plan_dir,
+            child,
+        )?;
+        self.open_legacy_backend(backend, &self.index_root.join(plan_dir).join(child))
+            .await
+    }
+
+    async fn open_legacy_backend<'a>(
+        &'a self,
+        backend: Arc<super::durability::rooted::RootedWriteBackend>,
+        logical_root: &Path,
+    ) -> Result<RootedLegacyWriter<'a>, ConstellationError> {
+        let tracker = Arc::new(StageTracker::default());
+        tracker.begin_stage(self.owner.epoch());
+        let inner: Arc<dyn object_store::ObjectStore> = backend.clone();
+        let store = storage::tracking_pair_with_pair(inner, tracker.clone());
+        let session = backend.session_with_store(store);
+        let file_url = reqwest::Url::from_directory_path(logical_root).map_err(|_| {
+            ConstellationError::Io {
+                detail: "cannot encode rooted legacy index URL".into(),
+            }
+        })?;
+        let suffix =
+            file_url
+                .as_str()
+                .strip_prefix("file://")
+                .ok_or_else(|| ConstellationError::Io {
+                    detail: "invalid rooted legacy index URL".into(),
+                })?;
+        let uri = format!("file-object-store://{suffix}");
+        let connection = lancedb::connect(&uri)
+            .session(session)
+            .execute()
+            .await
+            .map_err(|error| ConstellationError::Io {
+                detail: format!("cannot open rooted legacy store: {error}"),
+            })?;
+        Ok(RootedLegacyWriter {
+            owner: self,
+            backend,
+            tracker,
+            connection,
+        })
+    }
+
+    pub(crate) fn marker(&self) -> Result<IndexProtocolState, ConstellationError> {
+        self.metadata.read_marker()
+    }
+
+    pub(crate) fn announce_bootstrap(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        checkout_id: &str,
+        index_epoch: u64,
+        attempt: u32,
+    ) -> Result<ProtocolMarker, ConstellationError> {
+        guard
+            .validate_for(self)
+            .map_err(|error| ConstellationError::Io {
+                detail: error.to_string(),
+            })?;
+        if self.metadata.read_current()?.is_some() {
+            return Err(ConstellationError::IndexProtocolMismatch {
+                detail: "cannot bootstrap over a published generation".into(),
+            });
+        }
+        match self.marker()? {
+            IndexProtocolState::Active(_) => {
+                return Err(ConstellationError::IndexProtocolMismatch {
+                    detail: "cannot bootstrap an active index".into(),
+                });
+            }
+            IndexProtocolState::Initializing(previous)
+                if previous.checkout_id != checkout_id
+                    || previous.index_epoch != index_epoch
+                    || attempt < previous.bootstrap_attempt =>
+            {
+                return Err(ConstellationError::IndexIdentityMismatch {
+                    detail: "bootstrap marker does not match the held index".into(),
+                });
+            }
+            _ => {}
+        }
+        validate_rooted_legacy_archive(&self.metadata)?;
+        let marker = ProtocolMarker::initializing(index_epoch, checkout_id, attempt);
+        self.metadata.write_marker(&marker)?;
+        backup_rooted_legacy_tables(&self.metadata)?;
+        Ok(marker)
+    }
+
+    pub(crate) fn mark_active(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        marker: &mut ProtocolMarker,
+    ) -> Result<(), ConstellationError> {
+        guard
+            .validate_for(self)
+            .map_err(|error| ConstellationError::Io {
+                detail: error.to_string(),
+            })?;
+        let (current, _) =
+            self.current()?
+                .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                    detail: "cannot activate a rooted index without a current generation".into(),
+                })?;
+        if current.checkout_id != marker.checkout_id || current.index_epoch != marker.index_epoch {
+            return Err(ConstellationError::IndexIdentityMismatch {
+                detail: "marker and current generation differ".into(),
+            });
+        }
+        let mut active = marker.clone();
+        active.state = BootstrapState::Active;
+        active.bootstrap_attempt =
+            super::CheckedCounter::u32_inc("bootstrap_attempt", active.bootstrap_attempt)?;
+        self.metadata.write_marker(&active)?;
+        *marker = active;
+        Ok(())
+    }
+
+    pub(crate) fn current(
+        &self,
+    ) -> Result<Option<(CurrentDescriptor, GenerationManifest)>, ConstellationError> {
+        let Some(descriptor) = self.metadata.read_current()? else {
+            return Ok(None);
+        };
+        let manifest = self.metadata.read_manifest(&descriptor)?;
+        manifest.validate_for_publication()?;
+        let expected = storage::descriptor_for(
+            &manifest,
+            descriptor.owner_epoch,
+            &descriptor.manifest_sha256,
+            descriptor.profile_id.as_deref(),
+        );
+        if descriptor != expected {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "rooted CURRENT disagrees with its manifest".into(),
+            });
+        }
+        Ok(Some((descriptor, manifest)))
+    }
+
+    pub(crate) async fn open_tables(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        marker: &ProtocolMarker,
+    ) -> Result<super::lance_tables::IndexTables, ConstellationError> {
+        guard
+            .validate_for(self)
+            .map_err(|error| ConstellationError::Io {
+                detail: error.to_string(),
+            })?;
+        if self.marker()?.marker() != Some(marker) {
+            return Err(ConstellationError::IndexProtocolMismatch {
+                detail: "requested table marker is not the held index marker".into(),
+            });
+        }
+        super::lance_tables::open_active_tables_rooted(
+            &self.index_root,
+            marker,
+            self.store.clone(),
+            self.backend.session(),
+        )
+        .await
+    }
+
+    pub(crate) fn publish(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        manifest: &GenerationManifest,
+        profile_id: Option<&str>,
+    ) -> Result<CurrentDescriptor, ConstellationError> {
+        guard
+            .validate_for(self)
+            .map_err(|error| ConstellationError::Io {
+                detail: format!("invalid rooted workspace guard: {error}"),
+            })?;
+        manifest.validate_for_publication()?;
+        if let Some((_, previous)) = self.current()? {
+            manifest.validate_repair_continuity(&previous)?;
+        }
+        let descriptor = self.stage_publication(manifest, profile_id)?;
+        self.switch_current(&descriptor)?;
+        Ok(descriptor)
+    }
+
+    fn stage_publication(
+        &self,
+        manifest: &GenerationManifest,
+        profile_id: Option<&str>,
+    ) -> Result<CurrentDescriptor, ConstellationError> {
+        let write_set = self.tracker.finish_writes()?;
+        self.backend.sync_written_set(&self.tracker, &write_set)?;
+        super::fault_barrier_if_selected("after_storage_sync");
+        let hash = self.metadata.write_manifest(manifest)?;
+        super::fault_barrier_if_selected("after_manifest_sync");
+        Ok(storage::descriptor_for(
+            manifest,
+            self.owner.epoch(),
+            &hash,
+            profile_id,
+        ))
+    }
+
+    fn switch_current(&self, descriptor: &CurrentDescriptor) -> Result<(), ConstellationError> {
+        self.metadata.publish_current(descriptor)?;
+        super::fault_barrier_if_selected("after_current_ack");
+        self.tracker.begin_stage(self.owner.epoch());
+        Ok(())
+    }
+
+    /// Bind an interrupted handoff to this exact verified predecessor and
+    /// physical destination. The witness is a durable empty file; its name
+    /// carries the digest, not a second version of either metadata format.
+    pub(super) fn rebind_witness(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        prior: &CurrentDescriptor,
+        checkout_id: &str,
+    ) -> Result<String, ConstellationError> {
+        let preceding = serde_json::to_vec(prior).map_err(rebind_namespace_error)?;
+        let root_id = self
+            .root
+            .persistent_identity()
+            .map_err(rebind_namespace_error)?;
+        let mut digest = super::DigestBuilder::new("constellation/index-rebind/v1");
+        digest
+            .field(&preceding)
+            .field(checkout_id.as_bytes())
+            .field(root_id.as_bytes());
+        #[cfg(unix)]
+        {
+            let index = guard.index_dir().map_err(rebind_namespace_error)?;
+            let id = index.identity().map_err(rebind_namespace_error)?;
+            let created = index
+                .as_read_dir()
+                .and_then(|directory| directory.0.metadata())
+                .and_then(|metadata| metadata.created())
+                .map_err(rebind_namespace_error)?
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(rebind_namespace_error)?;
+            digest
+                .field(&id.0.to_be_bytes())
+                .field(&id.1.to_be_bytes())
+                .field(&created.as_secs().to_be_bytes())
+                .field(&created.subsec_nanos().to_be_bytes());
+        }
+        #[cfg(not(unix))]
+        let _ = guard;
+        Ok(digest.finish_hex())
+    }
+
+    pub(super) fn rebind_generation_id(evaluated_at: &str, witness: &str) -> String {
+        // A restart in the same millisecond must not reuse a staged manifest name.
+        format!(
+            "{}-{:032x}-rebind-{witness}",
+            generation_id_for(evaluated_at),
+            rand::random::<u128>()
+        )
+    }
+
+    pub(super) fn has_rebind_witness(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        witness: &str,
+    ) -> Result<bool, ConstellationError> {
+        let index = guard.index_dir().map_err(rebind_namespace_error)?;
+        let name = format!(".rebind-{witness}");
+        match index
+            .open_file(std::ffi::OsStr::new(&name), false)
+            .map_err(rebind_namespace_error)?
+        {
+            None => Ok(false),
+            Some(file) if file.metadata().map_err(rebind_namespace_error)?.len() == 0 => Ok(true),
+            Some(_) => Err(ConstellationError::IndexProtocolMismatch {
+                detail: "invalid index rebind witness".into(),
+            }),
+        }
+    }
+
+    /// Publish the verified replacement before activating its new epoch.
+    /// The previous CURRENT and its triple remain the recovery base until
+    /// CURRENT's durability barrier; neither immutable manifest is modified.
+    pub(super) fn publish_rebound(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        prior: &CurrentDescriptor,
+        held_marker: &ProtocolMarker,
+        next_marker: &mut ProtocolMarker,
+        manifest: &GenerationManifest,
+        boundary: &mut impl FnMut(&'static str) -> Result<(), ConstellationError>,
+    ) -> Result<(), ConstellationError> {
+        guard.validate_for(self).map_err(rebind_namespace_error)?;
+        if self.metadata.read_current()?.as_ref() != Some(prior)
+            || self.marker()?.marker() != Some(held_marker)
+            || next_marker.checkout_id != manifest.checkout_id
+            || next_marker.index_epoch != manifest.index_epoch
+        {
+            return Err(ConstellationError::IndexIdentityMismatch {
+                detail: "index identity changed during rebind staging".into(),
+            });
+        }
+        let witness = rebind_generation_witness(&manifest.generation_id).ok_or_else(|| {
+            ConstellationError::IndexProtocolMismatch {
+                detail: "staged rebind generation has no transition witness".into(),
+            }
+        })?;
+        let descriptor = self.stage_publication(manifest, prior.profile_id.as_deref())?;
+        if held_marker != &*next_marker {
+            let index = guard.index_dir().map_err(rebind_namespace_error)?;
+            let name = format!(".rebind-{witness}");
+            if !self.has_rebind_witness(guard, witness)? {
+                index
+                    .create_file_new(std::ffi::OsStr::new(&name))
+                    .and_then(|file| file.sync_all())
+                    .map_err(rebind_namespace_error)?;
+            }
+            index.sync().map_err(rebind_namespace_error)?;
+            boundary("before_rebind_marker")?;
+            self.metadata.write_marker(next_marker)?;
+        } else if !self.has_rebind_witness(guard, witness)? {
+            return Err(ConstellationError::IndexIdentityMismatch {
+                detail: "index rebind lost its transition witness".into(),
+            });
+        }
+        boundary("after_rebind_marker")?;
+        self.switch_current(&descriptor)?;
+        boundary("after_rebind_current")?;
+        self.activate_rebound(guard, next_marker, witness)
+    }
+
+    fn activate_rebound(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        marker: &mut ProtocolMarker,
+        witness: &str,
+    ) -> Result<(), ConstellationError> {
+        if !self.has_rebind_witness(guard, witness)? {
+            return Err(ConstellationError::IndexIdentityMismatch {
+                detail: "index rebind lost its transition witness".into(),
+            });
+        }
+        self.mark_active(guard, marker)?;
+        self.remove_rebind_witness(guard, witness)
+    }
+
+    pub(super) fn finish_rebind(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        generation_id: &str,
+    ) -> Result<(), ConstellationError> {
+        if let Some(witness) = rebind_generation_witness(generation_id)
+            && self.has_rebind_witness(guard, witness)?
+        {
+            self.remove_rebind_witness(guard, witness)?;
+        }
+        Ok(())
+    }
+
+    fn remove_rebind_witness(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        witness: &str,
+    ) -> Result<(), ConstellationError> {
+        let index = guard.index_dir().map_err(rebind_namespace_error)?;
+        let name = format!(".rebind-{witness}");
+        index
+            .remove_file(std::ffi::OsStr::new(&name))
+            .and_then(|()| index.sync())
+            .map_err(rebind_namespace_error)
+    }
+}
+
+fn rebind_generation_witness(generation_id: &str) -> Option<&str> {
+    let (_, witness) = generation_id.rsplit_once("-rebind-")?;
+    (witness.len() == 64 && witness.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(witness)
+}
+
+fn rebind_namespace_error(error: impl std::fmt::Display) -> ConstellationError {
+    ConstellationError::StorageIo {
+        detail: format!("rooted index rebind namespace: {error}"),
+    }
+}
+
+/// A v5-only connection whose registry and closure barrier retain the owner.
+pub(crate) struct RootedLegacyWriter<'a> {
+    owner: &'a RootedIndexPublisher,
+    backend: Arc<super::durability::rooted::RootedWriteBackend>,
+    tracker: Arc<StageTracker>,
+    connection: lancedb::Connection,
+}
+
+impl RootedLegacyWriter<'_> {
+    pub(crate) fn connection(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    ) -> Result<&lancedb::Connection, ConstellationError> {
+        guard
+            .validate_for(self.owner)
+            .map_err(|error| ConstellationError::Io {
+                detail: format!("invalid rooted workspace guard: {error}"),
+            })?;
+        Ok(&self.connection)
+    }
+
+    /// Acknowledge every joined object mutation before publishing a v5 marker.
+    pub(crate) fn sync(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    ) -> Result<(), ConstellationError> {
+        guard
+            .validate_for(self.owner)
+            .map_err(|error| ConstellationError::Io {
+                detail: format!("invalid rooted workspace guard: {error}"),
+            })?;
+        let writes = self.tracker.finish_writes()?;
+        self.backend.sync_written_set(&self.tracker, &writes)?;
+        self.tracker.begin_stage(self.owner.owner.epoch());
+        Ok(())
+    }
+}
+
 /// A publisher for one physical index, holding the owner for its whole run.
 ///
 /// The owner guard is a field, so it cannot be dropped early by accident: it
@@ -402,6 +992,7 @@ impl IndexPublisher {
     /// visible and its directory entry was not acknowledged — from
     /// [`storage::publish_current`], unchanged. Neither a rollback nor a
     /// success.
+    #[cfg(test)]
     pub(crate) fn republish_current(
         &self,
         descriptor: &super::manifest::CurrentDescriptor,
@@ -415,6 +1006,15 @@ impl IndexPublisher {
         let write_set = self.tracker.finish_writes()?;
         self.tracker
             .sync_written_set(&write_set, index_root, self.platform.as_ref())?;
+        if let Some(mut current) = storage::read_current(index_root)? {
+            current.profile_id.clone_from(&descriptor.profile_id);
+            if current != *descriptor {
+                return Err(ConstellationError::IndexProtocolMismatch {
+                    detail: "descriptor-only publication cannot replace the current generation"
+                        .into(),
+                });
+            }
+        }
 
         // 2. Visibility point, then the durable ACK — both inside
         //    `publish_current`, which is what makes a failure after the
@@ -486,6 +1086,11 @@ impl IndexPublisher {
         profile_id: Option<&str>,
     ) -> Result<CurrentDescriptor, ConstellationError> {
         let index_root = self.index_root();
+        manifest.validate_for_publication()?;
+        if let Some(current) = storage::read_current(index_root)? {
+            let previous = storage::read_manifest(index_root, &current)?;
+            manifest.validate_repair_continuity(&previous)?;
+        }
 
         // 1. Closure barrier, over the whole new storage closure.
         let write_set = self.tracker.finish_writes()?;
@@ -668,6 +1273,407 @@ pub fn unavailable_detail(detail: impl Into<String>) -> (DiagnosticCode, String)
     (DiagnosticCode::IndexGenerationUnavailable, detail.into())
 }
 
+/// Bootstrap or resume an index through the existing rooted owner and guard.
+pub(crate) async fn bootstrap_or_recover_rooted(
+    publisher: &RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    limits: super::capture::CaptureLimits,
+    deadline: std::time::Instant,
+) -> Result<BootstrapProgress, ConstellationError> {
+    bootstrap_or_recover_rooted_using(publisher, guard, limits, deadline, None).await
+}
+
+pub(super) async fn bootstrap_or_recover_rooted_using(
+    publisher: &RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    limits: super::capture::CaptureLimits,
+    deadline: std::time::Instant,
+    mut shared_capture: Option<&mut (super::capture::CaptureBudget, std::time::Instant)>,
+) -> Result<BootstrapProgress, ConstellationError> {
+    use super::capture::{
+        CaptureBudget, CaptureRequest, FilesystemSupport, capture_source_at_with_budget,
+    };
+    use super::lance_tables::{
+        ConfinedReadTables, open_table_at_version_confined, resume_bootstrap_tables_rooted,
+    };
+    use super::read_backend::{ConfinedReadBackend, ReadStage};
+    let expired = || ConstellationError::IndexBusy {
+        detail: "rooted bootstrap deadline expired".into(),
+    };
+    guard
+        .validate_for(publisher)
+        .map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+    if std::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    let state = publisher.marker()?;
+    let current = publisher.current();
+    let plan = plan_bootstrap(
+        &state,
+        current
+            .as_ref()
+            .map(|pair| pair.as_ref().map(|(descriptor, _)| descriptor.clone()))
+            .map_err(|error| ConstellationError::IndexGenerationUnavailable {
+                detail: error.to_string(),
+            }),
+    );
+    let expected_checkout = IndexIdentity::path_bound_checkout_id(
+        &super::owner::IndexLocation::new(&publisher.index_root),
+    );
+    if let Some(marker) = state.marker() {
+        marker.check_identity(&expected_checkout)?;
+    }
+    if let BootstrapPlan::Unavailable { .. } = plan {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: format!("{plan:?}; refusing empty reinitialization"),
+        });
+    }
+    // Decode the full root-bound captured config before recovery, marker
+    // writes, or table creation. `current` was parsed above, preserving its
+    // corruption as the primary recovery error.
+    let budget = shared_capture.as_deref_mut().map(|(budget, paused_at)| {
+        budget.resume_after_non_capture(*paused_at, deadline);
+        budget
+    });
+    super::facade::ensure_workspace_config_valid_at_using(
+        publisher.workspace(),
+        publisher.opened_root(),
+        budget,
+    )?;
+    if let Some((_, paused_at)) = shared_capture.as_deref_mut() {
+        *paused_at = std::time::Instant::now();
+    }
+    let reader = {
+        let index = guard.index_dir().map_err(|error| ConstellationError::Io {
+            detail: error.to_string(),
+        })?;
+        let index = index
+            .as_read_dir()
+            .map_err(|error| ConstellationError::Io {
+                detail: error.to_string(),
+            })?;
+        Arc::new(ConfinedReadBackend::from_index(
+            publisher.opened_root(),
+            publisher.workspace(),
+            &index,
+            Arc::new(ReadStage::new(deadline)),
+        )?)
+    };
+    if let BootstrapPlan::FinishActivation { generation_id } = plan {
+        let (descriptor, manifest) =
+            current?.ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
+                detail: "CURRENT vanished during rooted activation".into(),
+            })?;
+        let mut marker = state.marker().cloned().ok_or_else(|| {
+            ConstellationError::IndexGenerationUnavailable {
+                detail: "activation marker is absent".into(),
+            }
+        })?;
+        if marker.checkout_id != descriptor.checkout_id
+            || marker.index_epoch != descriptor.index_epoch
+            || !manifest.table_versions.is_publishable()
+        {
+            return Err(ConstellationError::IndexIdentityMismatch {
+                detail: "activation marker and generation differ".into(),
+            });
+        }
+        let versions = manifest.table_versions;
+        let pinned = ConfinedReadTables {
+            artifacts: open_table_at_version_confined(
+                &publisher.index_root,
+                &marker,
+                "artifacts",
+                versions.artifacts,
+                &reader,
+            )
+            .await?,
+            relations: open_table_at_version_confined(
+                &publisher.index_root,
+                &marker,
+                "relations",
+                versions.relations,
+                &reader,
+            )
+            .await?,
+            sections: open_table_at_version_confined(
+                &publisher.index_root,
+                &marker,
+                "sections",
+                versions.sections,
+                &reader,
+            )
+            .await?,
+        };
+        verify_confined_generation(&publisher.index_root, &marker, &manifest, &pinned).await?;
+        if std::time::Instant::now() >= deadline {
+            return Err(expired());
+        }
+        if matches!(state, IndexProtocolState::Initializing(_)) {
+            if let Some(witness) = rebind_generation_witness(&descriptor.generation_id) {
+                // Rebind staged and verified this managed generation already.
+                // It has no authority over the legacy namespace.
+                publisher.activate_rebound(guard, &mut marker, witness)?;
+            } else {
+                backup_rooted_legacy_tables(&publisher.metadata)?;
+                publisher.mark_active(guard, &mut marker)?;
+            }
+        }
+        return Ok(BootstrapProgress::FinishedActivation { generation_id });
+    }
+    if guard.is_repair_admission() {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "identity repair requires an existing published generation".into(),
+        });
+    }
+    let (epoch, attempt) = match &state {
+        IndexProtocolState::Initializing(marker) => (marker.index_epoch, marker.bootstrap_attempt),
+        IndexProtocolState::Uninitialized => (first_index_epoch()?, 1),
+        IndexProtocolState::Active(_) => {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "active index has no CURRENT".into(),
+            });
+        }
+    };
+    let mut marker = publisher.announce_bootstrap(guard, &expected_checkout, epoch, attempt)?;
+    let (tables, created) = resume_bootstrap_tables_rooted(publisher, guard, &marker).await?;
+    let request = CaptureRequest::new(publisher.workspace());
+    let mut local_budget;
+    let (budget, shared_pause) = match shared_capture {
+        Some((budget, paused_at)) => {
+            budget.resume_after_non_capture(*paused_at, deadline);
+            (budget, Some(paused_at))
+        }
+        None => {
+            let capture_deadline = std::time::Instant::now()
+                .checked_add(limits.budget)
+                .map_or(deadline, |limit| deadline.min(limit));
+            local_budget = CaptureBudget::until(capture_deadline);
+            (&mut local_budget, None)
+        }
+    };
+    let captured = capture_source_at_with_budget(
+        &request,
+        limits,
+        budget,
+        publisher.opened_root(),
+        &expected_checkout,
+        epoch,
+        FilesystemSupport::Supported,
+    )
+    .await?;
+    // Staging and pin verification use the bootstrap deadline, not capture time.
+    let capture_paused_at = std::time::Instant::now();
+    let generation_id = generation_id_for(&captured.evaluated_at);
+    first_generation(&captured, &generation_id, tables.head_versions().await?)?;
+    let (artifacts, sections) = stage_complete_replacement(&tables, &captured).await?;
+    let versions = tables.head_versions().await?;
+    let pinned = ConfinedReadTables {
+        artifacts: open_table_at_version_confined(
+            &publisher.index_root,
+            &marker,
+            "artifacts",
+            versions.artifacts,
+            &reader,
+        )
+        .await?,
+        relations: open_table_at_version_confined(
+            &publisher.index_root,
+            &marker,
+            "relations",
+            versions.relations,
+            &reader,
+        )
+        .await?,
+        sections: open_table_at_version_confined(
+            &publisher.index_root,
+            &marker,
+            "sections",
+            versions.sections,
+            &reader,
+        )
+        .await?,
+    };
+    let expected: BTreeMap<_, _> = captured
+        .entries
+        .iter()
+        .map(|entry| (entry.canonical_key.clone(), entry.source_digest.clone()))
+        .collect();
+    let mut section_digests = BTreeMap::new();
+    for section in &captured.sections {
+        let digest = expected.get(&section.parent_key).ok_or_else(|| {
+            ConstellationError::IndexGenerationUnavailable {
+                detail: "bootstrap section parent is absent".into(),
+            }
+        })?;
+        section_digests.insert(section.canonical_key.clone(), digest.clone());
+    }
+    let section_expectation = SectionsExpectation {
+        version: versions.sections,
+        digests: section_digests,
+    };
+    verify_confined_pins(
+        &VerificationRequest {
+            index_root: &publisher.index_root,
+            marker: &marker,
+            expected_version: versions.artifacts,
+            expected: &expected,
+            expected_relations_version: versions.relations,
+            expected_edges: captured
+                .artifacts
+                .iter()
+                .map(|artifact| artifact.outgoing.len())
+                .sum(),
+            expected_capture: Some(&captured),
+            expected_sections: &section_expectation,
+        },
+        &pinned,
+    )
+    .await
+    .map_err(|error| ConstellationError::IndexGenerationUnavailable {
+        detail: format!("bootstrap pin verification failed: {error}"),
+    })?;
+    for (role, reader, expected) in [
+        ("artifacts", &pinned.artifacts, artifacts.as_ref()),
+        ("sections", &pinned.sections, sections.as_ref()),
+    ] {
+        let schema = reader.schema().await?;
+        let batches = reader.query_batches().await?;
+        verify_payload_batches(role, expected, &schema, &batches, true, true)?;
+    }
+    budget.resume_after_non_capture(capture_paused_at, deadline);
+    let recheck = capture_source_at_with_budget(
+        &request,
+        limits,
+        budget,
+        publisher.opened_root(),
+        &expected_checkout,
+        epoch,
+        FilesystemSupport::Supported,
+    )
+    .await?;
+    if let Some(paused_at) = shared_pause {
+        *paused_at = std::time::Instant::now();
+    }
+    if !recheck.is_complete()
+        || recheck.source_set_digest != captured.source_set_digest
+        || recheck.config_digest != captured.config_digest
+        || publisher.current()?.is_some()
+        || publisher.marker()?.marker() != Some(&marker)
+    {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "bootstrap baseline moved before CURRENT".into(),
+        });
+    }
+    if std::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    let manifest = first_generation(&captured, &generation_id, versions)?;
+    publisher.publish(guard, &manifest, None)?;
+    publisher.mark_active(guard, &mut marker)?;
+    Ok(if created {
+        BootstrapProgress::CreatedTables { generation_id }
+    } else {
+        BootstrapProgress::RestartedExistingTables { generation_id }
+    })
+}
+
+/// Verify all three rooted pins of an already-published generation.
+pub(super) async fn verify_confined_generation(
+    index_root: &Path,
+    marker: &ProtocolMarker,
+    manifest: &GenerationManifest,
+    pinned: &super::lance_tables::ConfinedReadTables,
+) -> Result<(), ConstellationError> {
+    let versions = manifest.table_versions;
+    let expected: BTreeMap<_, _> = manifest
+        .source_entries
+        .iter()
+        .map(|entry| (entry.canonical_key.clone(), entry.source_digest.clone()))
+        .collect();
+    if expected.len() != manifest.source_entries.len() {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "duplicate manifest artifact key".into(),
+        });
+    }
+    let mut section_digests = BTreeMap::new();
+    for section in &manifest.section_bindings {
+        let digest = expected.get(&section.parent_key).ok_or_else(|| {
+            ConstellationError::IndexGenerationUnavailable {
+                detail: "section parent is absent from manifest".into(),
+            }
+        })?;
+        if section_digests
+            .insert(section.section_key.clone(), digest.clone())
+            .is_some()
+        {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "duplicate manifest section key".into(),
+            });
+        }
+    }
+    let sections = SectionsExpectation {
+        version: versions.sections,
+        digests: section_digests,
+    };
+    let edges = pinned.relations.count_rows_where("true").await?;
+    verify_confined_pins(
+        &VerificationRequest {
+            index_root,
+            marker,
+            expected_version: versions.artifacts,
+            expected: &expected,
+            expected_relations_version: versions.relations,
+            expected_edges: edges,
+            expected_capture: None,
+            expected_sections: &sections,
+        },
+        pinned,
+    )
+    .await
+    .map_err(|error| ConstellationError::IndexGenerationUnavailable {
+        detail: format!("rooted generation pin verification failed: {error}"),
+    })?;
+    Ok(())
+}
+
+/// Stage a complete corpus in new head versions. An empty replacement
+/// clears only the unpublished head; any prior version remains immutable.
+pub(super) async fn stage_complete_replacement(
+    tables: &super::lance_tables::IndexTables,
+    captured: &CapturedSourceView,
+) -> Result<(Arc<arrow_array::RecordBatch>, Arc<arrow_array::RecordBatch>), ConstellationError> {
+    let artifacts = artifacts_batch(
+        &captured.artifacts,
+        captured.index_epoch,
+        &captured.checkout_id,
+        &BTreeMap::new(),
+    )?;
+    let relations = relations_batch(&captured.artifacts)?;
+    let sections = sections_batch(captured, &BTreeMap::new())?;
+    if artifacts.num_rows() == 0 {
+        tables.clear_empty_bootstrap_dataset("artifacts").await?;
+    } else {
+        tables
+            .merge_into_artifacts(Arc::clone(&artifacts), true)
+            .await?;
+    }
+    if relations.num_rows() == 0 {
+        tables.clear_empty_bootstrap_dataset("relations").await?;
+    } else {
+        tables.merge_into_relations(relations, true).await?;
+    }
+    if sections.num_rows() == 0 {
+        tables.clear_empty_bootstrap_dataset("sections").await?;
+    } else {
+        tables
+            .merge_into_sections(Arc::clone(&sections), true)
+            .await?;
+    }
+    Ok((artifacts, sections))
+}
+
 /// How far a bootstrap or recovery pass got.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootstrapProgress {
@@ -712,35 +1718,8 @@ pub async fn bootstrap_or_recover(
     workspace: &Path,
     capture_limits: super::capture::CaptureLimits,
 ) -> Result<BootstrapProgress, ConstellationError> {
-    bootstrap_or_recover_inner(publisher, workspace, capture_limits, None).await
-}
-
-/// Resume an existing published Constellation index for one pending repair.
-/// Never bootstraps a legacy or uninitialized index as a substitute.
-pub(crate) async fn bootstrap_or_recover_for_repair(
-    publisher: &IndexPublisher,
-    workspace: &Path,
-    capture_limits: super::capture::CaptureLimits,
-    admission: &crate::workspace::lock::RepairIndexAdmission<'_>,
-) -> Result<BootstrapProgress, ConstellationError> {
-    bootstrap_or_recover_inner(publisher, workspace, capture_limits, Some(admission)).await
-}
-
-async fn bootstrap_or_recover_inner(
-    publisher: &IndexPublisher,
-    workspace: &Path,
-    capture_limits: super::capture::CaptureLimits,
-    admission: Option<&crate::workspace::lock::RepairIndexAdmission<'_>>,
-) -> Result<BootstrapProgress, ConstellationError> {
     #[cfg(not(unix))]
     refuse_unpinned_non_unix_publisher()?;
-    if let Some(admission) = admission
-        && (!std::ptr::eq(admission.owner(), publisher) || admission.workspace() != workspace)
-    {
-        return Err(ConstellationError::IndexProtocolMismatch {
-            detail: "repair admission is bound to another owner or workspace".to_string(),
-        });
-    }
     let index_root = publisher.index_root().to_path_buf();
     let identity = identity_for(&index_root).await;
 
@@ -756,6 +1735,12 @@ async fn bootstrap_or_recover_inner(
         let expected =
             IndexIdentity::path_bound_checkout_id(&super::owner::IndexLocation::new(&index_root));
         marker.check_identity(&expected)?;
+    }
+    if !matches!(plan, BootstrapPlan::Unavailable { .. }) {
+        // `CURRENT` has already been parsed, so corruption remains the
+        // primary recovery error. Admissible states must decode the complete
+        // captured config before activation or migration can write.
+        super::facade::ensure_workspace_config_valid(workspace)?;
     }
 
     if let BootstrapPlan::FinishActivation { generation_id } = &plan {
@@ -776,15 +1761,13 @@ async fn bootstrap_or_recover_inner(
                 ),
             });
         }
-        let workspace_guard = match admission {
-            Some(admission) => {
-                crate::workspace::lock::acquire_repair_workspace_lock(admission).await
-            }
-            None => crate::workspace::acquire_workspace_lock(workspace).await,
-        }
-        .map_err(|error| ConstellationError::Io {
-            detail: format!("cannot take the workspace lock to finish legacy archival: {error}"),
-        })?;
+        let workspace_guard = crate::workspace::acquire_workspace_lock(workspace)
+            .await
+            .map_err(|error| ConstellationError::Io {
+                detail: format!(
+                    "cannot take the workspace lock to finish legacy archival: {error}"
+                ),
+            })?;
         backup_legacy_tables(&index_root, || publisher.platform.sync_dir(&index_root))?;
         let mut marker =
             ProtocolMarker::initializing(identity.index_epoch(), identity.checkout_id(), 1);
@@ -805,11 +1788,6 @@ async fn bootstrap_or_recover_inner(
                 "{:?} — this index is not bootstrappable; it is never reinitialised as empty",
                 plan
             ),
-        });
-    }
-    if admission.is_some() {
-        return Err(ConstellationError::IndexGenerationUnavailable {
-            detail: "identity recovery requires an existing published Constellation index; legacy and uninitialized indexes remain pending".to_string(),
         });
     }
 
@@ -1045,7 +2023,7 @@ async fn verify_pinned_payload(
     verify_payload_batches(role, expected, &schema, &batches, strict_bootstrap, true)
 }
 
-fn verify_payload_batches(
+pub(super) fn verify_payload_batches(
     role: &str,
     expected: &arrow_array::RecordBatch,
     schema: &arrow_schema::Schema,
@@ -1263,6 +2241,89 @@ fn validate_legacy_archive(index_root: &Path) -> Result<(), ConstellationError> 
     Ok(())
 }
 
+fn validate_rooted_legacy_archive(
+    storage: &storage::RootedIndexStorage,
+) -> Result<(), ConstellationError> {
+    let paths = legacy_archive_paths(Path::new(""));
+    let exists = |path: &Path, directory| storage.legacy_exists(path.as_os_str(), directory);
+    for (source, destination, directory) in &paths {
+        if exists(source, *directory)? && exists(destination, *directory)? {
+            return Err(ConstellationError::IndexProtocolMismatch {
+                detail: format!(
+                    "both legacy source {} and backup {} exist",
+                    source.display(),
+                    destination.display()
+                ),
+            });
+        }
+    }
+    let (marker, backup, _) = paths.last().expect("legacy marker is always present");
+    let marker_name = if exists(marker, false)? {
+        Some(marker)
+    } else if exists(backup, false)? {
+        Some(backup)
+    } else {
+        None
+    };
+    if let Some(marker_name) = marker_name {
+        let name =
+            marker_name
+                .to_str()
+                .ok_or_else(|| ConstellationError::IndexProtocolMismatch {
+                    detail: "legacy marker name is not UTF-8".into(),
+                })?;
+        let bytes = storage.read_legacy_file(name)?.ok_or_else(|| {
+            ConstellationError::IndexProtocolMismatch {
+                detail: "legacy marker disappeared during validation".into(),
+            }
+        })?;
+        let marker: crate::db::migrate::IdentityV5Marker =
+            serde_json::from_slice(&bytes).map_err(|error| {
+                ConstellationError::IndexProtocolMismatch {
+                    detail: format!("invalid identity v5 marker: {error}"),
+                }
+            })?;
+        if marker.version != crate::db::migrate::IDENTITY_V5_VERSION
+            || !marker.completed
+            || marker.artifacts_table != crate::db::migrate::IDENTITY_V5_ARTIFACTS_TABLE
+            || marker.relations_table != crate::db::migrate::IDENTITY_V5_RELATIONS_TABLE
+            || marker.evidence_table != crate::db::migrate::IDENTITY_V5_EVIDENCE_TABLE
+            || marker.source_digest.len() != 64
+            || !marker
+                .source_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(ConstellationError::IndexProtocolMismatch {
+                detail: "invalid identity v5 marker".into(),
+            });
+        }
+        for (source, destination, _) in &paths[paths.len() - 4..paths.len() - 1] {
+            if !exists(source, true)? && !exists(destination, true)? {
+                return Err(ConstellationError::IndexProtocolMismatch {
+                    detail: format!(
+                        "identity v5 marker names missing table {}",
+                        source.display()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn backup_rooted_legacy_tables(
+    storage: &storage::RootedIndexStorage,
+) -> Result<(), ConstellationError> {
+    validate_rooted_legacy_archive(storage)?;
+    for (source, destination, directory) in legacy_archive_paths(Path::new("")) {
+        if storage.legacy_exists(source.as_os_str(), directory)? {
+            storage.archive_legacy(source.as_os_str(), destination.as_os_str(), directory)?;
+        }
+    }
+    storage.sync_index()
+}
+
 /// Archive without replacing a previous backup. Each rename is durable
 /// before the next, and the identity marker moves only after its three tables.
 fn backup_legacy_tables(
@@ -1369,28 +2430,6 @@ pub(crate) async fn capture_under_workspace_lock(
         .await
         .map_err(|e| ConstellationError::Io {
             detail: format!("cannot take the workspace lock for capture: {e}"),
-        })?;
-    let captured = capture_while_locked(workspace, limits, previous).await?;
-    drop(guard);
-    Ok(captured)
-}
-
-/// Capture under the narrow, owner-bound lock for one pending repair.
-pub(crate) async fn capture_under_repair_lock(
-    workspace: &Path,
-    limits: super::capture::CaptureLimits,
-    previous: Option<std::sync::Arc<super::manifest::GenerationManifest>>,
-    admission: &crate::workspace::lock::RepairIndexAdmission<'_>,
-) -> Result<std::sync::Arc<super::capture::CapturedSourceView>, ConstellationError> {
-    if workspace != admission.workspace() {
-        return Err(ConstellationError::IndexProtocolMismatch {
-            detail: "repair capture workspace differs from its admission".to_string(),
-        });
-    }
-    let guard = crate::workspace::lock::acquire_repair_workspace_lock(admission)
-        .await
-        .map_err(|error| ConstellationError::Io {
-            detail: format!("cannot take the identity recovery workspace lock: {error}"),
         })?;
     let captured = capture_while_locked(workspace, limits, previous).await?;
     drop(guard);
@@ -2036,7 +3075,6 @@ pub fn artifacts_batch(
     preserved: &BTreeMap<String, SemanticColumns>,
 ) -> Result<Arc<arrow_array::RecordBatch>, ConstellationError> {
     let schema = super::lance_tables::artifacts_v1_schema();
-    let row_count = captured.len();
 
     // Builders live in `arrow_array::builder`, not at the crate root
     // (`arrow-array-57.3.0/src/builder/mod.rs:417,422` for the string
@@ -2157,34 +3195,6 @@ pub fn artifacts_batch(
         r_eff_score.append_null();
     }
 
-    let tags_field = schema
-        .field_with_name("tags")
-        .map_err(|e| unknown_column("tags", e))?
-        .clone();
-
-    // Rule 2: no vector is present until P3, so the column is all-null. Tags
-    // are the one nested column with real data, but they are carried in the
-    // manifest rather than rebuilt here, so this batch leaves them null too
-    // rather than writing an empty list that would erase them on merge.
-    // Built as `ArrayRef` here, once. `new_null` returns the concrete array, and
-    // `Arc::clone` on a concrete `T` yields `T` rather than unsizing to
-    // `Arc<dyn Array>` — so the coercion belongs at construction, and the
-    // match arms use a cheap refcount clone.
-    // `ListArray::new_null` takes the *child* field — the outer `tags`
-    // field would wrap a second `List` around it.
-    let tags_item_field = match tags_field.data_type() {
-        arrow_schema::DataType::List(child) | arrow_schema::DataType::LargeList(child) => {
-            child.clone()
-        }
-        other => {
-            return Err(unknown_column(
-                "tags",
-                format!("expected List item type, found {other}"),
-            ));
-        }
-    };
-    let tags: arrow_array::ArrayRef =
-        Arc::new(arrow_array::ListArray::new_null(tags_item_field, row_count));
     // The child field is `item: Float32`, which is exactly what
     // `FixedSizeListBuilder` produces — the builder above already holds each
     // row's spliced vector or null slot, so there is no array-level null
@@ -2211,7 +3221,9 @@ pub fn artifacts_batch(
             "updated_at" => Arc::new(updated_at.finish()),
             "body_hash" => Arc::new(body_hash.finish()),
             "embedding" => embedding.clone(),
-            "tags" => tags.clone(),
+            "tags" => Arc::new(crate::db::convert::build_tags_list_array(
+                captured.iter().map(|artifact| artifact.tags.as_slice()),
+            )),
             "canonical_key" => Arc::new(canonical_key.finish()),
             "relative_path" => Arc::new(relative_path.finish()),
             "source_digest" => Arc::new(source_digest.finish()),
@@ -2325,6 +3337,20 @@ pub fn sections_batch(
     captured: &super::capture::CapturedSourceView,
     preserved: &BTreeMap<String, SemanticColumns>,
 ) -> Result<Arc<arrow_array::RecordBatch>, ConstellationError> {
+    sections_batch_from_parts(
+        &captured.sections,
+        &captured.artifacts,
+        &captured.entries,
+        preserved,
+    )
+}
+
+pub(super) fn sections_batch_from_parts(
+    sections: &[super::capture::CapturedSection],
+    artifacts: &[Arc<super::capture::ParsedArtifact>],
+    entries: &[super::capture::SourceEntry],
+    preserved: &BTreeMap<String, SemanticColumns>,
+) -> Result<Arc<arrow_array::RecordBatch>, ConstellationError> {
     let schema = super::lance_tables::sections_v1_schema();
     let mut canonical_key = arrow_array::builder::StringBuilder::new();
     let mut parent_key = arrow_array::builder::StringBuilder::new();
@@ -2350,23 +3376,23 @@ pub fn sections_batch(
         super::lance_tables::EMBEDDING_DIM,
     );
 
-    for section in &captured.sections {
+    for section in sections {
         // The display half comes from the parsed parent (title, kind,
         // display_id); the binding half from its SourceEntry. Both are in the
         // same view by construction — `sections_for` only mints sections from
         // artifacts the capture parsed — but the lookups are checked rather
         // than assumed: a hand-built view is possible in a test, and a
         // section with no parent is an integrity error, not a skipped row.
-        let artifact = captured.artifact(&section.parent_key).ok_or_else(|| {
-            ConstellationError::IndexProtocolMismatch {
+        let artifact = artifacts
+            .iter()
+            .find(|artifact| artifact.canonical_key == section.parent_key)
+            .ok_or_else(|| ConstellationError::IndexProtocolMismatch {
                 detail: format!(
                     "section `{}` names parent `{}`, which has no parsed artifact",
                     section.canonical_key, section.parent_key
                 ),
-            }
-        })?;
-        let entry = captured
-            .entries
+            })?;
+        let entry = entries
             .iter()
             .find(|entry| entry.canonical_key == section.parent_key)
             .ok_or_else(|| ConstellationError::IndexProtocolMismatch {
@@ -2785,7 +3811,7 @@ pub async fn verify_staged(
             detail: "staged verification requires a captured source view".to_string(),
         }));
     }
-    verify_staged_impl(request, true).await
+    verify_staged_impl(request, true, None).await
 }
 
 /// Verify a published or untouched row whose diagnostics may contain an
@@ -2799,7 +3825,7 @@ pub(super) async fn verify_staged_with_operational_diagnostics(
             detail: "staged verification requires a captured source view".to_string(),
         }));
     }
-    verify_staged_impl(request, false).await
+    verify_staged_impl(request, false, None).await
 }
 
 /// Check only the physical pins of a historical generation whose original
@@ -2807,12 +3833,21 @@ pub(super) async fn verify_staged_with_operational_diagnostics(
 pub(super) async fn verify_historical_pins(
     request: &VerificationRequest<'_>,
 ) -> Result<(), VerifyFailure> {
-    verify_staged_impl(request, false).await.map(|_| ())
+    verify_staged_impl(request, false, None).await.map(|_| ())
+}
+
+/// Verify the same invariants using readers already bound to a source root.
+pub(super) async fn verify_confined_pins(
+    request: &VerificationRequest<'_>,
+    tables: &super::lance_tables::ConfinedReadTables,
+) -> Result<VerificationReport, VerifyFailure> {
+    verify_staged_impl(request, false, Some(tables)).await
 }
 
 async fn verify_staged_impl(
     request: &VerificationRequest<'_>,
     compare_source_diagnostics: bool,
+    tables: Option<&super::lance_tables::ConfinedReadTables>,
 ) -> Result<VerificationReport, VerifyFailure> {
     let VerificationRequest {
         index_root,
@@ -2828,14 +3863,21 @@ async fn verify_staged_impl(
 
     use arrow_array::{Array, StringArray};
 
-    let reader = super::lance_tables::open_table_at_version(
-        index_root,
-        marker,
-        "artifacts",
-        expected_version,
-    )
-    .await
-    .map_err(|e| VerifyFailure::Unavailable(e.to_string()))?;
+    let opened_artifacts;
+    let reader = match tables {
+        Some(tables) => &tables.artifacts,
+        None => {
+            opened_artifacts = super::lance_tables::open_table_at_version(
+                index_root,
+                marker,
+                "artifacts",
+                expected_version,
+            )
+            .await
+            .map_err(|e| VerifyFailure::Unavailable(e.to_string()))?;
+            &opened_artifacts
+        }
+    };
 
     // The schema is compared against `artifacts_v1_schema()`, never against
     // a literal, so a schema change surfaces here instead of as an obscure
@@ -3000,14 +4042,21 @@ async fn verify_staged_impl(
     // available, compare every edge binding, not just its cardinality.
     // A historical generation whose source has moved has no captured edge
     // oracle; callers may only check its pinned count in that case.
-    let relations_reader = super::lance_tables::open_table_at_version(
-        index_root,
-        marker,
-        "relations",
-        expected_relations_version,
-    )
-    .await
-    .map_err(|e| VerifyFailure::Unavailable(e.to_string()))?;
+    let opened_relations;
+    let relations_reader = match tables {
+        Some(tables) => &tables.relations,
+        None => {
+            opened_relations = super::lance_tables::open_table_at_version(
+                index_root,
+                marker,
+                "relations",
+                expected_relations_version,
+            )
+            .await
+            .map_err(|e| VerifyFailure::Unavailable(e.to_string()))?;
+            &opened_relations
+        }
+    };
 
     let relations_version = relations_reader.version().await.map_err(|e| {
         VerifyFailure::Invariant(VerificationError::Query {
@@ -3055,14 +4104,21 @@ async fn verify_staged_impl(
     // then per-row key + parent-digest agreement. A row the capture did not
     // mint fails as `UnexpectedRow` exactly as an orphan artifact row would.
     let expectation = expected_sections;
-    let sections_reader = super::lance_tables::open_table_at_version(
-        index_root,
-        marker,
-        "sections",
-        expectation.version,
-    )
-    .await
-    .map_err(|e| VerifyFailure::Unavailable(e.to_string()))?;
+    let opened_sections;
+    let sections_reader = match tables {
+        Some(tables) => &tables.sections,
+        None => {
+            opened_sections = super::lance_tables::open_table_at_version(
+                index_root,
+                marker,
+                "sections",
+                expectation.version,
+            )
+            .await
+            .map_err(|e| VerifyFailure::Unavailable(e.to_string()))?;
+            &opened_sections
+        }
+    };
 
     let sections_version = sections_reader.version().await.map_err(|e| {
         VerifyFailure::Invariant(VerificationError::Query {
@@ -3690,6 +4746,7 @@ mod tests {
             conflict_inventory: Vec::new(),
             semantic_blocked_paths: Vec::new(),
             pending_jobs: Default::default(),
+            vector_repair_v1: None,
             coverage: Coverage {
                 expected: 0,
                 read: 0,
@@ -3700,6 +4757,284 @@ mod tests {
             diagnostics: Vec::new(),
             evaluated_at: "2026-10-17T00:00:00.000Z".to_string(),
         }
+    }
+
+    #[test]
+    fn rooted_legacy_archive_is_idempotent_and_refuses_collisions() {
+        use super::super::capture::CaptureBudget;
+        use super::super::source_root::OpenedSourceRoot;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        let index = workspace.join("lance");
+        std::fs::create_dir_all(&index).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let metadata = storage::RootedIndexStorage::open_existing(&root, &workspace).unwrap();
+        let paths = legacy_archive_paths(Path::new(""));
+        let (source, backup, _) = &paths[0];
+        std::fs::create_dir(index.join(source)).unwrap();
+        backup_rooted_legacy_tables(&metadata).unwrap();
+        assert!(!index.join(source).exists());
+        assert!(index.join(backup).is_dir());
+        backup_rooted_legacy_tables(&metadata).unwrap();
+        std::fs::create_dir(index.join(source)).unwrap();
+        assert!(backup_rooted_legacy_tables(&metadata).is_err());
+        assert!(index.join(source).is_dir());
+        assert!(index.join(backup).is_dir());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rooted_bootstrap_publishes_then_recovers_existing_generation() {
+        use super::super::capture::{CaptureBudget, CaptureLimits};
+        use super::super::source_root::OpenedSourceRoot;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir(&workspace).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let owner =
+            RootedIndexPublisher::acquire_for_bootstrap(&root, &workspace, Duration::from_secs(2))
+                .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+            .await
+            .unwrap();
+        let first = bootstrap_or_recover_rooted(&owner, &guard, CaptureLimits::default(), deadline)
+            .await
+            .unwrap();
+        let (current, _) = owner.current().unwrap().unwrap();
+        assert!(matches!(first, BootstrapProgress::CreatedTables { .. }));
+        let mut interrupted = match owner.marker().unwrap() {
+            IndexProtocolState::Active(marker) => marker,
+            state => panic!("expected active marker, got {state:?}"),
+        };
+        interrupted.state = BootstrapState::Initializing;
+        owner.metadata.write_marker(&interrupted).unwrap();
+        let second =
+            bootstrap_or_recover_rooted(&owner, &guard, CaptureLimits::default(), deadline)
+                .await
+                .unwrap();
+        assert_eq!(
+            second,
+            BootstrapProgress::FinishedActivation {
+                generation_id: current.generation_id
+            }
+        );
+        assert!(matches!(
+            owner.marker().unwrap(),
+            IndexProtocolState::Active(_)
+        ));
+        let marker = match owner.marker().unwrap() {
+            IndexProtocolState::Active(marker) => marker,
+            _ => unreachable!(),
+        };
+        let tables = owner.open_tables(&guard, &marker).await.unwrap();
+        let before = tables.head_versions().await.unwrap();
+        assert!(
+            tables
+                .restore_rooted_role("artifacts", before.artifacts + 1, &owner, &guard)
+                .await
+                .is_err()
+        );
+        assert_eq!(tables.head_versions().await.unwrap(), before);
+        let pointer = workspace.join("lance").join(storage::CURRENT_FILE_NAME);
+        std::fs::write(&pointer, b"corrupt").unwrap();
+        assert!(
+            bootstrap_or_recover_rooted(&owner, &guard, CaptureLimits::default(), deadline)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&pointer).unwrap(), b"corrupt");
+    }
+
+    #[tokio::test]
+    async fn rooted_legacy_connection_writes_only_the_fixed_v5_namespace() {
+        use super::super::capture::CaptureBudget;
+        use super::super::source_root::OpenedSourceRoot;
+        use arrow_array::{RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir_all(workspace.join("lance")).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let owner =
+            RootedIndexPublisher::acquire(&root, &workspace, Duration::from_secs(1)).unwrap();
+        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(
+            &owner,
+            std::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let writer = owner.open_legacy_writer(&guard).await.unwrap();
+        let connection = writer.connection(&guard).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Utf8, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(vec!["one"]))]).unwrap();
+        let table = connection
+            .create_table(
+                crate::db::migrate::IDENTITY_V5_ARTIFACTS_TABLE,
+                batch.clone(),
+            )
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        let original_version = table.version().await.unwrap();
+        table
+            .update()
+            .column("key", "'two'")
+            .execute()
+            .await
+            .unwrap();
+        let restored = super::super::lance_tables::restore_rooted_head(
+            &table,
+            "artifacts",
+            original_version,
+            &owner,
+            &guard,
+        )
+        .await
+        .unwrap();
+        assert!(restored > original_version);
+        let matched = table.count_rows(Some("key = 'one'".into())).await.unwrap();
+        assert_eq!(matched, 1);
+        assert!(
+            connection
+                .create_table("not_authorized", batch.clone())
+                .execute()
+                .await
+                .is_err()
+        );
+        writer.sync(&guard).unwrap();
+        assert!(workspace.join("lance/artifacts_identity_v5.lance").is_dir());
+        assert!(!workspace.join("lance/not_authorized.lance").exists());
+        let transaction = "0123456789abcdef0123456789abcdef";
+        let index = guard.index_dir().unwrap();
+        let directory = index
+            .create_dir_new(std::ffi::OsStr::new(&format!(
+                ".semantic-rebuild-{transaction}"
+            )))
+            .unwrap();
+        let stage = directory
+            .create_dir_new(std::ffi::OsStr::new("staged"))
+            .unwrap();
+        assert!(
+            owner
+                .open_legacy_repair_tree_writer(
+                    &guard,
+                    &stage,
+                    &format!("legacy-repair-{}", "a".repeat(64)),
+                    &format!("stage-{}", "b".repeat(64)),
+                    &"c".repeat(64),
+                )
+                .await
+                .is_err(),
+            "an ordinary workspace guard is not repair admission"
+        );
+        let stage_writer = owner
+            .open_legacy_tree_writer(
+                &guard,
+                &stage,
+                transaction,
+                super::super::read_backend::LegacyRebuildTree::UnpublishedStage,
+            )
+            .await
+            .unwrap();
+        let stage_connection = stage_writer.connection(&guard).unwrap();
+        let staged = stage_connection
+            .create_table(crate::db::migrate::IDENTITY_V5_ARTIFACTS_TABLE, batch)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(staged.count_rows(None).await.unwrap(), 1);
+        stage_writer.sync(&guard).unwrap();
+        assert!(
+            workspace
+                .join("lance")
+                .join(format!(".semantic-rebuild-{transaction}"))
+                .join("staged/artifacts_identity_v5.lance")
+                .is_dir()
+        );
+    }
+
+    #[tokio::test]
+    async fn rooted_publisher_durably_installs_and_reads_the_exact_descriptor() {
+        use super::super::capture::CaptureBudget;
+        use super::super::source_root::OpenedSourceRoot;
+        use object_store::{ObjectStore, path::Path as ObjectPath};
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir_all(workspace.join("lance")).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let publisher =
+            RootedIndexPublisher::acquire(&root, &workspace, Duration::from_secs(1)).unwrap();
+        assert!(publisher.opened_root().same_binding(&root));
+        assert_eq!(publisher.workspace(), workspace);
+        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(
+            &publisher,
+            std::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            guard.index_dir().unwrap().identity().unwrap(),
+            publisher.index_identity().unwrap()
+        );
+        let mut marker = publisher
+            .announce_bootstrap(&guard, "local-x", 1, 1)
+            .unwrap();
+        assert!(publisher.mark_active(&guard, &mut marker).is_err());
+        assert_eq!(marker.state, BootstrapState::Initializing);
+        let mut foreign_marker = marker.clone();
+        foreign_marker.checkout_id = "foreign".into();
+        assert!(
+            publisher
+                .open_tables(&guard, &foreign_marker)
+                .await
+                .is_err()
+        );
+        let object = ObjectPath::from_absolute_path(
+            workspace.join("lance/constellation_artifacts_v1.lance/data/one"),
+        )
+        .unwrap();
+        publisher
+            .store
+            .put(&object, object_store::PutPayload::from_static(b"closure"))
+            .await
+            .unwrap();
+        let manifest = manifest_with_versions(1, 1, 1);
+        let descriptor = publisher
+            .publish(&guard, &manifest, Some("profile-1"))
+            .unwrap();
+        publisher.mark_active(&guard, &mut marker).unwrap();
+        assert!(matches!(
+            publisher.marker().unwrap(),
+            IndexProtocolState::Active(_)
+        ));
+        assert!(
+            publisher
+                .announce_bootstrap(&guard, "local-x", 1, 2)
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(workspace.join("lance/constellation_artifacts_v1.lance/data/one"))
+                .unwrap(),
+            b"closure"
+        );
+        let (observed, actual) = publisher.current().unwrap().unwrap();
+        assert_eq!(observed, descriptor);
+        assert_eq!(actual.generation_id, manifest.generation_id);
+        assert_eq!(observed.profile_id.as_deref(), Some("profile-1"));
+        let mut changed = descriptor;
+        changed.config_digest = "not-the-manifest".into();
+        publisher.metadata.publish_current(&changed).unwrap();
+        assert!(matches!(
+            publisher.current(),
+            Err(ConstellationError::IndexGenerationUnavailable { .. })
+        ));
     }
 
     #[test]
@@ -3826,6 +5161,7 @@ mod tests {
             evaluated_at: "2026-10-17T00:00:00.000Z".to_string(),
             source_set_digest: "ss".to_string(),
             config_digest: "cd".to_string(),
+            config_disposition: super::super::capture::ConfigDisposition::Present,
             layout: crate::embed::tokenizer::SectionLayout::from_metadata(
                 "tok".to_string(),
                 "tokcfg".to_string(),
@@ -4104,6 +5440,76 @@ mod tests {
     #[cfg(unix)]
     fn bootstrap_test_publisher(root: &Path) -> IndexPublisher {
         IndexPublisher::acquire(root, Arc::new(object_store::memory::InMemory::new())).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bootstrap_publishes_canonical_tags_as_non_null_lists() {
+        use arrow_array::{ListArray, StringArray};
+
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(workspace.join("notes")).unwrap();
+        std::fs::write(
+            workspace.join("notes/NOTE-0001-tagged.md"),
+            "---\nid: NOTE-0001\nkind: note\nstatus: active\ntitle: Tagged\ntags: [f11, renamed]\n---\n\nBody.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("notes/NOTE-0002-tagless.md"),
+            "---\nid: NOTE-0002\nkind: note\nstatus: active\ntitle: Tagless\n---\n\nBody.\n",
+        )
+        .unwrap();
+
+        let root = workspace.join("lance");
+        let publisher = bootstrap_test_publisher(&root);
+        bootstrap_or_recover(&publisher, &workspace, CaptureLimits::default())
+            .await
+            .unwrap();
+        let descriptor = storage::read_current(&root).unwrap().unwrap();
+        let manifest = storage::read_manifest(&root, &descriptor).unwrap();
+        let version = descriptor.effective_artifacts_version(&manifest).unwrap();
+        let marker = storage::read_marker(&root).unwrap();
+        let reader = super::super::lance_tables::open_table_at_version(
+            &root,
+            marker.marker().unwrap(),
+            "artifacts",
+            version,
+        )
+        .await
+        .unwrap();
+
+        let mut expected: BTreeMap<&str, &[&str]> = BTreeMap::from([
+            ("NOTE-0001", &["f11", "renamed"][..]),
+            ("NOTE-0002", &[][..]),
+        ]);
+        for batch in reader
+            .select_columns(&["canonical_key", "tags"])
+            .await
+            .unwrap()
+        {
+            let keys = batch
+                .column_by_name("canonical_key")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let tags = batch
+                .column_by_name("tags")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                let key = keys.value(row);
+                let wanted = expected.remove(key).unwrap();
+                assert!(tags.is_valid(row), "{key} has no stored tags list");
+                let values = tags.value(row);
+                let values = values.as_any().downcast_ref::<StringArray>().unwrap();
+                assert!(values.iter().eq(wanted.iter().copied().map(Some)), "{key}");
+            }
+        }
+        assert!(expected.is_empty(), "missing rows: {expected:?}");
     }
 
     #[cfg(unix)]
@@ -4466,7 +5872,8 @@ mod tests {
                 .await
                 .unwrap();
                 let mut changed = old.clone();
-                Arc::make_mut(&mut changed.artifacts[0]).body = Arc::from("altered body");
+                Arc::make_mut(&mut changed.artifacts[0]).body =
+                    super::super::capture::CapturedText::try_copy_from("altered body").unwrap();
                 assert!(
                     verify_staged(&VerificationRequest {
                         index_root: &root,
@@ -4482,7 +5889,8 @@ mod tests {
                     .is_err()
                 );
                 let mut changed = old.clone();
-                changed.sections[0].content = Arc::from("altered section");
+                changed.sections[0].content =
+                    super::super::capture::CapturedText::try_copy_from("altered section").unwrap();
                 assert!(
                     verify_staged(&VerificationRequest {
                         index_root: &root,
@@ -5270,7 +6678,7 @@ mod tests {
             byte_end: 120,
             heading: Some("Goals".to_string()),
             level: Some(2),
-            content: Arc::from("goals"),
+            content: super::super::capture::CapturedText::try_copy_from("goals").unwrap(),
             input_digest: "another-input".to_string(),
             parent_input_digest: "id".to_string(),
         });
@@ -5857,7 +7265,7 @@ mod tests {
             byte_end: "Body.\n".len(),
             heading: None,
             level: None,
-            content: Arc::from("Body.\n"),
+            content: super::super::capture::CapturedText::try_copy_from("Body.\n").unwrap(),
             input_digest: "section-in".to_string(),
             parent_input_digest: "id".to_string(),
         }];
@@ -5908,7 +7316,7 @@ mod tests {
             byte_end: "Body.\n".len(),
             heading: None,
             level: None,
-            content: Arc::from("Body.\n"),
+            content: super::super::capture::CapturedText::try_copy_from("Body.\n").unwrap(),
             input_digest: "section-in".to_string(),
             parent_input_digest: "id".to_string(),
         }];
@@ -5941,7 +7349,7 @@ mod tests {
             kind: "prd".to_string(),
             status: "draft".to_string(),
             title: "Auth".to_string(),
-            body: Arc::from("Body.\n"),
+            body: super::super::capture::CapturedText::try_copy_from("Body.\n").unwrap(),
             depth: Some("standard".to_string()),
             author: None,
             parent_epic: None,
@@ -5953,7 +7361,7 @@ mod tests {
             frontmatter: Default::default(),
             relative_path: "prds/PRD-001-auth.md".to_string(),
             outgoing: Default::default(),
-            raw_bytes: Arc::from(&b"x"[..]),
+            raw_bytes: super::super::capture::CapturedBytes::try_copy_from(b"x").unwrap(),
             source_digest: "sd".to_string(),
             input_digest: "id".to_string(),
             profile_id: None,
@@ -6245,7 +7653,7 @@ mod tests {
             byte_end: "section body".len(),
             heading: Some("Problem".to_string()),
             level: Some(2),
-            content: std::sync::Arc::from("section body"),
+            content: super::super::capture::CapturedText::try_copy_from("section body").unwrap(),
             input_digest: "section-input-digest".to_string(),
             parent_input_digest: "id".to_string(),
         }
@@ -6468,6 +7876,28 @@ mod tests {
         assert!(
             index_root.join("CURRENT.json").exists(),
             "the republish itself must still land"
+        );
+    }
+
+    #[test]
+    fn descriptor_only_republish_cannot_roll_back_a_generation() {
+        let tmp = TempDir::new().unwrap();
+        let index_root = tmp.path().canonicalize().unwrap().join("lance");
+        std::fs::create_dir_all(&index_root).unwrap();
+        let spy = Arc::new(SpyDurability::default());
+        let publisher = spy_publisher(&index_root, &spy);
+        publisher
+            .republish_current(&descriptor_for("gen-1"))
+            .unwrap();
+        let before = std::fs::read(index_root.join(storage::CURRENT_FILE_NAME)).unwrap();
+        assert!(
+            publisher
+                .republish_current(&descriptor_for("gen-2"))
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(index_root.join(storage::CURRENT_FILE_NAME)).unwrap(),
+            before
         );
     }
 

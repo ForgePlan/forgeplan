@@ -10,6 +10,7 @@ use forgeplan_core::constellation::facade::{
     MaintainCapability, maintain_index, open_workspace_read, workspace_is_migrated,
 };
 use forgeplan_core::constellation::manifest::LEGACY_TABLES;
+use forgeplan_core::db::migrate::IDENTITY_V5_MARKER_FILE;
 use forgeplan_core::db::store::{ArtifactRecord, LanceStore, NewArtifact};
 use forgeplan_core::playbook::dispatch::forgeplan_core_dispatcher::ForgeplanCoreDispatcher;
 use forgeplan_core::playbook::dispatch::{
@@ -38,13 +39,24 @@ struct Fixture {
 
 impl Fixture {
     async fn new(migrated: bool) -> Self {
+        Self::seeded(migrated, false).await.0
+    }
+
+    async fn seeded(migrated: bool, title_collision: bool) -> (Self, Option<PathBuf>) {
         let project = TempDir::new().expect("temporary project");
         let ws = init_workspace(project.path(), "native-playbook-compat").expect("workspace");
         let lock = acquire_workspace_lock(&ws).await.expect("fixture lock");
-        let store = LanceStore::init_new(&ws, &lock)
-            .await
-            .expect("legacy fixture tables");
-        let ctx = MutationContext::new(&ws, &lock, Some(&store));
+        // A managed fixture starts with canonical files and no legacy index to hand off.
+        let store = if migrated {
+            None
+        } else {
+            Some(
+                LanceStore::init_new(&ws, &lock)
+                    .await
+                    .expect("legacy fixture tables"),
+            )
+        };
+        let ctx = MutationContext::new(&ws, &lock, store.as_ref());
         let note_path = seed(&ctx, "NOTE-007", "note", "Original note", NOTE_BODY, &[]).await;
         let adr_path = seed(&ctx, "ADR-003", "adr", "Native decision", ADR_BODY, &[]).await;
         seed(
@@ -65,6 +77,21 @@ impl Fixture {
             &[("ADR-003", "informs")],
         )
         .await;
+        let unrelated = if title_collision {
+            Some(
+                seed(
+                    &ctx,
+                    "NOTE-001",
+                    "note",
+                    "Imported native note",
+                    "## Context\n\nThis independently authored note is not an import.\n",
+                    &[],
+                )
+                .await,
+            )
+        } else {
+            None
+        };
         drop(store);
         drop(lock);
         if migrated {
@@ -79,7 +106,7 @@ impl Fixture {
             evidence_path,
         };
         fixture.assert_owner();
-        fixture
+        (fixture, unrelated)
     }
 
     fn router(&self) -> RoutingDispatcher {
@@ -88,6 +115,14 @@ impl Fixture {
 
     fn assert_owner(&self) {
         assert_eq!(workspace_is_migrated(&self.ws), self.migrated);
+        assert_eq!(
+            self.ws
+                .join("lance")
+                .join(IDENTITY_V5_MARKER_FILE)
+                .is_file(),
+            !self.migrated,
+            "only the legacy fixture should retain the live identity-v5 marker"
+        );
         if self.migrated {
             for table in LEGACY_TABLES {
                 assert!(
@@ -138,15 +173,19 @@ fn fixture_capture_limits() -> CaptureLimits {
 }
 
 async fn publish(ws: &Path) {
-    maintain_index(
-        &MaintainCapability::for_strict_maintenance(
-            ws.canonicalize().expect("canonical workspace"),
-        ),
-        fixture_capture_limits(),
-        Instant::now() + Duration::from_secs(120),
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let canonical = ws.canonicalize().expect("canonical workspace");
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
     )
-    .await
-    .expect("publish real fixture");
+    .expect("open fixture source root");
+    let capability = MaintainCapability::from_opened_root(canonical, root)
+        .expect("bind maintenance to fixture root");
+    maintain_index(&capability, fixture_capture_limits(), deadline)
+        .await
+        .expect("publish real fixture");
 }
 
 async fn seed(
@@ -179,7 +218,7 @@ async fn seed(
         },
     )
     .await
-    .expect("fixture row");
+    .expect("fixture projection");
     for (target, relation) in links {
         projection::add_link_with_projection(ctx, id, target, relation)
             .await
@@ -798,29 +837,8 @@ async fn native_ingest_rejects_invalid_link_before_any_canonical_write() {
 #[tokio::test]
 async fn unmarked_title_collision_does_not_mask_the_imported_artifact() {
     for migrated in [false, true] {
-        let mut fixture = Fixture::new(false).await;
-        let lock = acquire_workspace_lock(&fixture.ws)
-            .await
-            .expect("fixture lock");
-        let store = LanceStore::open_for_write(&fixture.ws, &lock)
-            .await
-            .expect("fixture store");
-        let ctx = MutationContext::new(&fixture.ws, &lock, Some(&store));
-        let unrelated = seed(
-            &ctx,
-            "NOTE-001",
-            "note",
-            "Imported native note",
-            "## Context\n\nThis independently authored note is not an import.\n",
-            &[],
-        )
-        .await;
-        drop(store);
-        drop(lock);
-        if migrated {
-            publish(&fixture.ws).await;
-            fixture.migrated = true;
-        }
+        let (fixture, unrelated) = Fixture::seeded(migrated, true).await;
+        let unrelated = unrelated.expect("unmarked title collision fixture");
         let unrelated_bytes = std::fs::read(&unrelated).expect("unmarked collision");
         write_ingest_sources(fixture.project.path());
         let mut expected_notes = files(&fixture.ws.join("notes"));

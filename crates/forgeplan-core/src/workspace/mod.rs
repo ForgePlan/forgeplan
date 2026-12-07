@@ -3,7 +3,10 @@ pub mod init;
 pub mod lock;
 
 pub use init::detect_multi_worktree;
-pub use init::{ARTIFACT_DIRS, FORGEPLAN_DIR, find_workspace, init_workspace, load_config};
+pub use init::{
+    ARTIFACT_DIRS, FORGEPLAN_DIR, ensure_project_workspace_dir, find_workspace, init_workspace,
+    load_config,
+};
 pub use lock::{WorkspaceLock, acquire_workspace_lock, lock_path};
 
 /// Return the best-effort suggested workspace path for an MCP error message

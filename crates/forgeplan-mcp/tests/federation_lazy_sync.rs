@@ -1,13 +1,5 @@
-//! Regression test for the `reconcile_source_for_read` bug where
-//! `spec.path` already points at `.forgeplan` but the code called
-//! `.parent()`, making the federated reconcile dead code (it looked
-//! for a lance directory one level too high, found nothing, and
-//! early-returned with a stale pin).
-//!
-//! The test: open a scope, capture the source version, edit an ADR
-//! in the live workspace, reopen the scope, and assert the version
-//! changed. If `reconcile_source_for_read` steps up to `parent()`,
-//! it finds no lance dir → early return → stale pin → test fails.
+//! Opening a read-profile scope must not publish a foreign index.
+//! The scope token must nevertheless reflect a fresh canonical edit.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -29,11 +21,15 @@ use common::{CallToolEnvelope, value_to_object};
 struct ReadFixture {
     client: rmcp::service::RunningService<rmcp::RoleClient, ()>,
     _server_task: tokio::task::JoinHandle<()>,
+    _audit_dir: tempfile::TempDir,
 }
 
 impl ReadFixture {
     async fn new() -> Self {
-        let server = forgeplan_mcp::constellation_read::ConstellationReadServer::new();
+        let audit_dir = tempfile::TempDir::new().unwrap();
+        let audit_home = forgeplan_core::activity::LogHome::for_home(audit_dir.path()).unwrap();
+        let server = forgeplan_mcp::constellation_read::ConstellationReadServer::new()
+            .with_audit_home(audit_home);
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let server_task = tokio::spawn(async move {
             if let Ok(running) = server.serve(server_io).await {
@@ -44,6 +40,7 @@ impl ReadFixture {
         Self {
             client,
             _server_task: server_task,
+            _audit_dir: audit_dir,
         }
     }
 
@@ -59,6 +56,19 @@ impl ReadFixture {
         CallToolEnvelope::from(result)
     }
 }
+fn opened_maintenance_capability(
+    workspace: &Path,
+    deadline: std::time::Instant,
+) -> facade::MaintainCapability {
+    let canonical = workspace.canonicalize().unwrap();
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .unwrap();
+    facade::MaintainCapability::from_opened_root(canonical, root).unwrap()
+}
 
 /// A `.forgeplan` workspace with one artifact, through the real init path.
 fn seeded_workspace(root: &Path) -> PathBuf {
@@ -69,6 +79,27 @@ fn seeded_workspace(root: &Path) -> PathBuf {
     )
     .unwrap();
     fp
+}
+
+fn directory_contents(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn visit(root: &Path, dir: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                visit(root, &path, files);
+            } else {
+                files.push((
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    std::fs::read(&path).unwrap(),
+                ));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    visit(root, root, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
 }
 
 fn pin_home(home: &Path) {
@@ -95,13 +126,11 @@ async fn scope_reopen_after_md_edit_pins_new_version() {
 
     // Step 2: migrate the source onto constellation via maintain_index.
     let fp_canonical = fp.canonicalize().unwrap();
-    facade::maintain_index(
-        &facade::MaintainCapability::for_strict_maintenance(fp_canonical.clone()),
-        CaptureLimits::default(),
-        std::time::Instant::now() + Duration::from_secs(120),
-    )
-    .await
-    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let capability = opened_maintenance_capability(&fp_canonical, deadline);
+    facade::maintain_index(&capability, CaptureLimits::default(), deadline)
+        .await
+        .unwrap();
 
     // Verify CURRENT.json exists under ws-live/.forgeplan/lance.
     let lance_dir = fp_canonical.join("lance");
@@ -146,11 +175,24 @@ async fn scope_reopen_after_md_edit_pins_new_version() {
         format!("{original}\nEdited line for federation test.\n"),
     )
     .unwrap();
+    let index_before = directory_contents(&lance_dir);
+    let registry_before = std::fs::read(registry::registry_path(&home)).unwrap();
+    let artifact_before = std::fs::read(&adr_path).unwrap();
 
     // Step 6: reopen the scope and assert the version changed.
     let reopened = fixture
         .call("constellation_open", serde_json::json!({}))
         .await;
+    assert_eq!(
+        directory_contents(&lance_dir),
+        index_before,
+        "opening a read scope must not modify the foreign index"
+    );
+    assert_eq!(
+        std::fs::read(registry::registry_path(&home)).unwrap(),
+        registry_before
+    );
+    assert_eq!(std::fs::read(&adr_path).unwrap(), artifact_before);
     let reopened = reopened.assert_ok();
     let new_version = reopened["sources"][0]["version"]
         .as_str()
@@ -159,10 +201,6 @@ async fn scope_reopen_after_md_edit_pins_new_version() {
 
     assert_ne!(
         initial_version, new_version,
-        "reconcile_source_for_read must detect the md edit and pin a new version.\n\
-         initial: {initial_version}\n\
-         new:     {new_version}\n\
-         If this fails, reconcile likely stepped up to parent() and found no lance dir,\n\
-         early-returning with a stale pin."
+        "the new scope must reflect the canonical edit without publishing it"
     );
 }

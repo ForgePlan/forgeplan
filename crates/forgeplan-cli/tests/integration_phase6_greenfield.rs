@@ -10,12 +10,8 @@
 //! - `--yes` produces a journal with 1 RunStart + 7×(StepStart/StepEnd) +
 //!   1 RunEnd = 16 entries
 //!
-//! On this branch the `--yes` path runs through `MockDispatcher::AlwaysOk`
-//! because `commands::playbook::run_execute` has not been swapped to the
-//! production dispatchers yet (Wave 4 CLI wiring TODO). The artifact-
-//! creation assertion in [`e2e_greenfield_run_creates_artifacts`] is
-//! therefore gated `#[ignore]` and lights up the moment the CLI wires
-//! the real `ForgeplanCoreDispatcher`.
+//! The six ForgeplanCore steps create drafts. In JSON mode the final
+//! skill step returns a structured request without claiming execution.
 //!
 //! Test setup pattern (mirrors `integration_phase5_playbook.rs`):
 //!   1. `TempDir` workspace
@@ -48,6 +44,7 @@ use tempfile::TempDir;
 fn forgeplan() -> Command {
     let mut cmd = Command::cargo_bin("forgeplan").expect("test fixture: cargo_bin forgeplan");
     cmd.env("FORGEPLAN_DISABLE_PLUGIN_DISCOVERY", "1");
+    cmd.env_remove("FORGEPLAN_JSON");
     cmd
 }
 
@@ -217,11 +214,8 @@ fn e2e_greenfield_dry_run_lists_steps() {
 // AC-8 (bonus) — actual run records 1 RunStart + 7×StepStart/StepEnd + RunEnd
 // =====================================================================
 //
-// Today this exercises the `MockDispatcher::AlwaysOk` path that the CLI
-// still wires (Wave 4 will swap in the real per-delegate dispatchers).
-// The journal contract under test is **structural** — count + ordering of
-// entries — and survives the dispatcher swap unchanged. The artifact-
-// creation assertion is split into a separate `#[ignore]`d test.
+// The journal records each attempted or skipped step, including a machine
+// handoff that has not executed.
 
 #[test]
 fn e2e_greenfield_journal_records_real_steps() {
@@ -233,33 +227,27 @@ fn e2e_greenfield_journal_records_real_steps() {
         .current_dir(tmp.path())
         .output()
         .expect("test fixture: run greenfield with --yes");
-    assert!(
-        out.status.success(),
-        "greenfield run failed: stderr={}\nstdout={}",
-        String::from_utf8_lossy(&out.stderr),
-        String::from_utf8_lossy(&out.stdout),
-    );
-
-    // Wave 4 swap: the production SkillDispatcher emits a `[skill-invoke] /…`
-    // trace line on stdout (Claude Code harness contract) before the
-    // top-level `--json` payload. Strip any leading non-JSON lines so the
-    // structural assertions still apply.
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let json_start = stdout
-        .find('{')
-        .expect("test fixture: run stdout must contain JSON payload");
-    let v: Value =
-        serde_json::from_str(&stdout[json_start..]).expect("test fixture: run output is JSON");
     assert_eq!(
-        v["report"]["success"], 7,
-        "all 7 greenfield steps must succeed: {v}"
+        out.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
     );
+    let v: Value =
+        serde_json::from_slice(&out.stdout).expect("run output must be one JSON document");
+    assert_eq!(v["report"]["success"], 6);
     assert_eq!(v["report"]["failed"], 0);
+    assert_eq!(v["report"]["handoffs"], 1);
     assert_eq!(v["report"]["skipped"], 0);
-    assert!(
-        v["_next_action"].is_null(),
-        "clean greenfield run must terminate (Done.): {v}"
-    );
+    let steps = v["report"]["per_step"].as_array().unwrap();
+    let skill = steps
+        .iter()
+        .find(|step| step["step_id"] == "scaffold-docs")
+        .unwrap();
+    assert_eq!(skill["status"], "handoff");
+    assert_eq!(skill["skill_request"]["name"], "forge-scaffolder");
+    assert_eq!(skill["skill_request"]["pack"], "brownfield-docs-pack");
+    assert!(v["_next_action"].is_string());
 
     let journal_path = tmp
         .path()

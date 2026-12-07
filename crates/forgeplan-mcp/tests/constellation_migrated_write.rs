@@ -35,6 +35,20 @@ use tempfile::TempDir;
 mod common;
 use common::McpFixture;
 
+fn opened_maintenance_capability(
+    workspace: &Path,
+    deadline: std::time::Instant,
+) -> MaintainCapability {
+    let canonical = workspace.canonicalize().expect("canonical workspace");
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .expect("open fixture source root");
+    MaintainCapability::from_opened_root(canonical, root).expect("bind fixture source root")
+}
+
 /// The legacy tables a migrated write must never bring into existence.
 ///
 /// Named exactly as `LanceStore::init` names them.
@@ -70,14 +84,12 @@ async fn publish_workspace(root: &Path, marker: &str) -> PathBuf {
         ),
     );
 
-    let capability = MaintainCapability::for_strict_maintenance(
-        ws.canonicalize()
-            .expect("workspace directory canonicalizes"),
-    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let capability = opened_maintenance_capability(&ws, deadline);
     forgeplan_core::constellation::facade::maintain_index(
         &capability,
         CaptureLimits::default(),
-        std::time::Instant::now() + Duration::from_secs(120),
+        deadline,
     )
     .await
     .expect("bootstrap the Constellation index");
@@ -103,14 +115,12 @@ async fn publish_workspace(root: &Path, marker: &str) -> PathBuf {
 /// asserts the fixture preconditions; re-running it would rewrite that artifact
 /// and hide whatever the test under it actually wrote.
 async fn publish_only(ws: &Path) {
-    let capability = MaintainCapability::for_strict_maintenance(
-        ws.canonicalize()
-            .expect("workspace directory canonicalizes"),
-    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let capability = opened_maintenance_capability(ws, deadline);
     forgeplan_core::constellation::facade::maintain_index(
         &capability,
         CaptureLimits::default(),
-        std::time::Instant::now() + Duration::from_secs(120),
+        deadline,
     )
     .await
     .expect("republish the Constellation index");
@@ -337,51 +347,239 @@ async fn a_migrated_write_reports_the_index_it_published_into() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn migrated_update_reports_pending_semantic_work_after_canonical_commit() {
-    for runtime_registered in [false, true] {
-        let tmp = TempDir::new().expect("tempdir");
-        let ws = publish_workspace(tmp.path(), "auth-rewrite-marker").await;
-        let mut config =
-            forgeplan_core::workspace::load_config(&ws).expect("load workspace config");
+    use forgeplan_core::constellation::{
+        authority::{self, Capabilities},
+        facade::open_rooted_canonical_read,
+        runtime::{self, MaintenanceSupervisor},
+        storage,
+    };
+    use rmcp::ServiceExt;
+    use rmcp::model::CallToolRequestParams;
+    use rmcp::transport::TokioChildProcess;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    const CHILD: &str = "FORGEPLAN_MCP_MIGRATED_WRITE_CHILD";
+    const TEST: &str = "migrated_update_reports_pending_semantic_work_after_canonical_commit";
+    if std::env::var_os(CHILD).is_none() {
+        let sandbox = TempDir::new().unwrap();
+        let home = TempDir::new_in(sandbox.path()).unwrap();
+        let cache = home.path().join("models");
+        std::fs::create_dir(&cache).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .current_dir(sandbox.path())
+            .env(CHILD, "1")
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("FORGEPLAN_MODEL_CACHE", cache)
+            .env("HF_HUB_OFFLINE", "1")
+            .env_remove("FORGEPLAN_WORKSPACE")
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let sandbox = std::env::current_dir().unwrap();
+    let home = runtime::semantic_user_home().unwrap();
+    let title = "Canonical update before drain failure";
+    for (case, expected_pending_reason) in [
+        ("lexical", None),
+        ("handoff", Some("maintenance has been signalled")),
+        ("offline", Some("semantic backlog remains pending")),
+    ] {
+        let project = TempDir::new_in(&sandbox).unwrap();
+        let ws = publish_workspace(project.path(), "auth-rewrite-marker").await;
+        let index_root = ws.join("lance");
+        let before = storage::read_current(&index_root).unwrap().unwrap();
+        let mut config = forgeplan_core::workspace::load_config(&ws).unwrap();
         config.embedding = Some(forgeplan_core::config::types::EmbeddingConfig {
-            model: "unsupported-mcp-test-model".to_string(),
+            model: "bge-m3".to_string(),
             chunk_size: 2000,
         });
         std::fs::write(
             ws.join("config.yaml"),
-            serde_yaml::to_string(&config).expect("serialize workspace config"),
+            serde_yaml::to_string(&config).unwrap(),
         )
-        .expect("write test embedding config");
-        let _supervisor = runtime_registered
-            .then(|| forgeplan_core::constellation::runtime::MaintenanceSupervisor::register(&ws));
+        .unwrap();
+        let supervisor = (case == "handoff").then(|| MaintenanceSupervisor::register(&ws));
+        if let Some(supervisor) = &supervisor {
+            assert!(!supervisor.is_dirty());
+        }
 
-        let server = server_at(tmp.path()).await;
-        let updated = server
-            .call_tool_json(
-                "forgeplan_update",
-                json!({ "id": "PRD-001", "title": "Canonical update before drain failure" }),
+        let updated = if case == "offline" {
+            let basis = open_rooted_canonical_read(&ws, CaptureLimits::default())
+                .await
+                .unwrap();
+            let capability = MaintainCapability::from_opened_root(
+                basis.census().workspace(),
+                basis.root().clone(),
             )
-            .await;
-        let payload = updated.assert_ok();
+            .unwrap();
+            let state = home.join(".forgeplan-semantic");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&state)
+                .unwrap();
+            // Consent to use cached models is real, but does not permit a download.
+            authority::create_grant(
+                &state,
+                &capability,
+                basis.census(),
+                Capabilities {
+                    cached_maintenance: true,
+                    model_obtain: false,
+                    layout_migration: false,
+                },
+            )
+            .unwrap();
+            drop(basis);
 
+            // Start outside any workspace so the binary doesn't register a host.
+            // Use the real binary so the semantic worker entrypoint is available.
+            let mut command = Command::new(env!("CARGO_BIN_EXE_forgeplan-mcp"));
+            command.current_dir(&sandbox).kill_on_drop(true);
+            let (transport, _) = TokioChildProcess::builder(command)
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let client = ().serve(transport).await.unwrap();
+            let update = CallToolRequestParams::new("forgeplan_update").with_arguments(
+                common::value_to_object(json!({"id": "PRD-001", "title": title, "workspace": &ws})),
+            );
+            let updated =
+                common::CallToolEnvelope::from(client.peer().call_tool(update).await.unwrap());
+            let search = CallToolRequestParams::new("forgeplan_constellation_search")
+                .with_arguments(common::value_to_object(
+                    json!({"query": title, "workspace": &ws}),
+                ));
+            let searched =
+                common::CallToolEnvelope::from(client.peer().call_tool(search).await.unwrap());
+            #[cfg(feature = "semantic-search")]
+            assert!(
+                searched.is_error
+                    && searched.raw_text.contains("model_unavailable")
+                    && searched
+                        .raw_text
+                        .contains("model cache is missing and obtain is not authorized"),
+                "{}",
+                searched.raw_text
+            );
+            #[cfg(not(feature = "semantic-search"))]
+            {
+                let lexical = searched.assert_ok();
+                assert_eq!(lexical["mode"], "lexical");
+                assert_eq!(lexical["semantic_available"], false);
+                assert_eq!(
+                    lexical["semantic_unavailable"],
+                    "semantic search is unavailable in this build"
+                );
+            }
+            write_artifact(&ws, "prds", "broken.md", "---\nid: [unclosed\n");
+            let before_search = storage::read_current(&index_root).unwrap().unwrap();
+            for name in ["forgeplan_search", "forgeplan_constellation_search"] {
+                let mut args = json!({"query": title, "workspace": &ws});
+                if name == "forgeplan_search" {
+                    args["mode"] = json!("smart");
+                }
+                let search =
+                    CallToolRequestParams::new(name).with_arguments(common::value_to_object(args));
+                let refused =
+                    common::CallToolEnvelope::from(client.peer().call_tool(search).await.unwrap());
+                assert!(refused.is_error, "{name}: {}", refused.raw_text);
+                let payload = refused.json.as_ref().unwrap();
+                assert_eq!(payload["code"], "incomplete_capture");
+                assert!(
+                    payload["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("prds/broken.md")
+                );
+                assert!(!refused.raw_text.contains(ws.to_str().unwrap()));
+                assert!(payload.get("hits").is_none());
+            }
+            assert_eq!(
+                storage::read_current(&index_root).unwrap(),
+                Some(before_search)
+            );
+            std::fs::remove_file(ws.join("prds/broken.md")).unwrap();
+            let _ = client.cancel().await;
+            updated
+        } else {
+            let server = server_at(project.path()).await;
+            server
+                .call_tool_json("forgeplan_update", json!({"id": "PRD-001", "title": title}))
+                .await
+        };
+        let payload = updated.assert_ok();
         assert_eq!(payload["message"], "Updated successfully");
-        assert_eq!(payload["title"], "Canonical update before drain failure");
-        assert_eq!(payload["index_pending"], true);
-        assert!(
-            payload["index_pending_reason"].is_string(),
-            "pending semantic work must carry a reason: {}",
-            updated.raw_text
-        );
-        assert!(
-            workspace_bytes(&ws).contains("Canonical update before drain failure"),
-            "canonical file-first update must remain committed when semantic work is pending"
+        assert_eq!(payload["title"], title);
+        let after = storage::read_current(&index_root).unwrap().unwrap();
+        let basis = open_rooted_canonical_read(&ws, CaptureLimits::default())
+            .await
+            .unwrap();
+        match expected_pending_reason {
+            None => {
+                assert_eq!(payload["index_pending"], false, "{}", updated.raw_text);
+                assert!(payload.get("index_pending_reason").is_none());
+                assert_ne!(before.generation_id, after.generation_id);
+                assert_eq!(payload["index_generation"], after.generation_id);
+                assert!(
+                    basis.is_persisted(),
+                    "the lexical generation must be current"
+                );
+            }
+            Some(expected) => {
+                assert_eq!(
+                    payload["index_pending"], true,
+                    "{case}: {}",
+                    updated.raw_text
+                );
+                assert!(
+                    payload["index_pending_reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains(expected)),
+                    "{case}: {}",
+                    updated.raw_text
+                );
+                assert!(payload.get("index_generation").is_none());
+                assert_eq!(after, before, "{case} must leave CURRENT unchanged");
+            }
+        }
+        if let Some(supervisor) = &supervisor {
+            assert!(
+                supervisor.is_dirty(),
+                "the registered supervisor was not signalled"
+            );
+        }
+        let artifact = basis
+            .census()
+            .artifacts()
+            .iter()
+            .find(|artifact| artifact.display_id == "PRD-001")
+            .unwrap();
+        assert_eq!(
+            artifact.title, title,
+            "{case}: canonical update must remain committed"
         );
         assert!(
             legacy_tables(&ws).is_empty(),
-            "semantic drain failure must not create legacy tables"
+            "{case}: legacy tables were created"
         );
     }
+    let cache = std::env::var_os("FORGEPLAN_MODEL_CACHE").unwrap();
+    assert!(std::fs::read_dir(cache).unwrap().next().is_none());
 }
 
 #[tokio::test]
@@ -721,4 +919,23 @@ async fn a_legacy_workspace_still_writes_its_projection_row() {
         row.title, "Legacy artifact renamed",
         "a legacy write must still take the derived row"
     );
+    drop(permit);
+    drop(reopened);
+
+    let path = ws.join("prds/PRD-001-legacy-artifact.md");
+    let original = std::fs::read(&path).expect("canonical legacy projection");
+    for restore in ["forgeplan_restore", "forgeplan_undo_last"] {
+        server
+            .call_tool_json("forgeplan_delete", json!({ "id": "PRD-001" }))
+            .await
+            .assert_ok();
+        assert!(!path.exists(), "delete must move the canonical file");
+        let args = if restore == "forgeplan_restore" {
+            json!({ "id": "PRD-001" })
+        } else {
+            json!({})
+        };
+        server.call_tool_json(restore, args).await.assert_ok();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
 }

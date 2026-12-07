@@ -1131,7 +1131,7 @@ impl Binding {
 /// A row that has never been embedded has no binding, so the fields are
 /// optional. That is not the same as a row whose binding is empty or
 /// unparseable, and [`Eligibility`] keeps the two apart.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredBinding {
     pub index_epoch: Option<u64>,
     pub checkout_id: Option<String>,
@@ -1251,6 +1251,34 @@ impl EligibilityReport {
         self.rows.insert(canonical_key.into(), eligibility);
     }
 
+    pub(super) fn record_unique(
+        &mut self,
+        key: String,
+        eligibility: Eligibility,
+    ) -> Result<(), ConstellationError> {
+        match self.rows.entry(key) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(eligibility);
+                Ok(())
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                Err(ConstellationError::IndexGenerationUnavailable {
+                    detail: format!(
+                        "duplicate eligibility row for canonical key `{}`",
+                        entry.key()
+                    ),
+                })
+            }
+        }
+    }
+
+    pub(super) fn merge_unique(&mut self, other: &Self) -> Result<(), ConstellationError> {
+        for (key, eligibility) in &other.rows {
+            self.record_unique(key.clone(), eligibility.clone())?;
+        }
+        Ok(())
+    }
+
     /// Fold another report's rows into this one.
     ///
     /// The artifact and section scans are separate tables judged under one
@@ -1280,6 +1308,17 @@ impl EligibilityReport {
         self.rows
             .values()
             .any(|eligibility| matches!(eligibility, Eligibility::Eligible))
+    }
+
+    #[cfg(feature = "semantic-search")]
+    pub(super) fn outstanding_counts(&self) -> (usize, usize) {
+        self.rows
+            .values()
+            .fold((0, 0), |(eligible, unknown), state| match state {
+                Eligibility::Eligible => (eligible + 1, unknown),
+                Eligibility::CannotJudge { .. } => (eligible, unknown + 1),
+                Eligibility::Current => (eligible, unknown),
+            })
     }
 
     /// Keys whose eligibility could not be judged, with the reason.
@@ -2155,6 +2194,25 @@ mod profile_tests {
         assert_eq!(report.len(), 3);
         report.record("PRD-002", Eligibility::Current);
         assert!(!report.has_eligible());
+    }
+
+    #[test]
+    fn scan_refuses_duplicate_identity_without_replacing_first_verdict() {
+        let mut report = EligibilityReport::default();
+        report
+            .record_unique(
+                "PRD-001".into(),
+                Eligibility::CannotJudge {
+                    reason: "missing binding".into(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            report.record_unique("PRD-001".into(), Eligibility::Current),
+            Err(ConstellationError::IndexGenerationUnavailable { .. })
+        ));
+        assert_eq!(report.cannot_judge(), vec![("PRD-001", "missing binding")]);
+        assert!(report.current_keys().is_empty());
     }
 
     #[test]

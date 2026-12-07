@@ -550,6 +550,15 @@ async fn git_sync_refuses_deletion_when_git_bytes_do_not_match_the_indexed_befor
             "update: {}",
             String::from_utf8_lossy(&updated.stderr)
         );
+        if migrated {
+            // Without a grant, update commits Markdown without refreshing CURRENT.
+            let indexed = forgeplan(tmp.path(), &["index"]);
+            assert!(
+                indexed.status.success(),
+                "index: {}",
+                String::from_utf8_lossy(&indexed.stderr)
+            );
+        }
         let before_log = forgeplan(tmp.path(), &["log", "--limit", "1000", "--json"]);
         assert!(before_log.status.success());
         let before_history: serde_json::Value = serde_json::from_slice(&before_log.stdout).unwrap();

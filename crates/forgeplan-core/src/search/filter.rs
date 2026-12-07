@@ -7,7 +7,7 @@
 //! (adapted to domain-specific types — no generic serde_json::Value)
 
 use crate::db::store::ArtifactRecord;
-use chrono::NaiveDateTime;
+use chrono::{NaiveDate, NaiveDateTime};
 
 /// Predicate: does `tags` contain a tag matching `filter`?
 ///
@@ -83,6 +83,17 @@ pub enum ArtifactFilter {
     Any,
 }
 
+fn creation_time(value: &str) -> Option<NaiveDateTime> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|parsed| parsed.naive_utc())
+        .or_else(|| {
+            NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                .ok()?
+                .and_hms_opt(0, 0, 0)
+        })
+}
+
 impl ArtifactFilter {
     /// Evaluate this filter against a single record.
     pub fn matches(&self, record: &ArtifactRecord) -> bool {
@@ -92,12 +103,8 @@ impl ArtifactFilter {
             Self::Depth(d) => record.depth.eq_ignore_ascii_case(d),
             Self::HasEvidence => record.r_eff_score > 0.0,
             Self::NoEvidence => record.r_eff_score == 0.0,
-            Self::CreatedAfter(dt) => chrono::DateTime::parse_from_rfc3339(&record.created_at)
-                .map(|parsed| parsed.naive_utc() > *dt)
-                .unwrap_or(false),
-            Self::CreatedBefore(dt) => chrono::DateTime::parse_from_rfc3339(&record.created_at)
-                .map(|parsed| parsed.naive_utc() < *dt)
-                .unwrap_or(false),
+            Self::CreatedAfter(dt) => creation_time(&record.created_at).is_some_and(|at| at > *dt),
+            Self::CreatedBefore(dt) => creation_time(&record.created_at).is_some_and(|at| at < *dt),
             Self::TitleContains(s) => record.title.to_lowercase().contains(&s.to_lowercase()),
             Self::HasTag(t) => has_tag_predicate(&record.tags, t),
             Self::And(filters) => filters.iter().all(|f| f.matches(record)),
@@ -195,15 +202,17 @@ mod tests {
     #[test]
     fn created_after_before() {
         let mut r = mk("PRD-1", "prd", "draft", "X");
-        r.created_at = "2026-03-15T12:00:00Z".to_string();
         let before =
             NaiveDateTime::parse_from_str("2026-03-01 00:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
         let after =
             NaiveDateTime::parse_from_str("2026-04-01 00:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
-        assert!(ArtifactFilter::CreatedAfter(before).matches(&r));
-        assert!(!ArtifactFilter::CreatedAfter(after).matches(&r));
-        assert!(ArtifactFilter::CreatedBefore(after).matches(&r));
-        assert!(!ArtifactFilter::CreatedBefore(before).matches(&r));
+        for date in ["2026-03-15T12:00:00+02:00", "2026-03-15"] {
+            r.created_at = date.to_string();
+            assert!(ArtifactFilter::CreatedAfter(before).matches(&r), "{date}");
+            assert!(!ArtifactFilter::CreatedAfter(after).matches(&r), "{date}");
+            assert!(ArtifactFilter::CreatedBefore(after).matches(&r), "{date}");
+            assert!(!ArtifactFilter::CreatedBefore(before).matches(&r), "{date}");
+        }
     }
 
     #[test]

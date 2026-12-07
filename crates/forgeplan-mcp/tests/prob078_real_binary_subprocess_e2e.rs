@@ -62,6 +62,23 @@ fn text_of(r: &CallToolResult) -> String {
     s
 }
 
+/// Point a spawned child at a fixture-private home directory.
+///
+/// Both launch paths in this file run the real shipped binaries, and the MCP
+/// child's observer appends its activity journal under the global home it
+/// resolves at startup — without this the fixture writes the real user's
+/// `~/.forgeplan/logs`. On Unix `dirs::home_dir()` reads `$HOME` first, so
+/// the redirect moves every home-derived path — the global home included —
+/// into the fixture. On Windows `dirs-sys` 0.5
+/// resolves the profile with `SHGetKnownFolderPath(FOLDERID_Profile)` and
+/// ignores `HOME`/`USERPROFILE`, so these two variables do NOT isolate the
+/// child there: that gap is reported as a platform limitation with this
+/// change instead of being papered over with a production home override
+/// (forbidden by the corrective contract) or a skipped test.
+fn isolate_child_home(cmd: &mut Command, home: &std::path::Path) {
+    cmd.env("HOME", home).env("USERPROFILE", home);
+}
+
 async fn drive(pass_ws_param: bool) {
     let tempdir = TempDir::new().expect("tempdir");
     let ws = workspace::init_workspace(tempdir.path(), "prob078-subproc").expect("init workspace");
@@ -98,14 +115,19 @@ async fn drive(pass_ws_param: bool) {
     let root = tempdir.path().to_path_buf();
     let bin = env!("CARGO_BIN_EXE_forgeplan-mcp");
 
+    // Private HOME for the child, held for the child's whole life (declared
+    // before the transport so it outlives it): the shipped binary resolves
+    // its global home at startup and the observer appends there.
+    let child_home = TempDir::new().expect("private child home");
+
     // Spawn the REAL binary. cwd = project root so `ForgeplanServer::new` finds
     // `.forgeplan/` at startup; clear FORGEPLAN_WORKSPACE so the runner's env
     // cannot leak a different workspace; silence the server's stderr tracing so
     // it does not interleave with the stdout JSON-RPC stream.
     let transport = TokioChildProcess::new(Command::new(bin).configure(|cmd| {
-        cmd.current_dir(&root)
-            .env_remove("FORGEPLAN_WORKSPACE")
-            .stderr(Stdio::null());
+        cmd.current_dir(&root).env_remove("FORGEPLAN_WORKSPACE");
+        isolate_child_home(cmd, child_home.path());
+        cmd.stderr(Stdio::null());
     }))
     .expect("spawn forgeplan-mcp");
 
@@ -193,10 +215,17 @@ async fn real_binary_cli_create_then_mcp_update_get() {
     let tempdir = TempDir::new().expect("tempdir");
     let root = tempdir.path().to_path_buf();
 
+    // Private HOME for every child spawned below (CLI create + MCP update/get),
+    // held for their whole life: the shipped binaries resolve their global
+    // home from the environment at startup and append there.
+    let child_home = TempDir::new().expect("private child home");
+
     // ── CLI: init + create a NOTE (separate process, writes file + DB + state) ─
     let init = Command::new(&cli_bin)
         .current_dir(&root)
         .args(["init", "-y"])
+        .env("HOME", child_home.path())
+        .env("USERPROFILE", child_home.path())
         .output()
         .await
         .expect("run forgeplan init");
@@ -205,6 +234,8 @@ async fn real_binary_cli_create_then_mcp_update_get() {
     let newout = Command::new(&cli_bin)
         .current_dir(&root)
         .args(["new", "note", "PROB078 CLI created note"])
+        .env("HOME", child_home.path())
+        .env("USERPROFILE", child_home.path())
         .output()
         .await
         .expect("run forgeplan new note");
@@ -219,6 +250,8 @@ async fn real_binary_cli_create_then_mcp_update_get() {
     let listed = Command::new(&cli_bin)
         .current_dir(&root)
         .args(["list", "--json"])
+        .env("HOME", child_home.path())
+        .env("USERPROFILE", child_home.path())
         .output()
         .await
         .expect("list CLI-created note");
@@ -245,9 +278,9 @@ async fn real_binary_cli_create_then_mcp_update_get() {
 
     // ── MCP: real binary subprocess, reliable client, update → get ──────────
     let transport = TokioChildProcess::new(Command::new(&mcp_bin).configure(|cmd| {
-        cmd.current_dir(&root)
-            .env_remove("FORGEPLAN_WORKSPACE")
-            .stderr(Stdio::null());
+        cmd.current_dir(&root).env_remove("FORGEPLAN_WORKSPACE");
+        isolate_child_home(cmd, child_home.path());
+        cmd.stderr(Stdio::null());
     }))
     .expect("spawn forgeplan-mcp");
     let client = ().serve(transport).await.expect("mcp initialize handshake");

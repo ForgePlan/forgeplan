@@ -4,43 +4,10 @@ use crate::commands::common;
 use crate::ui;
 
 pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
-    let cwd = std::env::current_dir()?;
-    let workspace = forgeplan_core::workspace::find_workspace(&cwd)
-        .ok_or_else(|| anyhow::anyhow!("No .forgeplan/ found. Run `forgeplan init` first."))?;
-    // SPEC-013 lazy sync: publish any file-first edits before this read —
-    // must run before the shared read lock is taken.
-    common::reconcile_workspace_for_read(&workspace).await;
-    let permit = forgeplan_core::workspace::lock::acquire_workspace_read_lock(&workspace).await?;
-    let (record, relations, incoming, view_metadata) = if common::index_migrated(&workspace) {
-        let selected =
-            match forgeplan_core::constellation::facade::open_workspace_selector_with_permit(
-                &workspace, &permit, id,
-            )
-            .await
-            {
-                Ok(Some(selected)) => selected,
-                Ok(None) => {
-                    let failure =
-                        common::resolution_failure(&common::Resolution::NotFound, id, &[]);
-                    common::print_resolution_failure(&failure);
-                    return Err(common::resolution_failure_error(&failure));
-                }
-                Err(forgeplan_core::constellation::ConstellationError::Resolve(error)) => {
-                    let outcome: common::Resolution = Err(error).into();
-                    let candidates = match &outcome {
-                        common::Resolution::Ambiguous { candidates, .. }
-                        | common::Resolution::ConflictingCanonicalKey { candidates, .. } => {
-                            candidates.as_slice()
-                        }
-                        _ => &[],
-                    };
-                    let failure = common::resolution_failure(&outcome, id, candidates);
-                    common::print_resolution_failure(&failure);
-                    return Err(common::resolution_failure_error(&failure));
-                }
-                Err(error) => return Err(error.into()),
-            };
-        let record = selected.record().clone();
+    let (_workspace, source, _, _, _guard) = common::open_selected_source(id).await?;
+    let common::SelectedReadSource::Captured(selected) = source;
+    let (record, relations, incoming, view_metadata) = {
+        let record = selected.record_with_assurance().await?;
         // The edges are held under the canonical key. The report names each
         // endpoint by the display id a reader knows it by, and carries the
         // key beside it — so a document that shares its display id with
@@ -61,61 +28,21 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
             .into_iter()
             .map(|(source, relation)| (name(&source), source, relation))
             .collect::<Vec<_>>();
-        let metadata = serde_json::json!({
-            "index": "constellation",
-            "generation_id": selected.generation_id(),
-            "snapshot_id": selected.snapshot_id(),
-            "source_set_digest": selected.source_set_digest(),
-            "persisted": selected.is_persisted(),
+        let generation_id = selected.generation_id();
+        let show_metadata = json
+            && (generation_id.is_some()
+                || crate::json_envelope::selected_version()
+                    == Some(crate::json_envelope::JsonVersion::V2));
+        let metadata = show_metadata.then(|| {
+            serde_json::json!({
+                "index": if generation_id.is_some() { "constellation" } else { "canonical" },
+                "generation_id": generation_id,
+                "snapshot_id": selected.snapshot_id(),
+                "source_set_digest": selected.source_set_digest(),
+                "persisted": selected.is_persisted(),
+            })
         });
-        (record, relations, incoming, Some(metadata))
-    } else {
-        // The legacy layout resolves against the index rows: the same shared
-        // algorithm, over the same document set the MCP server reads. A name
-        // two rows answer to names neither of them — the command says which
-        // two, and exits non-zero.
-        let store = common::store().await?;
-        let resolution =
-            common::resolve_against_legacy_index(&store, &permit, &workspace, id).await?;
-        let canonical = match &resolution.outcome {
-            common::Resolution::Found(found) => found.identity.canonical_key.clone(),
-            other => {
-                let failure = common::resolution_failure(other, id, &resolution.candidates);
-                common::print_resolution_failure(&failure);
-                return Err(common::resolution_failure_error(&failure));
-            }
-        };
-        let record = store
-            .get_record(&permit, &canonical)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Artifact '{id}' missing after resolution"))?;
-        // The edges are held under the canonical key. The report names each
-        // endpoint by the display id a reader knows it by, and carries the
-        // key beside it.
-        let mut relations: Vec<(String, String, String)> = Vec::new();
-        for (target, relation) in store.get_relations(&permit, &canonical).await? {
-            // A qualified or forward reference (`ADR-001@ws-b`) is not a
-            // selector in this workspace. It stays verbatim: one unresolved
-            // edge must not make the whole document unreadable.
-            let display = store
-                .resolve_display_id(&permit, &target)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| target.clone());
-            relations.push((display, target, relation));
-        }
-        let mut incoming: Vec<(String, String, String)> = Vec::new();
-        for (source, relation) in store.get_incoming_relations(&permit, &canonical).await? {
-            let display = store
-                .resolve_display_id(&permit, &source)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| source.clone());
-            incoming.push((display, source, relation));
-        }
-        (record, relations, incoming, None)
+        (record, relations, incoming, metadata)
     };
     let has_links = !relations.is_empty() || !incoming.is_empty();
 
@@ -213,7 +140,7 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
                 .expect("get payload is an object")
                 .extend(metadata);
         }
-        println!("{}", serde_json::to_string_pretty(&json_data)?);
+        crate::json_envelope::emit_result(&json_data)?;
         return Ok(());
     }
 

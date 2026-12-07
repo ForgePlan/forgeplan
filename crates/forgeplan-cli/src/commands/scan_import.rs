@@ -160,7 +160,14 @@ pub async fn run(path: Option<&str>, dry_run: bool) -> Result<()> {
                 result.failed, result.imported
             );
         }
-        common::reconcile_after_file_mutation(&ws).await;
+        common::reconcile_after_file_mutation(&ws)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error).context(format!(
+                    "{} scan-imported documents committed; {} failed",
+                    result.imported, result.failed
+                ))
+            })?;
     } else if !dry_run && !migrated {
         drop(store);
         if let Err(error) = common::drain_legacy_semantic_after_mutation(&ws).await {

@@ -1116,7 +1116,14 @@ async fn run_scan_import(project_root: &Path, workspace: &Path) -> Result<()> {
             );
         }
         if migrated {
-            common::reconcile_after_file_mutation(workspace).await;
+            common::reconcile_after_file_mutation(workspace)
+                .await
+                .map_err(|error| {
+                    anyhow::Error::new(error).context(format!(
+                        "{} scan-imported documents committed",
+                        result.imported
+                    ))
+                })?;
         } else {
             common::drain_legacy_semantic_after_mutation(workspace).await?;
         }

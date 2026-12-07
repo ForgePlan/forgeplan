@@ -13,18 +13,19 @@
 //! weights, which is what makes the durability contract exercisable offline.
 //! Test-side queue work therefore goes through `forgeplan_core::constellation::
 //! facade`'s public admission/completion API; the CLI binary is exercised
-//! for the observable model-absent and bootstrap behaviour.
+//! for the observable model-absent and semantic-consent refusals.
 
 #[path = "common/historical_lance.rs"]
 mod historical_lance;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use assert_cmd::prelude::*;
+use forgeplan_core::constellation::capture::{CaptureLimits, CaptureRequest, capture_source};
 use forgeplan_core::constellation::facade::{self, MaintainCapability};
 use forgeplan_core::constellation::jobs::{
     self, ComputedEmbedding, EmbeddingProfile, PreparedEmbeddingBatch,
@@ -37,6 +38,17 @@ const PRD_PATH: &str = "prds/PRD-001-queue.md";
 const NOTE_PATH: &str = "notes/NOTE-001-queue.md";
 const INITIAL_BODY: &str = "queue_initial_sentinel";
 const EDITED_BODY: &str = "queue_edited_sentinel";
+
+fn opened_maintenance_capability(workspace: &Path, deadline: Instant) -> MaintainCapability {
+    let canonical = workspace.canonicalize().unwrap();
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .unwrap();
+    MaintainCapability::from_opened_root(canonical, root).unwrap()
+}
 
 /// One shared EMPTY model cache for the whole test binary. The in-process
 /// admission path (`facade::prepare_embedding_batch` → section-layout probe)
@@ -79,6 +91,11 @@ impl Workspace {
         let home = temp.path().join("home");
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&home).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let workspace = Self {
             _temp: temp,
             root,
@@ -121,6 +138,17 @@ impl Workspace {
             .env("XDG_DATA_HOME", &self.home)
             .env("FORGEPLAN_MODEL_CACHE", EMPTY_MODEL_CACHE.path())
             .env("HF_HUB_OFFLINE", "1")
+            // The real model client can try acquisition despite HF_HUB_OFFLINE.
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env_remove("all_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env_remove("FORGEPLAN_WORKSPACE")
+            .env_remove("FORGEPLAN_JSON")
             .env("FORGEPLAN_DISABLE_PLUGIN_DISCOVERY", "1")
             .stdin(Stdio::null());
         command
@@ -180,7 +208,7 @@ impl Workspace {
     }
 
     fn capability(&self) -> MaintainCapability {
-        MaintainCapability::for_strict_maintenance(self.workspace().canonicalize().unwrap())
+        opened_maintenance_capability(&self.workspace(), Instant::now() + Duration::from_secs(120))
     }
 
     /// The durable pending set in the published manifest.
@@ -202,9 +230,10 @@ impl Workspace {
     fn admit_pending(&self) -> PreparedEmbeddingBatch {
         let capability = self.capability();
         runtime().block_on(async {
+            let profile = queue_profile(&capability).await;
             facade::prepare_embedding_batch(
                 &capability,
-                &queue_profile(),
+                &profile,
                 Instant::now() + Duration::from_secs(60),
             )
             .await
@@ -220,27 +249,39 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// An `EmbeddingProfile` whose `profile_id` is stable and whose dimensions
-/// match the embedding column — the same shape `ResolvedProfile` would yield
-/// from a cached snapshot, supplied directly because no model is present.
-fn queue_profile() -> EmbeddingProfile {
+/// Both processes bind the same synthetic profile from the fixture's capture.
+/// No snapshot weights are resolved; the profile is only for queue admission.
+async fn queue_profile(capability: &MaintainCapability) -> EmbeddingProfile {
+    let captured = capture_source(
+        &CaptureRequest::new(capability.workspace()),
+        CaptureLimits::default(),
+    )
+    .await
+    .expect("capture the queue fixture workspace");
+    let current = storage::read_current(capability.index_root())
+        .unwrap()
+        .expect("the queue fixture has a published generation");
+    assert!(captured.is_complete(), "{:?}", captured.diagnostics);
+    assert_eq!(captured.source_set_digest, current.source_set_digest);
+    assert_eq!(captured.config_digest, current.config_digest);
+
     EmbeddingProfile {
-        model_repo: jobs::DEFAULT_MODEL_REPO.to_string(),
+        model_repo: "admission-only-test-space".to_string(),
         weights_revision: "queue-test-revision".to_string(),
-        weights_checksums: vec!["weights-sha".to_string()],
-        tokenizer_checksum: "tok-sha".to_string(),
-        tokenizer_config_checksum: "tokcfg-sha".to_string(),
+        weights_checksums: Vec::new(),
+        tokenizer_checksum: captured.layout.tokenizer_checksum.clone(),
+        tokenizer_config_checksum: captured.layout.tokenizer_config_checksum.clone(),
         dimensions: EMBEDDING_DIM as u32,
-        engine_version: "tract-onnx-0.23".to_string(),
+        engine_version: "queue-proof-no-encode".to_string(),
         pooling: "cls".to_string(),
         normalization: "l2".to_string(),
         query_prefix: String::new(),
         document_prefix: String::new(),
-        body_prefix_chars: jobs::DEFAULT_BODY_PREFIX_CHARS,
-        max_tokens: jobs::DEFAULT_MAX_TOKENS,
+        body_prefix_chars: captured.body_prefix_chars,
+        max_tokens: captured.layout.max_tokens,
         padding: "none".to_string(),
         truncation: "longest_first".to_string(),
-        section_layout_fingerprint: "layout-fixture".to_string(),
+        section_layout_fingerprint: captured.layout.fingerprint(),
     }
 }
 
@@ -355,42 +396,54 @@ fn completed_drain_empties_queue() {
     );
 }
 
-/// With `FORGEPLAN_MODEL_CACHE` empty and `HF_HUB_OFFLINE=1`, a mutation's
-/// post-commit drain attempt reports the model's absence on stderr instead
-/// of crashing or silently dropping work: the already-pending jobs are still
-/// pending in the manifest afterwards (SPEC-013 Phase 2.3 "skipped drain
-/// reports model absent").
+/// An authorized drain that cannot obtain a model reports failure after the
+/// canonical commit and leaves every staged job in the published manifest.
 #[test]
 #[serial_test::serial]
 fn skipped_drain_reports_model_absent_and_keeps_jobs() {
+    use forgeplan_core::constellation::runtime::setup_semantic_authority;
+
     let workspace = Workspace::migrated();
     workspace.enable_embedding_config();
+    // Install only the local grant; unlike the CLI setup command this API
+    // does not acquire the model or settle the queue.
+    runtime()
+        .block_on(setup_semantic_authority(
+            &workspace.workspace().canonicalize().unwrap(),
+            &workspace.home.canonicalize().unwrap(),
+            Instant::now() + Duration::from_secs(120),
+        ))
+        .unwrap();
     let prepared = workspace.admit_pending();
     let staged = workspace.pending_keys();
+    assert!(!staged.is_empty(), "nothing was admitted");
     assert_eq!(
         staged.len(),
         prepared.inputs.len(),
         "admitted jobs missing from the durable queue"
     );
 
-    // `update` is the mutation surface: it commits the canonical file, then
-    // attempts the semantic drain. With no cached model the drain cannot run;
-    // the command reports the model's absence with the canonical commit still
-    // standing — the note, not a silent drop and not a crash. `--status active`
-    // is lifecycle-gated before the mutation lands, so use `--status draft`
-    // (a no-op that still commits the body and reaches the drain).
-    workspace.write_prd(EDITED_BODY);
-    let output = workspace.run(&["update", "PRD-001", "--status", "draft"]);
+    let output = workspace.run(&["update", "PRD-001", "--body", EDITED_BODY]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "update must report the failed drain\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    #[cfg(feature = "semantic-search")]
+    let cause = "model_unavailable: authorized model obtain failed:";
+    #[cfg(not(feature = "semantic-search"))]
+    let cause =
+        "model_unavailable: configured semantic embedding backend is unavailable in this build";
     assert!(
-        stderr.contains("unavailable")
-            || stderr.contains("queue skipped")
-            || stderr.contains("semantic backlog remains pending")
-            || stderr.contains("model is unavailable"),
-        "skipped drain reported nothing about the absent model\n\
+        stderr.contains("canonical update committed") && stderr.contains(cause),
+        "update did not report the committed change and unavailable model\n\
          stdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    let canonical = fs::read_to_string(workspace.workspace().join(PRD_PATH)).unwrap();
+    let (_, body) = forgeplan_core::artifact::frontmatter::parse_frontmatter(&canonical).unwrap();
+    assert_eq!(body.trim(), EDITED_BODY);
     let after = workspace.pending_keys();
     for key in &staged {
         assert!(
@@ -400,40 +453,59 @@ fn skipped_drain_reports_model_absent_and_keeps_jobs() {
     }
 }
 
-/// `index --embed-profile <id>` on an empty model cache must reach the
-/// model-obtain path ("Obtaining the embedding model") — the permitted
-/// obtainer bootstraps on first use — rather than the
-/// `setup --warm-model` refusal that predated lazy bootstrap (SPEC-013
-/// "first semantic use bootstraps", RFC-021 Phase 2.2). Offline, the obtain
-/// fails; what is asserted is which path failed.
+/// Structural indexing may publish without consent; explicit semantic
+/// maintenance must refuse before trying to obtain the uncached model.
+#[cfg(feature = "semantic-search")]
 #[test]
 #[serial_test::serial]
-fn embed_profile_index_bootstraps_not_warm_model_hint() {
+fn embed_profile_index_requires_semantic_setup() {
+    let workspace = Workspace::migrated();
+    workspace.enable_embedding_config();
+
+    let before = storage::read_current(&workspace.lance()).unwrap().unwrap();
+    workspace.write_note("published structurally without granting semantic setup");
+
+    // Observe acquisition attempts without permitting external network access.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let cache = TempDir::new().unwrap();
+    let mut command = workspace.command(&["index", "--embed-profile", "any-profile-id"]);
+    command.env("FORGEPLAN_MODEL_CACHE", cache.path()).env(
+        "ALL_PROXY",
+        format!("http://{}", proxy.local_addr().unwrap()),
+    );
+    let output = assert_cmd::Command::from_std(command)
+        .timeout(Duration::from_secs(120))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        stderr,
+        "Error: semantic setup required; run `forgeplan setup --semantic`\n"
+    );
+    assert!(
+        matches!(proxy.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "index attempted to acquire the model without consent"
+    );
+    assert!(fs::read_dir(cache.path()).unwrap().next().is_none());
+    let after = storage::read_current(&workspace.lance()).unwrap().unwrap();
+    assert_ne!(before.source_set_digest, after.source_set_digest);
+}
+
+#[cfg(not(feature = "semantic-search"))]
+#[test]
+#[serial_test::serial]
+fn embed_profile_index_refuses_without_semantic_search_feature() {
     let workspace = Workspace::migrated();
     workspace.enable_embedding_config();
 
     let output = workspace.run(&["index", "--embed-profile", "any-profile-id"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-
-    // With the semantic-search feature the permitted obtainer reaches the
-    // model-obtain path; a no-feature build refuses honestly instead — both
-    // are bootstrap, neither is the manual warm-model hint.
-    let reached_bootstrap = stdout.contains("Obtaining the embedding model")
-        || stderr.contains("Obtaining the embedding model")
-        || stderr.contains("model bootstrap failed")
-        || stderr.contains("no `semantic-search` feature")
-        || stderr.contains("rebuild with --features semantic-search")
-        || stderr.contains("without the semantic-search feature");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
-        reached_bootstrap,
-        "index --embed-profile did not reach the bootstrap path\n\
-         stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-        !stdout.contains("setup --warm-model") && !stderr.contains("setup --warm-model"),
-        "index --embed-profile pointed at the manual warm-model refusal\n\
-         stdout:\n{stdout}\nstderr:\n{stderr}"
+        stderr.contains("rebuild with --features semantic-search to drain the embedding queue"),
+        "{stderr}"
     );
 }
 
@@ -456,20 +528,13 @@ fn sigkill_child_admits_then_sleeps() {
     // and a `ProfileIncompatible` refusal at admission.
     let workspace_root =
         PathBuf::from(std::env::var("QUEUE_TEST_WS").expect("QUEUE_TEST_WS unset in child mode"));
-    let capability = MaintainCapability::for_strict_maintenance(
-        workspace_root
-            .join(".forgeplan")
-            .canonicalize()
-            .expect("child workspace .forgeplan missing"),
-    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let capability = opened_maintenance_capability(&workspace_root.join(".forgeplan"), deadline);
     let prepared = runtime().block_on(async {
-        facade::prepare_embedding_batch(
-            &capability,
-            &queue_profile(),
-            Instant::now() + Duration::from_secs(60),
-        )
-        .await
-        .expect("child admission failed")
+        let profile = queue_profile(&capability).await;
+        facade::prepare_embedding_batch(&capability, &profile, deadline)
+            .await
+            .expect("child admission failed")
     });
     assert!(
         !prepared.inputs.is_empty(),
@@ -565,19 +630,16 @@ fn sigkill_does_not_lose_pending_jobs() {
         "manifest pending count diverged from the pre-kill set"
     );
 }
-/// A mutation on a workspace with no cached model still succeeds and leaves
-/// durable, recoverable work — not a crash and not silent loss. The durable
-/// record the mutation itself publishes is the manifest's `source_entries`:
-/// the new artifact is marked `unavailable` (there is no model to mark it
-/// anything else), which is the committed backlog admission mints
-/// `pending_jobs` from. The second half proves exactly that: the same public
-/// admission path every drain opens with finds the new key and writes its
-/// durable job into the committed manifest (SPEC-013 Phase 2.3 "new work on
-/// a model-less workspace is queued durably").
+/// Without a semantic maintenance grant, `new` commits the canonical note
+/// without touching the manifest. The ordinary `get` publishes that change
+/// structurally before returning it, but cannot claim a vector without a
+/// model. Admission must then mint a durable job from that source entry.
 #[test]
-fn new_note_records_durable_backlog_that_admission_mints() {
+fn new_note_becomes_durable_backlog_after_the_next_read() {
     let workspace = Workspace::migrated();
     workspace.enable_embedding_config();
+    let current = workspace.lance().join("CURRENT.json");
+    let before = fs::read(&current).unwrap();
 
     let output = workspace.run(&["new", "note", "Queue durability note", "--allow-duplicate"]);
     assert!(
@@ -590,21 +652,29 @@ fn new_note_records_durable_backlog_that_admission_mints() {
     let note_key = stdout
         .lines()
         .find_map(|line| line.trim().strip_prefix("Key:").map(str::trim))
-        .expect("new printed no canonical Key line")
-        .to_string();
+        .expect("new printed no canonical Key line");
+    assert_eq!(
+        fs::read(&current).unwrap(),
+        before,
+        "new cannot publish without a semantic maintenance grant"
+    );
 
-    // What the mutation durably committed: the note is a source entry whose
-    // semantic work is explicitly not done. The contract is `!= ready` — the
-    // manifest must not claim a vector it never computed.
+    let read = workspace.run_ok(&["get", note_key]);
+    assert!(String::from_utf8_lossy(&read.stdout).contains("Queue durability note"));
+    assert_ne!(
+        fs::read(&current).unwrap(),
+        before,
+        "the managed read must publish the canonical change"
+    );
     let descriptor = storage::read_current(&workspace.lance())
         .unwrap()
-        .expect("no published generation after new");
+        .expect("no published generation after get");
     let manifest = storage::read_manifest(&workspace.lance(), &descriptor).unwrap();
     let entry = manifest
         .source_entries
         .iter()
         .find(|entry| entry.canonical_key == note_key)
-        .expect("the mutation committed no source entry for the new note");
+        .expect("the managed read published no source entry for the new note");
     assert_ne!(
         entry.semantic_state,
         jobs::SemanticState::Ready,
@@ -619,7 +689,7 @@ fn new_note_records_durable_backlog_that_admission_mints() {
         .unwrap()
         .expect("no published generation after admission");
     let manifest = storage::read_manifest(&workspace.lance(), &descriptor).unwrap();
-    let group = manifest.pending_jobs.get(&note_key).unwrap_or_else(|| {
+    let group = manifest.pending_jobs.get(note_key).unwrap_or_else(|| {
         panic!(
             "admission minted no pending jobs for {note_key} ({} prepared input(s))",
             prepared.inputs.len()

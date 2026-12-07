@@ -63,6 +63,7 @@ impl WorkspaceLock {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_repair_guard_for(&self, workspace: &Path, transaction_id: &str) -> bool {
         self.repair_binding.as_ref().is_some_and(|binding| {
             !binding.semantic
@@ -72,6 +73,7 @@ impl WorkspaceLock {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn is_legacy_repair_guard_for(
         &self,
         workspace: &Path,
@@ -149,6 +151,7 @@ impl WorkspaceLock {
         (bound_old_id == old_id).then_some((old_digest.as_str(), binding.journal_digest.as_str()))
     }
 
+    #[cfg(test)]
     pub(crate) fn is_legacy_semantic_rebuild_guard_for(
         &self,
         workspace: &Path,
@@ -178,6 +181,317 @@ impl Drop for WorkspaceLock {
             );
         }
     }
+}
+
+/// A workspace lock opened relative to a held physical source root.
+///
+/// This is a lock mechanism, not a grant to mutate the workspace. It cannot
+/// be converted into a path-based `WorkspaceLock` write permit.
+#[must_use = "dropping the guard releases the workspace lock"]
+struct RootedWorkspaceLock {
+    guard: WorkspaceLock,
+    root: crate::constellation::source_root::OpenedSourceRoot,
+    directory: crate::constellation::source_root::WriteDir,
+}
+
+impl RootedWorkspaceLock {
+    /// Check both the original root binding and the currently named lock file.
+    pub(crate) fn validate(
+        &self,
+        root: &crate::constellation::source_root::OpenedSourceRoot,
+    ) -> anyhow::Result<()> {
+        use crate::constellation::source_root::opened_file_identity;
+        if !self.root.same_binding(root) {
+            anyhow::bail!("workspace lock belongs to a different opened root");
+        }
+        let named = self
+            .directory
+            .open_lock_file(std::ffi::OsStr::new(".lock"))?
+            .ok_or_else(|| anyhow::anyhow!("rooted workspace lock file disappeared"))?;
+        if opened_file_identity(&named)? != opened_file_identity(&self.guard.file)? {
+            anyhow::bail!("rooted workspace lock file was replaced");
+        }
+        Ok(())
+    }
+}
+
+/// Lock `.lock` through the already-open root, within one absolute deadline.
+/// Journal admission and mutation authority remain the caller's responsibility.
+async fn acquire_rooted_lock_file(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    deadline: std::time::Instant,
+) -> anyhow::Result<RootedWorkspaceLock> {
+    let root = root.clone();
+    tokio::task::spawn_blocking(move || {
+        let directory = root
+            .write_dir()
+            .context("open rooted workspace lock directory")?;
+        let name = std::ffi::OsStr::new(".lock");
+        let file = loop {
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("rooted workspace lock deadline exceeded");
+            }
+            match directory.open_lock_file(name)? {
+                Some(file) => break file,
+                None => match directory.create_lock_file_new(name) {
+                    Ok(file) => break file,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error.into()),
+                },
+            }
+        };
+        let mut delay = Duration::from_millis(10);
+        loop {
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("rooted workspace lock deadline exceeded");
+            }
+            match FileExt::try_lock_exclusive(&file) {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    std::thread::sleep(delay.min(remaining));
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let guard = RootedWorkspaceLock {
+            guard: WorkspaceLock::from_file(file),
+            root,
+            directory,
+        };
+        guard.validate(&guard.root)?;
+        Ok(guard)
+    })
+    .await
+    .context("rooted workspace lock acquisition task panicked")?
+}
+
+/// Owner-first admission for managed index mutations. The owner's lifetime
+/// outlives the guard, so its physical index lock stays held.
+pub(crate) struct RootedIndexWorkspaceLock<'a> {
+    guard: RootedWorkspaceLock,
+    owner: &'a crate::constellation::publisher::RootedIndexPublisher,
+    repair: Option<(String, String)>,
+}
+
+impl RootedIndexWorkspaceLock<'_> {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        let root = self.owner.opened_root();
+        if !root.matches_request(self.owner.workspace()) {
+            anyhow::bail!("index owner and source workspace do not match");
+        }
+        self.guard.validate(root)?;
+        let index = root
+            .write_dir()?
+            .open_dir(std::ffi::OsStr::new("lance"))?
+            .ok_or_else(|| anyhow::anyhow!("rooted index directory is absent"))?;
+        if index.identity()? != self.owner.index_identity()? {
+            anyhow::bail!("rooted index directory was replaced");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_for(
+        &self,
+        owner: &crate::constellation::publisher::RootedIndexPublisher,
+    ) -> anyhow::Result<()> {
+        if !std::ptr::eq(self.owner, owner) {
+            anyhow::bail!("workspace guard belongs to a different index owner");
+        }
+        self.validate()
+    }
+
+    pub(crate) fn validate_root(
+        &self,
+        root: &crate::constellation::source_root::OpenedSourceRoot,
+    ) -> anyhow::Result<()> {
+        if !self.owner.opened_root().same_binding(root) {
+            anyhow::bail!("workspace guard belongs to another opened source root");
+        }
+        self.validate()
+    }
+
+    pub(crate) fn validate_repair(
+        &self,
+        root: &crate::constellation::source_root::OpenedSourceRoot,
+        transaction: &str,
+        digest: &str,
+    ) -> anyhow::Result<()> {
+        self.validate_root(root)?;
+        if self
+            .repair
+            .as_ref()
+            .map(|(id, hash)| (id.as_str(), hash.as_str()))
+            != Some((transaction, digest))
+        {
+            anyhow::bail!("workspace guard is not admitted for this repair journal");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_repair_admission(&self) -> bool {
+        self.repair.is_some()
+    }
+
+    pub(crate) fn validate_legacy_repair_plan(
+        &self,
+        owner: &crate::constellation::publisher::RootedIndexPublisher,
+        plan_dir: &str,
+        inventory_digest: &str,
+    ) -> anyhow::Result<()> {
+        self.validate_for(owner)?;
+        let (transaction, digest) = self
+            .repair
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("legacy repair requires an explicit repair guard"))?;
+        let base = format!(
+            "legacy-repair-{}",
+            crate::artifact::identity_repair::sha256_hex(transaction.as_bytes())
+        );
+        let revision = crate::artifact::identity_repair::sha256_hex(
+            format!("{digest}:{inventory_digest}").as_bytes(),
+        );
+        if plan_dir != base && plan_dir != format!("{base}-{revision}") {
+            anyhow::bail!("legacy repair tree does not belong to the admitted transaction");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn workspace(&self) -> &Path {
+        self.owner.workspace()
+    }
+
+    /// Open the index relative to this guard's held owner, never by pathname.
+    pub(crate) fn index_dir(&self) -> anyhow::Result<crate::constellation::source_root::WriteDir> {
+        self.validate()?;
+        let index = self
+            .owner
+            .opened_root()
+            .write_dir()?
+            .open_dir(std::ffi::OsStr::new("lance"))?
+            .ok_or_else(|| anyhow::anyhow!("rooted index directory is absent"))?;
+        if index.identity()? != self.owner.index_identity()? {
+            anyhow::bail!("rooted index directory was replaced");
+        }
+        Ok(index)
+    }
+}
+
+async fn acquire_rooted_owner_lock(
+    owner: &crate::constellation::publisher::RootedIndexPublisher,
+    deadline: std::time::Instant,
+) -> anyhow::Result<RootedIndexWorkspaceLock<'_>> {
+    if !owner.opened_root().matches_request(owner.workspace()) {
+        anyhow::bail!("index owner and source workspace do not match");
+    }
+    let guard = acquire_rooted_lock_file(owner.opened_root(), deadline).await?;
+    let admission = RootedIndexWorkspaceLock {
+        guard,
+        owner,
+        repair: None,
+    };
+    admission.validate()?;
+    Ok(admission)
+}
+
+pub(crate) async fn acquire_rooted_workspace_lock(
+    owner: &crate::constellation::publisher::RootedIndexPublisher,
+    deadline: std::time::Instant,
+) -> anyhow::Result<RootedIndexWorkspaceLock<'_>> {
+    let guard = acquire_rooted_owner_lock(owner, deadline).await?;
+    crate::artifact::identity_repair::check_repair_journals_rooted(
+        owner.opened_root(),
+        owner.workspace(),
+        None,
+    )?;
+    guard.validate()?;
+    Ok(guard)
+}
+
+/// Explicit index reconciliation for one already-committed repair only.
+/// This is neither an automatic-maintenance grant nor Markdown rewrite authority.
+pub(crate) struct RootedRepairIndexAdmission<'a> {
+    owner: &'a crate::constellation::publisher::RootedIndexPublisher,
+    transaction: String,
+    digest: String,
+}
+
+impl RootedRepairIndexAdmission<'_> {
+    pub(crate) fn journal_digest(&self) -> &str {
+        &self.digest
+    }
+}
+
+pub(crate) async fn begin_rooted_repair_index_admission<'a>(
+    owner: &'a crate::constellation::publisher::RootedIndexPublisher,
+    transaction: &str,
+    deadline: std::time::Instant,
+) -> anyhow::Result<RootedRepairIndexAdmission<'a>> {
+    let guard = acquire_rooted_owner_lock(owner, deadline).await?;
+    if crate::db::migrate::pending_legacy_semantic_rebuild_rooted(&guard.index_dir()?)?.is_some() {
+        anyhow::bail!("legacy semantic rebuild must be reconciled before repair");
+    }
+    let digest = crate::artifact::identity_repair::pending_repair_digest_rooted(
+        owner.opened_root(),
+        owner.workspace(),
+        transaction,
+    )?;
+    guard.validate()?;
+    Ok(RootedRepairIndexAdmission {
+        owner,
+        transaction: transaction.to_owned(),
+        digest,
+    })
+}
+
+pub(crate) async fn acquire_rooted_repair_workspace_lock<'a>(
+    admission: &'a RootedRepairIndexAdmission<'_>,
+    deadline: std::time::Instant,
+) -> anyhow::Result<RootedIndexWorkspaceLock<'a>> {
+    let mut guard = acquire_rooted_owner_lock(admission.owner, deadline).await?;
+    if crate::db::migrate::pending_legacy_semantic_rebuild_rooted(&guard.index_dir()?)?.is_some() {
+        anyhow::bail!("legacy semantic rebuild must be reconciled before repair");
+    }
+    let digest = crate::artifact::identity_repair::pending_repair_digest_rooted(
+        admission.owner.opened_root(),
+        admission.owner.workspace(),
+        &admission.transaction,
+    )?;
+    if digest != admission.digest {
+        anyhow::bail!("repair journal changed after admission");
+    }
+    guard.repair = Some((admission.transaction.clone(), admission.digest.clone()));
+    guard.validate()?;
+    Ok(guard)
+}
+
+pub(crate) fn rooted_repair_status(
+    admission: &RootedRepairIndexAdmission<'_>,
+    guard: &RootedIndexWorkspaceLock<'_>,
+) -> anyhow::Result<crate::artifact::identity_repair::JournalStatus> {
+    guard.validate_for(admission.owner)?;
+    crate::artifact::identity_repair::pending_recovery_status_rooted(
+        admission.owner.opened_root(),
+        admission.owner.workspace(),
+        &admission.transaction,
+        &admission.digest,
+        guard,
+    )
+}
+
+pub(crate) fn finish_rooted_repair_index_admission(
+    admission: &RootedRepairIndexAdmission<'_>,
+    guard: &RootedIndexWorkspaceLock<'_>,
+) -> anyhow::Result<()> {
+    guard.validate_for(admission.owner)?;
+    crate::artifact::identity_repair::finish_pending_recovery_rooted(
+        admission.owner.opened_root(),
+        admission.owner.workspace(),
+        &admission.transaction,
+        &admission.digest,
+        guard,
+    )
 }
 
 /// A shared guard held for the entire materialization of a logical read.
@@ -214,6 +528,25 @@ impl WorkspaceReadPermit for WorkspaceReadLock {
             anyhow::bail!("read permit belongs to another workspace");
         }
         Ok(())
+    }
+}
+
+/// Report lifetime guard. A rooted capture holds its source and generation
+/// capabilities but is deliberately not a permit to open a legacy store.
+pub enum WorkspaceReadAdmission {
+    Legacy(WorkspaceReadLock),
+    Rooted(std::sync::Arc<crate::constellation::read_selection::SelectedSourceBasis>),
+}
+
+impl sealed::Sealed for WorkspaceReadAdmission {}
+impl WorkspaceReadPermit for WorkspaceReadAdmission {
+    fn matches_workspace(&self, workspace: &Path) -> anyhow::Result<()> {
+        match self {
+            Self::Legacy(guard) => guard.matches_workspace(workspace),
+            Self::Rooted(_) => {
+                anyhow::bail!("rooted read admission does not authorize a legacy store")
+            }
+        }
     }
 }
 
@@ -353,15 +686,8 @@ pub(crate) struct RepairIndexAdmission<'a> {
     binding: RepairBinding,
 }
 
+#[cfg(test)]
 impl RepairIndexAdmission<'_> {
-    pub(crate) fn owner(&self) -> &crate::constellation::publisher::IndexPublisher {
-        self.owner
-    }
-
-    pub(crate) fn workspace(&self) -> &Path {
-        &self.binding.workspace
-    }
-
     pub(crate) fn journal_digest(&self) -> &str {
         &self.binding.journal_digest
     }
@@ -374,6 +700,7 @@ fn refuse_unpinned_non_unix_recovery() -> anyhow::Result<()> {
     )
 }
 
+#[cfg(test)]
 pub(crate) async fn begin_repair_index_admission<'a>(
     workspace: &Path,
     transaction_id: &str,
@@ -453,6 +780,7 @@ pub(crate) async fn acquire_repair_workspace_lock(
 
 /// Acquire the workspace lock for exactly one pending legacy-index repair.
 /// This never admits an ordinary writer and never finishes the journal.
+#[cfg(test)]
 pub(crate) async fn acquire_legacy_repair_workspace_lock(
     workspace: &Path,
     transaction_id: &str,
@@ -637,6 +965,7 @@ pub(crate) async fn acquire_linked_repair_workspace_lock(
 
 /// Acquire the exclusive workspace lock for exactly one semantic rebuild.
 /// Ordinary readers and identity-repair admissions remain blocked.
+#[cfg(test)]
 pub(crate) async fn acquire_legacy_semantic_rebuild_lock(
     workspace: &Path,
     transaction_id: &str,
@@ -684,6 +1013,7 @@ pub(crate) async fn acquire_legacy_semantic_rebuild_lock(
     .context("legacy semantic rebuild lock acquisition task panicked")?
 }
 
+#[cfg(test)]
 pub(crate) fn finish_repair_index_admission(
     admission: &RepairIndexAdmission<'_>,
     guard: &WorkspaceLock,
@@ -817,6 +1147,51 @@ fn open_lock_with_backoff(path: &Path, timeout: Duration, shared: bool) -> anyho
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn rooted_lock_serializes_and_rejects_a_different_opened_root() {
+        use crate::constellation::{capture::CaptureBudget, source_root::OpenedSourceRoot};
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".forgeplan");
+        std::fs::create_dir(&path).unwrap();
+        let root = OpenedSourceRoot::open_registered(&path, &mut CaptureBudget::default()).unwrap();
+        let other =
+            OpenedSourceRoot::open_registered(&path, &mut CaptureBudget::default()).unwrap();
+        let held =
+            acquire_rooted_lock_file(&root, std::time::Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap();
+        assert!(held.validate(&root).is_ok());
+        assert!(held.validate(&other).is_err());
+        assert!(
+            acquire_rooted_lock_file(&root, std::time::Instant::now() + Duration::from_millis(30))
+                .await
+                .is_err()
+        );
+        drop(held);
+        let next =
+            acquire_rooted_lock_file(&root, std::time::Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap();
+        assert!(next.validate(&root).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rooted_lock_detects_replaced_named_lock() {
+        use crate::constellation::{capture::CaptureBudget, source_root::OpenedSourceRoot};
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".forgeplan");
+        std::fs::create_dir(&path).unwrap();
+        let root = OpenedSourceRoot::open_registered(&path, &mut CaptureBudget::default()).unwrap();
+        let held =
+            acquire_rooted_lock_file(&root, std::time::Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap();
+        std::fs::rename(path.join(".lock"), path.join(".old-lock")).unwrap();
+        File::create(path.join(".lock")).unwrap();
+        assert!(held.validate(&root).is_err());
+    }
 
     #[cfg(not(unix))]
     #[tokio::test]

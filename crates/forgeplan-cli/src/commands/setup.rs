@@ -288,6 +288,39 @@ fn report_hook(outcome: &HookOutcome) {
     }
 }
 
+/// Explicitly authorize this workspace and obtain its configured model.
+#[cfg(feature = "semantic-search")]
+pub async fn run_semantic_setup(
+    workspace: &Path,
+    user_home: &Path,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    use forgeplan_core::constellation::runtime;
+    ui::info(&format!(
+        "Semantic setup for {} authorizes automatic local derived-index maintenance and acquisition of the configured model (approximately 2.1 GB if not cached). Legacy layout remains unchanged; canonical Markdown is not rewritten.",
+        workspace.display()
+    ));
+    let authorized = runtime::setup_semantic_authority(workspace, user_home, deadline).await?;
+    ui::info(&format!(
+        "Preparing configured embedding model {}.",
+        authorized.model_policy().model()
+    ));
+    runtime::settle_semantics(&authorized, deadline)
+        .await
+        .context("semantic authorization was recorded, but semantic setup did not complete")?;
+    ui::success("Semantic authorization and the verified index are ready.");
+    Ok(())
+}
+
+#[cfg(not(feature = "semantic-search"))]
+pub async fn run_semantic_setup(
+    _workspace: &Path,
+    _user_home: &Path,
+    _deadline: std::time::Instant,
+) -> Result<()> {
+    anyhow::bail!("semantic setup requires a build with semantic-search support")
+}
+
 /// `forgeplan setup` entry point.
 pub async fn run(skip_model: bool, skip_alias: bool, skip_hooks: bool) -> Result<()> {
     ui::header("forgeplan setup", "one-time per-machine preparation");
@@ -348,6 +381,24 @@ pub async fn run(skip_model: bool, skip_alias: bool, skip_hooks: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn semantic_setup_rejects_a_missing_workspace_without_creating_user_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let missing = temp.path().join("checkout/.forgeplan");
+        assert!(
+            run_semantic_setup(
+                &missing,
+                &home,
+                std::time::Instant::now() + std::time::Duration::from_secs(5)
+            )
+            .await
+            .is_err()
+        );
+        assert!(!home.join(".forgeplan-semantic").exists());
+    }
 
     #[test]
     fn alias_lands_next_to_the_executable_not_in_a_guessed_directory() {

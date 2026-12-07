@@ -5,6 +5,13 @@ use forgeplan_core::coverage;
 use forgeplan_core::hints::{self, Hint};
 use forgeplan_core::projection;
 
+#[derive(serde::Serialize)]
+struct CoverageOutput<'a> {
+    #[serde(flatten)]
+    report: &'a coverage::CoverageReport,
+    _next_action: &'a str,
+}
+
 /// `forgeplan scan [--path <dir>]` — scan codebase for modules
 pub async fn run_scan(path: Option<&str>) -> anyhow::Result<()> {
     let cwd = env::current_dir()?;
@@ -67,24 +74,23 @@ pub async fn run_scan(path: Option<&str>) -> anyhow::Result<()> {
 /// `forgeplan coverage` — show decision coverage per module
 pub async fn run_coverage(json: bool) -> anyhow::Result<()> {
     let ws = common::find_workspace_path()?;
-    // SPEC-013 lazy sync: reconcile canonical markdown before the read lock —
-    // maintain_index takes the exclusive workspace lock per commit.
-    common::reconcile_workspace_for_read(&ws).await;
-    let read_guard = forgeplan_core::workspace::lock::acquire_workspace_read_lock(&ws).await?;
-    let (_, store) = common::open_store_tolerating_constellation().await?;
+    let basis = forgeplan_core::constellation::facade::open_rooted_canonical_read(
+        &ws,
+        forgeplan_core::constellation::capture::CaptureLimits::default(),
+    )
+    .await?;
+    if let Some(error) = basis.config_error() {
+        return Err(anyhow::anyhow!(
+            "workspace configuration could not be read: {error}"
+        ));
+    }
+    let records = basis.coverage_records()?;
     let project_root = ws.parent().unwrap_or(&ws);
-
     let mut modules = coverage::scan_modules(project_root).await?;
-    let report = if let Some(store) = store {
-        coverage::build_coverage(&mut modules, &store, &read_guard).await?
-    } else {
-        let read = forgeplan_core::constellation::facade::open_workspace_read_with_permit(
-            &ws,
-            &read_guard,
-        )
-        .await?;
-        coverage::build_coverage_from_records(&mut modules, read.records())
-    };
+    let report = coverage::build_coverage_from_records(&mut modules, &records);
+    drop(modules);
+    drop(records);
+    drop(basis);
 
     if json {
         // Mirrors the `forgeplan_coverage` MCP wire shape: CoverageReport
@@ -103,15 +109,10 @@ pub async fn run_coverage(json: bool) -> anyhow::Result<()> {
                 report.covered_modules, report.total_modules, report.coverage_percent
             )
         };
-        let mut payload = serde_json::to_value(&report)?;
-        payload
-            .as_object_mut()
-            .expect("CoverageReport serializes to an object")
-            .insert(
-                "_next_action".to_string(),
-                serde_json::Value::String(next_action),
-            );
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&CoverageOutput {
+            report: &report,
+            _next_action: &next_action,
+        })?;
         return Ok(());
     }
 
@@ -179,9 +180,7 @@ pub async fn run_backfill() -> anyhow::Result<()> {
             .await
             .map_err(|error| common::describe_possible_legacy_partial_commit(true, error))?,
         None => {
-            let read =
-                forgeplan_core::constellation::facade::open_workspace_read_with_permit(&ws, &lock)
-                    .await?;
+            let common::ReadSource::Captured(read) = common::read_source_for(&ws, &lock).await?;
             let ctx = projection::MutationContext::new(&ws, &lock, None);
             let mut updated = Vec::new();
 
@@ -214,7 +213,9 @@ pub async fn run_backfill() -> anyhow::Result<()> {
     } else if migrated && !updated.is_empty() {
         common::note_constellation_owns_index();
         drop(lock);
-        common::reconcile_after_file_mutation(&ws).await;
+        common::reconcile_after_file_mutation(&ws).await.map_err(|error| {
+            anyhow::anyhow!("backfill committed for [{}], but index reconciliation was not confirmed: {error}", updated.join(", "))
+        })?;
     }
 
     let hint_list: Vec<Hint> = if updated.is_empty() {

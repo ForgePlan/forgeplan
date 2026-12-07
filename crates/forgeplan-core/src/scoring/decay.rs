@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 
 use crate::constellation::workspace_read::WorkspaceRead;
-use crate::db::store::{ArtifactFilter, ArtifactRecord, LanceStore};
+use crate::db::store::{ArtifactRecord, LanceStore};
 use crate::scoring::evidence::parse_evidence_from_record;
 use crate::scoring::reff::{self, EvidenceItem};
 
@@ -32,25 +32,19 @@ pub async fn decay_report(
     permit: &dyn crate::workspace::lock::WorkspaceReadPermit,
 ) -> anyhow::Result<Vec<DecayEntry>> {
     let all_records = store.list_records(permit, None).await?;
-    let evidence_filter = ArtifactFilter {
-        kind: Some("evidence".to_string()),
-        status: None,
-    };
-    let evidence_records = store.list_records(permit, Some(&evidence_filter)).await?;
+    let evidence_records = evidence_records(&all_records);
 
     if evidence_records.is_empty() {
         return Ok(Vec::new());
     }
 
-    // One relation scan for the whole report. The pre-split code asked the
-    // table for one artifact's edges, then one evidence pack's edges, per
-    // pair — the numbers came out the same, they were just reached through
-    // O(records × evidence) round-trips.
-    let all_relations = store.get_all_relations(permit).await?;
+    // The store resolves ID-based legacy rows to the same canonical endpoints
+    // as keyed rows. Unresolved declarations are not evidence attachments.
+    let all_relations = store.get_resolved_relations(permit).await?;
 
     Ok(decay_entries_from_records(
         &all_records,
-        &evidence_records.iter().collect::<Vec<_>>(),
+        &evidence_records,
         &all_relations,
     ))
 }
@@ -65,22 +59,23 @@ pub async fn decay_report(
 /// empty decay report.
 pub async fn decay_report_captured(read: &WorkspaceRead) -> anyhow::Result<Vec<DecayEntry>> {
     let all_records = read.records();
-    let evidence_records: Vec<&ArtifactRecord> = all_records
-        .iter()
-        .filter(|r| r.kind == "evidence")
-        .collect();
+    let evidence_records = evidence_records(all_records);
 
     if evidence_records.is_empty() {
         return Ok(Vec::new());
     }
 
-    let all_relations = read.get_all_relations();
+    let all_relations = read.get_resolved_relations();
 
     Ok(decay_entries_from_records(
         all_records,
         &evidence_records,
         &all_relations,
     ))
+}
+
+fn evidence_records(records: &[ArtifactRecord]) -> Vec<&ArtifactRecord> {
+    records.iter().filter(|r| r.kind == "evidence").collect()
 }
 
 /// The decay computation, over already-loaded records and relations.
@@ -93,53 +88,37 @@ fn decay_entries_from_records(
     // `scoring_targets` keeps only the relations that count as evidence
     // attachment (`informs` / `based_on` / `refines`) from the artifact's
     // side; `any_targets` keeps every outgoing edge, which is how a pack
-    // that links itself to the artifact is found. Ids are case-folded
-    // because the per-pair comparison used `eq_ignore_ascii_case`.
-    let mut scoring_targets: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut any_targets: HashMap<String, HashSet<String>> = HashMap::new();
+    // that links itself to the artifact is found. Sets count an attachment
+    // only once even when several declarations resolve to the same endpoints.
+    let mut scoring_targets: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut any_targets: HashMap<&str, HashSet<&str>> = HashMap::new();
     for (from, to, rel) in all_relations {
-        let from_key = from.to_ascii_lowercase();
-        any_targets
-            .entry(from_key.clone())
-            .or_default()
-            .insert(to.to_ascii_lowercase());
+        any_targets.entry(from).or_default().insert(to);
         if rel == "informs" || rel == "based_on" || rel == "refines" {
-            scoring_targets
-                .entry(from_key)
-                .or_default()
-                .insert(to.to_ascii_lowercase());
+            scoring_targets.entry(from).or_default().insert(to);
         }
     }
 
     let now = Utc::now().naive_utc();
     let mut entries = Vec::new();
 
-    // One case-folded key per evidence record, built once for the whole
-    // report instead of once per (artifact, evidence) pair — the inner loop
-    // below runs N×E times, and the folded id was being allocated every one
-    // of those.
-    let evidence_keys: Vec<String> = evidence_records
-        .iter()
-        .map(|ev| ev.id.to_ascii_lowercase())
-        .collect();
-
     for record in all_records {
         if record.kind == "evidence" {
             continue;
         }
 
-        // Find evidence linked to this artifact
-        let record_key = record.id.to_ascii_lowercase();
-        let outgoing_targets = scoring_targets.get(&record_key);
+        let record_key = record.canonical_key.as_str();
+        let outgoing_targets = scoring_targets.get(record_key);
 
         let mut items: Vec<EvidenceItem> = Vec::new();
         let mut expired_list: Vec<ExpiredEvidence> = Vec::new();
 
-        for (ev, ev_key) in evidence_records.iter().zip(&evidence_keys) {
+        for ev in evidence_records {
+            let ev_key = ev.canonical_key.as_str();
             let is_linked = outgoing_targets.is_some_and(|targets| targets.contains(ev_key))
                 || any_targets
                     .get(ev_key)
-                    .is_some_and(|targets| targets.contains(&record_key));
+                    .is_some_and(|targets| targets.contains(record_key));
 
             if !is_linked {
                 continue;
@@ -227,6 +206,7 @@ mod tests {
 
     struct ArtifactFixture<'a> {
         id: &'a str,
+        slug: Option<&'a str>,
         kind: &'a str,
         title: &'a str,
         created_at: &'a str,
@@ -238,6 +218,7 @@ mod tests {
     fn write_artifact(ws: &Path, dir: &str, fixture: ArtifactFixture<'_>) -> PathBuf {
         let ArtifactFixture {
             id,
+            slug,
             kind,
             title,
             created_at,
@@ -249,6 +230,9 @@ mod tests {
             "---\nid: {id}\ntitle: {title}\nkind: {kind}\nstatus: active\n\
              depth: standard\ncreated_at: {created_at}\n"
         );
+        if let Some(slug) = slug {
+            fm.push_str(&format!("slug: {slug}\n"));
+        }
         if let Some(vu) = valid_until {
             fm.push_str(&format!("valid_until: {vu}\n"));
         }
@@ -270,6 +254,7 @@ mod tests {
     fn write_evidence(
         ws: &Path,
         id: &str,
+        slug: Option<&str>,
         valid_until: Option<&str>,
         links: &[(&str, &str)],
     ) -> PathBuf {
@@ -278,6 +263,7 @@ mod tests {
             "evidence",
             ArtifactFixture {
                 id,
+                slug,
                 kind: "evidence",
                 title: &format!("Pack {id}"),
                 created_at: "2026-01-01T00:00:00Z",
@@ -290,9 +276,9 @@ mod tests {
 
     /// Three decisions and three packs:
     ///
-    /// * `ADR-001 --informs--> EVID-001` (expired) — the artifact-side edge.
-    /// * `EVID-002 --informs--> PRD-001` (expired) — the pack-side edge, the
-    ///   only thing that makes PRD-001 decay.
+    /// * `adr-outgoing-attachment --informs--> evid-pack-one` (expired).
+    /// * `evid-pack-two --informs--> prd-incoming-attachment` (expired) —
+    ///   the only thing that makes PRD-001 decay.
     /// * `EVID-003 --informs--> RFC-001`, still valid — so RFC-001 must not
     ///   appear at all.
     fn decay_workspace() -> (TempDir, PathBuf) {
@@ -301,27 +287,35 @@ mod tests {
         for dir in crate::workspace::ARTIFACT_DIRS {
             std::fs::create_dir_all(ws.join(dir)).unwrap();
         }
-        write_evidence(&ws, "EVID-001", Some("2020-01-01"), &[]);
+        write_evidence(
+            &ws,
+            "EVID-001",
+            Some("evid-pack-one"),
+            Some("2020-01-01"),
+            &[],
+        );
         // The incoming edge lives in the PACK's links block: PRD-001 declares
         // no links of its own, so without this the artifact has no evidence
         // at all and the second decay entry would have no cause.
         write_evidence(
             &ws,
             "EVID-002",
+            Some("evid-pack-two"),
             Some("2020-06-15"),
-            &[("PRD-001", "informs")],
+            &[("prd-incoming-attachment", "informs")],
         );
-        write_evidence(&ws, "EVID-003", None, &[("RFC-001", "informs")]);
+        write_evidence(&ws, "EVID-003", None, None, &[("RFC-001", "informs")]);
         write_artifact(
             &ws,
             "adrs",
             ArtifactFixture {
                 id: "ADR-001",
+                slug: Some("adr-outgoing-attachment"),
                 kind: "adr",
                 title: "Outgoing attachment",
                 created_at: "2026-01-01T00:00:00Z",
                 valid_until: None,
-                links: &[("EVID-001", "informs")],
+                links: &[("evid-pack-one", "informs")],
                 body: "## Context\n\nThe pack hangs off this decision's own links block.\n",
             },
         );
@@ -330,6 +324,7 @@ mod tests {
             "prds",
             ArtifactFixture {
                 id: "PRD-001",
+                slug: Some("prd-incoming-attachment"),
                 kind: "prd",
                 title: "Incoming attachment",
                 created_at: "2026-01-01T00:00:00Z",
@@ -343,6 +338,7 @@ mod tests {
             "rfcs",
             ArtifactFixture {
                 id: "RFC-001",
+                slug: None,
                 kind: "rfc",
                 title: "Fresh attachment",
                 created_at: "2026-01-01T00:00:00Z",
@@ -409,7 +405,7 @@ mod tests {
                 .create_artifact(
                     &guard,
                     &crate::db::store::NewArtifact {
-                        canonical_key: record.id.clone(),
+                        canonical_key: record.canonical_key.clone(),
                         id: record.id.clone(),
                         kind: record.kind.clone(),
                         status: record.status.clone(),
@@ -426,7 +422,7 @@ mod tests {
                 .unwrap();
             store.replace_record(&guard, record).await.unwrap();
         }
-        for (source, target, relation) in read.get_all_relations() {
+        for (source, target, relation) in read.get_resolved_relations() {
             store
                 .add_relation(&guard, &source, &target, &relation)
                 .await
@@ -438,6 +434,36 @@ mod tests {
     #[tokio::test]
     async fn captured_decay_counts_a_pack_from_either_direction() {
         let (_tmp, ws) = decay_workspace();
+        // EVID-001 is now both a display alias and the key of a legacy pack.
+        // A declaration using that ambiguous alias must not attach either pack.
+        write_artifact(
+            &ws,
+            "evidence",
+            ArtifactFixture {
+                id: "EVID-001",
+                slug: None,
+                kind: "evidence",
+                title: "Legacy duplicate",
+                created_at: "2026-01-01T00:00:00Z",
+                valid_until: Some("2020-02-01"),
+                links: &[],
+                body: EVIDENCE_BODY,
+            },
+        );
+        write_artifact(
+            &ws,
+            "adrs",
+            ArtifactFixture {
+                id: "ADR-002",
+                slug: None,
+                kind: "adr",
+                title: "Ambiguous attachment",
+                created_at: "2026-01-01T00:00:00Z",
+                valid_until: None,
+                links: &[("EVID-001", "informs")],
+                body: "## Context\n\nThis alias does not uniquely identify a pack.\n",
+            },
+        );
         let read = open_read(&ws).await;
 
         let entries = decay_report_captured(&read).await.unwrap();
@@ -448,6 +474,7 @@ mod tests {
         assert_eq!(ids.len(), 2, "ids={ids:?}");
         assert!(ids.contains(&"ADR-001"));
         assert!(ids.contains(&"PRD-001"));
+        assert!(!ids.contains(&"ADR-002"));
         assert!(!ids.contains(&"RFC-001"));
 
         for entry in &entries {
@@ -541,6 +568,7 @@ mod tests {
             "adrs",
             ArtifactFixture {
                 id: "ADR-001",
+                slug: None,
                 kind: "adr",
                 title: "Unevidenced decision",
                 created_at: "2026-01-01T00:00:00Z",

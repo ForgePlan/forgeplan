@@ -125,12 +125,17 @@ const GAP_ARTIFACTS: &[(&str, &str)] = &[
 ];
 
 fn command(root: &Path, args: &[&str]) -> Output {
+    let parent = root.parent().unwrap();
+    let home = parent.join("home");
     Command::cargo_bin("forgeplan")
         .unwrap()
         .args(args)
         .current_dir(root)
-        .env("HOME", root.join("home"))
-        .env("XDG_CONFIG_HOME", root.join("home/.config"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", &home)
+        .env("FORGEPLAN_MODEL_CACHE", parent.join("models"))
         .env("NO_COLOR", "1")
         .env("CLICOLOR", "0")
         .env("HF_HUB_OFFLINE", "1")
@@ -159,7 +164,8 @@ fn table_names(workspace: &Path) -> Vec<String> {
 }
 
 struct Fixture {
-    root: TempDir,
+    _temp: TempDir,
+    root: PathBuf,
     current: Option<Vec<u8>>,
     tables: Vec<String>,
     sources: Vec<(PathBuf, String)>,
@@ -167,11 +173,11 @@ struct Fixture {
 
 impl Fixture {
     fn run(&self, args: &[&str]) -> Output {
-        command(self.root.path(), args)
+        command(&self.root, args)
     }
 
     fn workspace(&self) -> PathBuf {
-        self.root.path().join(".forgeplan")
+        self.root.join(".forgeplan")
     }
 
     fn assert_read_only(&self) {
@@ -190,10 +196,17 @@ impl Fixture {
 }
 
 async fn fixture(migrated: bool, sources: &[(&str, &str)]) -> Fixture {
-    let root = TempDir::new().unwrap();
-    std::fs::create_dir_all(root.path().join("home/.config")).unwrap();
-    assert_code(&command(root.path(), &["init", "-y"]), 0);
-    let workspace = root.path().join(".forgeplan");
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("project");
+    for path in [
+        &root,
+        &temp.path().join("home/.config"),
+        &temp.path().join("models"),
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    assert_code(&command(&root, &["init", "-y"]), 0);
+    let workspace = root.join(".forgeplan");
     let guard = forgeplan_core::workspace::acquire_workspace_lock(&workspace)
         .await
         .unwrap();
@@ -255,7 +268,7 @@ async fn fixture(migrated: bool, sources: &[(&str, &str)]) -> Fixture {
     drop(store);
     drop(guard);
     let current = if migrated {
-        assert_code(&command(root.path(), &["index"]), 0);
+        assert_code(&command(&root, &["index"]), 0);
         let bytes = std::fs::read(workspace.join("lance/CURRENT.json")).unwrap();
         assert!(!workspace.join("lance/artifacts.lance").exists());
         assert!(!workspace.join("lance/relations.lance").exists());
@@ -265,6 +278,7 @@ async fn fixture(migrated: bool, sources: &[(&str, &str)]) -> Fixture {
         None
     };
     Fixture {
+        _temp: temp,
         tables: table_names(&workspace),
         current,
         sources: source_bytes,

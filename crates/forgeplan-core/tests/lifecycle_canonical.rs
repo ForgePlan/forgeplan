@@ -141,17 +141,28 @@ fn slugify(title: &str) -> String {
     forgeplan_core::artifact::types::slugify(title)
 }
 
+fn opened_maintenance_capability(
+    workspace: &Path,
+    deadline: std::time::Instant,
+) -> MaintainCapability {
+    let canonical = workspace.canonicalize().unwrap();
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .unwrap();
+    MaintainCapability::from_opened_root(canonical, root).unwrap()
+}
+
 /// Publish the workspace through the real maintenance pipeline, then capture a
 /// read view over the published generation.
 async fn published_read(ws: &Path) -> WorkspaceRead {
-    let capability = MaintainCapability::for_strict_maintenance(ws.canonicalize().unwrap());
-    maintain_index(
-        &capability,
-        CaptureLimits::default(),
-        std::time::Instant::now() + std::time::Duration::from_secs(120),
-    )
-    .await
-    .expect("first pass publishes");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let capability = opened_maintenance_capability(ws, deadline);
+    maintain_index(&capability, CaptureLimits::default(), deadline)
+        .await
+        .expect("first pass publishes");
     forgeplan_core::constellation::facade::open_workspace_read(ws, None, CaptureLimits::default())
         .await
         .expect("capture over the published workspace")
@@ -169,14 +180,11 @@ async fn workspace() -> TempDir {
     for dir in forgeplan_core::workspace::ARTIFACT_DIRS {
         std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
     }
-    let capability = MaintainCapability::for_strict_maintenance(tmp.path().canonicalize().unwrap());
-    maintain_index(
-        &capability,
-        CaptureLimits::default(),
-        std::time::Instant::now() + std::time::Duration::from_secs(120),
-    )
-    .await
-    .expect("empty workspace publishes");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let capability = opened_maintenance_capability(tmp.path(), deadline);
+    maintain_index(&capability, CaptureLimits::default(), deadline)
+        .await
+        .expect("empty workspace publishes");
     tmp
 }
 

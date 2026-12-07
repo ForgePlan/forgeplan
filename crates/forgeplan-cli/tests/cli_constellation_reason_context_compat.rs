@@ -6,14 +6,19 @@ use assert_cmd::Command;
 use tempfile::TempDir;
 
 fn forgeplan(root: &Path) -> Command {
+    let parent = root.parent().unwrap();
+    let home = parent.join("home");
     let mut command = Command::cargo_bin("forgeplan").unwrap();
     command
         .current_dir(root)
-        .env("HOME", root.join("home"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", &home)
         .env("NO_COLOR", "1")
         .env("CLICOLOR_FORCE", "0")
         .env("HF_HUB_OFFLINE", "1")
-        .env("FORGEPLAN_MODEL_CACHE", root.join("model-cache"));
+        .env("FORGEPLAN_MODEL_CACHE", parent.join("models"));
     command
 }
 
@@ -29,8 +34,10 @@ fn entries(path: &Path) -> Vec<String> {
 #[test]
 fn reason_missing_llm_uses_one_actual_fix_marker_and_never_saves_or_calls_a_provider() {
     let tmp = TempDir::new().unwrap();
-    let root = tmp.path();
-    std::fs::create_dir_all(root.join("home")).unwrap();
+    let root = &tmp.path().join("project");
+    for path in [root, &tmp.path().join("home"), &tmp.path().join("models")] {
+        std::fs::create_dir_all(path).unwrap();
+    }
     forgeplan(root).args(["init", "-y"]).assert().success();
     let ws = root.join(".forgeplan");
     std::fs::write(

@@ -2134,18 +2134,28 @@ mod tests {
 
     #[tokio::test]
     async fn relative_store_prepares_only_canonical_workspace_paths() {
-        let tmp = tempfile::Builder::new()
-            .prefix("claim-path-binding-")
-            .tempdir_in(std::env::current_dir().unwrap())
-            .unwrap();
-        let workspace = tmp.path().join(".forgeplan");
-        std::fs::create_dir_all(workspace.join("prds")).unwrap();
-        std::fs::write(
-            workspace.join("prds/a.md"),
-            document("PRD-001", Some("prd-auth-system")),
-        )
-        .unwrap();
-        let relative = PathBuf::from(tmp.path().file_name().unwrap()).join(".forgeplan");
+        const WORKSPACE: &str = "FORGEPLAN_TEST_RELATIVE_CLAIM_WORKSPACE";
+        let Some(workspace) = std::env::var_os(WORKSPACE).map(PathBuf::from) else {
+            let (tmp, workspace) =
+                workspace_with(&[("a.md", &document("PRD-001", Some("prd-auth-system")))]);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(tmp.path())
+                .env(WORKSPACE, workspace)
+                .args([
+                    "--exact",
+                    "claim::tests::relative_store_prepares_only_canonical_workspace_paths",
+                ])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "relative workspace child failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let relative = PathBuf::from(".forgeplan");
         let store = ClaimStore::new(relative);
         let absolute = ClaimStore::new(&workspace);
         let guard = crate::workspace::lock::acquire_workspace_lock(&workspace)

@@ -47,9 +47,18 @@ pub(crate) struct IdentityFields {
 /// `sanitize_for_hint` as a second layer. CWE-117 + prompt-injection
 /// defence in depth.
 pub(crate) fn identity_from_record(id: &str, kind_str: &str, body: &str) -> IdentityFields {
-    let (slug, predicted, assigned) = match parse_frontmatter(body) {
-        Ok((fm, _body)) => (
-            slug_from_frontmatter(&fm)
+    let parsed = parse_frontmatter(body).ok().map(|(fm, _)| fm);
+    identity_from_frontmatter(id, kind_str, parsed.as_ref())
+}
+
+pub(crate) fn identity_from_frontmatter(
+    id: &str,
+    kind_str: &str,
+    frontmatter: Option<&forgeplan_core::artifact::frontmatter::Frontmatter>,
+) -> IdentityFields {
+    let (slug, predicted, assigned) = match frontmatter {
+        Some(fm) => (
+            slug_from_frontmatter(fm)
                 .filter(|s| {
                     // HIGH-3: drop a slug that is neither a minted canonical
                     // key (SPEC-009) nor a grandfathered slug (SPEC-005).
@@ -68,10 +77,10 @@ pub(crate) fn identity_from_record(id: &str, kind_str: &str, body: &str) -> Iden
                     ok
                 })
                 .map(|s| s.to_string()),
-            predicted_number_from_frontmatter(&fm),
-            assigned_number_from_frontmatter(&fm),
+            predicted_number_from_frontmatter(fm),
+            assigned_number_from_frontmatter(fm),
         ),
-        Err(_) => (None, None, None),
+        None => (None, None, None),
     };
 
     // id_canonical: slug if we have it, else legacy lowercased display id.

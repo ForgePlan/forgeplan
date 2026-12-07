@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::Context;
 use arrow_array::{LargeStringArray, RecordBatch, StringArray};
 use lancedb::Table;
 use lancedb::query::{ExecutableQuery, QueryBase, Select};
@@ -461,7 +462,41 @@ pub fn read_identity_v5_marker(lance_dir: &Path) -> anyhow::Result<Option<Identi
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let marker: IdentityV5Marker = serde_json::from_slice(&bytes).map_err(|err| {
+    decode_identity_v5_marker(&bytes, &path)
+}
+
+/// Read and validate the marker through the held index directory.
+///
+/// This shared entry has no deadline of its own (store.rs callers), so it
+/// relies on the bounded remnant scan; deadline-bearing flows use
+/// `read_identity_v5_marker_rooted_gated`.
+pub(crate) fn read_identity_v5_marker_rooted(
+    index: &crate::constellation::source_root::WriteDir,
+) -> anyhow::Result<Option<IdentityV5Marker>> {
+    read_identity_v5_marker_rooted_gated(index, &|| Ok(()))
+}
+
+/// Read and validate the marker through the held index directory with the
+/// caller's deadline gate over the bounded remnant proof and the read.
+pub(crate) fn read_identity_v5_marker_rooted_gated(
+    index: &crate::constellation::source_root::WriteDir,
+    gate: &dyn Fn() -> std::io::Result<()>,
+) -> anyhow::Result<Option<IdentityV5Marker>> {
+    let Some(mut file) = index
+        .open_publication_read(std::ffi::OsStr::new(IDENTITY_V5_MARKER_FILE), false, gate)?
+        .into_file()
+    else {
+        return Ok(None);
+    };
+    let bytes = crate::constellation::source_root::read_gated(&mut file, gate)?;
+    decode_identity_v5_marker(&bytes, Path::new(IDENTITY_V5_MARKER_FILE))
+}
+
+pub(crate) fn decode_identity_v5_marker(
+    bytes: &[u8],
+    path: &Path,
+) -> anyhow::Result<Option<IdentityV5Marker>> {
+    let marker: IdentityV5Marker = serde_json::from_slice(bytes).map_err(|err| {
         anyhow::anyhow!(
             "the identity-v5 readiness marker {} is damaged and cannot be parsed: {err}. \
              Repair or remove it — the store will not fall back to the pre-migration index.",
@@ -542,6 +577,74 @@ pub fn read_identity_v5_marker(lance_dir: &Path) -> anyhow::Result<Option<Identi
         );
     }
     Ok(Some(marker))
+}
+
+/// Publish a v5 marker using the owner-bound workspace guard and native
+/// relative namespace operations. The caller must validate the expected prior
+/// marker and hold the appropriate mutation authorization.
+pub(crate) fn publish_identity_v5_marker_rooted(
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    marker: &IdentityV5Marker,
+    gate: &dyn Fn() -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    use crate::constellation::source_root::{OpenedPublication, read_gated};
+    use rand::TryRngCore;
+    use std::io::Write;
+
+    gate()?;
+    guard.validate()?;
+    let index = guard.index_dir()?;
+    index.verify_supported_volume()?;
+    let bytes = serde_json::to_vec_pretty(marker)?;
+    // Validate the exact bytes that will be installed.
+    decode_identity_v5_marker(&bytes, Path::new(IDENTITY_V5_MARKER_FILE))?;
+    // Prove the destination state before creating anything: a documented
+    // two-name 0.39.0 marker remnant carries its exact validated preimage
+    // into the replacement fence; every other state keeps the generic path.
+    let name = std::ffi::OsStr::new(IDENTITY_V5_MARKER_FILE);
+    let preimage = match index.open_publication_read(name, false, gate)? {
+        OpenedPublication::Remnant(mut existing) => {
+            let preimage = read_gated(&mut existing, gate)?;
+            decode_identity_v5_marker(&preimage, Path::new(IDENTITY_V5_MARKER_FILE))?;
+            Some(preimage)
+        }
+        OpenedPublication::Absent | OpenedPublication::Single(_) => None,
+    };
+    let mut nonce = [0u8; 16];
+    rand::rngs::OsRng.try_fill_bytes(&mut nonce)?;
+    let temporary = format!(".identity-v5-{}.tmp", hex_encode(&nonce));
+    let temporary = std::ffi::OsStr::new(&temporary);
+    gate()?;
+    let mut file = index.create_file_new(temporary)?;
+    let result = (|| -> anyhow::Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        guard.validate()?;
+        gate()?;
+        match &preimage {
+            Some(preimage) => index.rename_marker_over_documented_remnant(
+                temporary,
+                std::ffi::OsStr::new(IDENTITY_V5_MARKER_FILE),
+                preimage,
+                gate,
+            )?,
+            None => {
+                index.rename_to(
+                    temporary,
+                    &index,
+                    std::ffi::OsStr::new(IDENTITY_V5_MARKER_FILE),
+                    true,
+                )?;
+                index.sync()?;
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = index.remove_file(temporary);
+    }
+    result
 }
 
 /// Update an existing readiness marker while holding its publication lock.
@@ -665,11 +768,17 @@ fn write_identity_v5_marker(
     file.sync_all()?;
     drop(file);
     let dir = std::fs::File::open(lance_dir)?;
+    #[cfg(all(test, unix))]
+    if create_only {
+        tests::v8_process::checkpoint(lance_dir, "before_marker_publish")?;
+    }
     if create_only {
         // Both paths are in the same directory; link fails atomically if
         // anything already occupies the final name, including a symlink.
         std::fs::hard_link(&tmp, &path)?;
         dir.sync_all()?;
+        #[cfg(all(test, unix))]
+        tests::v8_process::checkpoint(lance_dir, "after_marker_publish")?;
         std::fs::remove_file(&tmp)?;
         dir.sync_all()?;
     } else {
@@ -1071,6 +1180,120 @@ pub(crate) async fn read_identity_v5_source_at(
     })
 }
 
+/// Convert a confirmed, handle-rooted census into the legacy v5 source
+/// representation without reopening any Markdown path.
+pub(crate) fn identity_v5_source_from_capture(
+    capture: &crate::constellation::capture::CanonicalSourceCapture,
+) -> anyhow::Result<IdentityV5Source> {
+    identity_v5_source_from_capture_at(capture, capture.evaluated_at())
+}
+
+pub(crate) fn identity_v5_source_from_capture_at(
+    capture: &crate::constellation::capture::CanonicalSourceCapture,
+    fallback_timestamp: &str,
+) -> anyhow::Result<IdentityV5Source> {
+    if let Some((deadline, inputs)) = capture.legacy_identity_inputs() {
+        // The parked writer accepted inputs that the modern graph projection
+        // does not (for example `links: null`). Verify the exact, bounded
+        // census using that writer's parser rather than its strict projection.
+        return parse_identity_v5_inputs(
+            inputs,
+            fallback_timestamp,
+            &crate::constellation::source_root::deadline_gate(deadline),
+        );
+    }
+
+    if !capture.is_complete() || capture.artifacts().len() != capture.enumerated_paths().len() {
+        anyhow::bail!("canonical source capture is incomplete for identity-v5 maintenance");
+    }
+    let mut artifacts: Vec<_> = capture.artifacts().iter().collect();
+    artifacts.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    let mut paths: Vec<_> = capture
+        .enumerated_paths()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    paths.sort_unstable();
+    if artifacts
+        .iter()
+        .map(|artifact| artifact.relative_path.as_str())
+        .ne(paths.iter().copied())
+    {
+        anyhow::bail!("canonical capture does not cover the complete identity-v5 source set");
+    }
+    parse_identity_v5_inputs(
+        artifacts
+            .into_iter()
+            .map(|artifact| (artifact.relative_path.as_str(), artifact.raw_bytes.as_ref())),
+        fallback_timestamp,
+        &|| Ok(()),
+    )
+}
+
+fn parse_identity_v5_inputs<'a>(
+    inputs: impl ExactSizeIterator<Item = (&'a str, &'a [u8])>,
+    fallback_timestamp: &str,
+    gate: &dyn Fn() -> std::io::Result<()>,
+) -> anyhow::Result<IdentityV5Source> {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    let mut documents = Vec::with_capacity(inputs.len());
+    for (relative, bytes) in inputs {
+        gate()?;
+        digest.update(relative.as_bytes());
+        digest.update([0u8]);
+        digest.update(Sha256::digest(bytes));
+        let text = std::str::from_utf8(bytes)
+            .map_err(|error| anyhow::anyhow!("{relative} is not valid UTF-8: {error}"))?;
+        let document =
+            parse_identity_v5_document(relative, text, fallback_timestamp).map_err(|error| {
+                anyhow::anyhow!("{relative} cannot be mapped into the identity-v5 index: {error}")
+            })?;
+        documents.push(document);
+    }
+    gate()?;
+    documents.sort_by(|left, right| left.canonical_key.cmp(&right.canonical_key));
+    gate()?;
+    Ok(IdentityV5Source {
+        documents,
+        source_digest: hex_encode(&digest.finalize()),
+    })
+}
+
+/// Capture and validate the v5 Markdown census under one held physical root.
+///
+/// This is the old identity source-set protocol, so it reconstructs the
+/// complete 0.39.0 set — nested Markdown included — through
+/// `capture_legacy_recovery_census_at_with_budget`. Every repair and
+/// rebuild boundary that compares a source digest reads it here, which is
+/// what keeps an unchanged nested document from looking like drift and an
+/// over-budget one from being silently dropped from the comparison.
+pub(crate) async fn capture_identity_v5_source_rooted(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    workspace: &Path,
+    budget: &mut crate::constellation::capture::CaptureBudget,
+) -> anyhow::Result<(
+    crate::constellation::capture::CanonicalSourceCapture,
+    IdentityV5Source,
+)> {
+    use crate::constellation::capture::{
+        CaptureLimits, CaptureRequest, capture_legacy_recovery_census_at_with_budget,
+    };
+    let capture = capture_legacy_recovery_census_at_with_budget(
+        &CaptureRequest::new(workspace),
+        CaptureLimits::default(),
+        budget,
+        root,
+    )
+    .await?;
+    let source = identity_v5_source_from_capture(&capture)?;
+    if verify_identity_v5_source(&source).is_blocked() {
+        anyhow::bail!("semantic source capture contains duplicate or unmappable identities");
+    }
+    Ok((capture, source))
+}
+
 /// Verify the staged set before it may be published.
 ///
 /// SPEC-009 asks for key uniqueness, alias distinguishability and the
@@ -1290,6 +1513,42 @@ pub(crate) async fn write_prepared_identity_v5_rows(
 
         if !batches.is_empty() {
             table.add(batches.clone()).execute().await?;
+            #[cfg(all(test, unix))]
+            tests::v8_process::checkpoint(root, name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Populate an empty, already confined staging connection.
+pub(crate) async fn write_prepared_identity_v5_rows_rooted(
+    db: &lancedb::connection::Connection,
+    rows: &[Vec<RecordBatch>; 3],
+) -> anyhow::Result<()> {
+    let names = [
+        IDENTITY_V5_ARTIFACTS_TABLE,
+        IDENTITY_V5_RELATIONS_TABLE,
+        IDENTITY_V5_EVIDENCE_TABLE,
+    ];
+    let schemas = [
+        super::schema::artifacts_schema(),
+        super::schema::relations_schema(),
+        super::schema::evidence_schema(),
+    ];
+    let existing = db.table_names().execute().await?;
+    if names
+        .iter()
+        .any(|name| existing.iter().any(|existing| existing == name))
+    {
+        anyhow::bail!("semantic rebuild stage is not empty");
+    }
+    for ((name, schema), batches) in names.into_iter().zip(schemas).zip(rows) {
+        let table = db
+            .create_table(name, vec![RecordBatch::new_empty(schema)])
+            .execute()
+            .await?;
+        if !batches.is_empty() {
+            table.add(batches.clone()).execute().await?;
         }
     }
     Ok(())
@@ -1415,6 +1674,17 @@ fn embedding_snapshot_digest(snapshot: &Path) -> anyhow::Result<String> {
         }
     }
     Ok(hex_encode(&hash.finalize()))
+}
+
+#[cfg(feature = "semantic-search")]
+fn embedding_snapshot_digest_controlled(
+    snapshot: &Path,
+    deadline: std::time::Instant,
+    worker: &crate::embed::ModelWorkerControl,
+    drain: &crate::constellation::runtime::DrainControl,
+) -> anyhow::Result<String> {
+    let cancelled = || worker.is_cancelled() || drain.give_up().is_some();
+    crate::embed::identity_snapshot_digest_controlled(snapshot, deadline, worker, &cancelled)
 }
 
 pub(crate) async fn recompute_configured_vectors(
@@ -1620,7 +1890,7 @@ pub(crate) fn test_identity_profile(
 }
 
 /// Resolve the configured model into a pinned profile without downloading it.
-#[cfg(feature = "semantic-search")]
+#[cfg(all(test, feature = "semantic-search"))]
 pub(crate) fn configured_identity_profile(
     workspace: &Path,
     existing_profile: bool,
@@ -1632,7 +1902,6 @@ pub(crate) fn configured_identity_profile(
         }
         return Ok(None);
     };
-    #[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
     if config.model == "forgeplan-test" {
         return Ok(Some(test_identity_profile(workspace)?));
     }
@@ -1673,9 +1942,190 @@ pub(crate) fn configured_identity_profile(
     Ok(Some(profile))
 }
 
+/// Resolve only the model policy already authorized for the captured source.
+/// This checks the cached snapshot and never downloads a model.
+#[cfg(feature = "semantic-search")]
+pub(crate) fn identity_profile_for_authorized_policy(
+    policy: &crate::constellation::authority::ModelPolicy,
+    workspace: &Path,
+) -> anyhow::Result<IdentityV5EmbeddingProvenance> {
+    let model = policy.model();
+    #[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
+    if model == "forgeplan-test" {
+        if policy.repository() != "test-only"
+            || super::store::semantic_backend_for_test(workspace)?.is_none()
+        {
+            anyhow::bail!("authorized test embedding backend is not installed");
+        }
+        let mut profile = IdentityV5EmbeddingProvenance {
+            model: model.into(),
+            repository: "test-only".into(),
+            snapshot_id: "in-process".into(),
+            snapshot_digest: identity_input_digest("forgeplan-test"),
+            implementation: "forgeplan-test-only".into(),
+            profile_digest: String::new(),
+            chunk_size: policy.chunk_size(),
+            dimension: super::schema::EMBEDDING_DIM as usize,
+            input_digests: BTreeMap::new(),
+            vector_digests: BTreeMap::new(),
+        };
+        profile.profile_digest = identity_profile_digest(&profile);
+        return Ok(profile);
+    }
+    #[cfg(not(any(test, all(feature = "test-helpers", debug_assertions))))]
+    let _ = workspace;
+    let repository = crate::embed::resolve_repo(model)
+        .ok_or_else(|| anyhow::anyhow!("unsupported embedding model '{model}'"))?;
+    if repository != policy.repository() {
+        anyhow::bail!("authorized model repository does not match the configured model");
+    }
+    let snapshot =
+        crate::embed::tract_engine::find_snapshot(&crate::embed::resolve_cache_dir(), repository)
+            .ok_or_else(|| {
+            anyhow::anyhow!("configured embedding model '{model}' has no cached snapshot")
+        })?;
+    let revision = snapshot
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("embedding snapshot has no revision"))?;
+    let dimension = crate::embed::embedding_dim(model);
+    if dimension != super::schema::EMBEDDING_DIM as usize {
+        anyhow::bail!(
+            "configured embedding dimension {dimension} is incompatible with identity-v5"
+        );
+    }
+    let mut profile = IdentityV5EmbeddingProvenance {
+        model: model.to_owned(),
+        repository: repository.to_owned(),
+        snapshot_id: revision.to_owned(),
+        snapshot_digest: embedding_snapshot_digest(&snapshot)?,
+        implementation: "forgeplan-tract-bge-m3-cls-l2-512-v1".into(),
+        profile_digest: String::new(),
+        chunk_size: policy.chunk_size(),
+        dimension,
+        input_digests: BTreeMap::new(),
+        vector_digests: BTreeMap::new(),
+    };
+    profile.profile_digest = identity_profile_digest(&profile);
+    Ok(profile)
+}
+
+/// Resolve identity-v5 provenance with cancellation checks during snapshot hashing.
+#[cfg(feature = "semantic-search")]
+pub(crate) fn identity_profile_for_authorized_policy_controlled(
+    policy: &crate::constellation::authority::ModelPolicy,
+    workspace: &Path,
+    deadline: std::time::Instant,
+    worker: &crate::embed::ModelWorkerControl,
+    drain: &crate::constellation::runtime::DrainControl,
+) -> anyhow::Result<IdentityV5EmbeddingProvenance> {
+    if std::time::Instant::now() >= deadline || worker.is_cancelled() || drain.give_up().is_some() {
+        anyhow::bail!("identity profile verification interrupted or deadline expired");
+    }
+    #[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
+    if policy.model() == "forgeplan-test" {
+        return identity_profile_for_authorized_policy(policy, workspace);
+    }
+    #[cfg(not(any(test, all(feature = "test-helpers", debug_assertions))))]
+    let _ = workspace;
+
+    let model = policy.model();
+    let repository = crate::embed::resolve_repo(model)
+        .ok_or_else(|| anyhow::anyhow!("unsupported embedding model '{model}'"))?;
+    if repository != policy.repository() {
+        anyhow::bail!("authorized model repository does not match the configured model");
+    }
+    let snapshot =
+        crate::embed::tract_engine::find_snapshot(&crate::embed::resolve_cache_dir(), repository)
+            .ok_or_else(|| {
+            anyhow::anyhow!("configured embedding model '{model}' has no cached snapshot")
+        })?;
+    identity_profile_for_authorized_policy_snapshot_controlled(
+        policy, &snapshot, deadline, worker, drain,
+    )
+}
+
+#[cfg(feature = "semantic-search")]
+fn identity_profile_for_authorized_policy_snapshot_controlled(
+    policy: &crate::constellation::authority::ModelPolicy,
+    snapshot: &Path,
+    deadline: std::time::Instant,
+    worker: &crate::embed::ModelWorkerControl,
+    drain: &crate::constellation::runtime::DrainControl,
+) -> anyhow::Result<IdentityV5EmbeddingProvenance> {
+    if std::time::Instant::now() >= deadline || worker.is_cancelled() || drain.give_up().is_some() {
+        anyhow::bail!("identity profile verification interrupted or deadline expired");
+    }
+    let model = policy.model();
+    let repository = crate::embed::resolve_repo(model)
+        .ok_or_else(|| anyhow::anyhow!("unsupported embedding model '{model}'"))?;
+    if repository != policy.repository() {
+        anyhow::bail!("authorized model repository does not match the configured model");
+    }
+    let revision = snapshot
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("embedding snapshot has no revision"))?;
+    let dimension = crate::embed::embedding_dim(model);
+    if dimension != super::schema::EMBEDDING_DIM as usize {
+        anyhow::bail!(
+            "configured embedding dimension {dimension} is incompatible with identity-v5"
+        );
+    }
+    let snapshot_digest = embedding_snapshot_digest_controlled(snapshot, deadline, worker, drain)?;
+    let mut profile = IdentityV5EmbeddingProvenance {
+        model: model.to_owned(),
+        repository: repository.to_owned(),
+        snapshot_id: revision.to_owned(),
+        snapshot_digest,
+        implementation: "forgeplan-tract-bge-m3-cls-l2-512-v1".into(),
+        profile_digest: String::new(),
+        chunk_size: policy.chunk_size(),
+        dimension,
+        input_digests: BTreeMap::new(),
+        vector_digests: BTreeMap::new(),
+    };
+    profile.profile_digest = identity_profile_digest(&profile);
+    Ok(profile)
+}
+
+#[cfg(feature = "semantic-search")]
+pub(crate) async fn resolve_identity_profile_controlled(
+    policy: &crate::constellation::authority::ModelPolicy,
+    workspace: &Path,
+    deadline: std::time::Instant,
+    drain: &crate::constellation::runtime::DrainControl,
+) -> anyhow::Result<IdentityV5EmbeddingProvenance> {
+    let worker = crate::embed::ModelWorkerControl::new();
+    let child_worker = worker.clone();
+    let policy = policy.clone();
+    let workspace = workspace.to_path_buf();
+    let child_drain = drain.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        identity_profile_for_authorized_policy_controlled(
+            &policy,
+            &workspace,
+            deadline,
+            &child_worker,
+            &child_drain,
+        )
+    });
+    crate::constellation::runtime::await_controlled_model_task(
+        task,
+        &worker,
+        drain,
+        deadline,
+        "identity-v5 profile verification",
+    )
+    .await
+    .map_err(Into::into)
+}
+
 /// Persist a profile before any row may reference it. Existing row bindings
 /// remain stale rather than becoming authoritative for a different model.
-#[cfg(any(test, feature = "semantic-search"))]
+#[cfg(test)]
 pub(crate) fn publish_identity_semantic_profile(
     workspace: &Path,
     profile: &IdentityV5EmbeddingProvenance,
@@ -1694,27 +2144,81 @@ pub(crate) fn publish_identity_semantic_profile(
         .as_mut()
         .ok_or_else(|| anyhow::anyhow!("identity-v5 semantic protocol is not activated"))?;
     if semantic.active_profile_digest.as_deref() == Some(profile.profile_digest.as_str()) {
+        if marker
+            .embeddings
+            .as_ref()
+            .is_none_or(|served| served.profile_digest != profile.profile_digest)
+        {
+            anyhow::bail!("identity-v5 active profile and recorded provenance disagree");
+        }
         return Ok(());
+    }
+    if semantic.active_profile_digest.is_some()
+        || marker
+            .embeddings
+            .as_ref()
+            .is_some_and(|served| served.profile_digest != profile.profile_digest)
+    {
+        anyhow::bail!(
+            "identity-v5 semantic profile is already bound to a different profile; explicit adoption is required"
+        );
     }
     semantic.active_profile_digest = Some(profile.profile_digest.clone());
     marker.embeddings = Some(profile.clone());
     publish_identity_v5_marker(&lance, &marker)
 }
 
+/// Bind a profile already resolved by the caller's supervised verifier.
 #[cfg(feature = "semantic-search")]
+pub(crate) fn publish_identity_semantic_profile_rooted(
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    profile: &IdentityV5EmbeddingProvenance,
+) -> anyhow::Result<()> {
+    guard.validate()?;
+    let index = guard.index_dir()?;
+    let mut marker = read_identity_v5_marker_rooted(&index)?
+        .ok_or_else(|| anyhow::anyhow!("identity-v5 readiness is missing"))?;
+    let semantic = marker
+        .semantic
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("identity-v5 semantic protocol is not activated"))?;
+    if semantic.active_profile_digest.as_deref() == Some(profile.profile_digest.as_str()) {
+        if marker
+            .embeddings
+            .as_ref()
+            .is_none_or(|served| served.profile_digest != profile.profile_digest)
+        {
+            anyhow::bail!("identity-v5 active profile and recorded provenance disagree");
+        }
+        return Ok(());
+    }
+    if semantic.active_profile_digest.is_some()
+        || marker
+            .embeddings
+            .as_ref()
+            .is_some_and(|served| served.profile_digest != profile.profile_digest)
+    {
+        anyhow::bail!(
+            "identity-v5 semantic profile is already bound to a different profile; explicit adoption is required"
+        );
+    }
+    semantic.active_profile_digest = Some(profile.profile_digest.clone());
+    marker.embeddings = Some(profile.clone());
+    publish_identity_v5_marker_rooted(guard, &marker, &|| Ok(()))
+}
+
+#[cfg(all(test, feature = "semantic-search"))]
 pub(crate) fn embed_identity_batch(
     workspace: &Path,
     profile: &IdentityV5EmbeddingProvenance,
     inputs: &[String],
 ) -> anyhow::Result<Vec<Vec<f32>>> {
     validate_current_embedding_profile(workspace, profile)?;
-    #[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
     let test = if profile.implementation == "forgeplan-test-only" {
         super::store::semantic_backend_for_test(workspace)?
     } else {
         None
     };
-    #[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
     let vectors = if let Some(test) = test {
         inputs
             .iter()
@@ -1723,8 +2227,6 @@ pub(crate) fn embed_identity_batch(
     } else {
         embed_identity_batch_real(profile, inputs)?
     };
-    #[cfg(not(any(test, all(feature = "test-helpers", debug_assertions))))]
-    let vectors = embed_identity_batch_real(profile, inputs)?;
     for vector in &vectors {
         if vector.len() != profile.dimension
             || vector.iter().any(|value| !value.is_finite())
@@ -1737,7 +2239,118 @@ pub(crate) fn embed_identity_batch(
     Ok(vectors)
 }
 
+/// Run v5 inference in a child that can be cancelled by the owning host.
+/// The same control covers preflight hashing, inference, and postflight hashing.
+/// Successful children release its slot between stages without cancelling the batch.
 #[cfg(feature = "semantic-search")]
+pub(crate) fn embed_identity_batch_authorized_controlled(
+    policy: &crate::constellation::authority::ModelPolicy,
+    workspace: &Path,
+    profile: &IdentityV5EmbeddingProvenance,
+    inputs: &[String],
+    deadline: std::time::Instant,
+    worker_control: &crate::embed::ModelWorkerControl,
+    drain_control: &crate::constellation::runtime::DrainControl,
+) -> anyhow::Result<Vec<Vec<f32>>> {
+    if identity_profile_for_authorized_policy_controlled(
+        policy,
+        workspace,
+        deadline,
+        worker_control,
+        drain_control,
+    )?
+    .profile_digest
+        != profile.profile_digest
+    {
+        anyhow::bail!("authorized embedding profile changed before inference");
+    }
+    if drain_control.give_up().is_some() {
+        anyhow::bail!("semantic drain interrupted");
+    }
+    #[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
+    let vectors = if profile.implementation == "forgeplan-test-only" {
+        let backend = super::store::semantic_backend_for_test(workspace)?
+            .ok_or_else(|| anyhow::anyhow!("authorized test embedding backend disappeared"))?;
+        inputs
+            .iter()
+            .map(|input| {
+                if drain_control.give_up().is_some() {
+                    anyhow::bail!("semantic drain interrupted");
+                }
+                backend(input)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?
+    } else {
+        embed_identity_batch_isolated_controlled(
+            profile,
+            inputs,
+            deadline,
+            worker_control,
+            drain_control,
+        )?
+    };
+    #[cfg(not(any(test, all(feature = "test-helpers", debug_assertions))))]
+    let vectors = embed_identity_batch_isolated_controlled(
+        profile,
+        inputs,
+        deadline,
+        worker_control,
+        drain_control,
+    )?;
+    for vector in &vectors {
+        if vector.len() != profile.dimension
+            || vector.iter().any(|value| !value.is_finite())
+            || !vector.iter().any(|value| *value != 0.0)
+        {
+            anyhow::bail!("embedding backend returned an invalid vector");
+        }
+    }
+    if std::time::Instant::now() >= deadline
+        || drain_control.give_up().is_some()
+        || identity_profile_for_authorized_policy_controlled(
+            policy,
+            workspace,
+            deadline,
+            worker_control,
+            drain_control,
+        )?
+        .profile_digest
+            != profile.profile_digest
+    {
+        anyhow::bail!("semantic drain was interrupted or its profile changed");
+    }
+    Ok(vectors)
+}
+
+#[cfg(feature = "semantic-search")]
+fn embed_identity_batch_isolated_controlled(
+    profile: &IdentityV5EmbeddingProvenance,
+    inputs: &[String],
+    deadline: std::time::Instant,
+    worker_control: &crate::embed::ModelWorkerControl,
+    drain_control: &crate::constellation::runtime::DrainControl,
+) -> anyhow::Result<Vec<Vec<f32>>> {
+    let snapshot = crate::embed::tract_engine::find_snapshot(
+        &crate::embed::resolve_cache_dir(),
+        &profile.repository,
+    )
+    .ok_or_else(|| anyhow::anyhow!("embedding snapshot is unavailable"))?;
+    let mut embedder = crate::embed::Embedder::isolated_from_snapshot_controlled(
+        &snapshot,
+        &profile.model,
+        deadline,
+        worker_control,
+    )?;
+    if embedder.dim() != profile.dimension {
+        anyhow::bail!("embedding backend dimension differs from the pinned profile");
+    }
+    inputs
+        .iter()
+        .map(|input| embedder.embed_controlled(input, &|| drain_control.give_up().is_some()))
+        .collect()
+}
+
+#[cfg(all(test, feature = "semantic-search"))]
 fn embed_identity_batch_real(
     profile: &IdentityV5EmbeddingProvenance,
     inputs: &[String],
@@ -1754,20 +2367,9 @@ fn embed_identity_batch_real(
     inputs.iter().map(|input| embedder.embed(input)).collect()
 }
 
-/// Embed a query only with the exact pinned migration profile.
-#[cfg(feature = "semantic-search")]
-pub(crate) fn embed_identity_query(
-    workspace: &Path,
-    profile: &IdentityV5EmbeddingProvenance,
-    query: &str,
-) -> anyhow::Result<Vec<f32>> {
-    embed_identity_batch(workspace, profile, &[query.to_string()])?
-        .pop()
-        .ok_or_else(|| anyhow::anyhow!("embedding backend returned no query vector"))
-}
-
 /// Complete repair embeddings in memory before any staged-table plan is
 /// committed. A crash can replay the stored stage without re-running the model.
+#[cfg(test)]
 pub(crate) async fn prepare_semantic_rows_for_repair(
     workspace: &Path,
     proof: &crate::artifact::identity_repair::ValidatedLegacyRepair<'_>,
@@ -1904,7 +2506,188 @@ pub(crate) async fn prepare_semantic_rows_for_repair(
     }
 }
 
+/// Rebuild repair vectors using only a separately granted, captured policy.
+pub(crate) async fn prepare_semantic_rows_for_repair_rooted(
+    proof: &crate::artifact::identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+    authorized: Option<&crate::constellation::authority::AuthorizedWorkspace>,
+    had_legacy_vectors: bool,
+    rows: &mut [Vec<RecordBatch>; 3],
+    marker: &mut IdentityV5Marker,
+) -> anyhow::Result<()> {
+    use crate::constellation::authority::{ModelPolicy, Operation};
+    proof.revalidate()?;
+    let (capture, _) = capture_identity_v5_source_rooted(
+        proof.root(),
+        proof.workspace(),
+        &mut crate::constellation::capture::CaptureBudget::until(proof.deadline()),
+    )
+    .await?;
+    let config = crate::workspace::init::decode_config(
+        capture
+            .config_bytes()
+            .ok_or_else(|| anyhow::anyhow!("workspace config is missing"))?,
+    )?;
+    if config.embedding.is_none() && marker.embeddings.is_none() {
+        if had_legacy_vectors {
+            anyhow::bail!("previous repair vectors require a configured model snapshot");
+        }
+        for row in &rows[0] {
+            let embedding = row
+                .column_by_name("embedding")
+                .ok_or_else(|| anyhow::anyhow!("repair artifact lacks embedding column"))?;
+            if !embedding.is_null(0) {
+                anyhow::bail!("repair row has a vector but no configured model profile");
+            }
+        }
+        return Ok(());
+    }
+    let authorized = authorized
+        .ok_or_else(|| anyhow::anyhow!("semantic repair requires an explicit workspace grant"))?;
+    authorized.authorize(Operation::CachedMaintenance)?;
+    if !authorized
+        .maintenance_capability()
+        .opened_root()?
+        .same_binding(proof.root())
+        || ModelPolicy::from_capture(&capture)? != *authorized.model_policy()
+    {
+        anyhow::bail!("semantic repair authority does not match the captured workspace and policy");
+    }
+    #[cfg(not(feature = "semantic-search"))]
+    {
+        let _ = (rows, marker);
+        anyhow::bail!("configured semantic embedding backend is unavailable in this build");
+    }
+    #[cfg(feature = "semantic-search")]
+    {
+        #[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
+        let test_model = authorized.model_policy().model() == "forgeplan-test";
+        #[cfg(not(any(test, all(feature = "test-helpers", debug_assertions))))]
+        let test_model = false;
+        let deadline = proof.deadline();
+        let control = crate::constellation::runtime::DrainControl::never();
+        if !test_model {
+            crate::constellation::runtime::resolve_authorized_profile_controlled(
+                authorized, deadline, &control,
+            )
+            .await?;
+        }
+        let mut profile = resolve_identity_profile_controlled(
+            authorized.model_policy(),
+            proof.workspace(),
+            deadline,
+            &control,
+        )
+        .await?;
+        let mut work = Vec::new();
+        let mut inputs = Vec::new();
+        for (index, row) in rows[0].iter().enumerate() {
+            if row.num_rows() != 1 || row.schema() != super::schema::artifacts_schema() {
+                anyhow::bail!("repair semantic artifact row has an invalid schema");
+            }
+            let record = super::store::extract_record(row, 0)
+                .ok_or_else(|| anyhow::anyhow!("invalid repair artifact"))?;
+            let state = super::store::record_string(row, "semantic_state", 0);
+            if state
+                .as_deref()
+                .is_some_and(|value| !["ready", "pending", "running", "failed"].contains(&value))
+            {
+                anyhow::bail!("repair artifact has an invalid semantic state");
+            }
+            let row_profile = super::store::record_string(row, "semantic_profile_digest", 0);
+            if state.as_deref() == Some("ready")
+                && row_profile.as_deref() == Some(profile.profile_digest.as_str())
+            {
+                super::store::verify_row_local_semantic_provenance(row, 0, &record, &profile)?;
+                continue;
+            }
+            work.push(index);
+            inputs.push(record.embedding_text(profile.chunk_size));
+        }
+        proof.revalidate()?;
+        let workspace = proof.workspace().to_path_buf();
+        let policy = authorized.model_policy().clone();
+        let pinned = profile.clone();
+        let vectors = if inputs.is_empty() {
+            Vec::new()
+        } else {
+            let worker = crate::embed::ModelWorkerControl::new();
+            let child_worker = worker.clone();
+            let child_control = control.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                embed_identity_batch_authorized_controlled(
+                    &policy,
+                    &workspace,
+                    &pinned,
+                    &inputs,
+                    deadline,
+                    &child_worker,
+                    &child_control,
+                )
+            });
+            crate::constellation::runtime::await_controlled_model_task(
+                task,
+                &worker,
+                &control,
+                deadline,
+                "repair semantic inference",
+            )
+            .await?
+        };
+        if vectors.len() != work.len() {
+            anyhow::bail!("repair semantic backend returned an unexpected vector count");
+        }
+        proof.revalidate()?;
+        for (index, vector) in work.into_iter().zip(vectors) {
+            let row = &mut rows[0][index];
+            let record = super::store::extract_record(row, 0)
+                .ok_or_else(|| anyhow::anyhow!("repair semantic artifact disappeared"))?;
+            let input_digest = identity_input_digest(&record.embedding_text(profile.chunk_size));
+            let vector_digest = identity_vector_digest(&vector);
+            if profile
+                .input_digests
+                .insert(record.canonical_key.clone(), input_digest.clone())
+                .is_some()
+                || profile
+                    .vector_digests
+                    .insert(record.canonical_key.clone(), vector_digest.clone())
+                    .is_some()
+            {
+                anyhow::bail!("duplicate embedding identity '{}'", record.canonical_key);
+            }
+            let mut token = [0u8; 16];
+            use rand::TryRngCore;
+            rand::rngs::OsRng
+                .try_fill_bytes(&mut token)
+                .map_err(|error| anyhow::anyhow!("cannot create repair semantic job: {error}"))?;
+            let job = hex_encode(&token);
+            let schema = row.schema();
+            let mut columns = row.columns().to_vec();
+            columns[schema.index_of("embedding")?] =
+                super::convert::make_embedding_col_from_option(Some(&vector));
+            for (name, value) in [
+                ("semantic_input_digest", input_digest.as_str()),
+                ("semantic_profile_digest", profile.profile_digest.as_str()),
+                ("semantic_vector_digest", vector_digest.as_str()),
+                ("semantic_job_id", job.as_str()),
+                ("semantic_state", "ready"),
+            ] {
+                columns[schema.index_of(name)?] = Arc::new(StringArray::from(vec![value]));
+            }
+            columns[schema.index_of("semantic_attempt_token")?] =
+                Arc::new(StringArray::from(vec![None::<&str>]));
+            *row = RecordBatch::try_new(schema, columns)?;
+        }
+        marker.embeddings = Some(profile.clone());
+        marker.semantic = Some(IdentityV5SemanticProtocol {
+            protocol: 1,
+            active_profile_digest: Some(profile.profile_digest),
+        });
+        proof.revalidate()
+    }
+}
+
 /// Re-check a saved repair stage without rerunning the embedding model.
+#[cfg(test)]
 pub(crate) fn verify_semantic_rows_for_repair(
     workspace: &Path,
     proof: &crate::artifact::identity_repair::ValidatedLegacyRepair<'_>,
@@ -2011,6 +2794,135 @@ pub(crate) fn verify_semantic_rows_for_repair(
     }
     proof.revalidate(workspace)?;
     Ok(())
+}
+
+pub(crate) async fn verify_semantic_rows_for_repair_rooted(
+    proof: &crate::artifact::identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+    authorized: Option<&crate::constellation::authority::AuthorizedWorkspace>,
+    had_legacy_vectors: bool,
+    expected: &[Vec<RecordBatch>; 3],
+    actual: &[Vec<RecordBatch>; 3],
+    marker: &IdentityV5Marker,
+) -> anyhow::Result<()> {
+    use crate::constellation::authority::{ModelPolicy, Operation};
+    proof.revalidate()?;
+    if marker.version != IDENTITY_V5_VERSION
+        || !marker.completed
+        || marker.artifacts_table != IDENTITY_V5_ARTIFACTS_TABLE
+        || marker.relations_table != IDENTITY_V5_RELATIONS_TABLE
+        || marker.evidence_table != IDENTITY_V5_EVIDENCE_TABLE
+        || marker.semantic.as_ref().is_none_or(|semantic| {
+            semantic.protocol != 1
+                || semantic.active_profile_digest.as_deref()
+                    != marker
+                        .embeddings
+                        .as_ref()
+                        .map(|profile| profile.profile_digest.as_str())
+        })
+    {
+        anyhow::bail!("repair marker has an invalid semantic protocol");
+    }
+    for index in 0..3 {
+        let mut remaining = actual[index].clone();
+        if remaining.len() != expected[index].len() {
+            anyhow::bail!("repair staged table {index} has an unexpected row count");
+        }
+        for wanted in &expected[index] {
+            let schema = wanted.schema();
+            let position = remaining
+                .iter()
+                .position(|candidate| {
+                    candidate.schema() == schema
+                        && candidate
+                            .columns()
+                            .iter()
+                            .zip(wanted.columns())
+                            .zip(schema.fields())
+                            .all(|((left, right), field)| {
+                                (index == 0
+                                    && (field.name() == "embedding"
+                                        || field.name().starts_with("semantic_")))
+                                    || left.to_data() == right.to_data()
+                            })
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("repair staged table {index} differs in non-semantic payload")
+                })?;
+            remaining.swap_remove(position);
+        }
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for row in &actual[0] {
+        if row.num_rows() != 1 || row.schema() != super::schema::artifacts_schema() {
+            anyhow::bail!("invalid repair artifact row");
+        }
+        if !keys.insert(required_string(row, "canonical_key")?) {
+            anyhow::bail!("repair staged artifacts repeat canonical key");
+        }
+    }
+    let (capture, _) = capture_identity_v5_source_rooted(
+        proof.root(),
+        proof.workspace(),
+        &mut crate::constellation::capture::CaptureBudget::until(proof.deadline()),
+    )
+    .await?;
+    let config = crate::workspace::init::decode_config(
+        capture
+            .config_bytes()
+            .ok_or_else(|| anyhow::anyhow!("workspace config is missing"))?,
+    )?;
+    if config.embedding.is_none() && marker.embeddings.is_none() {
+        if had_legacy_vectors {
+            anyhow::bail!("previous repair vectors have no replacement profile");
+        }
+        for row in &actual[0] {
+            let vector = row
+                .column_by_name("embedding")
+                .ok_or_else(|| anyhow::anyhow!("repair artifact lacks an embedding column"))?;
+            if !vector.is_null(0)
+                || super::store::record_string(row, "semantic_state", 0).as_deref() == Some("ready")
+            {
+                anyhow::bail!("repair row claims semantic readiness without a profile");
+            }
+        }
+    } else {
+        let authorized = authorized.ok_or_else(|| {
+            anyhow::anyhow!("semantic repair requires an explicit workspace grant")
+        })?;
+        authorized.authorize(Operation::CachedMaintenance)?;
+        if !authorized
+            .maintenance_capability()
+            .opened_root()?
+            .same_binding(proof.root())
+            || ModelPolicy::from_capture(&capture)? != *authorized.model_policy()
+        {
+            anyhow::bail!(
+                "semantic repair authority does not match the captured workspace and policy"
+            );
+        }
+        #[cfg(not(feature = "semantic-search"))]
+        anyhow::bail!("configured semantic embedding backend is unavailable in this build");
+        #[cfg(feature = "semantic-search")]
+        {
+            let profile = marker
+                .embeddings
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("repair semantic profile is missing"))?;
+            let configured = identity_profile_for_authorized_policy(
+                authorized.model_policy(),
+                proof.workspace(),
+            )?;
+            if configured.profile_digest != profile.profile_digest {
+                anyhow::bail!("repair semantic profile no longer matches configuration");
+            }
+            for row in &actual[0] {
+                let record = super::store::extract_record(row, 0)
+                    .ok_or_else(|| anyhow::anyhow!("repair staged artifact is invalid"))?;
+                super::store::verify_row_local_semantic_provenance(row, 0, &record, profile)?;
+            }
+        }
+    }
+    proof.revalidate()
 }
 
 pub(crate) async fn table_rows(
@@ -2400,6 +3312,8 @@ struct IdentityDeleteIntent {
     recorded_at: String,
     source_digest: String,
     preimage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    published_preimage: Option<String>,
     preimage_digest: String,
     digest: String,
 }
@@ -2448,7 +3362,6 @@ fn identity_delete_intent_digest(intent: &IdentityDeleteIntent) -> anyhow::Resul
 fn read_identity_delete_intents(
     workspace: &Path,
 ) -> anyhow::Result<Vec<(PathBuf, IdentityDeleteIntent)>> {
-    use sha2::{Digest, Sha256};
     let root = identity_delete_intent_root(workspace);
     let metadata = match std::fs::symlink_metadata(&root) {
         Ok(metadata) => metadata,
@@ -2473,53 +3386,189 @@ fn read_identity_delete_intents(
             );
         }
         let intent: IdentityDeleteIntent = serde_json::from_slice(&std::fs::read(&path)?)?;
-        let expected_name = format!("{}.json", intent.transaction_id);
-        let preimage_matches_identity = match intent.version {
-            1 => {
-                let document = parse_identity_v5_document(
-                    &intent.relative_path,
-                    &intent.preimage,
-                    &intent.recorded_at,
-                )?;
-                let relative = Path::new(&intent.relative_path);
-                !relative.is_absolute()
-                    && relative
-                        .components()
-                        .all(|part| matches!(part, std::path::Component::Normal(_)))
-                    && document.canonical_key == intent.canonical_key
-            }
-            2 => {
-                let preimage: IdentityV5ArtifactPreimage = serde_json::from_str(&intent.preimage)?;
-                intent.relative_path.is_empty()
-                    && !preimage.record.id.is_empty()
-                    && preimage.record.canonical_key == intent.canonical_key
-                    && serde_json::to_string(&preimage)? == intent.preimage
-            }
-            _ => false,
-        };
-        if !preimage_matches_identity
-            || !rebuild_transaction_id(&intent.transaction_id)
-            || entry.file_name() != std::ffi::OsStr::new(&expected_name)
-            || Path::new(&intent.workspace) != canonical_workspace
-            || !lowercase_digest(&intent.source_digest)
-            || !lowercase_digest(&intent.preimage_digest)
-            || !lowercase_digest(&intent.digest)
-            || identity_delete_intent_digest(&intent)? != intent.digest
-            || hex_encode(&Sha256::digest(intent.preimage.as_bytes())) != intent.preimage_digest
-            || !keys.insert(intent.canonical_key.clone())
-        {
-            anyhow::bail!(
+        validate_identity_delete_intent(
+            &intent,
+            &entry.file_name(),
+            &canonical_workspace,
+            &mut keys,
+        )
+        .with_context(|| {
+            format!(
                 "identity delete intent is damaged or ambiguous: {}",
                 path.display()
-            );
-        }
+            )
+        })?;
         intents.push((path, intent));
     }
     Ok(intents)
 }
 
+fn validate_identity_delete_intent(
+    intent: &IdentityDeleteIntent,
+    name: &std::ffi::OsStr,
+    workspace: &Path,
+    keys: &mut std::collections::BTreeSet<String>,
+) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let preimage_matches_identity = match intent.version {
+        1 => {
+            let document = parse_identity_v5_document(
+                &intent.relative_path,
+                &intent.preimage,
+                &intent.recorded_at,
+            )?;
+            let relative = Path::new(&intent.relative_path);
+            let published_matches_identity = intent
+                .published_preimage
+                .as_deref()
+                .map(|serialized| {
+                    let preimage: IdentityV5ArtifactPreimage = serde_json::from_str(serialized)?;
+                    Ok::<bool, anyhow::Error>(
+                        preimage.record.canonical_key == intent.canonical_key
+                            && preimage.record.id == document.display_id
+                            && preimage.record.kind == document.kind
+                            && preimage.record.title == document.title
+                            && preimage.record.status == document.status
+                            && preimage.record.depth == document.depth
+                            && preimage.record.author == document.author
+                            && preimage.record.valid_until == document.valid_until
+                            && preimage.record.tags == document.tags
+                            && (indexed_body_matches_source(&preimage.record.body, &document.body)
+                                || indexed_body_matches_source(
+                                    &preimage.record.body,
+                                    &document.full_text,
+                                ))
+                            && serde_json::to_string(&preimage)? == serialized,
+                    )
+                })
+                .transpose()?
+                .unwrap_or(true);
+            !relative.is_absolute()
+                && relative
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+                && document.canonical_key == intent.canonical_key
+                && published_matches_identity
+        }
+        2 => {
+            let preimage: IdentityV5ArtifactPreimage = serde_json::from_str(&intent.preimage)?;
+            intent.relative_path.is_empty()
+                && intent.published_preimage.is_none()
+                && !preimage.record.id.is_empty()
+                && preimage.record.canonical_key == intent.canonical_key
+                && serde_json::to_string(&preimage)? == intent.preimage
+        }
+        _ => false,
+    };
+    if !preimage_matches_identity
+        || !rebuild_transaction_id(&intent.transaction_id)
+        || name != std::ffi::OsStr::new(&format!("{}.json", intent.transaction_id))
+        || Path::new(&intent.workspace) != workspace
+        || !lowercase_digest(&intent.source_digest)
+        || !lowercase_digest(&intent.preimage_digest)
+        || !lowercase_digest(&intent.digest)
+        || identity_delete_intent_digest(intent)? != intent.digest
+        || hex_encode(&Sha256::digest(intent.preimage.as_bytes())) != intent.preimage_digest
+        || !keys.insert(intent.canonical_key.clone())
+    {
+        anyhow::bail!("identity delete intent validation failed");
+    }
+    Ok(())
+}
+
+fn read_identity_delete_intents_rooted(
+    index: &crate::constellation::source_root::WriteDir,
+    workspace: &Path,
+) -> anyhow::Result<Vec<(PathBuf, IdentityDeleteIntent)>> {
+    let Some(root) = index.open_dir(std::ffi::OsStr::new("identity-delete-intents"))? else {
+        return Ok(Vec::new());
+    };
+    read_identity_delete_intents_in(&root, workspace)
+}
+
+fn read_identity_delete_intents_in(
+    root: &crate::constellation::source_root::WriteDir,
+    workspace: &Path,
+) -> anyhow::Result<Vec<(PathBuf, IdentityDeleteIntent)>> {
+    use std::io::Read;
+    let mut entries = root.entries()?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort();
+    let mut keys = std::collections::BTreeSet::new();
+    let mut intents = Vec::with_capacity(entries.len());
+    for name in entries {
+        let mut file = root
+            .open_file(&name, false)?
+            .ok_or_else(|| anyhow::anyhow!("identity delete intent disappeared"))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let intent: IdentityDeleteIntent = serde_json::from_slice(&bytes)?;
+        validate_identity_delete_intent(&intent, &name, workspace, &mut keys)?;
+        intents.push((PathBuf::from(name), intent));
+    }
+    Ok(intents)
+}
+
+pub(crate) fn has_identity_delete_intents_rooted(
+    index: &crate::constellation::source_root::WriteDir,
+    workspace: &Path,
+) -> anyhow::Result<bool> {
+    Ok(!read_identity_delete_intents_rooted(index, workspace)?.is_empty())
+}
+
+#[cfg(any(test, feature = "semantic-search"))]
 pub(crate) fn has_identity_delete_intents(workspace: &Path) -> anyhow::Result<bool> {
     Ok(!read_identity_delete_intents(workspace)?.is_empty())
+}
+
+/// A completed restore reverses the canonical removal proven by its paired
+/// body. Retire only that exact file-first intent before consuming the receipt.
+#[cfg(unix)]
+pub(crate) fn retire_restored_identity_delete_intent(
+    workspace: &Path,
+    guard: &crate::workspace::lock::WorkspaceLock,
+    restore_root: crate::constellation::source_root::PhysicalIdentity,
+    canonical_key: &str,
+    relative_path: &Path,
+    original: &[u8],
+) -> anyhow::Result<()> {
+    use crate::constellation::{capture::CaptureBudget, source_root::OpenedSourceRoot};
+    use crate::workspace::lock::WorkspaceReadPermit;
+    use std::ffi::OsStr;
+    guard.matches_workspace(workspace)?;
+    let workspace = workspace.canonicalize()?;
+    let root = OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default())?;
+    if root.dir().identity()? != restore_root {
+        anyhow::bail!("workspace changed while restoring a delete receipt");
+    }
+    let Some(index) = root.write_dir()?.open_dir(OsStr::new("lance"))? else {
+        anyhow::bail!("legacy index disappeared while restoring a delete receipt");
+    };
+    if pending_legacy_semantic_rebuild_rooted(&index)?.is_some() {
+        anyhow::bail!("legacy rebuild owns the current delete intent set");
+    }
+    let Some(root) = index.open_dir(OsStr::new("identity-delete-intents"))? else {
+        return Ok(());
+    };
+    let Some((name, intent)) = read_identity_delete_intents_in(&root, &workspace)?
+        .into_iter()
+        .find(|(_, intent)| intent.canonical_key == canonical_key)
+    else {
+        // A retry after a successful unlink may still owe its directory
+        // sync. Don't let receipt consumption become durable before that.
+        root.sync()?;
+        return Ok(());
+    };
+    if intent.version != 1
+        || Path::new(&intent.relative_path) != relative_path
+        || intent.preimage.as_bytes() != original
+    {
+        anyhow::bail!(
+            "delete intent does not match the restored receipt; preserve both for recovery"
+        );
+    }
+    root.remove_file(name.as_os_str())?;
+    root.sync()?;
+    Ok(())
 }
 
 /// Durably bind a canonical preimage to one file-first legacy deletion. Call
@@ -2572,6 +3621,30 @@ pub async fn begin_identity_delete_intent(
             drift.unwritable
         );
     }
+    let lance = workspace.join("lance");
+    let marker = read_identity_v5_marker(&lance)?.ok_or_else(|| {
+        anyhow::anyhow!("delete preimage requires a published identity-v5 marker")
+    })?;
+    let db = lancedb::connect(
+        lance
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 LanceDB path"))?,
+    )
+    .execute()
+    .await?;
+    let mut published_preimage = None;
+    for row in table_rows(&db, &marker.artifacts_table).await? {
+        if required_string(&row, "canonical_key")? == canonical_key
+            && published_preimage
+                .replace(identity_v5_artifact_preimage(&row)?)
+                .is_some()
+        {
+            anyhow::bail!("delete key '{canonical_key}' has duplicate published rows");
+        }
+    }
+    let published_preimage = published_preimage.ok_or_else(|| {
+        anyhow::anyhow!("delete key '{canonical_key}' has no published before-image")
+    })?;
     if read_identity_v5_source(workspace).await?.source_digest != source.source_digest {
         anyhow::bail!("delete source changed while recording its preimage");
     }
@@ -2580,7 +3653,10 @@ pub async fn begin_identity_delete_intent(
         .iter()
         .find(|(_, intent)| intent.canonical_key == canonical_key)
     {
-        if intent.preimage.as_bytes() == bytes && intent.relative_path == document.relative_path {
+        if intent.preimage.as_bytes() == bytes
+            && intent.relative_path == document.relative_path
+            && intent.published_preimage.as_deref() == Some(published_preimage.as_str())
+        {
             return Ok(());
         }
         anyhow::bail!("an unresolved delete intent already exists for '{canonical_key}'");
@@ -2602,6 +3678,7 @@ pub async fn begin_identity_delete_intent(
         recorded_at: chrono::Utc::now().to_rfc3339(),
         source_digest: source.source_digest,
         preimage: document.full_text.clone(),
+        published_preimage: Some(published_preimage),
         preimage_digest: hex_encode(&Sha256::digest(&bytes)),
         digest: String::new(),
     };
@@ -2628,6 +3705,7 @@ pub async fn begin_identity_delete_intent(
     Ok(())
 }
 
+#[cfg(test)]
 fn persist_source_reconcile_delete_intent(
     workspace: &Path,
     source_digest: &str,
@@ -2652,10 +3730,7 @@ fn persist_source_reconcile_delete_intent(
         if existing.version == 1 {
             return Ok(());
         }
-        if existing.version == 2
-            && existing.source_digest == source_digest
-            && existing.preimage == preimage
-        {
+        if existing.version == 2 && existing.preimage == preimage {
             return Ok(());
         }
         anyhow::bail!("an unresolved delete intent already exists for '{canonical_key}'");
@@ -2675,10 +3750,11 @@ fn persist_source_reconcile_delete_intent(
             .to_string(),
         canonical_key: canonical_key.to_string(),
         relative_path: String::new(),
-        source_digest: source_digest.to_owned(),
         recorded_at: chrono::Utc::now().to_rfc3339(),
-        preimage_digest: hex_encode(&Sha256::digest(preimage.as_bytes())),
+        source_digest: source_digest.to_owned(),
         preimage: preimage.to_owned(),
+        published_preimage: None,
+        preimage_digest: hex_encode(&Sha256::digest(preimage.as_bytes())),
         digest: String::new(),
     };
     intent.digest = identity_delete_intent_digest(&intent)?;
@@ -2704,6 +3780,84 @@ fn persist_source_reconcile_delete_intent(
     Ok(())
 }
 
+fn persist_source_reconcile_delete_intent_rooted(
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    source_digest: &str,
+    canonical_key: &str,
+    preimage: &str,
+) -> anyhow::Result<Option<(PathBuf, String)>> {
+    use rand::TryRngCore;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    if !lowercase_digest(source_digest) {
+        anyhow::bail!("source reconciliation requires a complete source digest");
+    }
+    let parsed: IdentityV5ArtifactPreimage = serde_json::from_str(preimage)?;
+    if parsed.record.canonical_key != canonical_key || parsed.record.id.is_empty() {
+        anyhow::bail!("published before-image does not match deletion key '{canonical_key}'");
+    }
+    let index = guard.index_dir()?;
+    if let Some((_, existing)) = read_identity_delete_intents_rooted(&index, guard.workspace())?
+        .into_iter()
+        .find(|(_, intent)| intent.canonical_key == canonical_key)
+    {
+        if existing.version == 1 || (existing.version == 2 && existing.preimage == preimage) {
+            return Ok(None);
+        }
+        anyhow::bail!("an unresolved delete intent already exists for '{canonical_key}'");
+    }
+    let mut token = [0u8; 16];
+    rand::rngs::OsRng.try_fill_bytes(&mut token)?;
+    let transaction_id = hex_encode(&token);
+    let mut intent = IdentityDeleteIntent {
+        version: 2,
+        transaction_id: transaction_id.clone(),
+        workspace: guard
+            .workspace()
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 workspace path"))?
+            .to_owned(),
+        canonical_key: canonical_key.to_owned(),
+        relative_path: String::new(),
+        source_digest: source_digest.to_owned(),
+        recorded_at: chrono::Utc::now().to_rfc3339(),
+        published_preimage: None,
+        preimage_digest: hex_encode(&Sha256::digest(preimage.as_bytes())),
+        preimage: preimage.to_owned(),
+        digest: String::new(),
+    };
+    intent.digest = identity_delete_intent_digest(&intent)?;
+    guard.validate()?;
+    let directory = index.create_dir(std::ffi::OsStr::new("identity-delete-intents"))?;
+    directory.verify_supported_volume()?;
+    let name = format!("{transaction_id}.json");
+    let mut created = false;
+    let result = (|| -> anyhow::Result<()> {
+        let mut file = directory.create_file_new(std::ffi::OsStr::new(&name))?;
+        created = true;
+        file.write_all(&serde_json::to_vec(&intent)?)?;
+        file.sync_all()?;
+        drop(file);
+        directory.sync()?;
+        index.sync()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if created
+            && let Err(cleanup) = directory
+                .remove_file(std::ffi::OsStr::new(&name))
+                .and_then(|_| directory.sync())
+        {
+            return Err(error.context(format!(
+                "failed to remove incomplete delete intent: {cleanup}"
+            )));
+        }
+        return Err(error);
+    }
+    Ok(Some((PathBuf::from(name), intent.digest)))
+}
+
+#[cfg(test)]
 fn discard_unpublished_source_reconcile_intents(
     workspace: &Path,
     source_digest: &str,
@@ -2733,8 +3887,8 @@ fn discard_unpublished_source_reconcile_intents(
 enum SourceReconcilePrepareStage {
     RowsPrepared,
     Staged,
+    BeforePublication,
 }
-
 #[cfg(test)]
 struct SourceReconcilePrepareEdit {
     workspace: PathBuf,
@@ -2766,6 +3920,29 @@ fn run_source_reconcile_prepare_test_edit(
         Ok(())
     })
 }
+#[cfg(test)]
+thread_local! {
+    static SOURCE_RECONCILE_CLEANUP_CUT: std::cell::RefCell<Option<(PathBuf, Option<usize>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_source_reconcile_cleanup_test_cut(
+    workspace: &Path,
+    completed_unlinks: Option<usize>,
+) -> anyhow::Result<()> {
+    SOURCE_RECONCILE_CLEANUP_CUT.with(|slot| {
+        let mut pending = slot.borrow_mut();
+        if pending
+            .as_ref()
+            .is_some_and(|(root, cut)| root == workspace && *cut == completed_unlinks)
+        {
+            pending.take();
+            anyhow::bail!("test interruption during rebuild intent cleanup");
+        }
+        Ok(())
+    })
+}
 
 /// Legacy renderers can differ by one final LF, not arbitrary whitespace.
 pub(crate) fn indexed_body_matches_source(indexed: &str, source: &str) -> bool {
@@ -2774,23 +3951,28 @@ pub(crate) fn indexed_body_matches_source(indexed: &str, source: &str) -> bool {
         || source.strip_suffix('\n') == Some(indexed)
 }
 
+#[cfg(test)]
 async fn verify_source_reconcile_delete_intents(
     workspace: &Path,
     db: &lancedb::connection::Connection,
     source: &IdentityV5Source,
 ) -> anyhow::Result<()> {
-    use std::collections::{BTreeMap, BTreeSet};
+    let marker = read_identity_v5_marker(&workspace.join("lance"))?
+        .ok_or_else(|| anyhow::anyhow!("source deletion proof requires a published index"))?;
+    let intents = read_identity_delete_intents(workspace)?;
+    verify_source_reconcile_delete_intents_captured(db, source, &marker, &intents).await
+}
 
+async fn verify_source_reconcile_delete_intents_captured(
+    db: &lancedb::connection::Connection,
+    source: &IdentityV5Source,
+    marker: &IdentityV5Marker,
+    intents: &[(PathBuf, IdentityDeleteIntent)],
+) -> anyhow::Result<()> {
+    use std::collections::BTreeMap;
     if verify_identity_v5_source(source).is_blocked() {
         anyhow::bail!("source deletion proof requires a complete, unambiguous census");
     }
-    let marker = read_identity_v5_marker(&workspace.join("lance"))?
-        .ok_or_else(|| anyhow::anyhow!("source deletion proof requires a published index"))?;
-    let source_keys: BTreeSet<_> = source
-        .documents
-        .iter()
-        .map(|document| document.canonical_key.as_str())
-        .collect();
     let mut rows = BTreeMap::new();
     for row in table_rows(db, &marker.artifacts_table).await? {
         if row.schema() != super::schema::artifacts_schema() {
@@ -2801,19 +3983,64 @@ async fn verify_source_reconcile_delete_intents(
             anyhow::bail!("source deletion proof found duplicate published key '{key}'");
         }
     }
-    for (_, intent) in read_identity_delete_intents(workspace)? {
-        if source_keys.contains(intent.canonical_key.as_str()) {
+    for (_, intent) in intents {
+        if let Some(document) = source
+            .documents
+            .iter()
+            .find(|document| document.canonical_key == intent.canonical_key)
+        {
+            if intent.version == 2 {
+                let Some(row) = rows.get(&intent.canonical_key) else {
+                    anyhow::bail!(
+                        "source deletion intent for '{}' has no indexed row for restoration",
+                        intent.canonical_key
+                    );
+                };
+                if identity_v5_artifact_preimage(row)? != intent.preimage {
+                    anyhow::bail!(
+                        "source deletion intent for '{}' differs from its restored indexed before-image",
+                        intent.canonical_key
+                    );
+                }
+                continue;
+            }
+            let is_replacement = intent.version == 1
+                && (document.relative_path != intent.relative_path
+                    || document.full_text != intent.preimage);
+            if is_replacement {
+                if intent.published_preimage.is_none() {
+                    anyhow::bail!(
+                        "source deletion intent for '{}' has no published before-image",
+                        intent.canonical_key
+                    );
+                }
+                continue;
+            }
             anyhow::bail!(
                 "source deletion proof found a live document for '{}'",
                 intent.canonical_key
             );
         }
-        let row = rows.get(&intent.canonical_key).ok_or_else(|| {
-            anyhow::anyhow!(
+        let Some(row) = rows.get(&intent.canonical_key) else {
+            if intent.version == 1 {
+                if intent.published_preimage.is_none() {
+                    anyhow::bail!(
+                        "source deletion intent for '{}' has no published before-image",
+                        intent.canonical_key
+                    );
+                }
+                parse_identity_v5_document(
+                    &intent.relative_path,
+                    &intent.preimage,
+                    &intent.recorded_at,
+                )?;
+                continue;
+            }
+            anyhow::bail!(
                 "source deletion intent for '{}' has no published before-image",
                 intent.canonical_key
-            )
-        })?;
+            );
+        };
         let record = super::store::extract_record(row, 0)
             .ok_or_else(|| anyhow::anyhow!("source deletion before-image is malformed"))?;
         let matches = match intent.version {
@@ -2823,6 +4050,14 @@ async fn verify_source_reconcile_delete_intents(
                     &intent.preimage,
                     &intent.recorded_at,
                 )?;
+                let published_matches = intent
+                    .published_preimage
+                    .as_deref()
+                    .map(|expected| {
+                        identity_v5_artifact_preimage(row).map(|actual| actual == expected)
+                    })
+                    .transpose()?
+                    .unwrap_or(true);
                 record.canonical_key == intent.canonical_key
                     && record.canonical_key == before.canonical_key
                     && record.id == before.display_id
@@ -2835,6 +4070,7 @@ async fn verify_source_reconcile_delete_intents(
                     && record.tags == before.tags
                     && (indexed_body_matches_source(&record.body, &before.body)
                         || indexed_body_matches_source(&record.body, &before.full_text))
+                    && published_matches
             }
             2 => identity_v5_artifact_preimage(row)? == intent.preimage,
             _ => false,
@@ -2849,18 +4085,33 @@ async fn verify_source_reconcile_delete_intents(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn identity_source_reconcile_needed(
     workspace: &Path,
     db: &lancedb::connection::Connection,
     source: &IdentityV5Source,
 ) -> anyhow::Result<bool> {
-    use std::collections::{BTreeMap, BTreeSet};
+    let marker = read_identity_v5_marker(&workspace.join("lance"))?
+        .ok_or_else(|| anyhow::anyhow!("source reconciliation requires a published index"))?;
+    identity_source_reconcile_needed_captured(
+        db,
+        source,
+        &marker,
+        has_identity_delete_intents(workspace)?,
+    )
+    .await
+}
 
+pub(crate) async fn identity_source_reconcile_needed_captured(
+    db: &lancedb::connection::Connection,
+    source: &IdentityV5Source,
+    marker: &IdentityV5Marker,
+    has_delete_intents: bool,
+) -> anyhow::Result<bool> {
+    use std::collections::{BTreeMap, BTreeSet};
     if verify_identity_v5_source(source).is_blocked() {
         anyhow::bail!("source reconciliation requires a complete, unambiguous census");
     }
-    let marker = read_identity_v5_marker(&workspace.join("lance"))?
-        .ok_or_else(|| anyhow::anyhow!("source reconciliation requires a published index"))?;
     let candidates = identity_v5_candidates(source);
     let expected: BTreeMap<_, _> = source
         .documents
@@ -2909,7 +4160,7 @@ pub(crate) async fn identity_source_reconcile_needed(
             return Ok(true);
         }
     }
-    if seen.len() != expected.len() || has_identity_delete_intents(workspace)? {
+    if seen.len() != expected.len() || has_delete_intents {
         return Ok(true);
     }
 
@@ -2978,6 +4229,35 @@ pub async fn require_identity_delete_intent(
         .get_record(guard, canonical_key)
         .await?
         .ok_or_else(|| anyhow::anyhow!("delete intent has no matching indexed row"))?;
+    let expected = intent
+        .published_preimage
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("delete intent has no exact published before-image"))?;
+    let marker = read_identity_v5_marker(&workspace.join("lance"))?
+        .ok_or_else(|| anyhow::anyhow!("delete intent requires a published marker"))?;
+    let db = lancedb::connect(
+        workspace
+            .join("lance")
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 LanceDB path"))?,
+    )
+    .execute()
+    .await?;
+    let mut actual = None;
+    for row in table_rows(&db, &marker.artifacts_table).await? {
+        if required_string(&row, "canonical_key")? == canonical_key
+            && actual
+                .replace(identity_v5_artifact_preimage(&row)?)
+                .is_some()
+        {
+            anyhow::bail!("delete intent found duplicate indexed rows");
+        }
+    }
+    if actual.as_deref() != Some(expected) {
+        anyhow::bail!(
+            "delete intent published before-image differs from indexed artifact '{canonical_key}'"
+        );
+    }
     if record.canonical_key != before.canonical_key
         || record.id != before.display_id
         || record.kind != before.kind
@@ -3040,6 +4320,7 @@ fn source_reconcile_artifact_row(
     Ok(RecordBatch::try_new(updated.schema(), columns)?)
 }
 
+#[cfg(test)]
 async fn prepare_live_identity_rebuild_rows(
     workspace: &Path,
     db: &lancedb::connection::Connection,
@@ -3047,14 +4328,36 @@ async fn prepare_live_identity_rebuild_rows(
     mode: LegacySemanticRebuildMode,
     proposed_delete_preimages: &BTreeMap<String, String>,
 ) -> anyhow::Result<[Vec<RecordBatch>; 3]> {
-    use std::collections::{BTreeMap, BTreeSet};
     let marker = read_identity_v5_marker(&workspace.join("lance"))?
         .ok_or_else(|| anyhow::anyhow!("semantic rebuild requires a published identity index"))?;
+    let intents = read_identity_delete_intents(workspace)?;
+    prepare_live_identity_rebuild_rows_captured(
+        workspace,
+        None,
+        db,
+        source,
+        mode,
+        proposed_delete_preimages,
+        (&marker, &intents),
+    )
+    .await
+}
+
+async fn prepare_live_identity_rebuild_rows_captured(
+    workspace: &Path,
+    root: Option<&crate::constellation::source_root::OpenedSourceRoot>,
+    db: &lancedb::connection::Connection,
+    source: &IdentityV5Source,
+    mode: LegacySemanticRebuildMode,
+    proposed_delete_preimages: &BTreeMap<String, String>,
+    published: (&IdentityV5Marker, &[(PathBuf, IdentityDeleteIntent)]),
+) -> anyhow::Result<[Vec<RecordBatch>; 3]> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let (marker, intents) = published;
     if verify_identity_v5_source(source).is_blocked() {
         anyhow::bail!("semantic rebuild source has conflicting identities");
     }
     let candidates = identity_v5_candidates(source);
-    let intents = read_identity_delete_intents(workspace)?;
     let mut documents: BTreeMap<_, _> = source
         .documents
         .iter()
@@ -3150,15 +4453,25 @@ async fn prepare_live_identity_rebuild_rows(
                 );
             }
             let kind: crate::artifact::types::ArtifactKind = record.kind.parse()?;
-            let dir = workspace.join(kind.dir_name());
-            let metadata = std::fs::symlink_metadata(&dir).map_err(|error| {
-                anyhow::anyhow!(
-                    "cannot prove complete capture of {}: {error}",
-                    dir.display()
-                )
-            })?;
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                anyhow::bail!("cannot prove complete capture of {}", dir.display());
+            if let Some(root) = root {
+                if root
+                    .dir()
+                    .open_dir(std::ffi::OsStr::new(kind.dir_name()))?
+                    .is_none()
+                {
+                    anyhow::bail!("cannot prove complete capture of {}", kind.dir_name());
+                }
+            } else {
+                let dir = workspace.join(kind.dir_name());
+                let metadata = std::fs::symlink_metadata(&dir).map_err(|error| {
+                    anyhow::anyhow!(
+                        "cannot prove complete capture of {}: {error}",
+                        dir.display()
+                    )
+                })?;
+                if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    anyhow::bail!("cannot prove complete capture of {}", dir.display());
+                }
             }
             removed.insert(key);
         }
@@ -3291,6 +4604,8 @@ struct LegacySemanticRebuildManifest {
     new_marker: IdentityV5Marker,
     tables: Vec<LegacySemanticRebuildTable>,
     intent_digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_intent_digests: Option<Vec<String>>,
     #[serde(
         default,
         skip_serializing_if = "LegacySemanticRebuildMode::is_strict_semantic"
@@ -3334,6 +4649,7 @@ fn rebuild_manifest_digest(manifest: &LegacySemanticRebuildManifest) -> anyhow::
 
 /// Hash all table contents, including relative names and lengths. Symlinks and
 /// non-regular files are never followed or silently skipped.
+#[cfg(test)]
 pub(crate) fn semantic_rebuild_tree_digest(root: &Path) -> anyhow::Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
@@ -3390,6 +4706,96 @@ pub(crate) fn semantic_rebuild_tree_digest(root: &Path) -> anyhow::Result<String
     Ok(hex_encode(&hash.finalize()))
 }
 
+/// Hash a held dataset tree with the existing rebuild digest wire format.
+/// Every child is opened relative to its retained parent and file metadata is
+/// checked again after reading; a changing tree is never certified.
+pub(crate) fn semantic_rebuild_tree_digest_rooted(
+    root: &crate::constellation::source_root::DirRead,
+    deadline: std::time::Instant,
+) -> anyhow::Result<String> {
+    use crate::constellation::source_root::DirRead;
+    use sha2::{Digest, Sha256};
+    fn check(deadline: std::time::Instant) -> anyhow::Result<()> {
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("semantic rebuild tree digest deadline exceeded");
+        }
+        Ok(())
+    }
+    fn visit(
+        dir: &DirRead,
+        relative: &str,
+        hash: &mut Sha256,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<()> {
+        check(deadline)?;
+        hash.update((relative.len() as u64).to_le_bytes());
+        hash.update(relative.as_bytes());
+        hash.update(b"D");
+        let mut entries = dir.entries()?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort();
+        for name in &entries {
+            check(deadline)?;
+            let text = name
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("semantic rebuild table has a non-UTF-8 name"))?;
+            let child = if relative.is_empty() {
+                text.to_owned()
+            } else {
+                format!("{relative}/{text}")
+            };
+            match dir.open_dir(name) {
+                Ok(Some(next)) => visit(&next, &child, hash, deadline)?,
+                Ok(None) => anyhow::bail!("semantic rebuild entry disappeared"),
+                Err(_) => {
+                    let file = dir
+                        .open_file(name)?
+                        .ok_or_else(|| anyhow::anyhow!("semantic rebuild file disappeared"))?;
+                    let before = file.metadata()?;
+                    hash.update((child.len() as u64).to_le_bytes());
+                    hash.update(child.as_bytes());
+                    hash.update(b"F");
+                    hash.update(before.len.to_le_bytes());
+                    let mut offset = 0u64;
+                    let mut buffer = [0u8; 65536];
+                    while offset < before.len {
+                        check(deadline)?;
+                        let count = file.read_at(offset, &mut buffer)?;
+                        if count == 0 {
+                            anyhow::bail!("semantic rebuild file shortened during digest");
+                        }
+                        hash.update(&buffer[..count]);
+                        offset = offset
+                            .checked_add(count as u64)
+                            .ok_or_else(|| anyhow::anyhow!("semantic rebuild file too large"))?;
+                    }
+                    let after = file.metadata()?;
+                    let named = dir
+                        .open_file(name)?
+                        .ok_or_else(|| anyhow::anyhow!("semantic rebuild file disappeared"))?;
+                    if offset != before.len
+                        || before.len != after.len
+                        || before.modified != after.modified
+                        || before.identity != after.identity
+                        || before.identity != named.identity()?
+                    {
+                        anyhow::bail!("semantic rebuild file changed during digest");
+                    }
+                }
+            }
+        }
+        let mut after = dir.entries()?.collect::<std::io::Result<Vec<_>>>()?;
+        after.sort();
+        if entries != after {
+            anyhow::bail!("semantic rebuild directory changed during digest");
+        }
+        check(deadline)
+    }
+    let mut hash = Sha256::new();
+    visit(root, "", &mut hash, deadline)?;
+    Ok(hex_encode(&hash.finalize()))
+}
+
+#[cfg(test)]
 fn optional_rebuild_tree_digest(path: &Path) -> anyhow::Result<Option<String>> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(Some(semantic_rebuild_tree_digest(path)?)),
@@ -3400,6 +4806,7 @@ fn optional_rebuild_tree_digest(path: &Path) -> anyhow::Result<Option<String>> {
 
 /// Atomically rename without replacing an existing target. Platforms without a
 /// kernel no-replace primitive fail before any rename.
+#[cfg(any(test, windows))]
 pub(crate) fn rename_identity_noreplace(source: &Path, destination: &Path) -> anyhow::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -3455,6 +4862,7 @@ pub(crate) struct FixedTableSwapEntry {
     pub(crate) after_digest: String,
 }
 
+#[cfg(test)]
 pub(crate) fn complete_fixed_table_swap<F>(
     workspace: &Path,
     staged: &Path,
@@ -3560,6 +4968,142 @@ where
     revalidate()
 }
 
+/// Resume the fixed-table swap through directories opened under the owner.
+/// Each rename is followed by both namespace barriers before returning.
+pub(crate) fn complete_fixed_table_swap_rooted(
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    transaction: &str,
+    deadline: std::time::Instant,
+) -> anyhow::Result<()> {
+    use std::io::Read;
+    let admitted_digest =
+        validate_legacy_semantic_rebuild_rooted(guard, guard.workspace(), transaction, deadline)?;
+    let index = guard.index_dir()?;
+    let journal = index
+        .open_dir(std::ffi::OsStr::new("legacy-semantic-rebuild"))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild journal is missing"))?;
+    let transaction_dir = journal
+        .open_dir(std::ffi::OsStr::new(transaction))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild transaction is missing"))?;
+    let file = transaction_dir
+        .open_file(std::ffi::OsStr::new("manifest.json"), false)?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild manifest is missing"))?;
+    let mut manifest_bytes = Vec::new();
+    file.take(1_048_577).read_to_end(&mut manifest_bytes)?;
+    if manifest_bytes.len() > 1_048_576 {
+        anyhow::bail!("semantic rebuild manifest is too large");
+    }
+    let manifest: LegacySemanticRebuildManifest = serde_json::from_slice(&manifest_bytes)?;
+    if manifest.digest != admitted_digest || rebuild_manifest_digest(&manifest)? != admitted_digest
+    {
+        anyhow::bail!("semantic rebuild manifest changed during admission");
+    }
+    let entries: Vec<_> = manifest
+        .tables
+        .into_iter()
+        .map(|table| FixedTableSwapEntry {
+            name: table.name,
+            before_digest: Some(table.before_digest),
+            after_digest: table.after_digest,
+        })
+        .collect();
+    let staged = transaction_dir
+        .open_dir(std::ffi::OsStr::new("staged"))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild stage is missing"))?;
+    let backup = transaction_dir
+        .open_dir(std::ffi::OsStr::new("backup"))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild backup is missing"))?;
+    let revalidate = || -> anyhow::Result<()> {
+        let current_journal = index
+            .open_dir(std::ffi::OsStr::new("legacy-semantic-rebuild"))?
+            .ok_or_else(|| anyhow::anyhow!("semantic rebuild journal disappeared"))?;
+        let current_transaction = current_journal
+            .open_dir(std::ffi::OsStr::new(transaction))?
+            .ok_or_else(|| anyhow::anyhow!("semantic rebuild transaction disappeared"))?;
+        let current_staged = current_transaction
+            .open_dir(std::ffi::OsStr::new("staged"))?
+            .ok_or_else(|| anyhow::anyhow!("semantic rebuild stage disappeared"))?;
+        let current_backup = current_transaction
+            .open_dir(std::ffi::OsStr::new("backup"))?
+            .ok_or_else(|| anyhow::anyhow!("semantic rebuild backup disappeared"))?;
+        if current_journal.identity()? != journal.identity()?
+            || current_transaction.identity()? != transaction_dir.identity()?
+            || current_staged.identity()? != staged.identity()?
+            || current_backup.identity()? != backup.identity()?
+        {
+            anyhow::bail!("semantic rebuild directory was replaced during swap");
+        }
+        if validate_legacy_semantic_rebuild_rooted(guard, guard.workspace(), transaction, deadline)?
+            != admitted_digest
+        {
+            anyhow::bail!("semantic rebuild manifest changed during swap");
+        }
+        Ok(())
+    };
+    swap_fixed_tables_rooted(&index, &staged, &backup, &entries, deadline, revalidate)
+}
+
+/// Apply a caller-validated fixed-table plan using only held directories.
+pub(crate) fn swap_fixed_tables_rooted(
+    index: &crate::constellation::source_root::WriteDir,
+    staged: &crate::constellation::source_root::WriteDir,
+    backup: &crate::constellation::source_root::WriteDir,
+    entries: &[FixedTableSwapEntry],
+    deadline: std::time::Instant,
+    revalidate: impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for dir in [index, staged, backup] {
+        dir.verify_supported_volume()?;
+    }
+    let digest = |dir: &crate::constellation::source_root::WriteDir,
+                  name: &std::ffi::OsStr|
+     -> anyhow::Result<Option<String>> {
+        dir.as_read_dir()?
+            .open_dir(name)?
+            .map(|tree| semantic_rebuild_tree_digest_rooted(&tree, deadline))
+            .transpose()
+    };
+    for entry in entries {
+        revalidate()?;
+        let filename = format!("{}.lance", entry.name);
+        let name = std::ffi::OsStr::new(&filename);
+        let current = digest(index, name)?;
+        let incoming = digest(staged, name)?;
+        let previous = digest(backup, name)?;
+        let before = current.as_deref() == entry.before_digest.as_deref()
+            && incoming.as_deref() == Some(entry.after_digest.as_str())
+            && previous.is_none();
+        let between = entry.before_digest.is_some()
+            && current.is_none()
+            && incoming.as_deref() == Some(entry.after_digest.as_str())
+            && previous.as_deref() == entry.before_digest.as_deref();
+        let after = current.as_deref() == Some(entry.after_digest.as_str())
+            && incoming.is_none()
+            && previous.as_deref() == entry.before_digest.as_deref();
+        if !(before || between || after) {
+            anyhow::bail!(
+                "fixed-table swap '{}' is in an unrecognized state",
+                entry.name
+            );
+        }
+        if before && entry.before_digest.is_some() {
+            revalidate()?;
+            index.rename_dir_to(name, backup, name, false)?;
+            index.sync()?;
+            backup.sync()?;
+            revalidate()?;
+        }
+        if before || between {
+            revalidate()?;
+            staged.rename_dir_to(name, index, name, false)?;
+            staged.sync()?;
+            index.sync()?;
+            revalidate()?;
+        }
+    }
+    Ok(())
+}
+
 /// A pending, malformed or unreadable rebuild blocks ordinary locks. The
 /// owner path is the only way to recover an interrupted transaction.
 pub(crate) fn check_legacy_semantic_rebuild(workspace: &Path) -> anyhow::Result<()> {
@@ -3585,6 +5129,7 @@ pub(crate) fn check_legacy_semantic_rebuild(workspace: &Path) -> anyhow::Result<
 
 /// Read-only routing hint; owner acquisition validates the transaction again
 /// after taking the exclusive lock.
+#[cfg(any(test, feature = "semantic-search"))]
 pub(crate) fn pending_legacy_semantic_rebuild(workspace: &Path) -> anyhow::Result<Option<String>> {
     let root = legacy_semantic_rebuild_root(workspace);
     let metadata = match std::fs::symlink_metadata(&root) {
@@ -3609,8 +5154,162 @@ pub(crate) fn pending_legacy_semantic_rebuild(workspace: &Path) -> anyhow::Resul
     Ok(Some(transaction))
 }
 
+/// Inspect the recovery journal through the held index directory.
+pub(crate) fn pending_legacy_semantic_rebuild_rooted(
+    index: &crate::constellation::source_root::WriteDir,
+) -> anyhow::Result<Option<String>> {
+    let Some(root) = index.open_dir(std::ffi::OsStr::new("legacy-semantic-rebuild"))? else {
+        return Ok(None);
+    };
+    let mut entries = root.entries()?;
+    let Some(entry) = entries.next() else {
+        return Ok(None);
+    };
+    let transaction = entry?
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("semantic rebuild transaction name is not UTF-8"))?;
+    if entries.next().transpose()?.is_some() || !rebuild_transaction_id(&transaction) {
+        anyhow::bail!("semantic rebuild journal is ambiguous or damaged");
+    }
+    if root.open_dir(std::ffi::OsStr::new(&transaction))?.is_none() {
+        anyhow::bail!("semantic rebuild transaction is not a real directory");
+    }
+    Ok(Some(transaction))
+}
+
+/// Validate a pending recovery plan and every fixed-table swap state using
+/// only the retained index directory and the invocation's deadline.
+pub(crate) fn validate_legacy_semantic_rebuild_rooted(
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    workspace: &Path,
+    transaction: &str,
+    deadline: std::time::Instant,
+) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    if guard.workspace() != workspace {
+        anyhow::bail!("semantic rebuild workspace does not match the held owner");
+    }
+    let index = guard.index_dir()?;
+    if pending_legacy_semantic_rebuild_rooted(&index)?.as_deref() != Some(transaction) {
+        anyhow::bail!("semantic rebuild journal is missing or ambiguous");
+    }
+    let root = index
+        .open_dir(std::ffi::OsStr::new("legacy-semantic-rebuild"))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild journal disappeared"))?;
+    let dir = root
+        .open_dir(std::ffi::OsStr::new(transaction))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild transaction disappeared"))?;
+    let file = dir
+        .open_file(std::ffi::OsStr::new("manifest.json"), false)?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild manifest is missing"))?;
+    let mut bytes = Vec::new();
+    file.take(1_048_577).read_to_end(&mut bytes)?;
+    if bytes.len() > 1_048_576 {
+        anyhow::bail!("semantic rebuild manifest is too large");
+    }
+    let manifest: LegacySemanticRebuildManifest = serde_json::from_slice(&bytes)?;
+    let expected_names = [
+        IDENTITY_V5_ARTIFACTS_TABLE,
+        IDENTITY_V5_RELATIONS_TABLE,
+        IDENTITY_V5_EVIDENCE_TABLE,
+    ];
+    if manifest.version != 1
+        || manifest.transaction_id != transaction
+        || Path::new(&manifest.workspace) != workspace
+        || !lowercase_digest(&manifest.source_digest)
+        || !lowercase_digest(&manifest.old_marker_digest)
+        || manifest.new_marker.source_digest != manifest.source_digest
+        || manifest.new_marker.version != IDENTITY_V5_VERSION
+        || !manifest.new_marker.completed
+        || manifest.new_marker.artifacts_table != expected_names[0]
+        || manifest.new_marker.relations_table != expected_names[1]
+        || manifest.new_marker.evidence_table != expected_names[2]
+        || manifest.tables.len() != expected_names.len()
+        || manifest
+            .tables
+            .iter()
+            .zip(expected_names)
+            .any(|(table, name)| {
+                table.name != name
+                    || !lowercase_digest(&table.before_digest)
+                    || !lowercase_digest(&table.after_digest)
+            })
+        || manifest
+            .intent_digests
+            .iter()
+            .any(|digest| !lowercase_digest(digest))
+        || !lowercase_digest(&manifest.digest)
+        || rebuild_manifest_digest(&manifest)? != manifest.digest
+    {
+        anyhow::bail!("semantic rebuild manifest is damaged or belongs to a different transaction");
+    }
+    let gate = crate::constellation::source_root::deadline_gate(deadline);
+    let mut marker = index
+        .open_publication_read(std::ffi::OsStr::new(IDENTITY_V5_MARKER_FILE), false, &gate)?
+        .into_file()
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild readiness marker is missing"))?;
+    let marker_bytes = crate::constellation::source_root::read_gated(&mut marker, &gate)?;
+    let marker_digest = hex_encode(&Sha256::digest(&marker_bytes));
+    let new_marker_digest = hex_encode(&Sha256::digest(serde_json::to_vec_pretty(
+        &manifest.new_marker,
+    )?));
+    if marker_digest != manifest.old_marker_digest && marker_digest != new_marker_digest {
+        anyhow::bail!("semantic rebuild readiness marker does not match its transaction");
+    }
+    let staged = dir
+        .open_dir(std::ffi::OsStr::new("staged"))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild staged directory is missing"))?
+        .as_read_dir()?;
+    let backup = dir
+        .open_dir(std::ffi::OsStr::new("backup"))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild backup directory is missing"))?
+        .as_read_dir()?;
+    let live = index.as_read_dir()?;
+    let digest = |dir: &crate::constellation::source_root::DirRead,
+                  name: &str|
+     -> anyhow::Result<Option<String>> {
+        dir.open_dir(std::ffi::OsStr::new(name))?
+            .map(|tree| semantic_rebuild_tree_digest_rooted(&tree, deadline))
+            .transpose()
+    };
+    let mut all_published = true;
+    for table in &manifest.tables {
+        guard.validate()?;
+        let filename = format!("{}.lance", table.name);
+        let live = digest(&live, &filename)?;
+        let staged = digest(&staged, &filename)?;
+        let backup = digest(&backup, &filename)?;
+        let before = live.as_deref() == Some(table.before_digest.as_str())
+            && staged.as_deref() == Some(table.after_digest.as_str())
+            && backup.is_none();
+        let between = live.is_none()
+            && staged.as_deref() == Some(table.after_digest.as_str())
+            && backup.as_deref() == Some(table.before_digest.as_str());
+        let after = live.as_deref() == Some(table.after_digest.as_str())
+            && staged.is_none()
+            && backup.as_deref() == Some(table.before_digest.as_str());
+        if !(before || between || after) {
+            anyhow::bail!(
+                "semantic rebuild table '{}' is in an unrecognized state",
+                table.name
+            );
+        }
+        all_published &= after;
+    }
+    if marker_digest == new_marker_digest
+        && new_marker_digest != manifest.old_marker_digest
+        && !all_published
+    {
+        anyhow::bail!("semantic rebuild readiness marker is ahead of its tables");
+    }
+    guard.validate()?;
+    Ok(manifest.digest)
+}
+
 /// Validate the immutable plan before issuing the transaction-bound owner
 /// capability. Table contents and the source are checked again by recovery.
+#[cfg(test)]
 pub(crate) fn validate_legacy_semantic_rebuild(
     workspace: &Path,
     transaction: &str,
@@ -3730,6 +5429,7 @@ pub(crate) fn validate_legacy_semantic_rebuild(
     Ok(manifest.digest)
 }
 
+#[cfg(test)]
 pub(crate) fn sync_rebuild_tree(path: &Path) -> anyhow::Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     #[cfg(windows)]
@@ -3768,6 +5468,7 @@ pub(crate) fn sync_rebuild_tree(path: &Path) -> anyhow::Result<()> {
 
 /// Build and prove a complete replacement set, then publish only an immutable
 /// pending transaction. No currently published table is changed by this step.
+#[cfg(test)]
 pub(crate) async fn prepare_identity_source_reconcile(
     workspace: &Path,
     guard: &crate::workspace::lock::WorkspaceLock,
@@ -3784,6 +5485,7 @@ pub(crate) async fn prepare_identity_source_reconcile(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn prepare_legacy_semantic_rebuild(
     workspace: &Path,
     guard: &crate::workspace::lock::WorkspaceLock,
@@ -3801,6 +5503,7 @@ pub(crate) async fn prepare_legacy_semantic_rebuild(
     .map(|(transaction, _)| transaction)
 }
 
+#[cfg(test)]
 async fn prepare_legacy_semantic_rebuild_with_mode(
     workspace: &Path,
     guard: &crate::workspace::lock::WorkspaceLock,
@@ -3843,16 +5546,6 @@ async fn prepare_legacy_semantic_rebuild_with_mode(
                 anyhow::bail!("source reconciliation found duplicate published key '{key}'");
             }
         }
-        for (_, intent) in read_identity_delete_intents(workspace)? {
-            if source_keys.contains(intent.canonical_key.as_str())
-                || !indexed.contains_key(&intent.canonical_key)
-            {
-                anyhow::bail!(
-                    "source reconciliation cannot verify unresolved delete intent for '{}'",
-                    intent.canonical_key
-                );
-            }
-        }
         verify_source_reconcile_delete_intents(workspace, db, source).await?;
         if read_identity_v5_source(workspace).await?.source_digest != source.source_digest {
             anyhow::bail!("canonical source changed before recording reconcile before-images");
@@ -3871,10 +5564,7 @@ async fn prepare_legacy_semantic_rebuild_with_mode(
                 .iter()
                 .find(|(_, intent)| intent.canonical_key == *key)
             {
-                if existing.version != 1
-                    && (existing.version != 2
-                        || existing.source_digest != source.source_digest
-                        || existing.preimage != preimage)
+                if existing.version != 1 && (existing.version != 2 || existing.preimage != preimage)
                 {
                     anyhow::bail!("an unresolved delete intent already exists for '{key}'");
                 }
@@ -3978,6 +5668,7 @@ async fn prepare_legacy_semantic_rebuild_with_mode(
                 .into_iter()
                 .map(|(_, intent)| intent.digest)
                 .collect(),
+            created_intent_digests: None,
             digest: String::new(),
         };
         manifest.digest = rebuild_manifest_digest(&manifest)?;
@@ -4020,9 +5711,759 @@ async fn prepare_legacy_semantic_rebuild_with_mode(
     }
 }
 
+fn discard_rooted_unpublished_rebuild(
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    temporary: Option<&(String, crate::constellation::source_root::PhysicalIdentity)>,
+    created_intents: &[(PathBuf, String)],
+) -> anyhow::Result<()> {
+    use crate::constellation::source_root::WriteDir;
+    fn empty(directory: &WriteDir) -> anyhow::Result<()> {
+        let entries = directory.entries()?.collect::<std::io::Result<Vec<_>>>()?;
+        for name in entries {
+            match directory.open_dir(&name) {
+                Ok(Some(child)) => {
+                    empty(&child)?;
+                    directory.remove_dir(&name)?;
+                }
+                Ok(None) => anyhow::bail!("unpublished rebuild entry disappeared during cleanup"),
+                Err(_) => directory.remove_file(&name)?,
+            }
+        }
+        directory.sync()?;
+        Ok(())
+    }
+    let index = guard.index_dir()?;
+    if let Some((name, identity)) = temporary {
+        let directory = index
+            .open_dir(std::ffi::OsStr::new(name))?
+            .ok_or_else(|| anyhow::anyhow!("unpublished rebuild directory disappeared"))?;
+        if directory.identity()? != *identity {
+            anyhow::bail!("unpublished rebuild directory was replaced");
+        }
+        empty(&directory)?;
+        guard.validate()?;
+        let current = index
+            .open_dir(std::ffi::OsStr::new(name))?
+            .ok_or_else(|| anyhow::anyhow!("unpublished rebuild directory disappeared"))?;
+        if current.identity()? != *identity {
+            anyhow::bail!("unpublished rebuild directory was replaced");
+        }
+        index.remove_dir(std::ffi::OsStr::new(name))?;
+        index.sync()?;
+    }
+    if !created_intents.is_empty() {
+        let current = read_identity_delete_intents_rooted(&index, guard.workspace())?;
+        let directory = index
+            .open_dir(std::ffi::OsStr::new("identity-delete-intents"))?
+            .ok_or_else(|| anyhow::anyhow!("delete intent directory disappeared"))?;
+        for (name, digest) in created_intents {
+            if !current
+                .iter()
+                .any(|(observed, intent)| observed == name && &intent.digest == digest)
+            {
+                anyhow::bail!("created delete intent changed before cleanup");
+            }
+            guard.validate()?;
+            directory.remove_file(name.as_os_str())?;
+            directory.sync()?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootedReconcileMode {
+    #[cfg(any(test, feature = "semantic-search"))]
+    Automatic,
+    Explicit,
+}
+
+fn ensure_rebuild_control(
+    deadline: std::time::Instant,
+    control: &crate::constellation::runtime::DrainControl,
+) -> anyhow::Result<()> {
+    if control.give_up().is_some() {
+        anyhow::bail!("identity-v5 rebuild interrupted");
+    }
+    if std::time::Instant::now() >= deadline {
+        anyhow::bail!("identity-v5 rebuild deadline exceeded");
+    }
+    Ok(())
+}
+
+/// Stage a source reconciliation under the held v5 owner without touching Markdown.
+pub(crate) async fn prepare_legacy_semantic_rebuild_rooted(
+    capability: &crate::constellation::facade::MaintainCapability,
+    authorized: Option<&crate::constellation::authority::AuthorizedWorkspace>,
+    owner: &crate::constellation::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    mode: RootedReconcileMode,
+    deadline: std::time::Instant,
+    control: &crate::constellation::runtime::DrainControl,
+) -> anyhow::Result<String> {
+    use crate::constellation::{
+        authority::{ModelPolicy, Operation},
+        read_backend::LegacyRebuildTree,
+    };
+    use rand::TryRngCore;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    ensure_rebuild_control(deadline, control)?;
+    if let Some(authorized) = authorized {
+        authorized.authorize(Operation::CachedMaintenance)?;
+        if !authorized
+            .maintenance_capability()
+            .opened_root()?
+            .same_binding(capability.opened_root()?)
+            || capability.opened_root()?.persistent_identity()? != authorized.workspace_identity()
+        {
+            anyhow::bail!("semantic rebuild authority does not match the held root");
+        }
+    }
+    let root = capability.opened_root()?;
+    let workspace = capability.workspace();
+    guard.validate_for(owner)?;
+    if owner.workspace() != workspace || !owner.opened_root().same_binding(root) {
+        anyhow::bail!("semantic rebuild owner does not match the held workspace");
+    }
+    let index = guard.index_dir()?;
+    index.verify_supported_volume()?;
+    if pending_legacy_semantic_rebuild_rooted(&index)?.is_some() {
+        anyhow::bail!("semantic rebuild requires recovery before staging another transaction");
+    }
+    let (capture, source) = capture_identity_v5_source_rooted(
+        root,
+        workspace,
+        &mut crate::constellation::capture::CaptureBudget::until(deadline),
+    )
+    .await?;
+    if let Some(authorized) = authorized
+        && ModelPolicy::from_capture(&capture)? != *authorized.model_policy()
+    {
+        anyhow::bail!("captured model policy differs from the granted policy");
+    }
+    let marker = read_identity_v5_marker_rooted_gated(
+        &index,
+        &crate::constellation::source_root::deadline_gate(deadline),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("semantic rebuild readiness marker is missing"))?;
+    #[cfg(feature = "semantic-search")]
+    if let (Some(authorized), Some(recorded)) = (authorized, marker.embeddings.as_ref()) {
+        ensure_rebuild_control(deadline, control)?;
+        let profile = resolve_identity_profile_controlled(
+            authorized.model_policy(),
+            workspace,
+            deadline,
+            control,
+        )
+        .await?;
+        if profile.profile_digest != recorded.profile_digest
+            || marker
+                .semantic
+                .as_ref()
+                .and_then(|semantic| semantic.active_profile_digest.as_deref())
+                != Some(recorded.profile_digest.as_str())
+        {
+            anyhow::bail!("semantic rebuild profile differs from its published identity-v5 basis");
+        }
+    }
+    let gate = crate::constellation::source_root::deadline_gate(deadline);
+    let mut marker_file = index
+        .open_publication_read(std::ffi::OsStr::new(IDENTITY_V5_MARKER_FILE), false, &gate)?
+        .into_file()
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild marker disappeared"))?;
+    let marker_bytes = crate::constellation::source_root::read_gated(&mut marker_file, &gate)?;
+    let writer = owner.open_legacy_writer(guard).await?;
+    let db = writer.connection(guard)?;
+    let old_intents = read_identity_delete_intents_rooted(&index, workspace)?;
+    verify_source_reconcile_delete_intents_captured(db, &source, &marker, &old_intents).await?;
+    let source_keys: std::collections::BTreeSet<_> = source
+        .documents
+        .iter()
+        .map(|document| document.canonical_key.as_str())
+        .collect();
+    let removed: std::collections::BTreeSet<_> = old_intents
+        .iter()
+        .map(|(_, intent)| intent.canonical_key.as_str())
+        .collect();
+    let mut proposed = BTreeMap::new();
+    if mode == RootedReconcileMode::Explicit {
+        for row in table_rows(db, &marker.artifacts_table).await? {
+            if row.schema() != super::schema::artifacts_schema() {
+                anyhow::bail!("source reconciliation found an incompatible artifacts table");
+            }
+            let key = required_string(&row, "canonical_key")?;
+            if !source_keys.contains(key.as_str())
+                && !removed.contains(key.as_str())
+                && proposed
+                    .insert(key, identity_v5_artifact_preimage(&row)?)
+                    .is_some()
+            {
+                anyhow::bail!("source reconciliation found duplicate published identity");
+            }
+        }
+    }
+    let rows = prepare_live_identity_rebuild_rows_captured(
+        workspace,
+        Some(root),
+        db,
+        &source,
+        LegacySemanticRebuildMode::ExplicitSourceReconcile,
+        &proposed,
+        (&marker, &old_intents),
+    )
+    .await?;
+    #[cfg(test)]
+    if mode == RootedReconcileMode::Explicit {
+        run_source_reconcile_prepare_test_edit(
+            workspace,
+            SourceReconcilePrepareStage::RowsPrepared,
+        )?;
+    }
+    let mut created_intents = Vec::new();
+    let mut temporary_owned: Option<(String, crate::constellation::source_root::PhysicalIdentity)> =
+        None;
+    let mut published = false;
+    let result: anyhow::Result<String> = async {
+        ensure_rebuild_control(deadline, control)?;
+        for (key, preimage) in &proposed {
+            ensure_rebuild_control(deadline, control)?;
+            if let Some(created) = persist_source_reconcile_delete_intent_rooted(
+                guard,
+                &source.source_digest,
+                key,
+                preimage,
+            )? {
+                created_intents.push(created);
+            }
+        }
+        let intents = read_identity_delete_intents_rooted(&index, workspace)?;
+        verify_source_reconcile_delete_intents_captured(db, &source, &marker, &intents).await?;
+        let mut token = [0u8; 16];
+        rand::rngs::OsRng.try_fill_bytes(&mut token)?;
+        let transaction = hex_encode(&token);
+        ensure_rebuild_control(deadline, control)?;
+        let temporary_name = format!(".semantic-rebuild-{transaction}");
+        let temporary = index.create_dir_new(std::ffi::OsStr::new(&temporary_name))?;
+        temporary_owned = Some((temporary_name.clone(), temporary.identity()?));
+        let staged = temporary.create_dir_new(std::ffi::OsStr::new("staged"))?;
+        temporary.create_dir_new(std::ffi::OsStr::new("backup"))?;
+        let stage_writer = owner
+            .open_legacy_tree_writer(
+                guard,
+                &staged,
+                &transaction,
+                LegacyRebuildTree::UnpublishedStage,
+            )
+            .await?;
+        ensure_rebuild_control(deadline, control)?;
+        write_prepared_identity_v5_rows_rooted(stage_writer.connection(guard)?, &rows).await?;
+        verify_prepared_identity_v5_rows(stage_writer.connection(guard)?, &rows).await?;
+        stage_writer.sync(guard)?;
+        drop(stage_writer);
+        #[cfg(test)]
+        if mode == RootedReconcileMode::Explicit {
+            run_source_reconcile_prepare_test_edit(workspace, SourceReconcilePrepareStage::Staged)?;
+        }
+        let (capture, latest) = capture_identity_v5_source_rooted(
+            root,
+            workspace,
+            &mut crate::constellation::capture::CaptureBudget::until(deadline),
+        )
+        .await?;
+        ensure_rebuild_control(deadline, control)?;
+        if latest.source_digest != source.source_digest {
+            anyhow::bail!("canonical source changed during semantic staging");
+        }
+        if let Some(authorization) = authorized
+            && ModelPolicy::from_capture(&capture)? != *authorization.model_policy()
+        {
+            anyhow::bail!("authorized model policy changed during semantic staging");
+        }
+        let mut latest_marker_file = index
+            .open_publication_read(std::ffi::OsStr::new(IDENTITY_V5_MARKER_FILE), false, &gate)?
+            .into_file()
+            .ok_or_else(|| anyhow::anyhow!("semantic rebuild marker disappeared"))?;
+        let latest_marker =
+            crate::constellation::source_root::read_gated(&mut latest_marker_file, &gate)?;
+        if latest_marker != marker_bytes {
+            anyhow::bail!("semantic rebuild marker changed during staging");
+        }
+        let live = index.as_read_dir()?;
+        let staged_read = staged.as_read_dir()?;
+        let mut tables = Vec::with_capacity(3);
+        for name in [
+            IDENTITY_V5_ARTIFACTS_TABLE,
+            IDENTITY_V5_RELATIONS_TABLE,
+            IDENTITY_V5_EVIDENCE_TABLE,
+        ] {
+            let filename = format!("{name}.lance");
+            let live_tree = live
+                .open_dir(std::ffi::OsStr::new(&filename))?
+                .ok_or_else(|| anyhow::anyhow!("published identity table is missing"))?;
+            let stage_tree = staged_read
+                .open_dir(std::ffi::OsStr::new(&filename))?
+                .ok_or_else(|| anyhow::anyhow!("staged identity table is missing"))?;
+            tables.push(LegacySemanticRebuildTable {
+                name: name.to_owned(),
+                before_digest: semantic_rebuild_tree_digest_rooted(&live_tree, deadline)?,
+                after_digest: semantic_rebuild_tree_digest_rooted(&stage_tree, deadline)?,
+            });
+        }
+        let mut new_marker = marker;
+        new_marker.source_digest = source.source_digest.clone();
+        new_marker.document_count = source.documents.len();
+        let mut manifest = LegacySemanticRebuildManifest {
+            version: 1,
+            transaction_id: transaction.clone(),
+            workspace: workspace
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 workspace path"))?
+                .to_owned(),
+            source_digest: source.source_digest,
+            old_marker_digest: hex_encode(&Sha256::digest(&marker_bytes)),
+            new_marker,
+            tables,
+            intent_digests: intents
+                .iter()
+                .map(|(_, intent)| intent.digest.clone())
+                .collect(),
+            created_intent_digests: Some(
+                created_intents
+                    .iter()
+                    .map(|(_, digest)| digest.clone())
+                    .collect(),
+            ),
+            mode: LegacySemanticRebuildMode::ExplicitSourceReconcile,
+            digest: String::new(),
+        };
+        manifest.digest = rebuild_manifest_digest(&manifest)?;
+        let mut file = temporary.create_file_new(std::ffi::OsStr::new("manifest.json"))?;
+        ensure_rebuild_control(deadline, control)?;
+        file.write_all(&serde_json::to_vec(&manifest)?)?;
+        file.sync_all()?;
+        drop(file);
+        temporary.sync()?;
+        let (capture, latest) = capture_identity_v5_source_rooted(
+            root,
+            workspace,
+            &mut crate::constellation::capture::CaptureBudget::until(deadline),
+        )
+        .await?;
+        ensure_rebuild_control(deadline, control)?;
+        if latest.source_digest != manifest.source_digest {
+            anyhow::bail!("canonical source changed before rebuild publication");
+        }
+        if let Some(authorization) = authorized
+            && ModelPolicy::from_capture(&capture)? != *authorization.model_policy()
+        {
+            anyhow::bail!("authorized model policy changed before rebuild publication");
+        }
+        let mut publication_marker_file = index
+            .open_publication_read(std::ffi::OsStr::new(IDENTITY_V5_MARKER_FILE), false, &gate)?
+            .into_file()
+            .ok_or_else(|| anyhow::anyhow!("semantic rebuild marker disappeared"))?;
+        let publication_marker =
+            crate::constellation::source_root::read_gated(&mut publication_marker_file, &gate)?;
+        if publication_marker != marker_bytes {
+            anyhow::bail!("semantic rebuild marker changed before publication");
+        }
+        let journal = index.create_dir(std::ffi::OsStr::new("legacy-semantic-rebuild"))?;
+        journal.sync()?;
+        index.sync()?;
+        guard.validate_for(owner)?;
+        ensure_rebuild_control(deadline, control)?;
+        if pending_legacy_semantic_rebuild_rooted(&index)?.is_some() {
+            anyhow::bail!("semantic rebuild journal changed during staging");
+        }
+        #[cfg(test)]
+        if mode == RootedReconcileMode::Explicit {
+            run_source_reconcile_prepare_test_edit(
+                workspace,
+                SourceReconcilePrepareStage::BeforePublication,
+            )?;
+        }
+        index.rename_dir_to(
+            std::ffi::OsStr::new(&temporary_name),
+            &journal,
+            std::ffi::OsStr::new(&transaction),
+            false,
+        )?;
+        published = true;
+        index.sync()?;
+        journal.sync()?;
+        Ok(transaction)
+    }
+    .await;
+    match result {
+        Err(error) if !published => match discard_rooted_unpublished_rebuild(
+            guard,
+            temporary_owned.as_ref(),
+            &created_intents,
+        ) {
+            Ok(()) => Err(error),
+            Err(cleanup) => {
+                Err(error.context(format!("unpublished rebuild cleanup failed: {cleanup:#}")))
+            }
+        },
+        other => other,
+    }
+}
+
+fn discard_stale_pending_rebuild_before_swap(
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    owner: &crate::constellation::publisher::RootedIndexPublisher,
+    transaction: &str,
+    manifest: &LegacySemanticRebuildManifest,
+    deadline: std::time::Instant,
+    control: &crate::constellation::runtime::DrainControl,
+) -> anyhow::Result<bool> {
+    use sha2::{Digest, Sha256};
+
+    ensure_rebuild_control(deadline, control)?;
+    guard.validate_for(owner)?;
+    let workspace = guard.workspace();
+    let index = guard.index_dir()?;
+    if validate_legacy_semantic_rebuild_rooted(guard, workspace, transaction, deadline)?
+        != manifest.digest
+    {
+        anyhow::bail!("stale rebuild transaction changed before cleanup");
+    }
+    let gate = crate::constellation::source_root::deadline_gate(deadline);
+    let mut marker_file = index
+        .open_publication_read(std::ffi::OsStr::new(IDENTITY_V5_MARKER_FILE), false, &gate)?
+        .into_file()
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild marker disappeared"))?;
+    let marker_bytes = crate::constellation::source_root::read_gated(&mut marker_file, &gate)?;
+    if hex_encode(&Sha256::digest(&marker_bytes)) != manifest.old_marker_digest {
+        return Ok(false);
+    }
+
+    let current_intents = read_identity_delete_intents_rooted(&index, workspace)?;
+    let current: std::collections::BTreeSet<_> = current_intents
+        .iter()
+        .map(|(_, intent)| intent.digest.as_str())
+        .collect();
+    let planned: std::collections::BTreeSet<_> =
+        manifest.intent_digests.iter().map(String::as_str).collect();
+    let owned_digests = manifest
+        .created_intent_digests
+        .as_deref()
+        .unwrap_or_default();
+    let owned: std::collections::BTreeSet<_> = owned_digests.iter().map(String::as_str).collect();
+    if current.len() != current_intents.len()
+        || planned.len() != manifest.intent_digests.len()
+        || owned.len() != owned_digests.len()
+        || !owned.is_subset(&planned)
+        || !current.is_subset(&planned)
+        || planned
+            .difference(&owned)
+            .any(|digest| !current.contains(digest))
+    {
+        return Ok(false);
+    }
+
+    let live = index.as_read_dir()?;
+    let journal = index
+        .open_dir(std::ffi::OsStr::new("legacy-semantic-rebuild"))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild journal disappeared"))?;
+    let directory = journal
+        .open_dir(std::ffi::OsStr::new(transaction))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild transaction disappeared"))?;
+    let identity = directory.identity()?;
+    let staged = directory
+        .open_dir(std::ffi::OsStr::new("staged"))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild stage disappeared"))?
+        .as_read_dir()?;
+    let backup = directory
+        .open_dir(std::ffi::OsStr::new("backup"))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild backup disappeared"))?;
+    for table in &manifest.tables {
+        ensure_rebuild_control(deadline, control)?;
+        let filename = format!("{}.lance", table.name);
+        let live_tree = live
+            .open_dir(std::ffi::OsStr::new(&filename))?
+            .ok_or_else(|| anyhow::anyhow!("published identity table disappeared"))?;
+        let staged_tree = staged
+            .open_dir(std::ffi::OsStr::new(&filename))?
+            .ok_or_else(|| anyhow::anyhow!("staged identity table disappeared"))?;
+        if semantic_rebuild_tree_digest_rooted(&live_tree, deadline)? != table.before_digest
+            || semantic_rebuild_tree_digest_rooted(&staged_tree, deadline)? != table.after_digest
+            || backup.open_dir(std::ffi::OsStr::new(&filename))?.is_some()
+        {
+            return Ok(false);
+        }
+    }
+    let remaining_owned: Vec<_> = current_intents
+        .iter()
+        .filter(|(_, intent)| owned.contains(intent.digest.as_str()))
+        .collect();
+    #[cfg(test)]
+    let mut completed_unlinks = 0usize;
+    if !remaining_owned.is_empty() {
+        let intent_dir = index
+            .open_dir(std::ffi::OsStr::new("identity-delete-intents"))?
+            .ok_or_else(|| anyhow::anyhow!("delete intent directory disappeared"))?;
+        for (path, _) in remaining_owned {
+            ensure_rebuild_control(deadline, control)?;
+            guard.validate_for(owner)?;
+            let name = path
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("owned delete intent has no filename"))?;
+            intent_dir.remove_file(name)?;
+            intent_dir.sync()?;
+            #[cfg(test)]
+            {
+                completed_unlinks += 1;
+                run_source_reconcile_cleanup_test_cut(workspace, Some(completed_unlinks))?;
+            }
+        }
+    }
+
+    ensure_rebuild_control(deadline, control)?;
+    guard.validate_for(owner)?;
+    let current = journal
+        .open_dir(std::ffi::OsStr::new(transaction))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild transaction disappeared"))?;
+    if current.identity()? != identity {
+        anyhow::bail!("semantic rebuild transaction was replaced before retirement");
+    }
+    #[cfg(test)]
+    run_source_reconcile_cleanup_test_cut(workspace, None)?;
+    let archive = index.create_dir(std::ffi::OsStr::new("legacy-semantic-rebuild-archive"))?;
+    archive.verify_supported_volume()?;
+    guard.validate_for(owner)?;
+    ensure_rebuild_control(deadline, control)?;
+    journal.rename_dir_to(
+        std::ffi::OsStr::new(transaction),
+        &archive,
+        std::ffi::OsStr::new(transaction),
+        false,
+    )?;
+    journal.sync()?;
+    archive.sync()?;
+    Ok(true)
+}
+
+/// Resume a v5 rebuild under its held physical owner and index.
+pub(crate) async fn resume_legacy_semantic_rebuild_rooted(
+    capability: &crate::constellation::facade::MaintainCapability,
+    authorized: Option<&crate::constellation::authority::AuthorizedWorkspace>,
+    owner: &crate::constellation::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    transaction: &str,
+    deadline: std::time::Instant,
+    control: &crate::constellation::runtime::DrainControl,
+) -> anyhow::Result<bool> {
+    use crate::constellation::{
+        authority::{ModelPolicy, Operation},
+        read_backend::LegacyRebuildTree,
+    };
+    use std::io::Read;
+
+    ensure_rebuild_control(deadline, control)?;
+    if let Some(authorized) = authorized {
+        authorized.authorize(Operation::CachedMaintenance)?;
+        if !authorized
+            .maintenance_capability()
+            .opened_root()?
+            .same_binding(capability.opened_root()?)
+            || capability.opened_root()?.persistent_identity()? != authorized.workspace_identity()
+        {
+            anyhow::bail!("semantic rebuild authority does not match the held root");
+        }
+    }
+    let root = capability.opened_root()?;
+    let workspace = capability.workspace();
+    guard.validate_for(owner)?;
+    if owner.workspace() != workspace || !owner.opened_root().same_binding(root) {
+        anyhow::bail!("semantic rebuild owner does not match the held workspace");
+    }
+    let admitted =
+        validate_legacy_semantic_rebuild_rooted(guard, workspace, transaction, deadline)?;
+    let index = guard.index_dir()?;
+    let journal = index
+        .open_dir(std::ffi::OsStr::new("legacy-semantic-rebuild"))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild journal disappeared"))?;
+    let dir = journal
+        .open_dir(std::ffi::OsStr::new(transaction))?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild transaction disappeared"))?;
+    let file = dir
+        .open_file(std::ffi::OsStr::new("manifest.json"), false)?
+        .ok_or_else(|| anyhow::anyhow!("semantic rebuild manifest disappeared"))?;
+    let mut bytes = Vec::new();
+    file.take(1_048_577).read_to_end(&mut bytes)?;
+    if bytes.len() > 1_048_576 {
+        anyhow::bail!("semantic rebuild manifest is too large");
+    }
+    let manifest: LegacySemanticRebuildManifest = serde_json::from_slice(&bytes)?;
+    if manifest.digest != admitted || rebuild_manifest_digest(&manifest)? != admitted {
+        anyhow::bail!("semantic rebuild manifest changed after admission");
+    }
+    let (capture, source) = capture_identity_v5_source_rooted(
+        root,
+        workspace,
+        &mut crate::constellation::capture::CaptureBudget::until(deadline),
+    )
+    .await?;
+    if source.source_digest != manifest.source_digest {
+        if discard_stale_pending_rebuild_before_swap(
+            guard,
+            owner,
+            transaction,
+            &manifest,
+            deadline,
+            control,
+        )? {
+            return Ok(false);
+        }
+        anyhow::bail!("canonical source changed during a published table swap");
+    }
+    if let Some(authorization) = authorized
+        && ModelPolicy::from_capture(&capture)? != *authorization.model_policy()
+    {
+        anyhow::bail!("authorized model policy changed during rebuild");
+    }
+    #[cfg(feature = "semantic-search")]
+    if let (Some(authorized), Some(recorded)) =
+        (authorized, manifest.new_marker.embeddings.as_ref())
+    {
+        ensure_rebuild_control(deadline, control)?;
+        let profile = resolve_identity_profile_controlled(
+            authorized.model_policy(),
+            workspace,
+            deadline,
+            control,
+        )
+        .await?;
+        if profile.profile_digest != recorded.profile_digest {
+            anyhow::bail!("semantic rebuild recovery profile differs from its pinned marker");
+        }
+    }
+    ensure_rebuild_control(deadline, control)?;
+    complete_fixed_table_swap_rooted(guard, transaction, deadline)?;
+    let (capture, source) = capture_identity_v5_source_rooted(
+        root,
+        workspace,
+        &mut crate::constellation::capture::CaptureBudget::until(deadline),
+    )
+    .await?;
+    if source.source_digest != manifest.source_digest {
+        anyhow::bail!("canonical source changed before verification");
+    }
+    if let Some(authorization) = authorized
+        && ModelPolicy::from_capture(&capture)? != *authorization.model_policy()
+    {
+        anyhow::bail!("authorized model policy changed before verification");
+    }
+    let intents = read_identity_delete_intents_rooted(&index, workspace)?;
+    let marker = read_identity_v5_marker_rooted_gated(
+        &index,
+        &crate::constellation::source_root::deadline_gate(deadline),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("semantic rebuild marker disappeared"))?;
+    if manifest.mode == LegacySemanticRebuildMode::ExplicitSourceReconcile {
+        let backup = dir
+            .open_dir(std::ffi::OsStr::new("backup"))?
+            .ok_or_else(|| anyhow::anyhow!("semantic rebuild backup disappeared"))?;
+        let writer = owner
+            .open_legacy_tree_writer(
+                guard,
+                &backup,
+                transaction,
+                LegacyRebuildTree::PublishedBackup,
+            )
+            .await?;
+        verify_source_reconcile_delete_intents_captured(
+            writer.connection(guard)?,
+            &source,
+            &marker,
+            &intents,
+        )
+        .await?;
+    }
+    let writer = owner.open_legacy_writer(guard).await?;
+    let expected = prepare_live_identity_rebuild_rows_captured(
+        workspace,
+        Some(root),
+        writer.connection(guard)?,
+        &source,
+        manifest.mode,
+        &BTreeMap::new(),
+        (&marker, &intents),
+    )
+    .await?;
+    verify_prepared_identity_v5_rows(writer.connection(guard)?, &expected).await?;
+    let current: std::collections::BTreeSet<_> = intents
+        .iter()
+        .map(|(_, intent)| intent.digest.as_str())
+        .collect();
+    let planned: std::collections::BTreeSet<_> =
+        manifest.intent_digests.iter().map(String::as_str).collect();
+    let marker_already_published = marker == manifest.new_marker;
+    if current.len() != intents.len()
+        || !current.is_subset(&planned)
+        || (!marker_already_published && current != planned)
+    {
+        anyhow::bail!("delete intent set changed during semantic rebuild");
+    }
+    if validate_legacy_semantic_rebuild_rooted(guard, workspace, transaction, deadline)? != admitted
+    {
+        anyhow::bail!("semantic rebuild transaction changed before marker publication");
+    }
+    ensure_rebuild_control(deadline, control)?;
+    if !marker_already_published {
+        publish_identity_v5_marker_rooted(
+            guard,
+            &manifest.new_marker,
+            &crate::constellation::source_root::deadline_gate(deadline),
+        )?;
+    }
+    ensure_rebuild_control(deadline, control)?;
+    if validate_legacy_semantic_rebuild_rooted(guard, workspace, transaction, deadline)? != admitted
+    {
+        anyhow::bail!("semantic rebuild marker failed verification");
+    }
+    if !intents.is_empty() {
+        let intent_dir = index
+            .open_dir(std::ffi::OsStr::new("identity-delete-intents"))?
+            .ok_or_else(|| anyhow::anyhow!("identity delete intents disappeared"))?;
+        #[cfg(test)]
+        let mut completed_unlinks = 0usize;
+        for (name, _) in &intents {
+            ensure_rebuild_control(deadline, control)?;
+            guard.validate_for(owner)?;
+            intent_dir.remove_file(name.as_os_str())?;
+            intent_dir.sync()?;
+            #[cfg(test)]
+            {
+                completed_unlinks += 1;
+                run_source_reconcile_cleanup_test_cut(workspace, Some(completed_unlinks))?;
+            }
+        }
+    }
+    guard.validate_for(owner)?;
+    #[cfg(test)]
+    run_source_reconcile_cleanup_test_cut(workspace, None)?;
+    ensure_rebuild_control(deadline, control)?;
+    let archive = index.create_dir(std::ffi::OsStr::new("legacy-semantic-rebuild-archive"))?;
+    archive.verify_supported_volume()?;
+    journal.rename_dir_to(
+        std::ffi::OsStr::new(transaction),
+        &archive,
+        std::ffi::OsStr::new(transaction),
+        false,
+    )?;
+    journal.sync()?;
+    archive.sync()?;
+    Ok(true)
+}
+
 /// Finish an interrupted fixed-name swap under the transaction-bound owner
 /// capability. Every intermediate filesystem state is checked against the
 /// immutable pre/post hashes before making the next durable transition.
+#[cfg(test)]
 pub(crate) async fn resume_legacy_semantic_rebuild(
     workspace: &Path,
     guard: &crate::workspace::lock::WorkspaceLock,
@@ -4613,6 +7054,449 @@ mod tests {
     use lancedb::query::ExecutableQuery;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[cfg(feature = "semantic-search")]
+    #[tokio::test]
+    async fn nested_snapshot_verification_worker_is_reaped_on_outer_drop_and_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        fn snapshot() -> (TempDir, std::path::PathBuf) {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("snapshot");
+            std::fs::create_dir_all(&path).unwrap();
+            for relative in crate::embed::tract_engine::REQUIRED_FILES {
+                let file = path.join(relative);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"snapshot fixture").unwrap();
+            }
+            (temp, path)
+        }
+
+        async fn wait_for_admission(path: &std::path::Path) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !path.is_file() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("snapshot digest child did not reach its request barrier");
+        }
+        async fn fixture_policy() -> (
+            TempDir,
+            std::path::PathBuf,
+            crate::constellation::authority::ModelPolicy,
+        ) {
+            use crate::constellation::{
+                capture::{
+                    CaptureBudget, CaptureLimits, CaptureRequest,
+                    capture_canonical_census_at_with_budget,
+                },
+                source_root::OpenedSourceRoot,
+            };
+            let temp = TempDir::new().unwrap();
+            let workspace =
+                crate::workspace::init_workspace(temp.path(), "profile-verifier-test").unwrap();
+            let config_path = workspace.join("config.yaml");
+            let config = std::fs::read_to_string(&config_path).unwrap();
+            std::fs::write(
+                &config_path,
+                format!("{config}\nembedding:\n  model: bge-m3\n  chunk_size: 2000\n"),
+            )
+            .unwrap();
+            let mut budget = CaptureBudget::default();
+            let root = OpenedSourceRoot::open_registered(&workspace, &mut budget).unwrap();
+            let capture = capture_canonical_census_at_with_budget(
+                &CaptureRequest::new(&workspace),
+                CaptureLimits::default(),
+                &mut budget,
+                &root,
+            )
+            .await
+            .unwrap();
+            let policy =
+                crate::constellation::authority::ModelPolicy::from_capture(&capture).unwrap();
+            (temp, workspace, policy)
+        }
+
+        let (_policy_temp, policy_workspace, policy) = fixture_policy().await;
+        let (_temp, path) = snapshot();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let drain = crate::constellation::runtime::DrainControl::never();
+        let worker =
+            crate::embed::ModelWorkerControl::new().with_test_mode("blocked_snapshot_digest");
+        let child_worker = worker.clone();
+        let child_drain = drain.clone();
+        let publication = Arc::new(AtomicBool::new(false));
+        let child_publication = Arc::clone(&publication);
+        let task = tokio::task::spawn_blocking(move || {
+            let profile = identity_profile_for_authorized_policy_snapshot_controlled(
+                &policy,
+                &path,
+                deadline,
+                &child_worker,
+                &child_drain,
+            )?;
+            child_publication.store(true, Ordering::Release);
+            Ok::<_, anyhow::Error>(profile)
+        });
+        let control = worker.clone();
+        let task_drain = drain.clone();
+        let waiter = tokio::spawn(async move {
+            crate::constellation::runtime::await_controlled_model_task(
+                task,
+                &control,
+                &task_drain,
+                deadline,
+                "identity-v5 profile verification",
+            )
+            .await
+        });
+        let admitted = _temp.path().join("snapshot/digest-admitted");
+        wait_for_admission(&admitted).await;
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(
+            worker.was_reaped(),
+            "dropping the outer verifier must reap its nested worker"
+        );
+        assert!(
+            !publication.load(Ordering::Acquire),
+            "a cancelled verifier must not publish a profile"
+        );
+        assert!(
+            !policy_workspace.join("lance/IDENTITY_V5.json").exists(),
+            "a cancelled profile verifier must leave the identity marker unpublished"
+        );
+
+        let (_policy_temp, _policy_workspace, policy) = fixture_policy().await;
+        let (snapshot_temp, path) = snapshot();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let drain = crate::constellation::runtime::DrainControl::never();
+        let worker =
+            crate::embed::ModelWorkerControl::new().with_test_mode("blocked_snapshot_digest");
+        let child_worker = worker.clone();
+        let child_drain = drain.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            identity_profile_for_authorized_policy_snapshot_controlled(
+                &policy,
+                &path,
+                deadline,
+                &child_worker,
+                &child_drain,
+            )
+        });
+        let control = worker.clone();
+        let task_drain = drain.clone();
+        let waiter = tokio::spawn(async move {
+            crate::constellation::runtime::await_controlled_model_task(
+                task,
+                &control,
+                &task_drain,
+                deadline,
+                "identity-v5 profile verification",
+            )
+            .await
+        });
+        let admitted = snapshot_temp.path().join("snapshot/digest-admitted");
+        wait_for_admission(&admitted).await;
+        let result = waiter.await.unwrap();
+        assert!(result.is_err());
+        assert!(
+            worker.was_reaped(),
+            "an expired verifier must reap its nested worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn rooted_rebuild_swap_replays_interrupted_fixed_table_moves() {
+        use crate::constellation::{
+            capture::CaptureBudget, publisher::RootedIndexPublisher, source_root::OpenedSourceRoot,
+        };
+        use sha2::{Digest, Sha256};
+        use std::time::{Duration, Instant};
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        let lance = workspace.join("lance");
+        let transaction = "a".repeat(32);
+        let journal = lance.join("legacy-semantic-rebuild").join(&transaction);
+        std::fs::create_dir_all(journal.join("staged")).unwrap();
+        std::fs::create_dir_all(journal.join("backup")).unwrap();
+        let marker = IdentityV5Marker {
+            version: IDENTITY_V5_VERSION,
+            artifacts_table: IDENTITY_V5_ARTIFACTS_TABLE.into(),
+            relations_table: IDENTITY_V5_RELATIONS_TABLE.into(),
+            evidence_table: IDENTITY_V5_EVIDENCE_TABLE.into(),
+            source_digest: "b".repeat(64),
+            document_count: 0,
+            completed: true,
+            embeddings: None,
+            semantic: None,
+        };
+        let marker_bytes = serde_json::to_vec_pretty(&marker).unwrap();
+        std::fs::write(lance.join(IDENTITY_V5_MARKER_FILE), &marker_bytes).unwrap();
+        let mut tables = Vec::new();
+        for name in [
+            IDENTITY_V5_ARTIFACTS_TABLE,
+            IDENTITY_V5_RELATIONS_TABLE,
+            IDENTITY_V5_EVIDENCE_TABLE,
+        ] {
+            let filename = format!("{name}.lance");
+            let live = lance.join(&filename);
+            let staged = journal.join("staged").join(&filename);
+            std::fs::create_dir(&live).unwrap();
+            std::fs::create_dir(&staged).unwrap();
+            std::fs::write(live.join("part"), b"before").unwrap();
+            std::fs::write(staged.join("part"), b"after").unwrap();
+            tables.push(LegacySemanticRebuildTable {
+                name: name.into(),
+                before_digest: semantic_rebuild_tree_digest(&live).unwrap(),
+                after_digest: semantic_rebuild_tree_digest(&staged).unwrap(),
+            });
+        }
+        let mut manifest = LegacySemanticRebuildManifest {
+            version: 1,
+            transaction_id: transaction.clone(),
+            workspace: workspace.to_str().unwrap().into(),
+            source_digest: marker.source_digest.clone(),
+            old_marker_digest: hex_encode(&Sha256::digest(&marker_bytes)),
+            new_marker: marker,
+            tables,
+            intent_digests: Vec::new(),
+            created_intent_digests: None,
+            mode: LegacySemanticRebuildMode::StrictSemantic,
+            digest: String::new(),
+        };
+        manifest.digest = rebuild_manifest_digest(&manifest).unwrap();
+        std::fs::write(
+            journal.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let owner =
+            RootedIndexPublisher::acquire(&root, &workspace, Duration::from_secs(1)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+            .await
+            .unwrap();
+        let first = format!("{IDENTITY_V5_ARTIFACTS_TABLE}.lance");
+        std::fs::rename(lance.join(&first), journal.join("backup").join(&first)).unwrap();
+        complete_fixed_table_swap_rooted(&guard, &transaction, deadline).unwrap();
+        complete_fixed_table_swap_rooted(&guard, &transaction, deadline).unwrap();
+        for table in &manifest.tables {
+            let filename = format!("{}.lance", table.name);
+            assert_eq!(
+                std::fs::read(lance.join(&filename).join("part")).unwrap(),
+                b"after"
+            );
+            assert_eq!(
+                std::fs::read(journal.join("backup").join(filename).join("part")).unwrap(),
+                b"before"
+            );
+        }
+    }
+
+    #[test]
+    fn rooted_journal_routing_distinguishes_absent_one_and_ambiguous() {
+        use crate::constellation::{capture::CaptureBudget, source_root::OpenedSourceRoot};
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        let journal = workspace.join("lance/legacy-semantic-rebuild");
+        std::fs::create_dir_all(workspace.join("lance")).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let index = root
+            .write_dir()
+            .unwrap()
+            .open_dir(std::ffi::OsStr::new("lance"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pending_legacy_semantic_rebuild_rooted(&index).unwrap(),
+            None
+        );
+        let transaction = "a".repeat(32);
+        std::fs::create_dir_all(journal.join(&transaction)).unwrap();
+        assert_eq!(
+            pending_legacy_semantic_rebuild_rooted(&index).unwrap(),
+            Some(transaction)
+        );
+        std::fs::create_dir(journal.join("b".repeat(32))).unwrap();
+        assert!(pending_legacy_semantic_rebuild_rooted(&index).is_err());
+    }
+
+    #[test]
+    fn rooted_tree_digest_matches_rebuild_wire_format_and_deadline() {
+        use crate::constellation::{capture::CaptureBudget, source_root::OpenedSourceRoot};
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        let dataset = workspace.join("lance/artifacts_identity_v5.lance");
+        std::fs::create_dir_all(dataset.join("data")).unwrap();
+        std::fs::write(dataset.join("data/part"), b"payload").unwrap();
+        std::fs::write(dataset.join("manifest"), b"manifest").unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let lance = root
+            .dir()
+            .open_dir(std::ffi::OsStr::new("lance"))
+            .unwrap()
+            .unwrap();
+        let held = lance
+            .open_dir(std::ffi::OsStr::new("artifacts_identity_v5.lance"))
+            .unwrap()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert_eq!(
+            semantic_rebuild_tree_digest_rooted(&held, deadline).unwrap(),
+            semantic_rebuild_tree_digest(&dataset).unwrap()
+        );
+        assert!(semantic_rebuild_tree_digest_rooted(&held, std::time::Instant::now()).is_err());
+    }
+
+    #[test]
+    fn rooted_v5_marker_validation_distinguishes_absent_valid_and_corrupt() {
+        use crate::constellation::{capture::CaptureBudget, source_root::OpenedSourceRoot};
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir_all(workspace.join("lance")).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let index = root
+            .write_dir()
+            .unwrap()
+            .open_dir(std::ffi::OsStr::new("lance"))
+            .unwrap()
+            .unwrap();
+        assert!(read_identity_v5_marker_rooted(&index).unwrap().is_none());
+        let marker = IdentityV5Marker {
+            version: IDENTITY_V5_VERSION,
+            artifacts_table: IDENTITY_V5_ARTIFACTS_TABLE.into(),
+            relations_table: IDENTITY_V5_RELATIONS_TABLE.into(),
+            evidence_table: IDENTITY_V5_EVIDENCE_TABLE.into(),
+            source_digest: "a".repeat(64),
+            document_count: 0,
+            completed: true,
+            embeddings: None,
+            semantic: None,
+        };
+        let path = workspace.join("lance").join(IDENTITY_V5_MARKER_FILE);
+        std::fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        assert_eq!(
+            read_identity_v5_marker_rooted(&index).unwrap(),
+            Some(marker)
+        );
+        // A shipped two-name marker publication (crash between hard-link and
+        // temporary-name removal) is recovered read-only with both names
+        // unchanged.
+        #[cfg(unix)]
+        {
+            let sibling = workspace
+                .join("lance")
+                .join(format!("{IDENTITY_V5_MARKER_FILE}.{}.tmp", "ab".repeat(16)));
+            std::fs::hard_link(&path, &sibling).unwrap();
+            let recovered = read_identity_v5_marker_rooted(&index)
+                .unwrap()
+                .expect("documented two-name marker must be recovered");
+            assert_eq!(recovered.source_digest, "a".repeat(64));
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                std::fs::read(&sibling).unwrap()
+            );
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_file(&sibling).unwrap();
+        }
+        std::fs::write(&path, b"{broken").unwrap();
+        assert!(read_identity_v5_marker_rooted(&index).is_err());
+    }
+
+    #[tokio::test]
+    async fn rooted_v5_source_uses_captured_bytes_and_preserves_legacy_digest() {
+        use crate::constellation::capture::{
+            CaptureBudget, CaptureLimits, CaptureRequest, capture_canonical_census_at_with_budget,
+        };
+        use crate::constellation::source_root::OpenedSourceRoot;
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir_all(workspace.join("notes")).unwrap();
+        let path = workspace.join("notes/one.md");
+        std::fs::write(
+            &path,
+            "---\nid: NOTE-001\nkind: note\ntitle: Original\n---\n\nFirst body\n",
+        )
+        .unwrap();
+        let mut budget = CaptureBudget::default();
+        let root = OpenedSourceRoot::open_registered(&workspace, &mut budget).unwrap();
+        let capture = capture_canonical_census_at_with_budget(
+            &CaptureRequest::new(&workspace),
+            CaptureLimits::default(),
+            &mut budget,
+            &root,
+        )
+        .await
+        .unwrap();
+        let old = read_identity_v5_source_at(&workspace, capture.evaluated_at())
+            .await
+            .unwrap();
+        std::fs::write(
+            &path,
+            "---\nid: NOTE-001\nkind: note\ntitle: Changed\n---\n\nNew body\n",
+        )
+        .unwrap();
+        let rooted = identity_v5_source_from_capture(&capture).unwrap();
+        assert_eq!(rooted.source_digest, old.source_digest);
+        assert_eq!(rooted.documents.len(), 1);
+        assert_eq!(rooted.documents[0].title, "Original");
+        assert_ne!(
+            rooted.source_digest,
+            read_identity_v5_source(&workspace)
+                .await
+                .unwrap()
+                .source_digest
+        );
+    }
+
+    #[tokio::test]
+    async fn null_links_only_pass_the_legacy_identity_capture() {
+        use crate::constellation::{
+            capture::{
+                CaptureBudget, CaptureLimits, CaptureRequest,
+                capture_canonical_census_at_with_budget,
+            },
+            source_root::OpenedSourceRoot,
+        };
+
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir_all(workspace.join("notes")).unwrap();
+        std::fs::write(
+            workspace.join("notes/one.md"),
+            "---\nid: NOTE-001\nkind: note\ntitle: Old note\nlinks: null\n---\n\nNote body.\n",
+        )
+        .unwrap();
+        let mut budget = CaptureBudget::default();
+        let root = OpenedSourceRoot::open_registered(&workspace, &mut budget).unwrap();
+        let regular = capture_canonical_census_at_with_budget(
+            &CaptureRequest::new(&workspace),
+            CaptureLimits::default(),
+            &mut budget,
+            &root,
+        )
+        .await
+        .unwrap();
+        assert!(!regular.is_complete());
+        assert!(identity_v5_source_from_capture(&regular).is_err());
+
+        let legacy = read_identity_v5_source(&workspace).await.unwrap();
+        let (_, rooted) =
+            capture_identity_v5_source_rooted(&root, &workspace, &mut CaptureBudget::default())
+                .await
+                .unwrap();
+        assert_eq!(rooted.source_digest, legacy.source_digest);
+        assert_eq!(rooted.documents[0].display_id, "NOTE-001");
+        assert!(rooted.documents[0].links.is_empty());
+    }
 
     #[test]
     fn indexed_body_matching_allows_only_one_final_line_feed_difference() {
@@ -5412,6 +8296,12 @@ mod tests {
                 .exists()
         );
         assert!(!lance_dir.join("artifacts.lance").exists());
+        #[cfg(all(test, unix))]
+        {
+            assert!(!lance_dir.join("relations.lance").exists());
+            assert!(!lance_dir.join("evidence.lance").exists());
+            assert!(read_identity_v5_marker(&lance_dir).unwrap().is_none());
+        }
         assert!(protocol_dir.join("PROTOCOL.json").is_file());
     }
 
@@ -5754,6 +8644,646 @@ mod tests {
         assert!(second.published, "the set stays published");
         assert_eq!(second.document_count, first.document_count);
     }
+
+    #[cfg(all(test, unix))]
+    pub(super) mod v8_process {
+        use super::*;
+        use crate::artifact::canonical_key::ResolveError;
+        use crate::db::{convert, store::LanceStore};
+        use crate::workspace::lock::{acquire_workspace_lock, acquire_workspace_read_lock};
+        use std::cell::OnceCell;
+        use std::io::{Read, Write};
+        use std::net::SocketAddr;
+        use std::os::unix::{
+            fs::{MetadataExt, PermissionsExt},
+            process::ExitStatusExt,
+        };
+        use std::time::Duration;
+        use tokio::io::AsyncBufReadExt;
+        use tokio::net::TcpListener;
+        use tokio::process::Command;
+        use tokio::time::timeout;
+
+        const TEST: &str = "db::migrate::tests::v8_process::v8_legacy_migration_sigkill";
+        const TOKEN: &str = "FORGEPLAN_V8_TEST_TOKEN";
+        const MODE: &str = "FORGEPLAN_V8_TEST_MODE";
+        const CUT: &str = "FORGEPLAN_V8_TEST_CUT";
+        const ENDPOINT: &str = "FORGEPLAN_V8_TEST_ENDPOINT";
+        const VECTOR_FIXTURE: &str = "FORGEPLAN_V8_TEST_VECTOR_FIXTURE";
+        const FLAT: &str = "prds/PRD-002-flat.md";
+        const NESTED: &str = "prds/nested/PRD-002-nested.md";
+        const CREATED: &str = "2024-01-02T03:04:05Z";
+        const OLD: [&str; 5] = [
+            "artifacts",
+            "relations",
+            "evidence",
+            "change_log",
+            "fpf_spec",
+        ];
+        const STAGES: [&str; 5] = [
+            IDENTITY_V5_ARTIFACTS_TABLE,
+            IDENTITY_V5_RELATIONS_TABLE,
+            IDENTITY_V5_EVIDENCE_TABLE,
+            "before_marker_publish",
+            "after_marker_publish",
+        ];
+
+        struct Cut {
+            lance: PathBuf,
+            stage: String,
+            token: String,
+            endpoint: SocketAddr,
+        }
+
+        thread_local! {
+            static CRASH_CUT: OnceCell<Cut> = const { OnceCell::new() };
+        }
+
+        pub(in crate::db::migrate) fn checkpoint(lance: &Path, stage: &str) -> anyhow::Result<()> {
+            CRASH_CUT.with(|slot| {
+                let Some(cut) = slot
+                    .get()
+                    .filter(|cut| cut.lance == lance && cut.stage == stage)
+                else {
+                    return Ok(());
+                };
+                if STAGES[..3].contains(&stage) {
+                    sync_rebuild_tree(&lance.join(format!("{stage}.lance")))?;
+                }
+                // Include the table/temporary marker name in the durability barrier.
+                std::fs::File::open(lance)?.sync_all()?;
+                let wait = Duration::from_secs(30);
+                let mut stream = std::net::TcpStream::connect_timeout(&cut.endpoint, wait)?;
+                stream.set_write_timeout(Some(wait))?;
+                stream.set_read_timeout(Some(wait))?;
+                writeln!(stream, "{} {stage} {}", cut.token, std::process::id())?;
+                let mut byte = [0];
+                // No release path: returning from this cut other than by SIGKILL is a failure.
+                let result = stream.read_exact(&mut byte);
+                anyhow::bail!("V8 crash controller did not kill at {stage}: {result:?}");
+            })
+        }
+
+        fn child(root: &Path, token: &str, mode: &str, vectors: bool) -> Command {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", TEST, "--nocapture"])
+                .current_dir(root)
+                .env_clear()
+                .env("HOME", root.join("home"))
+                .env("XDG_CACHE_HOME", root.join("cache"))
+                .env("XDG_CONFIG_HOME", root.join("config"))
+                .env("XDG_DATA_HOME", root.join("data"))
+                .env("XDG_STATE_HOME", root.join("state"))
+                .env("TMPDIR", root.join("tmp"))
+                .env("FORGEPLAN_MODEL_CACHE", root.join("models"))
+                .env("HF_HOME", root.join("hf"))
+                .env("HF_HUB_CACHE", root.join("models"))
+                .env("HF_HUB_OFFLINE", "1")
+                .env(TOKEN, token)
+                .env(MODE, mode)
+                .env(VECTOR_FIXTURE, if vectors { "1" } else { "0" })
+                .kill_on_drop(true);
+            command
+        }
+
+        async fn run_child(root: &Path, token: &str, mode: &str, vectors: bool, bound: Duration) {
+            let output = timeout(bound, child(root, token, mode, vectors).output())
+                .await
+                .unwrap_or_else(|_| panic!("V8 {mode} child timed out"))
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let done = format!("V8_DONE {token} {mode}");
+            assert!(
+                output.status.success() && stdout.lines().any(|line| line == done),
+                "V8 {mode} child exited {:?}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        async fn kill_at(root: &Path, token: &str, cut: &str, vectors: bool, bound: Duration) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut writer = child(root, token, "cut", vectors)
+                .env(CUT, cut)
+                .env(ENDPOINT, listener.local_addr().unwrap().to_string())
+                .spawn()
+                .unwrap();
+            let pid = writer.id().unwrap();
+            let (stream, peer) = timeout(bound, async {
+                tokio::select! {
+                    result = listener.accept() => result.unwrap(),
+                    status = writer.wait() => panic!("writer exited before V8 cut {cut}: {status:?}"),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("writer did not reach V8 cut {cut}"));
+            assert!(peer.ip().is_loopback());
+            let mut blocked = tokio::io::BufReader::new(stream);
+            let mut event = String::new();
+            timeout(Duration::from_secs(5), blocked.read_line(&mut event))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(event, format!("{token} {cut} {pid}\n"));
+            timeout(Duration::from_secs(10), writer.kill())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(writer.wait().await.unwrap().signal(), Some(libc::SIGKILL));
+            println!("\nV8_SIGKILL stage={cut} pid={pid} vectors={vectors}");
+        }
+
+        async fn seed(root: &Path, vectors: bool) {
+            let workspace = populated_v4_workspace_with_vector(root, false, vectors).await;
+            std::fs::create_dir(workspace.join("prds/nested")).unwrap();
+            for (path, slug, title, body, links) in [
+                (FLAT, "prd-v8-flat", "Flat alias", "Flat body.", ""),
+                (
+                    NESTED,
+                    "prd-v8-nested",
+                    "Nested alias",
+                    "Nested body with café.\n\nSecond paragraph.",
+                    "links:\n  - target: prd-v8-flat\n    relation: based_on\n",
+                ),
+            ] {
+                std::fs::write(
+                    workspace.join(path),
+                    format!(
+                        "---\nid: PRD-002\nkind: prd\nstatus: draft\nslug: {slug}\ntitle: {title}\n\
+                         depth: deep\nauthor: crash-fixture\ntags: [v8, migration]\n\
+                         valid_until: '2034-05-06'\ncreated_at: '{CREATED}'\n\
+                         updated_at: '2024-01-03T03:04:05Z'\n{links}---\n\n{body}\n"
+                    ),
+                )
+                .unwrap();
+            }
+            if vectors {
+                std::fs::write(
+                    workspace.join("config.yaml"),
+                    "embedding:\n  model: bge-m3\n  chunk_size: 2000\n",
+                )
+                .unwrap();
+            }
+            let lance = workspace.join("lance");
+            let db = lancedb::connect(lance.to_str().unwrap())
+                .execute()
+                .await
+                .unwrap();
+            db.create_table("change_log", vec![legacy_history_fixture()])
+                .execute()
+                .await
+                .unwrap();
+            create_legacy_fpf_spec_table(&lance).await;
+        }
+
+        async fn assert_selected_evidence(lance: &Path, v5: bool) {
+            let selected = resolve_legacy_table_names(lance).unwrap();
+            let (expected_table, expected_subject) = if v5 {
+                (IDENTITY_V5_EVIDENCE_TABLE, "prd-auth-system")
+            } else {
+                ("evidence", "PRD-001")
+            };
+            assert_eq!(selected.evidence, expected_table);
+            // Use the same selection and native table opener as LanceStore::open.
+            let table = crate::constellation::lance_tables::open_existing_native_table(
+                &lance.join(format!("{}.lance", selected.evidence)),
+                &selected.evidence,
+            )
+            .await
+            .unwrap();
+            let batches = crate::db::store::collect_batches(table.query().execute().await.unwrap())
+                .await
+                .unwrap();
+            let mut rows = batches
+                .iter()
+                .flat_map(|batch| (0..batch.num_rows()).map(move |row| batch.slice(row, 1)));
+            let expected = RecordBatch::try_new(
+                crate::db::schema::evidence_schema(),
+                vec![
+                    Arc::new(StringArray::from(vec!["EVID-001"])),
+                    Arc::new(StringArray::from(vec![expected_subject])),
+                    Arc::new(StringArray::from(vec!["test"])),
+                    Arc::new(StringArray::from(vec!["supports"])),
+                    Arc::new(arrow_array::Int32Array::from(vec![3])),
+                    Arc::new(StringArray::from(vec![Some("2030-01-01")])),
+                    Arc::new(StringArray::from(vec!["original evidence"])),
+                    Arc::new(StringArray::from(vec!["2020-01-02T00:00:00Z"])),
+                ],
+            )
+            .unwrap();
+            assert_eq!(rows.next(), Some(expected));
+            assert!(
+                rows.next().is_none(),
+                "{expected_table} has extra evidence rows"
+            );
+        }
+
+        async fn inspect(workspace: &Path, v5: bool, vectors: bool) {
+            let lance = workspace.join("lance");
+            let permit = acquire_workspace_read_lock(workspace).await.unwrap();
+            let store = LanceStore::open(workspace).await.unwrap();
+            assert_eq!(store.uses_identity_v5(), v5);
+            assert_selected_evidence(&lance, v5).await;
+            let history = store.get_change_log(&permit, None, None, 10).await.unwrap();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].artifact_id, "PRD-001");
+            assert_eq!(history[0].canonical_key, None);
+            assert_eq!(history[0].commit_hash.as_deref(), Some("abcdef0"));
+            assert!(store.has_fpf());
+            let mut expected_edges = vec![(
+                "prd-auth-system".to_string(),
+                "RFC-001".to_string(),
+                "informs".to_string(),
+            )];
+            let mut actual_edges = store.get_all_relations(&permit).await.unwrap();
+            actual_edges.sort();
+            let marker = read_identity_v5_marker(&lance).unwrap();
+            if !v5 {
+                assert_eq!(marker, None);
+                assert_eq!(actual_edges, expected_edges);
+                for (id, title) in [("PRD-001", "Auth"), ("RFC-001", "Wire")] {
+                    let row = store
+                        .legacy_record_by_display_id(&permit, id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(row.title, title);
+                    assert_eq!(
+                        row.embedding,
+                        vectors.then(|| vec![0.25; EMBEDDING_DIM as usize])
+                    );
+                }
+                assert!(
+                    store
+                        .legacy_record_by_display_id(&permit, "PRD-002")
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                return;
+            }
+
+            let source = read_identity_v5_source(workspace).await.unwrap();
+            let marker = marker.expect("V5 marker");
+            assert!(marker.completed);
+            assert_eq!(marker.version, 5);
+            assert_eq!(marker.document_count, 4);
+            assert_eq!(marker.source_digest, source.source_digest);
+            assert_eq!(marker.artifacts_table, IDENTITY_V5_ARTIFACTS_TABLE);
+            assert_eq!(marker.relations_table, IDENTITY_V5_RELATIONS_TABLE);
+            assert_eq!(marker.evidence_table, IDENTITY_V5_EVIDENCE_TABLE);
+            assert_eq!(marker.embeddings.is_some(), vectors);
+            assert_eq!(
+                marker.semantic,
+                Some(IdentityV5SemanticProtocol {
+                    protocol: 1,
+                    active_profile_digest: marker
+                        .embeddings
+                        .as_ref()
+                        .map(|profile| profile.profile_digest.clone()),
+                })
+            );
+
+            let alias_error = store.get_record(&permit, "PRD-002").await.unwrap_err();
+            match alias_error.downcast_ref::<ResolveError>() {
+                Some(ResolveError::Ambiguous { input, candidates }) => {
+                    assert_eq!(input, "PRD-002");
+                    let keys: Vec<_> = candidates
+                        .iter()
+                        .map(|candidate| candidate.canonical_key.as_str())
+                        .collect();
+                    assert_eq!(keys, ["prd-v8-flat", "prd-v8-nested"]);
+                }
+                other => panic!("expected both colliding keys, got {other:?}"),
+            }
+            expected_edges.push((
+                "prd-v8-nested".into(),
+                "prd-v8-flat".into(),
+                "based_on".into(),
+            ));
+            assert_eq!(actual_edges, expected_edges);
+
+            let db = lancedb::connect(lance.to_str().unwrap())
+                .execute()
+                .await
+                .unwrap();
+            assert_index_tables(&db, 3).await;
+            let original = table_rows(&db, "artifacts").await.unwrap();
+            let rows = table_rows(&db, IDENTITY_V5_ARTIFACTS_TABLE).await.unwrap();
+            assert_eq!(rows.len(), 4);
+            assert_eq!(
+                source
+                    .documents
+                    .iter()
+                    .map(|doc| doc.canonical_key.as_str())
+                    .collect::<Vec<_>>(),
+                ["RFC-001", "prd-auth-system", "prd-v8-flat", "prd-v8-nested"]
+            );
+            for doc in &source.documents {
+                let record = store
+                    .get_record(&permit, &doc.canonical_key)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(record.canonical_key, doc.canonical_key);
+                assert_eq!(record.id, doc.display_id);
+                assert_eq!(record.kind, doc.kind);
+                assert_eq!(record.status, doc.status);
+                assert_eq!(record.title, doc.title);
+                assert_eq!(record.body, doc.body);
+                assert_eq!(record.depth, doc.depth);
+                assert_eq!(record.author, doc.author);
+                assert_eq!(record.parent_epic, doc.parent_epic);
+                assert_eq!(record.valid_until, doc.valid_until);
+                assert_eq!(record.tags, doc.tags);
+                assert_eq!(record.body_hash, doc.body_hash);
+                let old = original
+                    .iter()
+                    .find(|row| required_string(row, "id").unwrap() == record.id);
+                if let Some(old) = old {
+                    let row = rows
+                        .iter()
+                        .find(|row| {
+                            required_string(row, "canonical_key").unwrap() == record.canonical_key
+                        })
+                        .unwrap();
+                    for field in old.schema().fields() {
+                        if field.name() != "embedding" || !vectors {
+                            assert_eq!(
+                                row.column_by_name(field.name()).unwrap().to_data(),
+                                old.column_by_name(field.name()).unwrap().to_data(),
+                                "{}: {}",
+                                doc.canonical_key,
+                                field.name()
+                            );
+                        }
+                    }
+                    assert_eq!(record.embedding.is_some(), vectors);
+                    if let Some(vector) = &record.embedding {
+                        assert!(
+                            vector.iter().any(|&value| value != 0.25),
+                            "legacy vector was copied"
+                        );
+                        let squared_norm = vector.iter().map(|value| value * value).sum::<f32>();
+                        assert!((squared_norm - 1.0).abs() < 1e-4);
+                    }
+                } else {
+                    assert_eq!(record.created_at, doc.created_at);
+                    assert_eq!(record.updated_at, doc.updated_at);
+                    assert_eq!(record.r_eff_score, 0.0);
+                    assert!(record.embedding.is_none());
+                }
+            }
+            verify_prepared_embeddings(&rows, marker.embeddings.as_ref()).unwrap();
+            if let Some(profile) = &marker.embeddings {
+                assert_eq!(profile.model, "bge-m3");
+                assert_eq!(profile.repository, "BAAI/bge-m3");
+                assert_eq!(profile.chunk_size, 2000);
+                assert_ne!(
+                    profile.vector_digests["prd-auth-system"],
+                    profile.vector_digests["RFC-001"]
+                );
+                validate_current_embedding_profile(workspace, profile).unwrap();
+            }
+
+            let relations = table_rows(&db, IDENTITY_V5_RELATIONS_TABLE).await.unwrap();
+            let historical = table_rows(&db, "relations").await.unwrap();
+            assert_eq!(historical.len(), 1);
+            let remapped = replace_string(&historical[0], "source_id", "prd-auth-system").unwrap();
+            let declared =
+                convert::relation_to_batch("prd-v8-nested", "prd-v8-flat", "based_on", CREATED)
+                    .unwrap();
+            assert_eq!(relations.len(), 2);
+            assert!(relations.contains(&remapped) && relations.contains(&declared));
+        }
+
+        async fn run_child_mode(token: &str) {
+            let root = std::env::current_dir().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(root.join(".v8-token")).unwrap(),
+                token
+            );
+            let workspace = root.join(".forgeplan");
+            let mode = std::env::var(MODE).unwrap();
+            let vectors = std::env::var(VECTOR_FIXTURE).unwrap() == "1";
+            match mode.as_str() {
+                "seed" => seed(&root, vectors).await,
+                "inspect-v4" | "inspect-v5" => {
+                    inspect(&workspace, mode == "inspect-v5", vectors).await;
+                }
+                "cut" | "publish" | "already-published" => {
+                    let lock = acquire_workspace_lock(&workspace).await.unwrap();
+                    if mode == "cut" {
+                        let stage = std::env::var(CUT).unwrap();
+                        assert!(STAGES.contains(&stage.as_str()));
+                        let endpoint: SocketAddr =
+                            std::env::var(ENDPOINT).unwrap().parse().unwrap();
+                        assert!(endpoint.ip().is_loopback());
+                        CRASH_CUT.with(|slot| {
+                            assert!(
+                                slot.set(Cut {
+                                    lance: workspace.join("lance"),
+                                    stage,
+                                    token: token.to_string(),
+                                    endpoint,
+                                })
+                                .is_ok()
+                            );
+                        });
+                    }
+                    let report = LanceStore::migrate_identity_v5(&workspace, &lock)
+                        .await
+                        .unwrap();
+                    assert_ne!(mode, "cut", "migration returned without a SIGKILL");
+                    assert!(report.published);
+                    assert_eq!(report.already_published, mode == "already-published");
+                    assert_eq!(report.document_count, 4);
+                    if !report.already_published {
+                        assert_eq!((report.relation_count, report.evidence_count), (2, 1));
+                        assert_eq!(
+                            report.ambiguous_aliases,
+                            [(
+                                "PRD-002".to_string(),
+                                vec![FLAT.to_string(), NESTED.to_string()]
+                            )]
+                        );
+                        assert!(report.unresolved_references.is_empty());
+                    }
+                }
+                _ => panic!("unknown V8 child mode: {mode}"),
+            }
+            // Libtest's pretty formatter may leave the test-name prefix on this line.
+            println!("\nV8_DONE {token} {mode}");
+        }
+
+        async fn assert_index_tables(db: &lancedb::connection::Connection, staged: usize) {
+            let mut expected = OLD.to_vec();
+            expected.extend_from_slice(&STAGES[..staged]);
+            expected.sort_unstable();
+            let mut actual = db.table_names().execute().await.unwrap();
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+
+        fn table_digests(lance: &Path, names: &[&str]) -> Vec<String> {
+            names
+                .iter()
+                .map(|name| {
+                    semantic_rebuild_tree_digest(&lance.join(format!("{name}.lance"))).unwrap()
+                })
+                .collect()
+        }
+
+        async fn crash_proof(cuts: &[&str], snapshot: Option<&Path>) {
+            let vectors = snapshot.is_some();
+            let bound = Duration::from_secs(if vectors { 300 } else { 60 });
+            for &cut in cuts {
+                let temp = TempDir::new().unwrap();
+                let root = temp.path().canonicalize().unwrap();
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+                for dir in [
+                    "home", "cache", "config", "data", "state", "tmp", "models", "hf",
+                ] {
+                    std::fs::create_dir(root.join(dir)).unwrap();
+                }
+                #[cfg(feature = "semantic-search")]
+                if let Some(snapshot) = snapshot {
+                    install_model(&root, snapshot);
+                }
+                let token = format!("{:032x}", rand::random::<u128>());
+                std::fs::write(root.join(".v8-token"), &token).unwrap();
+                run_child(&root, &token, "seed", vectors, bound).await;
+                let workspace = root.join(".forgeplan");
+                let lance = workspace.join("lance");
+                let marker_path = identity_v5_marker_path(&lance);
+                let markdown = read_identity_source_files(&workspace).await.unwrap();
+                let source = read_identity_v5_source(&workspace).await.unwrap();
+                assert_eq!(markdown.len(), 4);
+                let original = table_digests(&lance, &OLD);
+                kill_at(&root, &token, cut, vectors, bound).await;
+
+                let stage = STAGES.iter().position(|name| *name == cut).unwrap();
+                let after_marker = cut == "after_marker_publish";
+                let db = lancedb::connect(lance.to_str().unwrap())
+                    .execute()
+                    .await
+                    .unwrap();
+                let staged = (stage + 1).min(3);
+                assert_index_tables(&db, staged).await;
+                for (name, count) in STAGES[..staged].iter().zip([4, 2, 1]) {
+                    assert_eq!(
+                        table_rows(&db, name).await.unwrap().len(),
+                        count,
+                        "{cut}: {name}"
+                    );
+                }
+                drop(db);
+                let temp_markers: Vec<_> = std::fs::read_dir(&lance)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| {
+                        path.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with("IDENTITY_V5.json.")
+                    })
+                    .collect();
+                assert_eq!(temp_markers.len(), if stage >= 3 { 1 } else { 0 });
+                if let Some(path) = temp_markers.first() {
+                    let bytes = std::fs::read(path).unwrap();
+                    let staged_marker = decode_identity_v5_marker(&bytes, path).unwrap().unwrap();
+                    assert_eq!(staged_marker.source_digest, source.source_digest);
+                    assert_eq!(staged_marker.document_count, 4);
+                    assert_eq!(staged_marker.embeddings.is_some(), vectors);
+                    if after_marker {
+                        assert_eq!(std::fs::read(&marker_path).unwrap(), bytes);
+                    }
+                }
+                assert_eq!(table_digests(&lance, &OLD), original, "V4 after {cut}");
+                assert_eq!(
+                    read_identity_source_files(&workspace).await.unwrap(),
+                    markdown
+                );
+                let inspect_mode = if after_marker {
+                    "inspect-v5"
+                } else {
+                    "inspect-v4"
+                };
+                run_child(&root, &token, inspect_mode, vectors, bound).await;
+                if after_marker {
+                    let bytes = std::fs::read(&marker_path).unwrap();
+                    let inode = std::fs::metadata(&marker_path).unwrap().ino();
+                    let published = table_digests(&lance, &STAGES[..3]);
+                    run_child(&root, &token, "already-published", vectors, bound).await;
+                    assert_eq!(std::fs::read(&marker_path).unwrap(), bytes);
+                    assert_eq!(std::fs::metadata(&marker_path).unwrap().ino(), inode);
+                    assert_eq!(table_digests(&lance, &STAGES[..3]), published);
+                } else {
+                    run_child(&root, &token, "publish", vectors, bound).await;
+                    run_child(&root, &token, "inspect-v5", vectors, bound).await;
+                }
+                assert_eq!(
+                    table_digests(&lance, &OLD),
+                    original,
+                    "V4 after restart at {cut}"
+                );
+                assert_eq!(
+                    read_identity_source_files(&workspace).await.unwrap(),
+                    markdown
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn v8_legacy_migration_sigkill() {
+            if let Some(token) = std::env::var_os(TOKEN) {
+                run_child_mode(token.to_str().expect("UTF-8 V8 parent token")).await;
+                return;
+            }
+
+            crash_proof(&STAGES, None).await;
+            let Some(snapshot) = std::env::var_os("FORGEPLAN_V8_REAL_MODEL_SNAPSHOT") else {
+                println!("\nV8_REAL_VECTORS NOT_RUN: no approved model snapshot supplied");
+                return;
+            };
+            #[cfg(feature = "semantic-search")]
+            {
+                crash_proof(&STAGES[3..], Some(Path::new(&snapshot))).await;
+                println!("\nV8_REAL_VECTORS PASS");
+            }
+            #[cfg(not(feature = "semantic-search"))]
+            {
+                let _ = snapshot;
+                panic!("V8_REAL_VECTORS NOT_RUN: build requires --features semantic-search");
+            }
+        }
+
+        #[cfg(feature = "semantic-search")]
+        fn install_model(root: &Path, snapshot: &Path) {
+            assert!(
+                snapshot.is_absolute() && snapshot.is_dir(),
+                "NOT_RUN: expected an absolute BAAI/bge-m3 snapshot directory"
+            );
+            let revision = snapshot.file_name().expect("BGE-M3 snapshot revision");
+            let private = root
+                .join("models/models--BAAI--bge-m3/snapshots")
+                .join(revision);
+            std::fs::create_dir_all(private.join("onnx")).unwrap();
+            // The real inference path is cache-only. Borrow only the approved
+            // snapshot's files rather than copying the multi-gigabyte weights.
+            for file in crate::embed::tract_engine::REQUIRED_FILES {
+                let source = snapshot.join(file);
+                assert!(
+                    source.is_file(),
+                    "NOT_RUN: missing BGE-M3 snapshot file {file}"
+                );
+                std::os::unix::fs::symlink(source.canonicalize().unwrap(), private.join(file))
+                    .unwrap();
+            }
+        }
+    }
+
     async fn populated_v4_workspace(root: &Path, orphan: bool) -> PathBuf {
         populated_v4_workspace_with_vector(root, orphan, false).await
     }
@@ -5856,19 +9386,12 @@ mod tests {
         ws
     }
 
-    #[tokio::test]
-    async fn v4_history_survives_upgrade_and_accepts_canonical_append() {
-        let tmp = TempDir::new().unwrap();
-        let ws = populated_v4_workspace(tmp.path(), false).await;
-        let db = lancedb::connect(ws.join("lance").to_str().unwrap())
-            .execute()
-            .await
-            .unwrap();
+    fn legacy_history_fixture() -> RecordBatch {
         let modern = super::super::schema::change_log_schema();
         let v4 = Arc::new(Schema::new(
             modern.fields().iter().take(8).cloned().collect::<Vec<_>>(),
         ));
-        let old_event = RecordBatch::try_new(
+        RecordBatch::try_new(
             v4,
             vec![
                 Arc::new(StringArray::from(vec!["2020-01-01T00:00:00Z"])),
@@ -5881,8 +9404,18 @@ mod tests {
                 Arc::new(StringArray::from(vec![Some("abcdef0")])),
             ],
         )
-        .unwrap();
-        db.create_table("change_log", vec![old_event])
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn v4_history_survives_upgrade_and_accepts_canonical_append() {
+        let tmp = TempDir::new().unwrap();
+        let ws = populated_v4_workspace(tmp.path(), false).await;
+        let db = lancedb::connect(ws.join("lance").to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        db.create_table("change_log", vec![legacy_history_fixture()])
             .execute()
             .await
             .unwrap();
@@ -6504,7 +10037,7 @@ mod tests {
             .unwrap();
         drop(store);
         drop(guard);
-        crate::db::store::LanceStore::drain_identity_semantic_backlog(&ws)
+        crate::db::store::test_v5_automatic_reconcile(&ws)
             .await
             .unwrap();
         let store = crate::db::store::LanceStore::open(&ws).await.unwrap();
@@ -6528,7 +10061,7 @@ mod tests {
             .await
             .unwrap();
         drop(guard);
-        crate::db::store::LanceStore::drain_identity_semantic_backlog(&ws)
+        crate::db::store::test_v5_automatic_reconcile(&ws)
             .await
             .unwrap();
         let fresh = crate::db::store::LanceStore::open(&ws).await.unwrap();
@@ -6543,11 +10076,27 @@ mod tests {
         assert!(record.body.contains("dolphin signal"));
         assert_eq!(record.embedding.as_ref().unwrap()[1], 1.0);
         assert_ne!(record.embedding.as_ref().unwrap(), &old);
-        let hits = fresh.vector_search(&permit, "dolphin", 1).await.unwrap();
+        drop(permit);
+        let grant = crate::db::store::semantic_test_grant(&ws).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let hits = fresh
+            .vector_search(&grant.authorized, "dolphin", 1, deadline)
+            .await
+            .unwrap();
         assert_eq!(hits[0].record.canonical_key, "prd-auth-system");
         assert!(hits[0].record.body.contains("dolphin signal"));
         drop(backend_guard);
-        assert!(fresh.vector_search(&permit, "dolphin", 1).await.is_err());
+        assert!(
+            fresh
+                .vector_search(
+                    &grant.authorized,
+                    "dolphin",
+                    1,
+                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                )
+                .await
+                .is_err()
+        );
     }
 
     #[cfg(feature = "semantic-search")]
@@ -7160,7 +10709,7 @@ mod tests {
         drop(store);
         drop(lock);
 
-        crate::db::store::LanceStore::drain_identity_semantic_backlog(&ws)
+        crate::db::store::test_v5_automatic_reconcile(&ws)
             .await
             .unwrap();
         let lock = crate::workspace::lock::acquire_workspace_read_lock(&ws)
@@ -7217,7 +10766,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn repeated_edges_do_not_hide_an_unattributable_index_edge() {
+    async fn automatic_reconcile_removes_noncanonical_relation_rows() {
         let tmp = TempDir::new().unwrap();
         let ws = populated_v4_workspace(tmp.path(), false).await;
         let lock = crate::workspace::lock::acquire_workspace_lock(&ws)
@@ -7231,7 +10780,7 @@ mod tests {
             .await
             .unwrap();
         let rogue = crate::db::convert::relation_to_batch(
-            "prd-auth-system",
+            "nonexistent-canonical-source",
             "RFC-001",
             "based_on",
             "2020-01-01T00:00:00Z",
@@ -7245,45 +10794,102 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        let before = table_rows(&db, IDENTITY_V5_RELATIONS_TABLE).await.unwrap();
-        let before_artifacts = table_rows(&db, IDENTITY_V5_ARTIFACTS_TABLE).await.unwrap();
-        let before_evidence = table_rows(&db, IDENTITY_V5_EVIDENCE_TABLE).await.unwrap();
-        drop(_store);
-        drop(lock);
-        let error = crate::db::store::LanceStore::drain_identity_semantic_backlog(&ws)
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("differs from canonical source"),
-            "{error}"
-        );
-        let after = table_rows(&db, IDENTITY_V5_RELATIONS_TABLE).await.unwrap();
-        assert_eq!(before.len(), after.len());
-        for (before, after) in before.iter().zip(&after) {
-            assert!(
-                before
-                    .columns()
-                    .iter()
-                    .zip(after.columns())
-                    .all(|(a, b)| a.to_data() == b.to_data())
-            );
-        }
-        for (before, table) in [
-            (before_artifacts, IDENTITY_V5_ARTIFACTS_TABLE),
-            (before_evidence, IDENTITY_V5_EVIDENCE_TABLE),
-        ] {
-            let after = table_rows(&db, table).await.unwrap();
-            assert_eq!(before.len(), after.len());
-            for (before, after) in before.iter().zip(&after) {
-                assert!(
-                    before
-                        .columns()
-                        .iter()
-                        .zip(after.columns())
-                        .all(|(a, b)| a.to_data() == b.to_data())
-                );
+        let source = read_identity_v5_source(&ws).await.unwrap();
+        let candidates = identity_v5_candidates(&source);
+        let mut expected = std::collections::BTreeSet::new();
+        for document in &source.documents {
+            for (target, relation) in &document.links {
+                expected.insert((
+                    document.canonical_key.clone(),
+                    resolve_reference(&candidates, target).unwrap(),
+                    relation.clone(),
+                ));
             }
         }
+        drop(_store);
+        drop(lock);
+        crate::db::store::test_v5_automatic_reconcile(&ws)
+            .await
+            .unwrap();
+        let after = table_rows(&db, IDENTITY_V5_RELATIONS_TABLE).await.unwrap();
+        let mut observed = std::collections::BTreeSet::new();
+        for batch in &after {
+            for row in 0..batch.num_rows() {
+                let value = |name: &str| {
+                    batch
+                        .column_by_name(name)
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .value(row)
+                        .to_owned()
+                };
+                observed.insert((
+                    value("source_id"),
+                    value("target_id"),
+                    value("relation_type"),
+                ));
+            }
+        }
+        assert_eq!(observed, expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_intent_refuses_omitted_indexed_field_drift() {
+        let tmp = TempDir::new().unwrap();
+        let ws = populated_v4_workspace(tmp.path(), false).await;
+        let lock = crate::workspace::lock::acquire_workspace_lock(&ws)
+            .await
+            .unwrap();
+        let store = crate::db::store::LanceStore::open_for_write(&ws, &lock)
+            .await
+            .unwrap();
+        let path = ws.join("rfcs/RFC-001-wire.md");
+        begin_identity_delete_intent(&ws, &lock, "RFC-001", &path)
+            .await
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let db = lancedb::connect(ws.join("lance").to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let table = db
+            .open_table(IDENTITY_V5_ARTIFACTS_TABLE)
+            .execute()
+            .await
+            .unwrap();
+        table
+            .update()
+            .only_if("canonical_key = 'RFC-001'")
+            .column("parent_epic", "'EPIC-999'")
+            .execute()
+            .await
+            .unwrap();
+        let intent_path = std::fs::read_dir(identity_delete_intent_root(&ws))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let intent_before = std::fs::read(&intent_path).unwrap();
+        assert!(
+            require_identity_delete_intent(&ws, &lock, "RFC-001")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("published before-image")
+        );
+        assert!(!path.exists());
+        let rows = table_rows(&db, IDENTITY_V5_ARTIFACTS_TABLE).await.unwrap();
+        let row = rows
+            .iter()
+            .find(|row| required_string(row, "canonical_key").unwrap() == "RFC-001")
+            .unwrap();
+        assert_eq!(required_string(row, "parent_epic").unwrap(), "EPIC-999");
+        assert_eq!(std::fs::read(&intent_path).unwrap(), intent_before);
+        drop(store);
     }
 
     #[cfg(unix)]
@@ -7327,7 +10933,7 @@ mod tests {
         );
         drop(store);
         drop(lock);
-        crate::db::store::LanceStore::drain_identity_semantic_backlog(&ws)
+        crate::db::store::test_v5_automatic_reconcile(&ws)
             .await
             .unwrap();
         let lock = crate::workspace::lock::acquire_workspace_read_lock(&ws)
@@ -7376,6 +10982,7 @@ mod tests {
         for stage in [
             SourceReconcilePrepareStage::RowsPrepared,
             SourceReconcilePrepareStage::Staged,
+            SourceReconcilePrepareStage::BeforePublication,
         ] {
             let tmp = TempDir::new().unwrap();
             let ws = crate::workspace::init_workspace(tmp.path(), "prepare-refusal").unwrap();
@@ -7410,7 +11017,7 @@ mod tests {
             .unwrap();
             drop(store);
             drop(guard);
-            crate::db::store::LanceStore::reconcile_identity_v5_source(&ws)
+            crate::db::store::test_v5_explicit_reconcile(&ws)
                 .await
                 .unwrap();
             let guard = crate::workspace::lock::acquire_workspace_lock(&ws)
@@ -7440,7 +11047,7 @@ mod tests {
             });
             drop(guard);
 
-            crate::db::store::LanceStore::reconcile_identity_v5_source(&ws)
+            crate::db::store::test_v5_explicit_reconcile(&ws)
                 .await
                 .unwrap_err();
             assert_eq!(std::fs::read_to_string(&live).unwrap(), edited);
@@ -7481,7 +11088,7 @@ mod tests {
             drop(store);
             drop(permit);
 
-            crate::db::store::LanceStore::reconcile_identity_v5_source(&ws)
+            crate::db::store::test_v5_explicit_reconcile(&ws)
                 .await
                 .unwrap();
             assert!(!has_identity_delete_intents(&ws).unwrap());
@@ -7515,6 +11122,524 @@ mod tests {
             );
         }
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_intent_bearing_rebuild_restoration_preserves_prior_intents() {
+        use crate::constellation::{
+            facade::MaintainCapability, publisher::RootedIndexPublisher,
+            source_root::OpenedSourceRoot,
+        };
+        use std::time::{Duration, Instant};
+        for old_manifest in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let ws = crate::workspace::init_workspace(tmp.path(), "stale-reconcile").unwrap();
+            let lock = crate::workspace::lock::acquire_workspace_lock(&ws)
+                .await
+                .unwrap();
+            let store = crate::db::store::LanceStore::init_new(&ws, &lock)
+                .await
+                .unwrap();
+            let note_dir = ws.join("notes");
+            std::fs::create_dir_all(&note_dir).unwrap();
+            let document = |id: &str, key: &str| {
+                format!(
+                    "---\nid: {id}\nslug: {key}\nkind: note\nstatus: draft\ntitle: {key}\ndepth: tactical\n---\n\n{key} body.\n"
+                )
+            };
+            let live = note_dir.join("live.md");
+            let abandoned = note_dir.join("abandoned.md");
+            let prior = note_dir.join("prior.md");
+            let abandoned_second = note_dir.join("abandoned-second.md");
+            std::fs::write(&live, document("NOTE-001", "note-live")).unwrap();
+            std::fs::write(&abandoned, document("NOTE-002", "note-abandoned")).unwrap();
+            std::fs::write(
+                &abandoned_second,
+                document("NOTE-004", "note-abandoned-second"),
+            )
+            .unwrap();
+            std::fs::write(&prior, document("NOTE-003", "note-prior")).unwrap();
+            drop(store);
+            run_identity_v5_migration(&ws, &lock).await.unwrap();
+            drop(lock);
+            crate::db::store::test_v5_explicit_reconcile(&ws)
+                .await
+                .unwrap();
+            let lock = crate::workspace::lock::acquire_workspace_lock(&ws)
+                .await
+                .unwrap();
+            let store = crate::db::store::LanceStore::open_for_write(&ws, &lock)
+                .await
+                .unwrap();
+            let abandoned_before = store
+                .get_record(&lock, "note-abandoned")
+                .await
+                .unwrap()
+                .unwrap();
+            let abandoned_second_before = store
+                .get_record(&lock, "note-abandoned-second")
+                .await
+                .unwrap()
+                .unwrap();
+            begin_identity_delete_intent(&ws, &lock, "note-prior", &prior)
+                .await
+                .unwrap();
+            std::fs::remove_file(&abandoned_second).unwrap();
+            std::fs::remove_file(&prior).unwrap();
+            std::fs::remove_file(&abandoned).unwrap();
+            let prior_intent = read_identity_delete_intents(&ws)
+                .unwrap()
+                .into_iter()
+                .find(|(_, intent)| intent.canonical_key == "note-prior")
+                .unwrap();
+            let prior_bytes = std::fs::read(&prior_intent.0).unwrap();
+            drop(store);
+            drop(lock);
+
+            let mut budget = crate::constellation::capture::CaptureBudget::default();
+            let root = OpenedSourceRoot::open_registered(&ws, &mut budget).unwrap();
+            let capability = MaintainCapability::from_opened_root(ws.clone(), root).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let owner = RootedIndexPublisher::acquire(
+                capability.opened_root().unwrap(),
+                &ws,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+                .await
+                .unwrap();
+            let control = crate::constellation::runtime::DrainControl::never();
+            let transaction = prepare_legacy_semantic_rebuild_rooted(
+                &capability,
+                None,
+                &owner,
+                &guard,
+                RootedReconcileMode::Explicit,
+                deadline,
+                &control,
+            )
+            .await
+            .unwrap();
+            if old_manifest {
+                let manifest_path = legacy_semantic_rebuild_root(&ws)
+                    .join(&transaction)
+                    .join("manifest.json");
+                let mut manifest: LegacySemanticRebuildManifest =
+                    serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+                manifest.created_intent_digests = None;
+                manifest.digest = rebuild_manifest_digest(&manifest).unwrap();
+                std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            }
+            drop(guard);
+            drop(owner);
+
+            std::fs::write(&abandoned, document("NOTE-002", "note-abandoned")).unwrap();
+            std::fs::write(
+                &abandoned_second,
+                document("NOTE-004", "note-abandoned-second"),
+            )
+            .unwrap();
+            let owner = RootedIndexPublisher::acquire(
+                capability.opened_root().unwrap(),
+                &ws,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+                .await
+                .unwrap();
+            if !old_manifest {
+                for cut in [Some(1), Some(1), None] {
+                    SOURCE_RECONCILE_CLEANUP_CUT.with(|slot| {
+                        *slot.borrow_mut() = Some((ws.clone(), cut));
+                    });
+                    assert!(
+                        resume_legacy_semantic_rebuild_rooted(
+                            &capability,
+                            None,
+                            &owner,
+                            &guard,
+                            &transaction,
+                            deadline,
+                            &control,
+                        )
+                        .await
+                        .is_err()
+                    );
+                    assert_eq!(
+                        pending_legacy_semantic_rebuild_rooted(&guard.index_dir().unwrap())
+                            .unwrap()
+                            .as_deref(),
+                        Some(transaction.as_str())
+                    );
+                    assert_eq!(std::fs::read(&prior_intent.0).unwrap(), prior_bytes);
+                }
+            }
+            assert!(
+                !resume_legacy_semantic_rebuild_rooted(
+                    &capability,
+                    None,
+                    &owner,
+                    &guard,
+                    &transaction,
+                    deadline,
+                    &control,
+                )
+                .await
+                .unwrap()
+            );
+            assert!(
+                pending_legacy_semantic_rebuild_rooted(&guard.index_dir().unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(std::fs::read(&prior_intent.0).unwrap(), prior_bytes);
+            let remaining_intents = read_identity_delete_intents(&ws).unwrap();
+            assert_eq!(remaining_intents.len(), if old_manifest { 3 } else { 1 });
+            assert!(
+                remaining_intents
+                    .iter()
+                    .any(|(_, intent)| intent.canonical_key == "note-prior")
+            );
+            if old_manifest {
+                assert!(
+                    remaining_intents
+                        .iter()
+                        .any(|(_, intent)| intent.canonical_key == "note-abandoned")
+                );
+            }
+            drop(guard);
+            drop(owner);
+            let read = crate::workspace::lock::acquire_workspace_read_lock(&ws)
+                .await
+                .unwrap();
+            let store = crate::db::store::LanceStore::open(&ws).await.unwrap();
+            for (key, before) in [
+                ("note-abandoned", abandoned_before),
+                ("note-abandoned-second", abandoned_second_before),
+            ] {
+                let after = store.get_record(&read, key).await.unwrap().unwrap();
+                assert_eq!(after.title, before.title);
+                assert_eq!(after.body, before.body);
+            }
+            drop(store);
+            drop(read);
+
+            crate::db::store::test_v5_explicit_reconcile(&ws)
+                .await
+                .unwrap();
+            let read = crate::workspace::lock::acquire_workspace_read_lock(&ws)
+                .await
+                .unwrap();
+            let store = crate::db::store::LanceStore::open(&ws).await.unwrap();
+            assert!(
+                store
+                    .get_record(&read, "note-abandoned")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                store
+                    .get_record(&read, "note-abandoned-second")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                store
+                    .get_record(&read, "note-prior")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!has_identity_delete_intents(&ws).unwrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn equal_marker_recovers_after_last_published_intent_unlink() {
+        use crate::constellation::{
+            facade::MaintainCapability, publisher::RootedIndexPublisher,
+            source_root::OpenedSourceRoot,
+        };
+        use std::time::{Duration, Instant};
+
+        let tmp = TempDir::new().unwrap();
+        let ws = crate::workspace::init_workspace(tmp.path(), "equal-marker-recovery").unwrap();
+        let lock = crate::workspace::lock::acquire_workspace_lock(&ws)
+            .await
+            .unwrap();
+        let store = crate::db::store::LanceStore::init_new(&ws, &lock)
+            .await
+            .unwrap();
+        let note_dir = ws.join("notes");
+        std::fs::create_dir_all(&note_dir).unwrap();
+        let document = |id: &str, key: &str| {
+            format!(
+                "---\nid: {id}\nslug: {key}\nkind: note\nstatus: draft\ntitle: {key}\ndepth: tactical\n---\n\n{key} body.\n"
+            )
+        };
+        let abandoned = note_dir.join("abandoned.md");
+        let sibling = note_dir.join("sibling.md");
+        let original = document("NOTE-001", "note-abandoned").into_bytes();
+        std::fs::write(&abandoned, &original).unwrap();
+        std::fs::write(&sibling, document("NOTE-002", "note-sibling")).unwrap();
+        drop(store);
+        run_identity_v5_migration(&ws, &lock).await.unwrap();
+        drop(lock);
+        let mut config = crate::workspace::load_config(&ws).unwrap();
+        config.embedding = Some(crate::config::types::EmbeddingConfig {
+            model: "forgeplan-test".into(),
+            ..Default::default()
+        });
+        std::fs::write(
+            ws.join("config.yaml"),
+            serde_yaml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let _backend = crate::db::store::install_semantic_backend_for_test(
+            &ws,
+            Arc::new(|_| Ok(vec![0.5; EMBEDDING_DIM as usize])),
+        )
+        .unwrap();
+        let mut budget = crate::constellation::capture::CaptureBudget::default();
+        let root = OpenedSourceRoot::open_registered(&ws, &mut budget).unwrap();
+        let capability = MaintainCapability::from_opened_root(ws.clone(), root).unwrap();
+        crate::db::store::LanceStore::reconcile_identity_v5_source(
+            &capability,
+            None,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let vector = vec![0.25; EMBEDDING_DIM as usize];
+        let seed_lock = crate::workspace::lock::acquire_workspace_lock(&ws)
+            .await
+            .unwrap();
+        let seed_store = crate::db::store::LanceStore::open_for_write(&ws, &seed_lock)
+            .await
+            .unwrap();
+        seed_store
+            .seed_semantic_vector_for_test(&seed_lock, "note-abandoned", &vector)
+            .await
+            .unwrap();
+        drop(seed_store);
+        drop(seed_lock);
+
+        let read = crate::workspace::lock::acquire_workspace_read_lock(&ws)
+            .await
+            .unwrap();
+        let store = crate::db::store::LanceStore::open(&ws).await.unwrap();
+        let before_abandoned_record = store
+            .get_record(&read, "note-abandoned")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            before_abandoned_record.embedding.as_deref(),
+            Some(vector.as_slice())
+        );
+        let before_abandoned = serde_json::to_vec(&before_abandoned_record).unwrap();
+        let before_sibling_record = store
+            .get_record(&read, "note-sibling")
+            .await
+            .unwrap()
+            .unwrap();
+        let before_sibling = serde_json::to_vec(&before_sibling_record).unwrap();
+        drop(store);
+        drop(read);
+        let marker_path = ws.join("lance").join(IDENTITY_V5_MARKER_FILE);
+        let original_marker = std::fs::read(&marker_path).unwrap();
+
+        std::fs::remove_file(&abandoned).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let owner = RootedIndexPublisher::acquire(
+            capability.opened_root().unwrap(),
+            &ws,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+            .await
+            .unwrap();
+        let before_preimages = {
+            let writer = owner.open_legacy_writer(&guard).await.unwrap();
+            table_rows(
+                writer.connection(&guard).unwrap(),
+                IDENTITY_V5_ARTIFACTS_TABLE,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    required_string(&row, "canonical_key").unwrap(),
+                    identity_v5_artifact_preimage(&row).unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let control = crate::constellation::runtime::DrainControl::never();
+        let transaction = prepare_legacy_semantic_rebuild_rooted(
+            &capability,
+            None,
+            &owner,
+            &guard,
+            RootedReconcileMode::Explicit,
+            deadline,
+            &control,
+        )
+        .await
+        .unwrap();
+        let intents = read_identity_delete_intents(&ws).unwrap();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].1.canonical_key, "note-abandoned");
+        let manifest_path = legacy_semantic_rebuild_root(&ws)
+            .join(&transaction)
+            .join("manifest.json");
+        let mut old_manifest: LegacySemanticRebuildManifest =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        old_manifest.created_intent_digests = None;
+        old_manifest.digest = rebuild_manifest_digest(&old_manifest).unwrap();
+        std::fs::write(&manifest_path, serde_json::to_vec(&old_manifest).unwrap()).unwrap();
+        drop(guard);
+        drop(owner);
+
+        std::fs::write(&abandoned, &original).unwrap();
+        SOURCE_RECONCILE_CLEANUP_CUT.with(|slot| {
+            *slot.borrow_mut() = Some((ws.clone(), Some(1)));
+        });
+        assert!(
+            crate::db::store::LanceStore::reconcile_identity_v5_source(
+                &capability,
+                None,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&abandoned).unwrap(), original);
+        assert_eq!(std::fs::read(&marker_path).unwrap(), original_marker);
+        assert!(read_identity_delete_intents(&ws).unwrap().is_empty());
+
+        let owner = RootedIndexPublisher::acquire(
+            capability.opened_root().unwrap(),
+            &ws,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(
+            &owner,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let pending = pending_legacy_semantic_rebuild_rooted(&guard.index_dir().unwrap())
+            .unwrap()
+            .unwrap();
+        let pending_manifest: LegacySemanticRebuildManifest = serde_json::from_slice(
+            &std::fs::read(
+                legacy_semantic_rebuild_root(&ws)
+                    .join(&pending)
+                    .join("manifest.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            pending_manifest.created_intent_digests.as_deref(),
+            Some(&[][..])
+        );
+        assert_eq!(
+            serde_json::to_vec_pretty(&pending_manifest.new_marker).unwrap(),
+            original_marker
+        );
+        let interrupted_preimages = {
+            let writer = owner.open_legacy_writer(&guard).await.unwrap();
+            table_rows(
+                writer.connection(&guard).unwrap(),
+                IDENTITY_V5_ARTIFACTS_TABLE,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    required_string(&row, "canonical_key").unwrap(),
+                    identity_v5_artifact_preimage(&row).unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(interrupted_preimages, before_preimages);
+        drop(guard);
+        drop(owner);
+
+        assert!(
+            crate::workspace::lock::acquire_workspace_read_lock(&ws)
+                .await
+                .is_err()
+        );
+
+        crate::db::store::LanceStore::reconcile_identity_v5_source(
+            &capability,
+            None,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&abandoned).unwrap(), original);
+        assert_eq!(std::fs::read(&marker_path).unwrap(), original_marker);
+        assert!(read_identity_delete_intents(&ws).unwrap().is_empty());
+        let read = crate::workspace::lock::acquire_workspace_read_lock(&ws)
+            .await
+            .unwrap();
+        let store = crate::db::store::LanceStore::open(&ws).await.unwrap();
+        assert_eq!(
+            serde_json::to_vec(
+                &store
+                    .get_record(&read, "note-abandoned")
+                    .await
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap(),
+            before_abandoned
+        );
+        assert_eq!(
+            serde_json::to_vec(
+                &store
+                    .get_record(&read, "note-sibling")
+                    .await
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap(),
+            before_sibling
+        );
+        drop(store);
+        drop(read);
+
+        let owner = RootedIndexPublisher::acquire(
+            capability.opened_root().unwrap(),
+            &ws,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(
+            &owner,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert!(
+            pending_legacy_semantic_rebuild_rooted(&guard.index_dir().unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -7533,7 +11658,7 @@ mod tests {
         let original = std::fs::read(&prd).unwrap();
         std::fs::remove_file(&prd).unwrap();
 
-        let error = crate::db::store::LanceStore::reconcile_identity_v5_source(&ws)
+        let error = crate::db::store::test_v5_explicit_reconcile(&ws)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("cannot map evidence"), "{error}");
@@ -7541,7 +11666,7 @@ mod tests {
 
         std::fs::write(&prd, original).unwrap();
         assert!(
-            crate::db::store::LanceStore::reconcile_identity_v5_source(&ws)
+            crate::db::store::test_v5_explicit_reconcile(&ws)
                 .await
                 .unwrap()
                 .is_empty()
@@ -7568,7 +11693,7 @@ mod tests {
         drop(guard);
 
         assert!(
-            crate::db::store::LanceStore::reconcile_identity_v5_source(&ws)
+            crate::db::store::test_v5_explicit_reconcile(&ws)
                 .await
                 .unwrap()
                 .is_empty()
@@ -7683,6 +11808,13 @@ mod tests {
         let store = crate::db::store::LanceStore::open_for_write(&ws, &lock)
             .await
             .unwrap();
+        drop(store);
+        run_identity_v5_migration(&ws, &lock).await.unwrap();
+        let store = crate::db::store::LanceStore::open_for_write(&ws, &lock)
+            .await
+            .unwrap();
+        let before = store.get_record(&lock, "RFC-001").await.unwrap().unwrap();
+        assert!(!has_identity_delete_intents(&ws).unwrap());
         tokio::fs::remove_file(ws.join("rfcs/RFC-001-wire.md"))
             .await
             .unwrap();
@@ -7694,15 +11826,21 @@ mod tests {
         drop(store);
         drop(lock);
         assert!(
-            crate::db::store::LanceStore::drain_identity_semantic_backlog(&ws)
+            crate::db::store::test_v5_automatic_reconcile(&ws)
                 .await
                 .is_err()
         );
+        assert!(!has_identity_delete_intents(&ws).unwrap());
         let lock = crate::workspace::lock::acquire_workspace_read_lock(&ws)
             .await
             .unwrap();
         let store = crate::db::store::LanceStore::open(&ws).await.unwrap();
-        assert!(store.get_record(&lock, "RFC-001").await.unwrap().is_some());
+        let after = store.get_record(&lock, "RFC-001").await.unwrap().unwrap();
+        assert_eq!(after.canonical_key, before.canonical_key);
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.kind, before.kind);
+        assert_eq!(after.title, before.title);
+        assert_eq!(after.body, before.body);
     }
 
     #[cfg(unix)]
@@ -7762,7 +11900,7 @@ mod tests {
                 }
             }
             drop(owner);
-            crate::db::store::LanceStore::drain_identity_semantic_backlog(&ws)
+            crate::db::store::test_v5_automatic_reconcile(&ws)
                 .await
                 .unwrap();
             let read = crate::workspace::lock::acquire_workspace_read_lock(&ws)
@@ -7789,6 +11927,314 @@ mod tests {
                     .all(|(a, b)| a.to_data() == b.to_data())
             );
         }
+    }
+
+    /// The retained 0.39.0 reader and writer are the oracle: they record the
+    /// complete source set, nested Markdown included. The rooted reader has
+    /// to reconstruct exactly that set, so an unchanged nested document
+    /// matches at the pre-swap cut and at a partial swap instead of being
+    /// archived as confirmed source drift.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nested_source_swap_window_recovers_with_the_old_writer() {
+        for cut in [0, 3] {
+            let tmp = TempDir::new().unwrap();
+            let ws = populated_v4_workspace(tmp.path(), false).await;
+            let lock = crate::workspace::lock::acquire_workspace_lock(&ws)
+                .await
+                .unwrap();
+            let old = crate::db::store::LanceStore::open_for_write(&ws, &lock)
+                .await
+                .unwrap();
+            let db = lancedb::connect(ws.join("lance").to_str().unwrap())
+                .execute()
+                .await
+                .unwrap();
+            let before = table_rows(&db, IDENTITY_V5_EVIDENCE_TABLE).await.unwrap();
+            let nested = ws.join("prds/nested");
+            let deep = nested.join(["d"; 65].join("/"));
+            tokio::fs::create_dir_all(&deep).await.unwrap();
+            tokio::fs::write(
+                deep.join("PRD-003-nested.md"),
+                "---\nid: PRD-003\nkind: prd\nstatus: draft\ntitle: Nested\nslug: prd-nested\nlinks: null\n---\n\nNested content.\n",
+            )
+            .await
+            .unwrap();
+            tokio::fs::write(
+                nested.join(".md"),
+                "---\nid: PRD-004\nkind: prd\nstatus: draft\ntitle: Decoy\nslug: prd-decoy\n---\n",
+            )
+            .await
+            .unwrap();
+            let ignored = nested.join("ignored");
+            std::fs::write(&ignored, b"not a Markdown candidate").unwrap();
+            let relative = deep.join("PRD-003-nested.md");
+            let relative = relative.strip_prefix(&ws).unwrap().to_str().unwrap();
+            if cut == 3 {
+                // The explicit old writer creates a real delete receipt and
+                // records it in this transaction before any table swap.
+                std::fs::remove_file(ws.join("rfcs/RFC-001-wire.md")).unwrap();
+            }
+            let source = read_identity_v5_source(&ws).await.unwrap();
+            assert!(
+                source
+                    .documents
+                    .iter()
+                    .any(|document| document.relative_path == relative && document.links.is_empty())
+            );
+            assert!(
+                !source
+                    .documents
+                    .iter()
+                    .any(|document| document.relative_path == "prds/nested/.md")
+            );
+            let transaction = if cut == 3 {
+                prepare_identity_source_reconcile(&ws, &lock, &db, &source)
+                    .await
+                    .unwrap()
+                    .0
+            } else {
+                prepare_legacy_semantic_rebuild(&ws, &lock, &db, &source)
+                    .await
+                    .unwrap()
+            };
+            drop(lock);
+            assert!(
+                crate::workspace::lock::acquire_workspace_lock(&ws)
+                    .await
+                    .is_err()
+            );
+            let owner =
+                crate::workspace::lock::acquire_legacy_semantic_rebuild_lock(&ws, &transaction)
+                    .await
+                    .unwrap();
+            let dir = legacy_semantic_rebuild_root(&ws).join(&transaction);
+            let names = [
+                IDENTITY_V5_ARTIFACTS_TABLE,
+                IDENTITY_V5_RELATIONS_TABLE,
+                IDENTITY_V5_EVIDENCE_TABLE,
+            ];
+            for (step, name) in names.iter().enumerate() {
+                let filename = format!("{name}.lance");
+                if step * 2 < cut {
+                    std::fs::rename(
+                        ws.join("lance").join(&filename),
+                        dir.join("backup").join(&filename),
+                    )
+                    .unwrap();
+                }
+                if step * 2 + 1 < cut {
+                    std::fs::rename(
+                        dir.join("staged").join(&filename),
+                        ws.join("lance").join(&filename),
+                    )
+                    .unwrap();
+                }
+            }
+            drop(owner);
+            if cut == 3 {
+                // Replacing an ignored regular entry with a foreign symlink
+                // must not look like unchanged source, even without `.md`.
+                let outside = tmp.path().join("outside");
+                std::fs::write(&outside, b"foreign bytes").unwrap();
+                std::fs::remove_file(&ignored).unwrap();
+                std::os::unix::fs::symlink(&outside, &ignored).unwrap();
+                let intent_root = identity_delete_intent_root(&ws);
+                let read_intents = || tree_bytes(&intent_root);
+                let read_live = || {
+                    names.map(|name| {
+                        let table = ws.join("lance").join(format!("{name}.lance"));
+                        table.exists().then(|| tree_bytes(&table))
+                    })
+                };
+                let transaction_before = tree_bytes(&dir);
+                let marker = identity_v5_marker_path(&ws.join("lance"));
+                let marker_before = std::fs::read(&marker).unwrap();
+                let intents_before = read_intents();
+                assert!(!intents_before.is_empty());
+                let live_before = read_live();
+                let error = crate::db::store::test_v5_automatic_reconcile(&ws)
+                    .await
+                    .unwrap_err();
+                assert!(format!("{error:#}").contains("artifact source contains a symlink"));
+                assert_eq!(tree_bytes(&dir), transaction_before);
+                assert_eq!(std::fs::read(&marker).unwrap(), marker_before);
+                assert_eq!(read_intents(), intents_before);
+                assert_eq!(read_live(), live_before);
+                assert!(!ws.join("lance/legacy-semantic-rebuild-archive").exists());
+                assert_eq!(std::fs::read_link(&ignored).unwrap(), outside);
+                assert_eq!(std::fs::read(&outside).unwrap(), b"foreign bytes");
+                std::fs::remove_file(&ignored).unwrap();
+                std::fs::write(&ignored, b"not a Markdown candidate").unwrap();
+            }
+            crate::db::store::test_v5_automatic_reconcile(&ws)
+                .await
+                .unwrap();
+            assert!(
+                ws.join("lance/legacy-semantic-rebuild-archive")
+                    .join(&transaction)
+                    .is_dir(),
+                "cut {cut}: the pending transaction must complete and archive"
+            );
+            let read = crate::workspace::lock::acquire_workspace_read_lock(&ws)
+                .await
+                .unwrap();
+            let fresh = crate::db::store::LanceStore::open(&ws).await.unwrap();
+            assert_eq!(
+                fresh
+                    .get_record(&read, "prd-nested")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                "PRD-003",
+                "cut {cut}: the nested document must be published by the rebuild"
+            );
+            drop(fresh);
+            drop(read);
+            let after = table_rows(&db, IDENTITY_V5_EVIDENCE_TABLE).await.unwrap();
+            assert_eq!(before.len(), after.len());
+            assert!(
+                before[0]
+                    .columns()
+                    .iter()
+                    .zip(after[0].columns())
+                    .all(|(a, b)| a.to_data() == b.to_data())
+            );
+            drop(old);
+            drop(db);
+        }
+    }
+
+    #[cfg(unix)]
+    fn tree_bytes(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut bytes = std::collections::BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if path.is_dir() {
+                    bytes.insert(relative, Vec::new());
+                    pending.push(path);
+                } else {
+                    bytes.insert(relative, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        bytes
+    }
+
+    /// A nested document one byte over the per-document cap must refuse the
+    /// rooted reader rather than drop out of the comparison — a dropped
+    /// document makes the old writer's digest look like confirmed drift and
+    /// archives the pending stage. The refusal leaves the stage, backup,
+    /// marker, delete intents and the published rows byte for byte where
+    /// they were.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn over_budget_nested_source_refuses_without_touching_the_pending_stage() {
+        let tmp = TempDir::new().unwrap();
+        let ws = populated_v4_workspace(tmp.path(), false).await;
+        let lock = crate::workspace::lock::acquire_workspace_lock(&ws)
+            .await
+            .unwrap();
+        let old = crate::db::store::LanceStore::open_for_write(&ws, &lock)
+            .await
+            .unwrap();
+        let db = lancedb::connect(ws.join("lance").to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let before = [
+            table_rows(&db, IDENTITY_V5_ARTIFACTS_TABLE).await.unwrap(),
+            table_rows(&db, IDENTITY_V5_RELATIONS_TABLE).await.unwrap(),
+            table_rows(&db, IDENTITY_V5_EVIDENCE_TABLE).await.unwrap(),
+        ];
+        tokio::fs::create_dir_all(ws.join("prds/nested"))
+            .await
+            .unwrap();
+        let header = "---\nid: PRD-003\nkind: prd\nstatus: draft\ntitle: Oversize\nslug: prd-oversize\n---\n\n";
+        let oversize = format!("{header}{}", "x".repeat(1024 * 1024 + 1 - header.len()));
+        assert_eq!(oversize.len(), 1024 * 1024 + 1);
+        tokio::fs::write(ws.join("prds/nested/PRD-003-oversize.md"), &oversize)
+            .await
+            .unwrap();
+        // The retained 0.39.0 reader has no per-document cap, so the old
+        // writer records the oversize nested document in the transaction.
+        let source = read_identity_v5_source(&ws).await.unwrap();
+        assert!(
+            source
+                .documents
+                .iter()
+                .any(|document| document.relative_path == "prds/nested/PRD-003-oversize.md")
+        );
+        let transaction = prepare_legacy_semantic_rebuild(&ws, &lock, &db, &source)
+            .await
+            .unwrap();
+        let marker_path = identity_v5_marker_path(&ws.join("lance"));
+        let intent_root = identity_delete_intent_root(&ws);
+        let marker_before = std::fs::read(&marker_path).unwrap();
+        let transaction_before = tree_bytes(&legacy_semantic_rebuild_root(&ws).join(&transaction));
+        let intents_before = if intent_root.exists() {
+            tree_bytes(&intent_root)
+        } else {
+            Default::default()
+        };
+        drop(lock);
+
+        let error = crate::db::store::test_v5_automatic_reconcile(&ws)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("limit exceeded"),
+            "the over-budget capture must refuse instead of dropping the nested document: {error}"
+        );
+
+        assert_eq!(std::fs::read(&marker_path).unwrap(), marker_before);
+        assert_eq!(
+            tree_bytes(&legacy_semantic_rebuild_root(&ws).join(&transaction)),
+            transaction_before
+        );
+        assert_eq!(
+            if intent_root.exists() {
+                tree_bytes(&intent_root)
+            } else {
+                Default::default()
+            },
+            intents_before
+        );
+        assert!(!ws.join("lance/legacy-semantic-rebuild-archive").exists());
+        let after = [
+            table_rows(&db, IDENTITY_V5_ARTIFACTS_TABLE).await.unwrap(),
+            table_rows(&db, IDENTITY_V5_RELATIONS_TABLE).await.unwrap(),
+            table_rows(&db, IDENTITY_V5_EVIDENCE_TABLE).await.unwrap(),
+        ];
+        for (index, (expected, actual)) in before.iter().zip(after.iter()).enumerate() {
+            assert_eq!(
+                expected.len(),
+                actual.len(),
+                "table {index} changed row count"
+            );
+            assert!(
+                expected
+                    .first()
+                    .zip(actual.first())
+                    .is_some_and(|(left, right)| left
+                        .columns()
+                        .iter()
+                        .zip(right.columns())
+                        .all(|(a, b)| a.to_data() == b.to_data())),
+                "table {index} changed rows on over-budget refusal"
+            );
+        }
+        drop(old);
+        drop(db);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -98,7 +98,7 @@ async fn repaired_index_deduplicates_logical_edges_without_editing_source_or_ori
     let canonical = std::fs::read(&path).unwrap();
     let old_tables = original_digests(&ws);
     let _backend = backend(&ws, Arc::new(AtomicUsize::new(0)));
-    LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+    store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
         .await
         .unwrap();
     assert_eq!(journal(&outcome).status, JournalStatus::CanonicalCommitted);
@@ -126,7 +126,7 @@ async fn repair_recomputes_exact_vectors_and_preserves_all_v4_tables() {
     let old_relations = rows(&ws, "relations").await;
     let calls = Arc::new(AtomicUsize::new(0));
     let _backend = backend(&ws, calls.clone());
-    LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+    store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
         .await
         .unwrap();
     assert_eq!(original_digests(&ws), original);
@@ -200,7 +200,7 @@ async fn unavailable_backend_leaves_no_published_marker_or_terminal_journal() {
     let (_root, ws, outcome) = fixture().await;
     let before = original_digests(&ws);
     assert!(
-        LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+        store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
             .await
             .is_err()
     );
@@ -231,7 +231,7 @@ async fn replay_before_and_after_swap_never_reembeds_and_keeps_frozen_times() {
         let _backend = backend(&ws, calls.clone());
         fail_repair_once(&ws, point);
         assert!(
-            LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+            store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
                 .await
                 .is_err()
         );
@@ -247,7 +247,7 @@ async fn replay_before_and_after_swap_never_reembeds_and_keeps_frozen_times() {
         let header: RepairHeader =
             serde_json::from_slice(&std::fs::read(dir.join("header.json")).unwrap()).unwrap();
         assert_eq!(plan.operation_time, header.operation_time);
-        LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+        store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), count);
@@ -319,14 +319,14 @@ async fn rehashed_corrupt_stages_and_profile_are_rejected_before_publication() {
         let _backend = backend(&ws, calls.clone());
         fail_repair_once(&ws, "after_stage");
         assert!(
-            LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+            store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
                 .await
                 .is_err()
         );
         let count = calls.load(Ordering::SeqCst);
         corrupt_stage(&ws, &outcome, kind).await;
         assert!(
-            LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+            store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
                 .await
                 .is_err(),
             "accepted {kind}"
@@ -351,7 +351,7 @@ async fn rollback_to_duplicate_keys_records_diagnostic_and_remains_blocked() {
     let before = original_digests(&ws);
     identity_repair::rollback_repair(&ws, &outcome.transaction_id).unwrap();
     assert!(
-        LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+        store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
             .await
             .is_err()
     );
@@ -390,7 +390,7 @@ async fn legacy_rollback_without_postimages_records_diagnostic_and_admits_linked
 
     let rollback = identity_repair::rollback_repair(&ws, &outcome.transaction_id).unwrap();
     assert_eq!(rollback.status, JournalStatus::RolledBackIndexPending);
-    let error = LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+    let error = store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("diagnostic recorded"));
@@ -435,7 +435,7 @@ async fn staged_forward_rollback_records_diagnostic_without_removing_stage() {
     let _backend = backend(&ws, Arc::new(AtomicUsize::new(0)));
     fail_repair_once(&ws, "after_stage");
     assert!(
-        LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+        store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
             .await
             .is_err()
     );
@@ -458,7 +458,7 @@ async fn staged_forward_rollback_records_diagnostic_without_removing_stage() {
     let rollback = current_plan_directory(&ws, &outcome.transaction_id).unwrap();
     assert_ne!(forward, rollback);
     assert!(
-        LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+        store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
             .await
             .is_err()
     );
@@ -489,12 +489,12 @@ async fn wrong_workspace_journal_guard_and_changed_snapshot_cannot_publish() {
     let (_other_root, other, other_outcome) = fixture().await;
     let before = original_digests(&ws);
     assert!(
-        LanceStore::reconcile_legacy_repair(&ws, &other_outcome.transaction_id)
+        store::test_reconcile_legacy_repair(&ws, &other_outcome.transaction_id)
             .await
             .is_err()
     );
     assert!(
-        LanceStore::reconcile_legacy_repair(&other, &outcome.transaction_id)
+        store::test_reconcile_legacy_repair(&other, &outcome.transaction_id)
             .await
             .is_err()
     );
@@ -508,7 +508,7 @@ async fn wrong_workspace_journal_guard_and_changed_snapshot_cannot_publish() {
     drop(guard);
     std::fs::write(ws.join("prds/PRD-001-auth.md"), b"changed after journal").unwrap();
     assert!(
-        LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+        store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
             .await
             .is_err()
     );
@@ -528,7 +528,7 @@ async fn wrong_workspace_journal_guard_and_changed_snapshot_cannot_publish() {
 async fn published_postimage_then_rollback_retains_both_claimants_as_blocked() {
     let (_root, ws, outcome) = fixture().await;
     let _backend = backend(&ws, Arc::new(AtomicUsize::new(0)));
-    LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+    store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
         .await
         .unwrap();
     let marker = migrate::read_identity_v5_marker(&ws.join("lance"))
@@ -551,7 +551,7 @@ async fn published_postimage_then_rollback_retains_both_claimants_as_blocked() {
         2
     );
     assert!(
-        LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+        store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
             .await
             .is_err()
     );
@@ -583,7 +583,7 @@ async fn published_postimage_then_rollback_retains_both_claimants_as_blocked() {
 async fn repair_accepts_historical_marker_after_collision_group_is_added() {
     let (_root, ws, first) = fixture().await;
     let _backend = backend(&ws, Arc::new(AtomicUsize::new(0)));
-    LanceStore::reconcile_legacy_repair(&ws, &first.transaction_id)
+    store::test_reconcile_legacy_repair(&ws, &first.transaction_id)
         .await
         .unwrap();
     let old_marker = migrate::read_identity_v5_marker(&ws.join("lance"))
@@ -609,7 +609,7 @@ async fn repair_accepts_historical_marker_after_collision_group_is_added() {
 
     fail_repair_once(&ws, "after_swap");
     assert!(
-        LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+        store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
             .await
             .is_err()
     );
@@ -623,7 +623,7 @@ async fn repair_accepts_historical_marker_after_collision_group_is_added() {
             .join("plan.json")
             .exists()
     );
-    LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+    store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
         .await
         .unwrap();
 
@@ -667,7 +667,7 @@ async fn repair_accepts_historical_marker_after_collision_group_is_added() {
 async fn damaged_legacy_payload_is_rejected_before_repair_publication() {
     let (_root, ws, first) = fixture().await;
     let _backend = backend(&ws, Arc::new(AtomicUsize::new(0)));
-    LanceStore::reconcile_legacy_repair(&ws, &first.transaction_id)
+    store::test_reconcile_legacy_repair(&ws, &first.transaction_id)
         .await
         .unwrap();
     for (name, title) in [
@@ -701,7 +701,7 @@ async fn damaged_legacy_payload_is_rejected_before_repair_publication() {
     });
 
     assert!(
-        LanceStore::reconcile_legacy_repair(&ws, &outcome.transaction_id)
+        store::test_reconcile_legacy_repair(&ws, &outcome.transaction_id)
             .await
             .is_err()
     );

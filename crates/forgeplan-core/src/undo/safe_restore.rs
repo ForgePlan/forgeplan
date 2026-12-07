@@ -274,6 +274,12 @@ mod imp {
             Ok(bytes)
         }
 
+        pub(in crate::undo) fn workspace_identity(
+            &self,
+        ) -> std::io::Result<crate::constellation::source_root::PhysicalIdentity> {
+            crate::constellation::source_root::opened_file_identity(&self.workspace)
+        }
+
         pub(in crate::undo) fn consumed(&self) -> anyhow::Result<bool> {
             let name = format!("consumed-{}-{}.json", self.id, self.receipt_hash);
             match read_at(&self.trash, &name) {

@@ -41,8 +41,10 @@ jobs:
         id: environment
         run: |
           New-Item -ItemType Directory -Force ci-logs | Out-Null
-          git rev-parse HEAD | Tee-Object ci-logs/revision.txt
+          $revision = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Cannot identify checked-out revision' }
+          if ($revision -cne $env:GITHUB_SHA) { throw "Expected $env:GITHUB_SHA, checked out $revision" }
+          $revision | Tee-Object ci-logs/revision.txt
           rustc --version --verbose | Tee-Object ci-logs/rustc.txt
           if ($LASTEXITCODE -ne 0) { throw 'Cannot identify Rust compiler' }
           Get-Volume | Format-Table DriveLetter,FileSystem,SizeRemaining,Size | Out-String | Tee-Object ci-logs/volumes.txt
@@ -126,7 +128,8 @@ jobs:
             'claim::tests',
             'db::migrate::tests',
             'scan::import::tests',
-            'constellation::durability::'
+            'constellation::durability::',
+            'constellation::source_root::tests'
           )
           foreach ($filter in $filters) {
             $name = $filter.Replace('::', '-')

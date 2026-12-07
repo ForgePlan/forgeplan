@@ -171,6 +171,7 @@ pub async fn acquire_allocation_guard(
     _workspace_guard: &WorkspaceLock,
     kinds: &[ArtifactKind],
 ) -> anyhow::Result<AllocationGuard> {
+    crate::constellation::facade::ensure_workspace_config_valid(workspace)?;
     let mut ordered = std::collections::BTreeMap::new();
     for kind in kinds {
         ordered.entry(kind.prefix().to_string()).or_insert(kind);
@@ -823,6 +824,7 @@ pub async fn reserve_display_number(
     kind: &ArtifactKind,
     digits: u32,
 ) -> anyhow::Result<ReservedNumber> {
+    crate::constellation::facade::ensure_workspace_config_valid(workspace)?;
     guard.matches_workspace(workspace)?;
     let _lock = acquire_id_alloc_lock(workspace, kind)
         .await
@@ -941,7 +943,7 @@ pub async fn create_artifact_with_prepared_key(
         expected_id,
         build,
     } = request;
-    guard.matches_workspace(workspace)?;
+    crate::constellation::facade::ensure_workspace_config_valid(workspace)?;
     if !crate::artifact::types::is_canonical_key(&canonical_key) {
         anyhow::bail!("invalid prepared canonical key '{canonical_key}'");
     }
@@ -1002,7 +1004,7 @@ pub async fn reserve_prepared_display_number(
     digits: u32,
     expected_id: &str,
 ) -> anyhow::Result<()> {
-    guard.matches_workspace(workspace)?;
+    crate::constellation::facade::ensure_workspace_config_valid(workspace)?;
     allocation.require(workspace, kind)?;
     let (actual, _) = compute_next_id(workspace, guard, store, kind, digits, None).await?;
     if actual != expected_id {
@@ -1031,9 +1033,10 @@ async fn create_artifact_with_minted_key_using<M>(
 where
     M: FnOnce(&ArtifactKind, &str) -> anyhow::Result<String>,
 {
+    crate::constellation::facade::ensure_workspace_config_valid(request.workspace)?;
+    let canonical_key = mint(request.kind, request.title)?;
     // Mint exactly once before reserving a number. Entropy failures leave no
     // file or index row and consume no display number.
-    let canonical_key = mint(request.kind, request.title)?;
     create_artifact_with_key_locked(LockedKeyRequest {
         workspace: request.workspace,
         guard: request.guard,
@@ -1699,6 +1702,98 @@ mod tests {
             err.to_string().contains("damaged allocation ledger"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_full_config_prevents_reservation_and_creation_without_persistent_changes() {
+        let tmp = TempDir::new().unwrap();
+        let ws = ws(&tmp);
+        std::fs::write(ws.join("config.yaml"), "{}\n").unwrap();
+        let guard = crate::workspace::acquire_workspace_lock(&ws).await.unwrap();
+        let allocation = acquire_allocation_guard(&ws, &guard, &[ArtifactKind::Prd])
+            .await
+            .unwrap();
+        save_id_ledger(&ws, &ArtifactKind::Prd, &IdLedger::new(2))
+            .await
+            .unwrap();
+        let lock_path = id_alloc_lock_path(&ws, &ArtifactKind::Prd);
+        let ledger_path = id_ledger_path(&ws, &ArtifactKind::Prd);
+        let lock_before = std::fs::read(&lock_path).unwrap();
+        let ledger_before = std::fs::read(&ledger_path).unwrap();
+        std::fs::write(
+            ws.join("config.yaml"),
+            "integrity:\n  duplicate_threshold: 2\n",
+        )
+        .unwrap();
+
+        let reserve = reserve_display_number(&ws, &guard, None, &ArtifactKind::Prd, 3).await;
+        assert!(
+            reserve.is_err(),
+            "invalid config must refuse direct reservation"
+        );
+        assert_eq!(std::fs::read(&lock_path).unwrap(), lock_before);
+        assert_eq!(std::fs::read(&ledger_path).unwrap(), ledger_before);
+        let prepared = reserve_prepared_display_number(
+            &ws,
+            &guard,
+            &allocation,
+            None,
+            &ArtifactKind::Prd,
+            3,
+            "PRD-001",
+        )
+        .await;
+        assert!(
+            prepared.is_err(),
+            "invalid config must refuse prepared reservation"
+        );
+        assert_eq!(std::fs::read(&ledger_path).unwrap(), ledger_before);
+        assert!(
+            acquire_allocation_guard(&ws, &guard, &[ArtifactKind::Rfc])
+                .await
+                .is_err(),
+            "invalid config must refuse creating another allocator lock"
+        );
+        assert!(
+            !id_alloc_lock_path(&ws, &ArtifactKind::Rfc).exists(),
+            "refusal must precede the new allocator lock"
+        );
+
+        let build = |id: &str, _: u32, key: &str| -> anyhow::Result<NewArtifact> {
+            Ok(NewArtifact {
+                canonical_key: key.to_owned(),
+                id: id.to_owned(),
+                kind: "prd".into(),
+                status: "draft".into(),
+                title: "Blocked".into(),
+                body: "Body".into(),
+                depth: "standard".into(),
+                author: None,
+                parent_epic: None,
+                valid_until: None,
+                tags: Vec::new(),
+            })
+        };
+        let create = create_artifact_with_minted_key(
+            &ws,
+            &guard,
+            None,
+            &ArtifactKind::Prd,
+            3,
+            "Blocked",
+            &build,
+        )
+        .await;
+        assert!(
+            create.is_err(),
+            "invalid config must refuse direct creation"
+        );
+        assert!(
+            !ws.join("prds").exists(),
+            "creation must not publish a document"
+        );
+        assert_eq!(std::fs::read(&lock_path).unwrap(), lock_before);
+        assert_eq!(std::fs::read(&ledger_path).unwrap(), ledger_before);
     }
 
     #[tokio::test]

@@ -82,6 +82,20 @@ fn prd(body: &str, outgoing: &str) -> String {
     )
 }
 
+fn opened_maintenance_capability(
+    workspace: &Path,
+    deadline: std::time::Instant,
+) -> MaintainCapability {
+    let canonical = workspace.canonicalize().expect("canonical workspace");
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .expect("open fixture source root");
+    MaintainCapability::from_opened_root(canonical, root).expect("bind fixture source root")
+}
+
 fn assert_no_legacy_tables(workspace: &Path) {
     for name in ["artifacts.lance", "relations.lance", "change_log.lance"] {
         let path = workspace.join("lance").join(name);
@@ -109,18 +123,11 @@ async fn migrated_workspace(root: &Path, body: &str) -> MigratedWorkspace {
 
     // This is the existing migrated fixture recipe. Never initialize or open
     // LanceStore: that would create the very legacy tables under observation.
-    let capability = MaintainCapability::for_strict_maintenance(
-        workspace
-            .canonicalize()
-            .expect("canonical workspace directory"),
-    );
+    let deadline = std::time::Instant::now() + FIXTURE_TIMEOUT;
+    let capability = opened_maintenance_capability(&workspace, deadline);
     timeout(
         FIXTURE_TIMEOUT,
-        maintain_index(
-            &capability,
-            CaptureLimits::default(),
-            std::time::Instant::now() + FIXTURE_TIMEOUT,
-        ),
+        maintain_index(&capability, CaptureLimits::default(), deadline),
     )
     .await
     .expect("fixture bootstrap deadline")
@@ -306,6 +313,14 @@ impl McpProcess {
             .env_remove("FORGEPLAN_WORKSPACE")
             .env_remove("FORGEPLAN_DISABLE_WORKTREE_DETECT")
             .env_remove("FORGEPLAN_EMBEDDING_MODEL")
+            // Unix: `dirs::home_dir()` reads `$HOME` before the password
+            // database, so these two lines redirect the child's global home
+            // (activity journal, registry, config) into the fixture.
+            // Windows: `dirs-sys` 0.5 resolves the profile with
+            // `SHGetKnownFolderPath(FOLDERID_Profile)` and ignores both
+            // variables, so the redirect does NOT isolate the child there.
+            // That platform gap is reported, not hidden behind a production
+            // home override (forbidden) or a skipped test.
             .env("HOME", home)
             .env("USERPROFILE", home)
             .env("XDG_CONFIG_HOME", home.join("config"))

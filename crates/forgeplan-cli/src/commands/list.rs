@@ -1,10 +1,7 @@
-use std::borrow::Cow;
-
 use anyhow::Result;
 use console::style;
 
 use forgeplan_core::artifact::sanitize::sanitize_for_hint;
-use forgeplan_core::db::store::ArtifactRecord;
 use forgeplan_core::hints::{self, Hint};
 use forgeplan_core::search::filter::ArtifactFilter as QueryFilter;
 
@@ -17,13 +14,9 @@ pub async fn run(
     tag_filter: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    let (_, source, _read_guard) = common::open_read_source().await?;
-    let all: Cow<'_, [ArtifactRecord]> = match &source {
-        common::ReadSource::Legacy(store) => {
-            Cow::Owned(store.list_records(&_read_guard, None).await?)
-        }
-        common::ReadSource::Captured(read) => Cow::Borrowed(read.records()),
-    };
+    let (_, source, _read_guard) = common::open_read_source(&[]).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let all = read.records();
 
     // Sprint 13.3 H1: compose all predicates through the search filter DSL
     // so kind+status+tag work together (previously tag forced bespoke
@@ -68,7 +61,7 @@ pub async fn run(
             // PRD-071: bw-compat — stdout is bare array so existing
             // `forgeplan list --json | jq '.[]'` consumers still work.
             // Hint goes to stderr per the additive `Next:` marker rule.
-            println!("[]");
+            crate::json_envelope::emit_result(&Vec::<serde_json::Value>::new())?;
             if let Some(next) = hints::primary_action(&hints_vec) {
                 eprintln!("Next: {}", next);
             }
@@ -84,10 +77,15 @@ pub async fn run(
     // artifacts, display id otherwise, so the agent's next `forgeplan get`
     // call uses the canonical reference form (matters for commit `Refs:`).
     let first_record = artifacts[0];
-    let first_ref = forgeplan_core::artifact::frontmatter::refs_form_from_body(
-        &first_record.body,
-        &first_record.id,
-    );
+    let first_fm = read
+        .captured_frontmatter(&first_record.canonical_key)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "captured frontmatter missing for {}",
+                first_record.canonical_key
+            )
+        })?;
+    let first_ref = forgeplan_core::artifact::frontmatter::refs_form(first_fm, &first_record.id);
     hints_vec.push(
         Hint::info(format!("Inspect {}", first_ref))
             .with_action(format!("forgeplan get {}", first_ref)),
@@ -111,7 +109,7 @@ pub async fn run(
         // PRD-071: bw-compat — stdout is bare array so existing
         // `forgeplan list --json | jq '.[]'` consumers still work.
         // Hint goes to stderr per the additive `Next:` marker rule.
-        println!("{}", serde_json::to_string_pretty(&json_data)?);
+        crate::json_envelope::emit_result(&json_data)?;
         if let Some(next) = hints::primary_action(&hints_vec) {
             eprintln!("Next: {}", next);
         }

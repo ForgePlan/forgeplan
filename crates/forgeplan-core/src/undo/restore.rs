@@ -381,14 +381,12 @@ async fn apply_restore_with_sink(
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| anyhow::anyhow!("invalid projection filename"))?;
-    let new_content = if let Some(bytes) = source {
-        if let Some(status) = target_status {
-            rewrite_status(&bytes, status)?
-        } else {
-            bytes
+    let new_content = match (&source, target_status) {
+        (Some(bytes), Some(status)) => std::borrow::Cow::Owned(rewrite_status(bytes, status)?),
+        (Some(bytes), None) => std::borrow::Cow::Borrowed(bytes.as_slice()),
+        (None, _) => {
+            std::borrow::Cow::Owned(snapshot_content(receipt, restored_status)?.into_bytes())
         }
-    } else {
-        snapshot_content(receipt, restored_status)?.into_bytes()
     };
     let recovered = context.completed_target(kind_dir, leaf, &new_content)?;
     let existing_path = super::safe_restore::resolve(&context, workspace, &canonical_key)?;
@@ -553,6 +551,18 @@ async fn apply_restore_with_sink(
         .await
         .with_context(|| format!("could not restore relation {source}→{target}"))?;
         relations_restored += 1;
+    }
+
+    #[cfg(unix)]
+    if let (Some(_), Some(original)) = (sink, source.as_deref()) {
+        crate::db::migrate::retire_restored_identity_delete_intent(
+            workspace,
+            guard,
+            context.workspace_identity()?,
+            &canonical_key,
+            &Path::new(kind_dir).join(leaf),
+            original,
+        )?;
     }
 
     context.consume().map_err(|error| {

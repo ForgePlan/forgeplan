@@ -1,7 +1,3 @@
-use std::borrow::Cow;
-
-use forgeplan_core::artifact::frontmatter;
-use forgeplan_core::db::store::ArtifactRecord;
 use forgeplan_core::hints::{self, Hint};
 use forgeplan_core::scoring::fgr;
 
@@ -33,29 +29,18 @@ fn is_valid_until_expired(s: &str) -> Option<bool> {
 }
 
 pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
-    let (ws, source, _read_guard) = common::open_read_source().await?;
+    let (ws, source, _read_guard) = common::open_read_source(id.as_slice()).await?;
     let fpf_weights = common::config().ok().and_then(|c| c.fpf.map(|f| f.weights));
 
-    let records: Cow<'_, [ArtifactRecord]> = match (&source, id) {
-        (common::ReadSource::Legacy(store), Some(id)) => {
-            let (canonical, _) = common::resolve_required_identity(&source, &ws, id).await?;
-            let record = store
-                .get_record(&_read_guard, &canonical)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("Artifact not found: {canonical}"))?;
-            Cow::Owned(vec![record])
-        }
-        (common::ReadSource::Legacy(store), None) => {
-            Cow::Owned(store.list_records(&_read_guard, None).await?)
-        }
-        (common::ReadSource::Captured(read), Some(id)) => {
-            let (canonical, _) = common::resolve_required_identity(&source, &ws, id).await?;
-            let record = read
-                .get_record(&canonical)
-                .ok_or_else(|| anyhow::anyhow!("Artifact not found: {canonical}"))?;
-            Cow::Borrowed(std::slice::from_ref(record))
-        }
-        (common::ReadSource::Captured(read), None) => Cow::Borrowed(read.records()),
+    let common::ReadSource::Captured(read) = &source;
+    let records = if let Some(id) = id {
+        let (canonical, _) = common::resolve_required_identity(&source, &ws, id).await?;
+        let record = read
+            .get_record(&canonical)
+            .ok_or_else(|| anyhow::anyhow!("Artifact not found: {canonical}"))?;
+        std::slice::from_ref(record)
+    } else {
+        read.records()
     };
 
     if records.is_empty() {
@@ -69,7 +54,7 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
                 "_next_action": hints::primary_action(&hint_list),
                 "hints": hint_list,
             });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            crate::json_envelope::emit_result(&payload)?;
         } else {
             println!("No artifacts to score.");
             print!("{}", hints::render_next_action_line(&hint_list));
@@ -92,17 +77,12 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
                 .depth
                 .parse()
                 .unwrap_or(forgeplan_core::artifact::types::Mode::Standard);
-            let fm = frontmatter::parse_frontmatter(&record.body)
-                .map(|(fm, _)| fm)
-                .unwrap_or_default();
-            let relations = match &source {
-                common::ReadSource::Legacy(store) => {
-                    store
-                        .get_relations(&_read_guard, &record.canonical_key)
-                        .await?
-                }
-                common::ReadSource::Captured(read) => read.get_relations(&record.canonical_key),
-            };
+            let fm = read
+                .captured_frontmatter(&record.canonical_key)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("captured frontmatter missing for {}", record.canonical_key)
+                })?;
+            let relations = read.get_relations(&record.canonical_key);
             // PROB-060 MED-10 — use the shared helper so JSON and text
             // branches treat date-only `valid_until` identically.
             let is_stale = record
@@ -112,7 +92,7 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
             let score = fgr::compute(
                 &record.id,
                 &record.body,
-                &fm,
+                fm,
                 &kind,
                 &depth,
                 record.r_eff_score,
@@ -122,7 +102,7 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
             );
             let overall = score.overall();
             let ref_form =
-                forgeplan_core::artifact::frontmatter::refs_form(&fm, &record.id).to_string();
+                forgeplan_core::artifact::frontmatter::refs_form(fm, &record.id).to_string();
             results.push(serde_json::json!({
                 "id": record.id, "title": record.title,
                 "formality": score.formality, "granularity": score.granularity,
@@ -145,7 +125,7 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
             "_next_action": hints::primary_action(&hint_list),
             "hints": hint_list,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 
@@ -167,18 +147,12 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
             .depth
             .parse()
             .unwrap_or(forgeplan_core::artifact::types::Mode::Standard);
-        let fm = frontmatter::parse_frontmatter(&record.body)
-            .map(|(fm, _)| fm)
-            .unwrap_or_default();
-
-        let relations = match &source {
-            common::ReadSource::Legacy(store) => {
-                store
-                    .get_relations(&_read_guard, &record.canonical_key)
-                    .await?
-            }
-            common::ReadSource::Captured(read) => read.get_relations(&record.canonical_key),
-        };
+        let fm = read
+            .captured_frontmatter(&record.canonical_key)
+            .ok_or_else(|| {
+                anyhow::anyhow!("captured frontmatter missing for {}", record.canonical_key)
+            })?;
+        let relations = read.get_relations(&record.canonical_key);
         // PROB-060 MED-10 — shared helper (text branch parity with JSON).
         let is_stale = record
             .valid_until
@@ -188,7 +162,7 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
         let score = fgr::compute(
             &record.id,
             &record.body,
-            &fm,
+            fm,
             &kind,
             &depth,
             record.r_eff_score,
@@ -209,8 +183,7 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
         );
 
         let overall = score.overall();
-        let ref_form =
-            forgeplan_core::artifact::frontmatter::refs_form(&fm, &record.id).to_string();
+        let ref_form = forgeplan_core::artifact::frontmatter::refs_form(fm, &record.id).to_string();
         if lowest.as_ref().is_none_or(|(_, _, v)| overall < *v) {
             lowest = Some((record.id.clone(), ref_form, overall));
         }

@@ -8,8 +8,9 @@
 //! (10k lines = ~5 MB) and we'd rather keep the format grep-friendly
 //! than build an index.
 
-use super::{ActivityEntry, log_file_for};
+use super::{ActivityEntry, LogHome, LogScope, ensure_scope, log_file_in};
 use chrono::{DateTime, Duration, Utc};
+#[cfg(test)]
 use std::path::Path;
 use tokio::io::AsyncBufReadExt;
 
@@ -41,7 +42,15 @@ pub struct QueryResult {
 
 /// Run a query against the activity log. Reads today's file plus prior
 /// days' files if `since` extends into them.
-pub async fn query(workspace: &Path, filter: &QueryFilter) -> anyhow::Result<QueryResult> {
+pub async fn query(
+    home: &LogHome,
+    scope: LogScope<'_>,
+    filter: &QueryFilter,
+) -> anyhow::Result<QueryResult> {
+    // Same guard `append` uses, from the same captured home: a global
+    // Project scope is refused before any legacy or new bucket is opened.
+    ensure_scope(home, scope)?;
+    let global = &home.global;
     let now = Utc::now();
     let threshold: Option<DateTime<Utc>> = filter.since.map(|d| now - d);
 
@@ -55,43 +64,76 @@ pub async fn query(workspace: &Path, filter: &QueryFilter) -> anyhow::Result<Que
     let mut entries: Vec<ActivityEntry> = Vec::new();
     let mut total_scanned = 0usize;
     let mut warnings: Vec<String> = Vec::new();
+    let mut seen_files = Vec::new();
 
     // Scan from oldest to newest so output is naturally chronological.
     let start_day = days_back.max(0);
     for days_ago in (0..=start_day).rev() {
         let ts = now - Duration::days(days_ago);
-        let path = log_file_for(workspace, ts);
-        if !path.exists() {
-            continue;
+        let mut paths = vec![log_file_in(global, scope, ts)?];
+        let legacy_dir = match scope {
+            LogScope::Project(workspace) => Some(workspace.join("logs")),
+            LogScope::Server => Some(global.join("logs")),
+            LogScope::Constellation { .. } => None,
+        };
+        if let Some(dir) = legacy_dir {
+            let legacy = dir.join(format!("tools-{}.jsonl", ts.format("%Y-%m-%d")));
+            paths.push(legacy);
         }
-        let file = tokio::fs::File::open(&path).await?;
-        let reader = tokio::io::BufReader::new(file);
-        let mut lines = reader.lines();
-        let mut line_no = 0usize;
-        while let Some(line) = lines.next_line().await? {
-            line_no += 1;
-            total_scanned += 1;
-            if line.trim().is_empty() {
+        for path in paths {
+            let opened = if let Ok(relative) = path.strip_prefix(global) {
+                match home.root_for_read()? {
+                    Some(root) => {
+                        crate::constellation::source_root::open_activity_read(&root, relative)
+                    }
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "global activity root absent",
+                    )),
+                }
+            } else {
+                std::fs::File::open(&path)
+            };
+            let file = match opened {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let identity = crate::constellation::source_root::opened_file_identity(&file)?;
+            if seen_files.iter().any(|(seen, _)| *seen == identity) {
                 continue;
             }
-            match serde_json::from_str::<ActivityEntry>(&line) {
-                Ok(entry) => {
-                    if matches(&entry, filter, threshold) {
-                        entries.push(entry);
-                    }
+            seen_files.push((identity, file.try_clone()?));
+            let file = tokio::fs::File::from_std(file);
+            let reader = tokio::io::BufReader::new(file);
+            let mut lines = reader.lines();
+            let mut line_no = 0usize;
+            while let Some(line) = lines.next_line().await? {
+                line_no += 1;
+                total_scanned += 1;
+                if line.trim().is_empty() {
+                    continue;
                 }
-                Err(e) => {
-                    warnings.push(format!(
-                        "parse error in {}:{}: {}",
-                        path.display(),
-                        line_no,
-                        e
-                    ));
+                match serde_json::from_str::<ActivityEntry>(&line) {
+                    Ok(entry) => {
+                        if matches(&entry, filter, threshold) {
+                            entries.push(entry);
+                        }
+                    }
+                    Err(e) => {
+                        warnings.push(format!(
+                            "parse error in {}:{}: {}",
+                            path.display(),
+                            line_no,
+                            e
+                        ));
+                    }
                 }
             }
         }
     }
 
+    entries.sort_by(|a, b| a.ts.cmp(&b.ts));
     // Apply limit — keep most recent.
     if let Some(limit) = filter.limit
         && entries.len() > limit
@@ -105,6 +147,15 @@ pub async fn query(workspace: &Path, filter: &QueryFilter) -> anyhow::Result<Que
         total_scanned,
         warnings,
     })
+}
+
+#[cfg(test)]
+async fn query_in(
+    global: &Path,
+    scope: LogScope<'_>,
+    filter: &QueryFilter,
+) -> anyhow::Result<QueryResult> {
+    query(&LogHome::for_test_global(global)?, scope, filter).await
 }
 
 fn matches(entry: &ActivityEntry, filter: &QueryFilter, threshold: Option<DateTime<Utc>>) -> bool {
@@ -187,9 +238,230 @@ fn percentile(sorted: &[u64], p: f64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{append, make_entry, status};
+    use super::super::{append_in, make_entry, status};
     use super::*;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn query_deduplicates_physical_files_across_dates_not_equal_events() {
+        let tmp = TempDir::new().unwrap();
+        let global = tmp.path().join("home/.forgeplan");
+        let project = tmp.path().join("project/.forgeplan");
+        let scope = LogScope::Project(&project);
+        let now = Utc::now();
+        let today = log_file_in(&global, scope, now).unwrap();
+        let yesterday = log_file_in(&global, scope, now - Duration::days(1)).unwrap();
+        let legacy = project.join("logs");
+        std::fs::create_dir_all(today.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        let entry = make_entry(
+            "same-event",
+            &serde_json::json!({}),
+            17,
+            status::OK,
+            &project,
+            None,
+            false,
+        );
+        let line = format!("{}\n", serde_json::to_string(&entry).unwrap());
+        std::fs::write(&today, &line).unwrap();
+        let old_today = legacy.join(format!("tools-{}.jsonl", now.format("%Y-%m-%d")));
+        let old_yesterday = legacy.join(format!(
+            "tools-{}.jsonl",
+            (now - Duration::days(1)).format("%Y-%m-%d")
+        ));
+        std::fs::hard_link(&today, &old_today).unwrap();
+        std::fs::hard_link(&today, &yesterday).unwrap();
+        std::fs::write(&old_yesterday, &line).unwrap();
+        let result = query_in(
+            &global,
+            scope,
+            &QueryFilter {
+                since: Some(Duration::hours(48)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.total_scanned, 2);
+        assert_eq!(
+            result
+                .entries
+                .iter()
+                .map(|entry| entry.tool.as_str())
+                .collect::<Vec<_>>(),
+            vec!["same-event", "same-event"]
+        );
+        assert_eq!(compute_stats(&result.entries)[0].total_ms, 34);
+        assert_eq!(std::fs::read(&old_today).unwrap(), line.as_bytes());
+        assert_eq!(std::fs::read(&old_yesterday).unwrap(), line.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn global_root_and_alias_are_refused_as_project_logs() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let global = tmp.path().join("home/.forgeplan");
+        let logs = global.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let entry = make_entry(
+            "server-history",
+            &serde_json::json!({}),
+            1,
+            status::OK,
+            &global,
+            None,
+            false,
+        );
+        let legacy = logs.join(format!("tools-{}.jsonl", Utc::now().format("%Y-%m-%d")));
+        let bytes = format!("{}\n", serde_json::to_string(&entry).unwrap());
+        std::fs::write(&legacy, &bytes).unwrap();
+        let alias = tmp.path().join("alias");
+        symlink(&global, &alias).unwrap();
+        for path in [&global, &alias] {
+            assert!(
+                query_in(&global, LogScope::Project(path), &QueryFilter::default())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                append_in(&global, LogScope::Project(path), &entry)
+                    .await
+                    .is_err()
+            );
+        }
+        let server = query_in(&global, LogScope::Server, &QueryFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(server.entries[0].tool, "server-history");
+        assert_eq!(std::fs::read(&legacy).unwrap(), bytes.as_bytes());
+        assert!(!logs.join("projects").exists());
+    }
+
+    #[tokio::test]
+    async fn scoped_logs_merge_legacy_without_mutating_it() {
+        let tmp = TempDir::new().unwrap();
+        let global = tmp.path().join("home/.forgeplan");
+        tokio::fs::create_dir_all(global.parent().unwrap())
+            .await
+            .unwrap();
+        let project = tmp.path().join("project/.forgeplan");
+        let other = tmp.path().join("other/.forgeplan");
+        let registry = global.join("constellations.yaml");
+        let legacy = project
+            .join("logs")
+            .join(format!("tools-{}.jsonl", Utc::now().format("%Y-%m-%d")));
+        tokio::fs::create_dir_all(legacy.parent().unwrap())
+            .await
+            .unwrap();
+        let mut old = make_entry(
+            "old",
+            &serde_json::json!({"secret":"hidden"}),
+            7,
+            status::OK,
+            &project,
+            None,
+            false,
+        );
+        old.ts = (Utc::now() - Duration::minutes(2)).to_rfc3339();
+        let prefix = format!("{}\nnot-json\n", serde_json::to_string(&old).unwrap());
+        tokio::fs::write(&legacy, &prefix).await.unwrap();
+        let entry = make_entry(
+            "new",
+            &serde_json::json!({"secret":"hidden"}),
+            11,
+            status::TOOL_ERR,
+            &project,
+            None,
+            false,
+        );
+        let scopes = [
+            LogScope::Project(&project),
+            LogScope::Project(&other),
+            LogScope::Constellation {
+                registry: &registry,
+                name: "../../escape",
+            },
+            LogScope::Constellation {
+                registry: &registry,
+                name: "other",
+            },
+            LogScope::Server,
+        ];
+        let mut paths = Vec::new();
+        for scope in scopes {
+            append_in(&global, scope, &entry).await.unwrap();
+            let path = log_file_in(&global, scope, Utc::now()).unwrap();
+            assert!(path.starts_with(global.join("logs")));
+            assert!(!paths.contains(&path));
+            let bytes = tokio::fs::read(&path).await.unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("hidden"));
+            let parsed: ActivityEntry = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(parsed.tool, "new");
+            paths.push(path);
+        }
+        let result = query_in(&global, scopes[0], &QueryFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            result
+                .entries
+                .iter()
+                .map(|e| e.tool.as_str())
+                .collect::<Vec<_>>(),
+            vec!["old", "new"]
+        );
+        assert_eq!(result.total_scanned, 3);
+        assert_eq!(result.warnings.len(), 1);
+        assert_eq!(tokio::fs::read(&legacy).await.unwrap(), prefix.as_bytes());
+        let filtered = query_in(
+            &global,
+            scopes[0],
+            &QueryFilter {
+                statuses: vec![status::TOOL_ERR.into()],
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered.entries[0].tool, "new");
+        let stats = compute_stats(&filtered.entries);
+        assert_eq!(
+            (stats[0].count, stats[0].err_count, stats[0].total_ms),
+            (1, 1, 11)
+        );
+        for scope in &scopes[1..] {
+            let result = query_in(&global, *scope, &QueryFilter::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                result
+                    .entries
+                    .iter()
+                    .map(|e| e.tool.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["new"]
+            );
+        }
+    }
+
+    fn global(ws: &Path) -> std::path::PathBuf {
+        ws.parent().unwrap().join(".global-for-test")
+    }
+
+    async fn append(ws: &Path, entry: &ActivityEntry) -> anyhow::Result<()> {
+        append_in(&global(ws), LogScope::Project(ws), entry).await
+    }
+
+    async fn query(ws: &Path, filter: &QueryFilter) -> anyhow::Result<QueryResult> {
+        query_in(&global(ws), LogScope::Project(ws), filter).await
+    }
+
+    fn log_file_for(ws: &Path, at: DateTime<Utc>) -> std::path::PathBuf {
+        log_file_in(&global(ws), LogScope::Project(ws), at).unwrap()
+    }
 
     async fn seed(ws: &Path, n: usize, tool: &str, status_str: &str, duration: u64) {
         for _ in 0..n {

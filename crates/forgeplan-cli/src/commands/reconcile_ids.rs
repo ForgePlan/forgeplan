@@ -28,8 +28,9 @@
 //!
 //! The ordinary drift repair writes artifact content through the frontmatter
 //! helpers and atomic file operations. Identity repair additionally invokes
-//! the owning index reconciler after canonical publication; ordinary access
-//! stays blocked until the repair journal reaches a verified terminal state.
+//! the owning index reconciler after canonical publication. A complete
+//! canonical snapshot can be read while legacy index reconciliation is
+//! pending, but ordinary mutation stays fenced until explicit recovery.
 //!
 //! ## Exit codes
 //!
@@ -1223,6 +1224,26 @@ pub fn render_human(report: &ReconcileReport) -> String {
 // Entry point
 // =====================================================================
 
+fn report_preflight_error(json: bool, code: &str, message: &str) -> Result<()> {
+    if json {
+        let legacy = serde_json::json!({"ok": false, "error": message});
+        crate::json_envelope::emit_failure(
+            &legacy,
+            code,
+            "identity reconciliation failed",
+            &serde_json::Map::new(),
+        )?;
+    }
+    if json
+        && crate::json_envelope::selected_version() == Some(crate::json_envelope::JsonVersion::V2)
+    {
+        eprintln!("Error: identity reconciliation failed");
+    } else {
+        eprintln!("Error: {message}");
+    }
+    Ok(())
+}
+
 /// Public entry point. Returns process exit code (0 / 1 / 2 per module
 /// docs). Caller in `main.rs` is responsible for `std::process::exit`.
 pub fn run(args: ReconcileIdsArgs) -> Result<i32> {
@@ -1235,48 +1256,64 @@ pub fn run(args: ReconcileIdsArgs) -> Result<i32> {
         args.recover.is_some(),
     ];
     if selected.iter().filter(|chosen| **chosen).count() > 1 {
-        eprintln!("Error: --plan-out, --apply-plan and --recover are mutually exclusive");
+        report_preflight_error(
+            args.json,
+            "invalid_reconcile_options",
+            "--plan-out, --apply-plan and --recover are mutually exclusive",
+        )?;
         return Ok(2);
     }
     if args.rollback && args.recover.is_none() {
-        eprintln!("Error: --rollback needs --recover <transaction-id>");
+        report_preflight_error(
+            args.json,
+            "invalid_reconcile_options",
+            "--rollback needs --recover <transaction-id>",
+        )?;
         return Ok(2);
     }
     if args.reconcile_index && (args.recover.is_none() || args.rollback) {
-        eprintln!(
-            "Error: --reconcile-index needs --recover <transaction-id> and cannot be combined with --rollback"
-        );
+        report_preflight_error(
+            args.json,
+            "invalid_reconcile_options",
+            "--reconcile-index needs --recover <transaction-id> and cannot be combined with --rollback",
+        )?;
         return Ok(2);
     }
     if args.after_blocked.is_some()
         && args.apply_plan.is_none()
         && !(args.recover.is_some() && args.rollback)
     {
-        eprintln!(
-            "Error: --after-blocked needs --apply-plan <file> or --recover <transaction-id> --rollback"
-        );
+        report_preflight_error(
+            args.json,
+            "invalid_reconcile_options",
+            "--after-blocked needs --apply-plan <file> or --recover <transaction-id> --rollback",
+        )?;
         return Ok(2);
     }
     if args.publish_prepared && (args.recover.is_none() || args.reconcile_index) {
-        eprintln!(
-            "Error: --publish-prepared needs --recover <transaction-id> and cannot be combined with --reconcile-index"
-        );
+        report_preflight_error(
+            args.json,
+            "invalid_reconcile_options",
+            "--publish-prepared needs --recover <transaction-id> and cannot be combined with --reconcile-index",
+        )?;
         return Ok(2);
     }
     if args.plan_out.is_some() {
         return run_plan_out(&args);
     }
-    if args.apply_plan.is_some() {
-        return run_apply_plan(&args);
-    }
-    if args.recover.is_some() {
-        return run_recover(&args);
+    if args.apply_plan.is_some() || args.recover.is_some() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        return if args.apply_plan.is_some() {
+            run_apply_plan(&args, deadline)
+        } else {
+            run_recover(&args, deadline)
+        };
     }
 
     let forgeplan_dir = match resolve_forgeplan_dir(args.workspace.as_deref()) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("Error: {e}");
+            report_preflight_error(args.json, "reconcile_workspace_failed", &format!("{e:#}"))?;
             return Ok(2);
         }
     };
@@ -1286,7 +1323,7 @@ pub fn run(args: ReconcileIdsArgs) -> Result<i32> {
         match forgeplan_core::workspace::lock::acquire_workspace_lock_blocking(&forgeplan_dir) {
             Ok(guard) => Some(guard),
             Err(error) => {
-                eprintln!("Error: {error:#}");
+                report_preflight_error(args.json, "reconcile_lock_failed", &format!("{error:#}"))?;
                 return Ok(2);
             }
         }
@@ -1294,7 +1331,7 @@ pub fn run(args: ReconcileIdsArgs) -> Result<i32> {
     let (records, scan_errors) = match discover_artifacts(&forgeplan_dir) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("Error: {e}");
+            report_preflight_error(args.json, "reconcile_discovery_failed", &format!("{e:#}"))?;
             return Ok(2);
         }
     };
@@ -1322,7 +1359,7 @@ pub fn run(args: ReconcileIdsArgs) -> Result<i32> {
     if !args.check_only
         && let Err(e) = apply_actions(&mut actions, &forgeplan_dir)
     {
-        eprintln!("Error: {e:#}");
+        report_preflight_error(args.json, "reconcile_apply_failed", &format!("{e:#}"))?;
         return Ok(2);
     }
 
@@ -1336,7 +1373,7 @@ pub fn run(args: ReconcileIdsArgs) -> Result<i32> {
 
     if args.json {
         let json = render_json(&report);
-        println!("{}", serde_json::to_string_pretty(&json)?);
+        crate::json_envelope::emit_result(&json)?;
     } else {
         println!("{}", render_human(&report));
     }
@@ -1359,34 +1396,56 @@ fn run_plan_out(args: &ReconcileIdsArgs) -> Result<i32> {
     let forgeplan_dir = match resolve_forgeplan_dir(args.workspace.as_deref()) {
         Ok(path) => path,
         Err(error) => {
-            eprintln!("Error: {error}");
+            report_preflight_error(args.json, "reconcile_workspace_failed", &format!("{error}"))?;
             return Ok(2);
         }
     };
     let census = match census_workspace(&forgeplan_dir) {
         Ok(census) => census,
         Err(error) => {
-            eprintln!("Error: {error:#}");
+            report_preflight_error(args.json, "reconcile_plan_failed", &format!("{error:#}"))?;
             return Ok(2);
         }
     };
     let decisions = match load_reviewed_decisions(&forgeplan_dir) {
         Ok(decisions) => decisions,
         Err(error) => {
-            eprintln!("Error: {error:#}");
+            report_preflight_error(args.json, "reconcile_plan_failed", &format!("{error:#}"))?;
             return Ok(2);
         }
     };
     let plan = match build_repair_plan(&forgeplan_dir, &census, &decisions) {
         Ok(plan) => plan,
         Err(error) => {
-            eprintln!("Error: {error:#}");
+            report_preflight_error(args.json, "reconcile_plan_failed", &format!("{error:#}"))?;
             return Ok(2);
         }
     };
     let plan_path = args.plan_out.as_ref().expect("plan_out is set");
     if let Err(error) = write_plan_json(&plan, plan_path) {
-        eprintln!("Error: {error:#}");
+        if args.json
+            && crate::json_envelope::selected_version()
+                == Some(crate::json_envelope::JsonVersion::V2)
+        {
+            let message = "repair plan publication was not confirmed";
+            let legacy = serde_json::json!({"ok": false, "error": message});
+            let serde_json::Value::Object(details) = serde_json::json!({
+                "plan_path": plan_path.display().to_string(),
+                "plan_digest": plan.digest,
+                "publication_state": "unknown",
+            }) else {
+                unreachable!()
+            };
+            crate::json_envelope::emit_failure(
+                &legacy,
+                "reconcile_plan_failed",
+                message,
+                &details,
+            )?;
+            eprintln!("Error: {message}");
+        } else {
+            report_preflight_error(args.json, "reconcile_plan_failed", &format!("{error:#}"))?;
+        }
         return Ok(2);
     }
     let unresolved: Vec<&PlannedReference> = plan
@@ -1426,7 +1485,7 @@ fn run_plan_out(args: &ReconcileIdsArgs) -> Result<i32> {
                 }))
                 .collect::<Vec<_>>(),
         });
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::json_envelope::emit_result(&report)?;
     } else {
         println!("{}", render_plan_human(&plan, plan_path, unresolved.len()));
     }
@@ -1450,6 +1509,7 @@ fn reconcile_repair_index(
     workspace: &Path,
     transaction_id: &str,
     expected: JournalStatus,
+    deadline: std::time::Instant,
 ) -> Result<(JournalStatus, ReconciliationOutcome)> {
     let workspace = fs::canonicalize(workspace)?;
     let thread_workspace = workspace.clone();
@@ -1461,16 +1521,53 @@ fn reconcile_repair_index(
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all().build().map_err(|error| error.to_string())?;
             runtime.block_on(async {
-                if forgeplan_core::constellation::facade::workspace_is_migrated(&thread_workspace) {
-                    let capability = forgeplan_core::constellation::facade::MaintainCapability::for_strict_maintenance(thread_workspace);
+                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+                let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+                    &thread_workspace, &mut budget,
+                ).map_err(|error| format!("{error:#}"))?;
+                let capability = forgeplan_core::constellation::facade::MaintainCapability::from_opened_root(
+                    &thread_workspace, root,
+                ).map_err(|error| format!("{error:#}"))?;
+                if forgeplan_core::constellation::facade::repair_uses_managed_index(
+                    &capability, &thread_id, deadline,
+                ).await.map_err(|error| format!("{error:#}"))? {
+                    let capture = forgeplan_core::constellation::capture::capture_canonical_census_at_with_budget(
+                        &forgeplan_core::constellation::capture::CaptureRequest::new(&thread_workspace),
+                        forgeplan_core::constellation::capture::CaptureLimits::default(),
+                        &mut budget,
+                        capability.opened_root().map_err(|error| format!("{error:#}"))?,
+                    ).await.map_err(|error| format!("{error:#}"))?;
+                    let configured = if capture.is_complete() {
+                        capture.config_bytes()
+                            .map(serde_yaml::from_slice::<forgeplan_core::config::types::Config>)
+                            .transpose()
+                            .map_err(|_| "captured repair configuration is invalid".to_string())?
+                            .and_then(|config| config.embedding)
+                            .is_some()
+                    } else {
+                        false
+                    };
+                    let authorization = if configured {
+                        let home = forgeplan_core::constellation::runtime::semantic_user_home()
+                            .map_err(|error| format!("{error:#}"))?;
+                        Some(forgeplan_core::constellation::authority::load_grant(
+                            &home.join(".forgeplan-semantic"), capability.clone(), &capture,
+                            forgeplan_core::constellation::authority::Operation::CachedMaintenance,
+                        ).map_err(|error| format!("{error:#}"))?)
+                    } else {
+                        None
+                    };
                     forgeplan_core::constellation::facade::reconcile_identity_repair(
-                        &capability, &thread_id,
-                        std::time::Instant::now() + std::time::Duration::from_secs(120),
+                        &capability, &thread_id, authorization.as_ref(), deadline,
                     ).await.map(ReconciliationOutcome::Constellation)
                         .map_err(|error| format!("{error:#}"))
                 } else {
+                    let home = forgeplan_core::constellation::runtime::semantic_user_home().ok();
+                    let authorization = forgeplan_core::db::store::LanceStore::semantic_authority_for_legacy_repair(
+                        &capability, &thread_id, home.as_deref(), deadline,
+                    ).await.map_err(|error| format!("{error:#}"))?;
                     forgeplan_core::db::store::LanceStore::reconcile_legacy_repair(
-                        &thread_workspace, &thread_id,
+                        &capability, &thread_id, authorization.as_ref(), deadline,
                     ).await.map(|()| ReconciliationOutcome::Legacy)
                         .map_err(|error| format!("{error:#}"))
                 }
@@ -1548,11 +1645,11 @@ fn is_healthy(outcome: &ReconciliationOutcome) -> bool {
 }
 
 /// Apply an identity-repair plan.
-fn run_apply_plan(args: &ReconcileIdsArgs) -> Result<i32> {
+fn run_apply_plan(args: &ReconcileIdsArgs, deadline: std::time::Instant) -> Result<i32> {
     let forgeplan_dir = match resolve_forgeplan_dir(args.workspace.as_deref()) {
         Ok(path) => path,
         Err(error) => {
-            eprintln!("Error: {error}");
+            report_preflight_error(args.json, "reconcile_workspace_failed", &format!("{error}"))?;
             return Ok(2);
         }
     };
@@ -1560,10 +1657,18 @@ fn run_apply_plan(args: &ReconcileIdsArgs) -> Result<i32> {
     let plan = match read_plan_json(plan_path) {
         Ok(plan) => plan,
         Err(error) => {
-            eprintln!("Error: {error:#}");
+            report_preflight_error(args.json, "reconcile_plan_failed", &format!("{error:#}"))?;
             return Ok(2);
         }
     };
+    if std::time::Instant::now() >= deadline {
+        report_preflight_error(
+            args.json,
+            "reconcile_apply_failed",
+            "repair deadline expired before mutation",
+        )?;
+        return Ok(2);
+    }
     let apply_result = if let Some(old_id) = &args.after_blocked {
         let workspace = forgeplan_dir.clone();
         let old_id = old_id.clone();
@@ -1588,7 +1693,7 @@ fn run_apply_plan(args: &ReconcileIdsArgs) -> Result<i32> {
     let outcome = match apply_result {
         Ok(outcome) => outcome,
         Err(error) => {
-            eprintln!("Error: {error:#}");
+            report_preflight_error(args.json, "reconcile_apply_failed", &format!("{error:#}"))?;
             return Ok(2);
         }
     };
@@ -1597,21 +1702,32 @@ fn run_apply_plan(args: &ReconcileIdsArgs) -> Result<i32> {
         &forgeplan_dir,
         &outcome.transaction_id,
         JournalStatus::CanonicalCommitted,
+        deadline,
     );
     let observed = match &reconciliation {
         Ok((status, _)) => Some(*status),
         Err(_) => match inspect_repair_journal(&forgeplan_dir, &outcome.transaction_id) {
             Ok(journal) => Some(journal.status),
             Err(error) => {
-                eprintln!("Cannot inspect repair journal after reconciliation: {error:#}");
+                if args.json
+                    && crate::json_envelope::selected_version()
+                        == Some(crate::json_envelope::JsonVersion::V2)
+                {
+                    eprintln!("Cannot inspect repair journal after reconciliation");
+                } else {
+                    eprintln!("Cannot inspect repair journal after reconciliation: {error:#}");
+                }
                 None
             }
         },
     };
-    let error = reconciliation
-        .as_ref()
-        .err()
-        .map(|error| format!("{error:#}"));
+    let error = reconciliation.as_ref().err().map(|error| {
+        if crate::json_envelope::selected_version() == Some(crate::json_envelope::JsonVersion::V2) {
+            "index reconciliation was not confirmed".to_string()
+        } else {
+            format!("{error:#}")
+        }
+    });
     if let Some(error) = &error {
         eprintln!("Index reconciliation was not confirmed: {error}");
     }
@@ -1629,7 +1745,7 @@ fn run_apply_plan(args: &ReconcileIdsArgs) -> Result<i32> {
         if let Ok((_, result)) = &reconciliation {
             extend_report(&mut report, result)?;
         }
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::json_envelope::emit_result(&report)?;
     } else {
         println!(
             "Canonical repair committed: transaction {}\n  published: {} document(s)\n  journal: {}\n  index status: {:?}",
@@ -1668,33 +1784,63 @@ fn inspect_linked_statuses(
 }
 
 /// Report — or roll back — an identity-repair transaction.
-fn run_recover(args: &ReconcileIdsArgs) -> Result<i32> {
+fn run_recover(args: &ReconcileIdsArgs, deadline: std::time::Instant) -> Result<i32> {
     let forgeplan_dir = match resolve_forgeplan_dir(args.workspace.as_deref()) {
         Ok(path) => path,
         Err(error) => {
-            eprintln!("Error: {error}");
+            report_preflight_error(args.json, "reconcile_workspace_failed", &format!("{error}"))?;
             return Ok(2);
         }
     };
     let transaction_id = args.recover.as_ref().expect("recover is set");
+    if std::time::Instant::now() >= deadline {
+        report_preflight_error(
+            args.json,
+            "reconcile_recovery_failed",
+            "repair deadline expired before recovery",
+        )?;
+        return Ok(2);
+    }
     if args.publish_prepared {
         if let Err(error) = forgeplan_core::artifact::identity_repair::recover_prepared_repair(
             &forgeplan_dir,
             transaction_id,
         ) {
-            eprintln!("Prepared journal publication was not confirmed: {error:#}");
+            if args.json
+                && crate::json_envelope::selected_version()
+                    == Some(crate::json_envelope::JsonVersion::V2)
+            {
+                let message = "prepared journal publication was not confirmed";
+                let legacy = serde_json::json!({"ok": false, "error": message});
+                let serde_json::Value::Object(details) = serde_json::json!({
+                    "requested_transaction_id": transaction_id,
+                    "publication_state": "unknown",
+                }) else {
+                    unreachable!()
+                };
+                crate::json_envelope::emit_failure(
+                    &legacy,
+                    "journal_publication_failed",
+                    message,
+                    &details,
+                )?;
+                eprintln!("Error: {message}");
+            } else {
+                report_preflight_error(
+                    args.json,
+                    "journal_publication_failed",
+                    &format!("Prepared journal publication was not confirmed: {error:#}"),
+                )?;
+            }
             return Ok(1);
         }
         if !args.rollback {
             if args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "schema_version": 1, "mode": "publish_prepared",
-                        "transaction_id": transaction_id,
-                        "journal_published": true, "ready": false,
-                    }))?
-                );
+                crate::json_envelope::emit_result(&serde_json::json!({
+                    "schema_version": 1, "mode": "publish_prepared",
+                    "transaction_id": transaction_id,
+                    "journal_published": true, "ready": false,
+                }))?;
             } else {
                 eprintln!(
                     "Prepared journal {transaction_id} published; explicit rollback or recovery remains required."
@@ -1731,17 +1877,14 @@ fn run_recover(args: &ReconcileIdsArgs) -> Result<i32> {
                 .map_err(|_| anyhow::anyhow!("linked rollback thread panicked"))?;
             let observed = inspect_linked_statuses(&forgeplan_dir, old_id, transaction_id);
             if args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "schema_version": 1, "mode": "recover_linked_rollback",
-                        "transaction_id": transaction_id, "predecessor_id": old_id,
-                        "canonical_preimages_restored": result.is_ok(),
-                        "observed_status": observed.as_ref().ok().map(|(_, status)| status),
-                        "error": result.as_ref().err().map(|error| format!("{error:#}")),
-                        "ready": false,
-                    }))?
-                );
+                crate::json_envelope::emit_result(&serde_json::json!({
+                    "schema_version": 1, "mode": "recover_linked_rollback",
+                    "transaction_id": transaction_id, "predecessor_id": old_id,
+                    "canonical_preimages_restored": result.is_ok(),
+                    "observed_status": observed.as_ref().ok().map(|(_, status)| status),
+                    "error": result.as_ref().err().map(|error| if crate::json_envelope::selected_version() == Some(crate::json_envelope::JsonVersion::V2) { "linked rollback was not confirmed".to_string() } else { format!("{error:#}") }),
+                    "ready": false,
+                }))?;
             } else {
                 eprintln!(
                     "Linked rollback index reconciliation remains unconfirmed; observed status: {:?}",
@@ -1757,7 +1900,11 @@ fn run_recover(args: &ReconcileIdsArgs) -> Result<i32> {
             return Ok(1);
         }
         if status != JournalStatus::RolledBackIndexBlocked {
-            eprintln!("Error: this successor status does not permit linked rollback recovery");
+            report_preflight_error(
+                args.json,
+                "invalid_journal_status",
+                "this successor status does not permit linked rollback recovery",
+            )?;
             return Ok(2);
         }
         let workspace = forgeplan_dir.clone();
@@ -1784,18 +1931,15 @@ fn run_recover(args: &ReconcileIdsArgs) -> Result<i32> {
                 *old == JournalStatus::RolledBack && *new == JournalStatus::RolledBackIndexBlocked
             });
         if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "schema_version": 1, "mode": "recover_linked_rollback",
-                    "transaction_id": transaction_id, "predecessor_id": old_id,
-                    "predecessor_observed_status": observed.as_ref().ok().map(|(old, _)| old),
-                    "observed_status": observed.as_ref().ok().map(|(_, new)| new),
-                    "link_finish_confirmed": confirmed,
-                    "error": result.err().map(|error| format!("{error:#}")),
-                    "ready": false,
-                }))?
-            );
+            crate::json_envelope::emit_result(&serde_json::json!({
+                "schema_version": 1, "mode": "recover_linked_rollback",
+                "transaction_id": transaction_id, "predecessor_id": old_id,
+                "predecessor_observed_status": observed.as_ref().ok().map(|(old, _)| old),
+                "observed_status": observed.as_ref().ok().map(|(_, new)| new),
+                "link_finish_confirmed": confirmed,
+                "error": result.err().map(|error| if crate::json_envelope::selected_version() == Some(crate::json_envelope::JsonVersion::V2) { "linked recovery was not confirmed".to_string() } else { format!("{error:#}") }),
+                "ready": false,
+            }))?;
         } else if confirmed {
             eprintln!(
                 "Linked rollback resolved predecessor {old_id}; successor {transaction_id} remains blocked and requires a new repair."
@@ -1817,27 +1961,47 @@ fn run_recover(args: &ReconcileIdsArgs) -> Result<i32> {
         let outcome = match rollback_repair(&forgeplan_dir, transaction_id) {
             Ok(outcome) => outcome,
             Err(error) => {
-                eprintln!("Error: {error:#}");
+                report_preflight_error(
+                    args.json,
+                    "reconcile_rollback_failed",
+                    &format!("{error:#}"),
+                )?;
                 return Ok(2);
             }
         };
         // rollback_repair has released its workspace guard before owner acquisition.
-        let reconciliation =
-            reconcile_repair_index(&forgeplan_dir, transaction_id, JournalStatus::RolledBack);
+        let reconciliation = reconcile_repair_index(
+            &forgeplan_dir,
+            transaction_id,
+            JournalStatus::RolledBack,
+            deadline,
+        );
         let observed = match &reconciliation {
             Ok((status, _)) => Some(*status),
             Err(_) => match inspect_repair_journal(&forgeplan_dir, transaction_id) {
                 Ok(journal) => Some(journal.status),
                 Err(error) => {
-                    eprintln!("Cannot inspect repair journal after reconciliation: {error:#}");
+                    if args.json
+                        && crate::json_envelope::selected_version()
+                            == Some(crate::json_envelope::JsonVersion::V2)
+                    {
+                        eprintln!("Cannot inspect repair journal after reconciliation");
+                    } else {
+                        eprintln!("Cannot inspect repair journal after reconciliation: {error:#}");
+                    }
                     None
                 }
             },
         };
-        let error = reconciliation
-            .as_ref()
-            .err()
-            .map(|error| format!("{error:#}"));
+        let error = reconciliation.as_ref().err().map(|error| {
+            if crate::json_envelope::selected_version()
+                == Some(crate::json_envelope::JsonVersion::V2)
+            {
+                "index reconciliation was not confirmed".to_string()
+            } else {
+                format!("{error:#}")
+            }
+        });
         if let Some(error) = &error {
             eprintln!("Index reconciliation was not confirmed: {error}");
         }
@@ -1857,7 +2021,7 @@ fn run_recover(args: &ReconcileIdsArgs) -> Result<i32> {
             if let Ok((_, result)) = &reconciliation {
                 extend_report(&mut report, result)?;
             }
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::json_envelope::emit_result(&report)?;
         } else {
             println!(
                 "Canonical preimages restored for {}: {} document(s); index status: {:?}",
@@ -1900,7 +2064,7 @@ fn run_recover(args: &ReconcileIdsArgs) -> Result<i32> {
     let journal = match inspect_repair_journal(&forgeplan_dir, transaction_id) {
         Ok(journal) => journal,
         Err(error) => {
-            eprintln!("Error: {error:#}");
+            report_preflight_error(args.json, "reconcile_inspect_failed", &format!("{error:#}"))?;
             return Ok(2);
         }
     };
@@ -1910,16 +2074,13 @@ fn run_recover(args: &ReconcileIdsArgs) -> Result<i32> {
             JournalStatus::RolledBackIndexPending => JournalStatus::RolledBack,
             JournalStatus::RolledBackIndexBlocked => {
                 if args.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "schema_version": 1, "mode": "reconcile_index",
-                            "transaction_id": transaction_id,
-                            "observed_status": journal.status,
-                            "index_state": "diagnostic_identity_conflicts",
-                            "ready": false, "semantic": "blocked_by_identity_conflicts",
-                        }))?
-                    );
+                    crate::json_envelope::emit_result(&serde_json::json!({
+                        "schema_version": 1, "mode": "reconcile_index",
+                        "transaction_id": transaction_id,
+                        "observed_status": journal.status,
+                        "index_state": "diagnostic_identity_conflicts",
+                        "ready": false, "semantic": "blocked_by_identity_conflicts",
+                    }))?;
                 } else {
                     eprintln!(
                         "Error: transaction {transaction_id} has a blocked legacy diagnostic index; ordinary reads and writes remain blocked. A linked identity repair is required."
@@ -1928,14 +2089,18 @@ fn run_recover(args: &ReconcileIdsArgs) -> Result<i32> {
                 return Ok(1);
             }
             _ => {
-                eprintln!(
-                    "Error: transaction {transaction_id} is not awaiting index reconciliation ({:?})",
-                    journal.status
-                );
+                report_preflight_error(
+                    args.json,
+                    "invalid_journal_status",
+                    &format!(
+                        "transaction {transaction_id} is not awaiting index reconciliation ({:?})",
+                        journal.status
+                    ),
+                )?;
                 return Ok(2);
             }
         };
-        return match reconcile_repair_index(&forgeplan_dir, transaction_id, expected) {
+        return match reconcile_repair_index(&forgeplan_dir, transaction_id, expected, deadline) {
             Ok((status, result)) => {
                 let ready = is_healthy(&result);
                 if args.json {
@@ -1945,7 +2110,7 @@ fn run_recover(args: &ReconcileIdsArgs) -> Result<i32> {
                         "reconciliation_confirmed": true,
                     });
                     extend_report(&mut report, &result)?;
-                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    crate::json_envelope::emit_result(&report)?;
                 } else if let ReconciliationOutcome::Constellation(
                     RepairReconcileOutcome::RollbackDiagnostic { conflicts, .. },
                 ) = &result
@@ -1968,25 +2133,37 @@ fn run_recover(args: &ReconcileIdsArgs) -> Result<i32> {
                 Ok(if ready { 0 } else { 1 })
             }
             Err(error) => {
-                eprintln!("Index reconciliation was not confirmed: {error:#}");
+                if args.json
+                    && crate::json_envelope::selected_version()
+                        == Some(crate::json_envelope::JsonVersion::V2)
+                {
+                    eprintln!("Index reconciliation was not confirmed");
+                } else {
+                    eprintln!("Index reconciliation was not confirmed: {error:#}");
+                }
                 let observed = match inspect_repair_journal(&forgeplan_dir, transaction_id) {
                     Ok(journal) => Some(journal.status),
                     Err(inspect_error) => {
-                        eprintln!(
-                            "Cannot inspect repair journal after reconciliation: {inspect_error:#}"
-                        );
+                        if args.json
+                            && crate::json_envelope::selected_version()
+                                == Some(crate::json_envelope::JsonVersion::V2)
+                        {
+                            eprintln!("Cannot inspect repair journal after reconciliation");
+                        } else {
+                            eprintln!(
+                                "Cannot inspect repair journal after reconciliation: {inspect_error:#}"
+                            );
+                        }
                         None
                     }
                 };
                 if args.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "schema_version": 1, "mode": "reconcile_index",
-                            "transaction_id": transaction_id, "observed_status": observed,
-                            "reconciliation_confirmed": false, "error": format!("{error:#}"),
-                        }))?
-                    );
+                    crate::json_envelope::emit_result(&serde_json::json!({
+                        "schema_version": 1, "mode": "reconcile_index",
+                        "transaction_id": transaction_id, "observed_status": observed,
+                        "reconciliation_confirmed": false,
+                        "error": if crate::json_envelope::selected_version() == Some(crate::json_envelope::JsonVersion::V2) { "index reconciliation was not confirmed".to_string() } else { format!("{error:#}") },
+                    }))?;
                 } else {
                     eprintln!("Observed journal status: {observed:?}; durability is not confirmed");
                 }
@@ -2016,7 +2193,7 @@ fn run_recover(args: &ReconcileIdsArgs) -> Result<i32> {
                 .filter(|operation| operation.state == OperationState::Published)
                 .count(),
         });
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::json_envelope::emit_result(&report)?;
     } else {
         println!(
             "Transaction {} ({:?}): {} operation(s), {} published, {} pending\n  journal: {}",
@@ -2173,6 +2350,26 @@ mod repair_tests {
         .expect("write");
         dir
     }
+
+    #[test]
+    fn expired_repair_deadline_does_not_open_or_create_an_index() {
+        let workspace = colliding_workspace();
+        let root = workspace.path().join(".forgeplan");
+        let before = fs::read(root.join("prds/PRD-001-a.md")).unwrap();
+        let deadline = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        assert!(
+            reconcile_repair_index(
+                &root,
+                "expired-transaction",
+                JournalStatus::CanonicalCommitted,
+                deadline,
+            )
+            .is_err()
+        );
+        assert!(!root.join("lance").exists());
+        assert_eq!(fs::read(root.join("prds/PRD-001-a.md")).unwrap(), before);
+    }
+
     #[test]
     fn sidecar_only_conflict_blocks_both_plan_modes() {
         let workspace = colliding_workspace();

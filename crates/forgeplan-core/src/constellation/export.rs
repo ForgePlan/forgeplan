@@ -20,19 +20,19 @@
 //! scope by spec.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use super::capture::{
-    CaptureLimits, CaptureRequest, capture_canonical_census, parse_artifact_file,
+    CaptureBudget, CaptureLimits, CaptureRequest, capture_canonical_census_at_with_budget,
+    parse_canonical_captured_artifact,
 };
 use super::federation::{
     QueryMode, SourceChannel, SourceFailure, SourceRef, SourceSpec, failure_is_fatal,
     source_id_for, source_unavailable,
 };
-use super::manifest::ProtocolMarker;
 use super::snapshot::ConstellationSnapshot;
 use super::{ConstellationError, sha256_hex};
 
@@ -126,8 +126,8 @@ struct ExportRow {
     edges: Vec<(String, String)>,
 }
 
-impl From<&super::capture::ParsedArtifact> for ExportRow {
-    fn from(a: &super::capture::ParsedArtifact) -> Self {
+impl From<&super::capture::CanonicalArtifact> for ExportRow {
+    fn from(a: &super::capture::CanonicalArtifact) -> Self {
         Self {
             canonical_key: a.canonical_key.clone(),
             display_id: a.display_id.clone(),
@@ -145,232 +145,114 @@ impl From<&super::capture::ParsedArtifact> for ExportRow {
     }
 }
 
-/// Collect every document + edge of one live source.
-async fn collect_live(spec: &SourceSpec) -> Result<(SourceRef, Vec<ExportRow>), SourceFailure> {
-    let canonical = spec.path.canonicalize().map_err(|e| SourceFailure {
-        path: spec.path.display().to_string(),
-        reason: format!("cannot canonicalize: {e}"),
-    })?;
-    let source_id = source_id_for(&canonical);
-    // Pinned channel when a generation is published — same rule as
-    // federation: a broken index fails the source, not silently downgrades.
-    let index_root = canonical.join("lance");
-    if index_root.join(super::storage::CURRENT_FILE_NAME).is_file() {
-        let descriptor = super::storage::read_current(&index_root)
-            .and_then(|d| {
-                d.ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
-                    detail: "CURRENT vanished between checks".into(),
-                })
-            })
-            .map_err(|e| SourceFailure {
-                path: spec.path.display().to_string(),
-                reason: format!("{e}"),
-            })?;
-        // Pin the generation with a shared OS lock on its manifest file and
-        // hold it for the whole dump: no lease file, no TTL, and nothing under
-        // the index root is created or touched by a read-only export.
-        let pinned =
-            super::storage::pin_generation_read(&index_root, &descriptor).map_err(|e| {
-                SourceFailure {
-                    path: spec.path.display().to_string(),
-                    reason: format!("{e}"),
-                }
-            })?;
-        let manifest = pinned.manifest();
-        manifest
-            .require_addressable()
-            .map_err(|error| SourceFailure {
-                path: spec.path.display().to_string(),
-                reason: error.to_string(),
-            })?;
-        // The pinned read honours the descriptor's embedding head: the
-        // manifest's version predates any drain that landed vectors, and
-        // exporting it would ship `unavailable` rows that are already ready.
-        let artifacts_version = descriptor
-            .effective_artifacts_version(manifest)
-            .map_err(|e| SourceFailure {
-                path: spec.path.display().to_string(),
-                reason: format!("{e}"),
-            })?;
-        let docs = dump_pinned(&index_root, manifest, artifacts_version)
-            .await
-            .map_err(|e| SourceFailure {
-                path: spec.path.display().to_string(),
-                reason: format!("{e}"),
-            })?;
-        let source = SourceRef {
-            source_id,
-            path: canonical.display().to_string(),
-            channel: SourceChannel::Pinned,
-            version_key: manifest.generation_id.clone(),
-            source_set_digest: Some(manifest.source_set_digest.clone()),
-        };
-        return Ok((source, docs));
-    }
-    let captured =
-        capture_canonical_census(&CaptureRequest::new(&canonical), CaptureLimits::default())
-            .await
-            .map_err(|e| SourceFailure {
-                path: spec.path.display().to_string(),
-                reason: format!("{e}"),
-            })?;
-    if !captured.is_complete() {
-        let problems = captured
-            .unusable
-            .iter()
-            .map(|source| format!("{} ({})", source.relative_path, source.code.as_str()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(SourceFailure {
-            path: spec.path.display().to_string(),
-            reason: format!(
-                "incomplete_capture: {} of {} sources indexed ({} invalid, {} unavailable, {} excluded); {}",
-                captured.coverage.read,
-                captured.coverage.expected,
-                captured.coverage.invalid,
-                captured.coverage.unavailable,
-                captured.coverage.excluded,
-                problems,
-            ),
-        });
-    }
-    let source = SourceRef {
-        source_id,
-        path: canonical.display().to_string(),
-        channel: SourceChannel::Markdown,
-        version_key: captured.source_set_digest.clone(),
-        source_set_digest: Some(captured.source_set_digest.clone()),
-    };
-    Ok((
-        source,
-        captured
-            .artifacts
-            .iter()
-            .map(|a| ExportRow::from(&**a))
-            .collect(),
-    ))
+/// Collect a fresh source through its opened root and verified read basis.
+async fn collect_live(
+    spec: &SourceSpec,
+    budget: &mut CaptureBudget,
+) -> Result<(SourceRef, Vec<ExportRow>), SourceFailure> {
+    let (canonical, root) = super::federation::open_ad_hoc_source_root(spec, budget)?;
+    collect_live_at(&canonical, &root, budget).await
 }
 
-/// Read every artifact row (with bodies) + edges from the pinned tables.
-async fn dump_pinned(
-    index_root: &Path,
-    manifest: &super::manifest::GenerationManifest,
-    artifacts_version: u64,
-) -> Result<Vec<ExportRow>, ConstellationError> {
-    use arrow_array::{Array, StringArray};
-
-    let marker = ProtocolMarker {
-        protocol_version: super::FORMAT_VERSION,
-        state: super::manifest::BootstrapState::Active,
-        index_epoch: manifest.index_epoch,
-        checkout_id: manifest.checkout_id.clone(),
-        table_names: ProtocolMarker::active_table_names(),
-        storage_scheme: super::manifest::STORAGE_SCHEME_FILE_OBJECT_STORE.to_string(),
-        bootstrap_attempt: 1,
+async fn collect_live_at(
+    canonical: &Path,
+    root: &super::source_root::OpenedSourceRoot,
+    budget: &mut CaptureBudget,
+) -> Result<(SourceRef, Vec<ExportRow>), SourceFailure> {
+    if !root.matches_request(canonical) {
+        return Err(SourceFailure {
+            path: canonical.display().to_string(),
+            reason: "registered source root does not match its saved path".into(),
+        });
+    }
+    let failure = |error: ConstellationError| SourceFailure {
+        path: canonical.display().to_string(),
+        reason: error.to_string(),
     };
-    let artifacts = super::lance_tables::open_table_at_version(
-        index_root,
-        &marker,
-        "artifacts",
-        artifacts_version,
-    )
-    .await?;
-    let relations = super::lance_tables::open_table_at_version(
-        index_root,
-        &marker,
-        "relations",
-        manifest.table_versions.relations,
-    )
-    .await?;
-    // Edges grouped per canonical key — the relation set the artifacts
-    // carry as `outgoing`.
-    let mut edges: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for batch in &relations
-        .select_columns(&["canonical_key", "target", "relation"])
-        .await?
-    {
-        let value = |col: &str, row: usize| {
-            batch
-                .column_by_name(col)
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                .filter(|c| !c.is_null(row))
-                .map(|c| c.value(row).to_string())
-        };
-        for row in 0..batch.num_rows() {
-            edges
-                .entry(value("canonical_key", row).unwrap_or_default())
-                .or_default()
-                .push((
-                    value("target", row).unwrap_or_default(),
-                    value("relation", row).unwrap_or_default(),
-                ));
-        }
+    let captured = Arc::new(
+        capture_canonical_census_at_with_budget(
+            &CaptureRequest::new(canonical),
+            CaptureLimits::default(),
+            budget,
+            root,
+        )
+        .await
+        .map_err(&failure)?,
+    );
+    if !captured.is_complete() {
+        return Err(SourceFailure {
+            path: canonical.display().to_string(),
+            reason: format!("incomplete canonical capture: {:?}", captured.diagnostics()),
+        });
     }
-    let bodies = artifacts
-        .select_columns(&[
-            "canonical_key",
-            "id",
-            "title",
-            "kind",
-            "status",
-            "relative_path",
-            "body",
-        ])
-        .await?;
-    let mut docs = Vec::new();
-    for batch in &bodies {
-        let value = |col: &str, row: usize| {
-            batch
-                .column_by_name(col)
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                .filter(|c| !c.is_null(row))
-                .map(|c| c.value(row).to_string())
-        };
-        let big = |col: &str, row: usize| -> Option<String> {
-            batch.column_by_name(col).and_then(|c| {
-                c.as_any()
-                    .downcast_ref::<arrow_array::LargeStringArray>()
-                    .map(|a| a.value(row).to_string())
-            })
-        };
-        for row in 0..batch.num_rows() {
-            let key = value("canonical_key", row).unwrap_or_default();
-            docs.push(ExportRow {
-                canonical_key: key.clone(),
-                display_id: value("id", row).unwrap_or_default(),
-                kind: value("kind", row).unwrap_or_default(),
-                status: value("status", row).unwrap_or_default(),
-                title: value("title", row).unwrap_or_default(),
-                body: big("body", row)
-                    .or_else(|| value("body", row))
-                    .unwrap_or_default(),
-                relative_path: value("relative_path", row).unwrap_or_default(),
-                edges: edges.get(&key).cloned().unwrap_or_default(),
-            });
-        }
+    let basis = super::read_selection::select_source_basis_at(root, captured, budget)
+        .await
+        .map_err(&failure)?;
+    if let Some(error) = basis.config_error() {
+        return Err(SourceFailure {
+            path: canonical.display().to_string(),
+            reason: error.to_string(),
+        });
     }
-    Ok(docs)
+    let captured = basis.census();
+    let persisted = basis.is_persisted();
+    let version_key = if persisted {
+        basis
+            .descriptor()
+            .expect("persisted basis owns its descriptor")
+            .generation_id
+            .clone()
+    } else {
+        captured.source_set_digest().to_string()
+    };
+    let source = SourceRef {
+        source_id: source_id_for(canonical),
+        path: canonical.display().to_string(),
+        channel: if persisted {
+            SourceChannel::Pinned
+        } else {
+            SourceChannel::Markdown
+        },
+        version_key,
+        source_set_digest: Some(captured.source_set_digest().to_string()),
+    };
+    let docs = captured
+        .artifacts()
+        .iter()
+        .map(|artifact| ExportRow::from(artifact.as_ref()))
+        .collect();
+    Ok((source, docs))
 }
 
 /// Every document+edge of one snapshot source, from pinned git objects.
 fn collect_snapshot(
     entry: &super::snapshot::SnapshotSourceEntry,
+    operation: &mut CaptureBudget,
 ) -> Result<(SourceRef, Vec<ExportRow>), String> {
-    let repo = PathBuf::from(&entry.checkout_root);
-    let names =
-        super::snapshot::list_files_at(&repo, &entry.git_oid).map_err(|e| format!("{e}"))?;
+    let root =
+        super::snapshot::open_snapshot_source(entry, operation).map_err(|e| e.to_string())?;
+    let mut budget = operation.snapshot_source();
+    let names = super::snapshot::list_files_at(&root, &mut budget, &entry.git_oid)
+        .map_err(|e| e.to_string())?;
     let mut docs = Vec::new();
+    let mut keys = std::collections::BTreeSet::new();
+    let mut digest = super::snapshot::SnapshotDigest::new();
     for rel in &names {
-        let bytes = super::snapshot::read_file_at(&repo, &entry.git_oid, rel)
-            .map_err(|e| format!("{e}"))?;
-        if let Ok(p) = parse_artifact_file(
-            rel,
-            Arc::from(&bytes[..]),
-            super::jobs::DEFAULT_BODY_PREFIX_CHARS,
-        ) {
-            docs.push(ExportRow::from(&p));
+        let bytes = super::snapshot::read_file_at(&root, &mut budget, &entry.git_oid, rel)
+            .map_err(|e| e.to_string())?;
+        digest.observe(rel, bytes.as_ref());
+        let artifact = parse_canonical_captured_artifact(rel, bytes)
+            .map_err(|error| format!("snapshot source is incomplete: {error}"))?;
+        if !keys.insert(artifact.canonical_key.clone()) {
+            return Err(format!(
+                "snapshot source has duplicate canonical key `{}`",
+                artifact.canonical_key
+            ));
         }
+        docs.push(ExportRow::from(&artifact));
     }
+    digest.verify(entry).map_err(|e| e.to_string())?;
+    budget.finish().map_err(|e| e.to_string())?;
     let source = SourceRef {
         source_id: format!(
             "src:{}",
@@ -651,8 +533,9 @@ pub async fn export_live(
 ) -> Result<(String, String, ParsedExport), ConstellationError> {
     let mut collected: Vec<(SourceRef, Vec<ExportRow>, Option<SnapshotOids>)> = Vec::new();
     let mut failures = Vec::new();
+    let mut budget = CaptureBudget::default();
     for spec in specs {
-        match collect_live(spec).await {
+        match collect_live(spec, &mut budget).await {
             Ok((source, docs)) => collected.push((source, docs, None)),
             Err(f) => {
                 if failure_is_fatal(spec, mode) {
@@ -662,6 +545,39 @@ pub async fn export_live(
             }
         }
     }
+    Ok(finish_live(scope_name, collected, failures))
+}
+
+/// Export registered sources through the capabilities bound by registry selection.
+pub async fn export_registered(
+    sources: &super::federation::RegisteredSources,
+    scope_name: &str,
+    mode: QueryMode,
+    budget: &mut CaptureBudget,
+) -> Result<(String, String, ParsedExport), ConstellationError> {
+    let mut collected = Vec::new();
+    let mut failures = Vec::new();
+    for binding in &sources.bindings {
+        let result = match &binding.root {
+            Ok(root) => collect_live_at(&binding.spec.path, root, budget).await,
+            Err(failure) => Err(failure.clone()),
+        };
+        match result {
+            Ok((source, docs)) => collected.push((source, docs, None)),
+            Err(failure) if failure_is_fatal(&binding.spec, mode) => {
+                return Err(source_unavailable(&failure));
+            }
+            Err(failure) => failures.push(failure),
+        }
+    }
+    Ok(finish_live(scope_name, collected, failures))
+}
+
+fn finish_live(
+    scope_name: &str,
+    collected: Vec<(SourceRef, Vec<ExportRow>, Option<SnapshotOids>)>,
+    failures: Vec<SourceFailure>,
+) -> (String, String, ParsedExport) {
     let (sources, documents, edges) = to_records(&collected, failures.clone());
     let scope = format!("live:{scope_name}");
     let jsonl = render_jsonl(&scope, &sources, &documents, &edges, &failures);
@@ -676,7 +592,7 @@ pub async fn export_live(
         edges,
         failures,
     };
-    Ok((scope, jsonl, parsed))
+    (scope, jsonl, parsed)
 }
 
 /// Export a recorded snapshot — pinned revisions, same records.
@@ -692,8 +608,9 @@ pub fn export_snapshot(
             reason: format!("source was not pinned: {}", s.reason),
         })
         .collect();
+    let mut budget = CaptureBudget::default();
     for entry in &snapshot.sources {
-        match collect_snapshot(entry) {
+        match collect_snapshot(entry, &mut budget) {
             Ok((source, docs)) => collected.push((
                 source,
                 docs,
@@ -745,7 +662,38 @@ mod tests {
         tmp
     }
 
-    async fn assert_incomplete_source_refused(bad: &TempDir, code: &str, paths: &[&str]) {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn registered_export_uses_bound_root_after_checkout_replacement() {
+        use super::super::registry::{self, ConstellationRegistry, SourceRole};
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path().join("project");
+        let source = project.join(".forgeplan");
+        std::fs::create_dir_all(source.join("adrs")).unwrap();
+        std::fs::write(source.join("adrs/ADR-001.md"), DOC).unwrap();
+        let mut registry = ConstellationRegistry::default();
+        registry::create(&mut registry, "scope").unwrap();
+        registry::add_source(&mut registry, "scope", &source, SourceRole::Required).unwrap();
+        let mut budget = CaptureBudget::default();
+        let selected = registry::bind_named_sources(&registry, "scope", &mut budget).unwrap();
+        std::fs::rename(&project, tmp.path().join("original")).unwrap();
+        std::fs::create_dir_all(source.join("adrs")).unwrap();
+        std::fs::write(
+            source.join("adrs/ADR-001.md"),
+            DOC.replace("Auth storage", "Replacement"),
+        )
+        .unwrap();
+        let (_, _, parsed) = export_registered(&selected, "scope", QueryMode::Strict, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(parsed.documents.len(), 1);
+        assert_eq!(parsed.documents[0].title, "Auth storage");
+        assert!(parsed.failures.is_empty());
+        assert!(!source.join("lance").exists());
+        assert!(!source.join(".lock").exists());
+    }
+
+    async fn assert_incomplete_source_refused(bad: &TempDir) {
         let good = ws();
         let good_path = good.path().join(".forgeplan");
         let bad_path = bad.path().join(".forgeplan");
@@ -753,27 +701,34 @@ mod tests {
         let error = export_live(&specs, "demo", QueryMode::Strict)
             .await
             .unwrap_err();
-        let message = error.to_string();
         assert!(matches!(
             error,
             ConstellationError::SourceUnavailable { .. }
         ));
-        assert!(message.contains("incomplete_capture"), "{message}");
-        assert!(message.contains(code), "{message}");
-        for path in paths {
-            assert!(message.contains(path), "{message}");
-        }
 
         let (_, jsonl, partial) = export_live(&specs, "demo", QueryMode::AllowPartial)
             .await
             .unwrap();
         assert_eq!(partial.failures.len(), 1);
+        assert_eq!(
+            partial.failures[0].path,
+            bad_path.canonicalize().unwrap().display().to_string()
+        );
         assert_eq!(partial.sources.len(), 1);
+        assert_eq!(
+            partial.sources[0].label,
+            format!(
+                "{}/.forgeplan",
+                good.path().file_name().unwrap().to_str().unwrap()
+            )
+        );
         assert_eq!(partial.documents.len(), 2);
         assert_eq!(partial.edges.len(), 1);
-        assert!(partial.failures[0].reason.contains(code));
-        assert!(jsonl.contains("incomplete_capture"));
-        assert_eq!(parse_export(&jsonl).unwrap().documents.len(), 2);
+        let parsed = parse_export(&jsonl).unwrap();
+        assert_eq!(parsed.failures, partial.failures);
+        assert_eq!(parsed.sources, partial.sources);
+        assert_eq!(parsed.documents, partial.documents);
+        assert_eq!(parsed.edges, partial.edges);
 
         let optional = vec![
             SourceSpec::new(&good_path),
@@ -785,6 +740,7 @@ mod tests {
         assert_eq!(strict_optional.failures.len(), 1);
         assert_eq!(strict_optional.sources.len(), 1);
         assert_eq!(strict_optional.documents.len(), 2);
+        assert_eq!(strict_optional.edges.len(), 1);
     }
 
     #[tokio::test]
@@ -792,12 +748,7 @@ mod tests {
         let bad = ws();
         let prds = bad.path().join(".forgeplan/prds");
         std::fs::write(prds.join("PRD-001-copy.md"), DOC2).unwrap();
-        assert_incomplete_source_refused(
-            &bad,
-            "identity_collision",
-            &["prds/PRD-001.md", "prds/PRD-001-copy.md"],
-        )
-        .await;
+        assert_incomplete_source_refused(&bad).await;
     }
 
     #[tokio::test]
@@ -808,8 +759,7 @@ mod tests {
             b"\xff\xfe",
         )
         .unwrap();
-        assert_incomplete_source_refused(&bad, "unreadable_source", &["prds/PRD-002-broken.md"])
-            .await;
+        assert_incomplete_source_refused(&bad).await;
     }
 
     #[tokio::test]

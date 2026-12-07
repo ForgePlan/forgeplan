@@ -50,31 +50,57 @@ const MAX_MAPPING_NESTING: usize = 256;
 /// parser despite passing the size cap.
 const MAX_SOURCE_NESTING: usize = 256;
 
+#[derive(Debug)]
+struct MappingReadFailure {
+    code: &'static str,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for MappingReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.source)
+    }
+}
+
 /// Read a mapping YAML file with [`MAX_MAPPING_SIZE`] / [`MAX_MAPPING_NESTING`]
 /// guards. Surfaces a structured `Err` rather than reading multi-GB into
 /// the heap or letting `serde_yaml` blow the stack.
-fn read_mapping_with_limits(path: &Path) -> Result<String> {
+fn read_mapping_with_limits(path: &Path) -> std::result::Result<String, MappingReadFailure> {
     let meta = std::fs::metadata(path)
-        .with_context(|| format!("failed to stat mapping {}", path.display()))?;
+        .with_context(|| format!("failed to stat mapping {}", path.display()))
+        .map_err(|source| MappingReadFailure {
+            code: "ingest_mapping_read_failed",
+            source,
+        })?;
     let len = meta.len();
     if len > MAX_MAPPING_SIZE {
-        anyhow::bail!(
-            "mapping {} too large: {} bytes (limit {} bytes)",
-            path.display(),
-            len,
-            MAX_MAPPING_SIZE
-        );
+        return Err(MappingReadFailure {
+            code: "ingest_mapping_size_exceeded",
+            source: anyhow::anyhow!(
+                "mapping {} too large: {} bytes (limit {} bytes)",
+                path.display(),
+                len,
+                MAX_MAPPING_SIZE
+            ),
+        });
     }
     let content = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read mapping {}", path.display()))?;
+        .with_context(|| format!("failed to read mapping {}", path.display()))
+        .map_err(|source| MappingReadFailure {
+            code: "ingest_mapping_read_failed",
+            source,
+        })?;
     let depth = content.bytes().filter(|b| *b == b'{' || *b == b'[').count();
     if depth > MAX_MAPPING_NESTING {
-        anyhow::bail!(
-            "mapping {} too deeply nested: {} bracket tokens (limit {})",
-            path.display(),
-            depth,
-            MAX_MAPPING_NESTING
-        );
+        return Err(MappingReadFailure {
+            code: "ingest_mapping_depth_exceeded",
+            source: anyhow::anyhow!(
+                "mapping {} too deeply nested: {} bracket tokens (limit {})",
+                path.display(),
+                depth,
+                MAX_MAPPING_NESTING
+            ),
+        });
     }
     Ok(content)
 }
@@ -137,17 +163,23 @@ pub async fn run(
     if !mapping_path.exists() {
         emit_error(
             json,
-            &format!("mapping file not found: {}", mapping_path.display()),
+            "ingest_missing_input",
+            "mapping file not found",
             Some("forgeplan plugins list"),
-        );
+            format_args!("mapping file not found: {}", mapping_path.display()),
+            Some(format_args!("forgeplan plugins list")),
+        )?;
         std::process::exit(2);
     }
     if !source_path.exists() {
         emit_error(
             json,
-            &format!("source path not found: {}", source_path.display()),
+            "ingest_missing_input",
+            "source path not found",
             None,
-        );
+            format_args!("source path not found: {}", source_path.display()),
+            None,
+        )?;
         std::process::exit(2);
     }
 
@@ -157,13 +189,16 @@ pub async fn run(
         Err(e) => {
             emit_error(
                 json,
-                &format!("{e}"),
-                Some(&format!(
+                e.code,
+                "could not load mapping file",
+                Some("check mapping file accessibility, size and nesting"),
+                format_args!("{e}"),
+                Some(format_args!(
                     "trim mapping {} below {} bytes",
                     mapping_path.display(),
                     MAX_MAPPING_SIZE
                 )),
-            );
+            )?;
             std::process::exit(2);
         }
     };
@@ -172,12 +207,15 @@ pub async fn run(
         Err(e) => {
             emit_error(
                 json,
-                &format!("invalid mapping YAML: {e}"),
-                Some(&format!(
+                "ingest_mapping_invalid",
+                "invalid mapping YAML",
+                Some("edit mapping to match SPEC-004 schema"),
+                format_args!("invalid mapping YAML: {e}"),
+                Some(format_args!(
                     "edit {} to match SPEC-004 schema",
                     mapping_path.display()
                 )),
-            );
+            )?;
             std::process::exit(2);
         }
     };
@@ -186,20 +224,27 @@ pub async fn run(
     let parsed_sources = match collect_parsed_sources(&mapping, source_path) {
         Ok(srcs) => srcs,
         Err(e) => {
-            emit_error(json, &format!("source ingest failed: {e}"), None);
+            emit_error(
+                json,
+                "ingest_source_collection_failed",
+                "source ingest failed",
+                None,
+                format_args!("source ingest failed: {e}"),
+                None,
+            )?;
             std::process::exit(2);
         }
     };
 
     if parsed_sources.is_empty() {
         if json {
-            print_json(&json!({
+            print_result(json!({
                 "drafts": [],
                 "skipped": [],
                 "errors": [],
                 "written": [],
                 "_next_action": null,
-            }));
+            }))?;
         } else {
             println!(
                 "  {} no files matched mapping patterns under {}",
@@ -216,7 +261,14 @@ pub async fn run(
     let report = match engine.apply(&mapping, parsed_sources, IngestOptions { dry_run }) {
         Ok(r) => r,
         Err(e) => {
-            emit_error(json, &format!("ingest engine error: {e}"), None);
+            emit_error(
+                json,
+                "ingest_engine_apply_failed",
+                "ingest engine error",
+                None,
+                format_args!("ingest engine error: {e}"),
+                None,
+            )?;
             std::process::exit(2);
         }
     };
@@ -284,6 +336,11 @@ pub async fn run(
     let mut written: Vec<WrittenArtifact> = Vec::new();
     let mut skipped_existing: Vec<String> = Vec::new();
     let mut write_errors: Vec<String> = Vec::new();
+    let machine_v2 = json
+        && crate::json_envelope::selected_version() == Some(crate::json_envelope::JsonVersion::V2);
+    let mut completed_links: Vec<CompletedLink<'_>> = Vec::new();
+    let mut failed_operation: Option<FailedOperation<'_>> = None;
+    let mut legacy_drain_failed = false;
     let mut attempted = false;
     // All documents exist before any link is written, including forward links
     // to another draft in this batch.
@@ -293,6 +350,21 @@ pub async fn run(
             continue;
         }
         if let Err(error) = common::ensure_ordinary_mutation_allowed(&ws) {
+            if machine_v2 {
+                let key = match &planned.action {
+                    PlannedAction::Create { key, .. } | PlannedAction::Update { key, .. } => {
+                        key.as_str()
+                    }
+                    PlannedAction::Skip { .. } => unreachable!(),
+                };
+                failed_operation = Some(FailedOperation {
+                    stage: "mutation_admission",
+                    source_key: Some(key),
+                    requested_target: None,
+                    relation: None,
+                    state: "not_attempted",
+                });
+            }
             write_errors.push(format!("mutation refused: {error:#}"));
             break;
         }
@@ -306,6 +378,21 @@ pub async fn run(
                 source_path: draft.source_path.clone(),
             }),
             Err(error) => {
+                if machine_v2 {
+                    let key = match &planned.action {
+                        PlannedAction::Create { key, .. } | PlannedAction::Update { key, .. } => {
+                            key.as_str()
+                        }
+                        PlannedAction::Skip { .. } => unreachable!(),
+                    };
+                    failed_operation = Some(FailedOperation {
+                        stage: "draft_write",
+                        source_key: Some(key),
+                        requested_target: None,
+                        relation: None,
+                        state: "unknown",
+                    });
+                }
                 write_errors.push(format!("{}: {error:#}; canonical mutation may have committed, semantic backlog may be pending", draft.title));
                 break;
             }
@@ -319,16 +406,45 @@ pub async fn run(
             };
             for link in &planned.links {
                 if let Err(error) = common::ensure_ordinary_mutation_allowed(&ws) {
+                    if machine_v2 {
+                        failed_operation = Some(FailedOperation {
+                            stage: "mutation_admission",
+                            source_key: Some(source),
+                            requested_target: Some(&link.target),
+                            relation: Some(&link.relation),
+                            state: "not_attempted",
+                        });
+                    }
                     write_errors.push(format!("mutation refused: {error:#}"));
                     break 'links;
                 }
                 attempted = true;
-                if let Err(error) =
-                    projection::add_link_with_projection(&ctx, source, &link.target, &link.relation)
-                        .await
+                match projection::add_link_with_projection(
+                    &ctx,
+                    source,
+                    &link.target,
+                    &link.relation,
+                )
+                .await
                 {
-                    write_errors.push(format!("{}: {error:#}; canonical mutation may have committed, semantic backlog may be pending", draft.title));
-                    break 'links;
+                    Ok(()) => {
+                        if machine_v2 {
+                            completed_links.push(CompletedLink { source });
+                        }
+                    }
+                    Err(error) => {
+                        if machine_v2 {
+                            failed_operation = Some(FailedOperation {
+                                stage: "link_write",
+                                source_key: Some(source),
+                                requested_target: Some(&link.target),
+                                relation: Some(&link.relation),
+                                state: "unknown",
+                            });
+                        }
+                        write_errors.push(format!("{}: {error:#}; canonical mutation may have committed, semantic backlog may be pending", draft.title));
+                        break 'links;
+                    }
                 }
             }
         }
@@ -338,9 +454,45 @@ pub async fn run(
     drop(lock);
     if attempted && migrated {
         common::note_constellation_owns_index();
-        common::reconcile_after_file_mutation(&ws).await;
+        if let Err(error) = common::reconcile_after_file_mutation(&ws).await {
+            let (state, generation) = match &error {
+                common::PostCommitReconcileError::Busy(_) => ("busy", None),
+                common::PostCommitReconcileError::DiagnosticBlocked { generation_id } => {
+                    ("diagnostic_blocked", Some(generation_id.as_str()))
+                }
+                common::PostCommitReconcileError::Failed(_) => ("failed", None),
+            };
+            if machine_v2 {
+                let message =
+                    "index reconciliation was not confirmed after ingest mutation attempts";
+                let legacy = json!({"ok": false, "error": message});
+                let details = post_commit_details(
+                    &written,
+                    &completed_links,
+                    failed_operation.as_ref(),
+                    state,
+                    generation,
+                );
+                crate::json_envelope::emit_failure(&legacy, "internal", message, &details)?;
+                eprintln!("Error: {message} ({state})");
+                std::process::exit(1);
+            }
+            write_errors.push(format!(
+                "index reconciliation was not confirmed ({state}; generation {generation:?})"
+            ));
+        }
     } else if attempted && let Err(error) = common::drain_legacy_semantic_after_mutation(&ws).await
     {
+        legacy_drain_failed = true;
+        if machine_v2 && failed_operation.is_none() {
+            failed_operation = Some(FailedOperation {
+                stage: "legacy_semantic_drain",
+                source_key: None,
+                requested_target: None,
+                relation: None,
+                state: "failed",
+            });
+        }
         write_errors.push(format!("{error:#}"));
     }
 
@@ -356,16 +508,57 @@ pub async fn run(
     let had_apply_errors = !report.errors.is_empty();
 
     if json {
-        let payload = json!({
-            "drafts": report.drafts.iter().map(draft_to_json).collect::<Vec<_>>(),
-            "skipped": serde_json::to_value(&report.skipped).unwrap_or(json!([])),
-            "errors": serde_json::to_value(&report.errors).unwrap_or(json!([])),
-            "written": written.iter().map(WrittenArtifact::to_json).collect::<Vec<_>>(),
+        let failure_safe_v2 = machine_v2 && (had_write_errors || had_apply_errors);
+        let mut payload = json!({
+            "drafts": if failure_safe_v2 {
+                json!(written.iter().map(|item| json!({"id": item.id})).collect::<Vec<_>>())
+            } else {
+                json!(report.drafts.iter().map(draft_to_json).collect::<Vec<_>>())
+            },
+            "skipped": if failure_safe_v2 {
+                safe_skips(&report)
+            } else {
+                serde_json::to_value(&report.skipped)?
+            },
+            "errors": rule_errors_for_output(&report)?,
+            "written": written.iter().map(|item| {
+                if failure_safe_v2 { item.to_safe_json() } else { item.to_json() }
+            }).collect::<Vec<_>>(),
             "skipped_existing": skipped_existing,
-            "write_errors": write_errors,
+            "write_errors": if machine_v2 {
+                vec!["ingest write or reconciliation failed"; write_errors.len()]
+            } else {
+                write_errors.iter().map(String::as_str).collect::<Vec<_>>()
+            },
             "_next_action": next_action.as_deref(),
         });
-        print_json(&payload);
+        if failure_safe_v2 {
+            let object = payload.as_object_mut().expect("report object");
+            object.insert("draft_count".into(), json!(report.drafts.len()));
+            object.insert("committed_count".into(), json!(written.len()));
+            object.insert(
+                "committed_ids".into(),
+                json!(
+                    written
+                        .iter()
+                        .map(|item| item.id.as_str())
+                        .collect::<Vec<_>>()
+                ),
+            );
+            object.insert("rule_error_count".into(), json!(report.errors.len()));
+            object.insert(
+                "completed_links".into(),
+                safe_completed_links(&completed_links),
+            );
+            object.insert(
+                "failed_operation".into(),
+                safe_failed_operation(failed_operation.as_ref()),
+            );
+            if legacy_drain_failed {
+                object.insert("legacy_drain_state".into(), json!("failed"));
+            }
+        }
+        print_result(payload)?;
     } else {
         print_text_report(&report, &written, &skipped_existing, &write_errors);
         match (had_write_errors || had_apply_errors, next_action) {
@@ -479,12 +672,18 @@ fn parse_one(spec: &SourceSpec, path: &Path) -> Result<Option<ParsedSource>> {
         Err(e) => {
             // Soft warning + continue — one oversized file should not blow
             // up the whole ingest. The user gets visibility without DoS risk.
-            eprintln!(
-                "  {} skipping {} (size guard): {}",
-                style("⚠").yellow(),
-                path.display(),
-                e
-            );
+            if crate::json_envelope::selected_version()
+                == Some(crate::json_envelope::JsonVersion::V2)
+            {
+                eprintln!("Warning: source could not be read");
+            } else {
+                eprintln!(
+                    "  {} skipping {} (size guard): {}",
+                    style("⚠").yellow(),
+                    path.display(),
+                    e
+                );
+            }
             return Ok(None);
         }
     };
@@ -492,12 +691,18 @@ fn parse_one(spec: &SourceSpec, path: &Path) -> Result<Option<ParsedSource>> {
     match parser.parse(path, &content) {
         Ok(p) => Ok(Some(p)),
         Err(e) => {
-            eprintln!(
-                "  {} parse failed for {}: {}",
-                style("⚠").yellow(),
-                path.display(),
-                e
-            );
+            if crate::json_envelope::selected_version()
+                == Some(crate::json_envelope::JsonVersion::V2)
+            {
+                eprintln!("Warning: source parse failed");
+            } else {
+                eprintln!(
+                    "  {} parse failed for {}: {}",
+                    style("⚠").yellow(),
+                    path.display(),
+                    e
+                );
+            }
             Ok(None)
         }
     }
@@ -659,6 +864,77 @@ async fn write_planned_draft(
 // Output helpers
 // ────────────────────────────────────────────────────────────────────────────
 
+struct CompletedLink<'a> {
+    source: &'a str,
+}
+
+struct FailedOperation<'a> {
+    stage: &'static str,
+    source_key: Option<&'a str>,
+    requested_target: Option<&'a str>,
+    relation: Option<&'a str>,
+    state: &'static str,
+}
+
+fn safe_completed_links(links: &[CompletedLink<'_>]) -> serde_json::Value {
+    json!(
+        links
+            .iter()
+            .map(|link| json!({
+                "source": link.source,
+                "input_withheld": true,
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn safe_failed_operation(failed: Option<&FailedOperation<'_>>) -> serde_json::Value {
+    match failed {
+        Some(failed) => json!({
+            "stage": failed.stage,
+            "state": failed.state,
+            "input_withheld": failed.source_key.is_some()
+                || failed.requested_target.is_some() || failed.relation.is_some(),
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+fn rule_errors_for_output(report: &IngestReport) -> Result<serde_json::Value> {
+    if crate::json_envelope::selected_version() == Some(crate::json_envelope::JsonVersion::V2) {
+        Ok(json!(
+            (0..report.errors.len())
+                .map(|error_index| json!({
+                    "code": "rule_failed",
+                    "error_index": error_index,
+                }))
+                .collect::<Vec<_>>()
+        ))
+    } else {
+        Ok(serde_json::to_value(&report.errors)?)
+    }
+}
+
+fn post_commit_details(
+    written: &[WrittenArtifact],
+    links: &[CompletedLink<'_>],
+    failed: Option<&FailedOperation<'_>>,
+    state: &str,
+    generation: Option<&str>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let serde_json::Value::Object(details) = json!({
+        "stage": "post_commit_reconcile",
+        "committed_ids": written.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+        "completed_links": safe_completed_links(links),
+        "failed_operation": safe_failed_operation(failed),
+        "reconcile_state": state,
+        "generation_id": generation,
+    }) else {
+        unreachable!()
+    };
+    details
+}
+
 #[derive(Debug, Clone)]
 struct WrittenArtifact {
     id: String,
@@ -669,6 +945,13 @@ struct WrittenArtifact {
 }
 
 impl WrittenArtifact {
+    fn to_safe_json(&self) -> serde_json::Value {
+        json!({
+            "id": self.id,
+            "kind": self.kind,
+        })
+    }
+
     fn to_json(&self) -> serde_json::Value {
         json!({
             "id": self.id,
@@ -678,6 +961,24 @@ impl WrittenArtifact {
             "source_path": self.source_path,
         })
     }
+}
+
+fn safe_skips(report: &IngestReport) -> serde_json::Value {
+    json!(
+        report
+            .skipped
+            .iter()
+            .map(|skip| match skip {
+                forgeplan_core::ingest::SkipReason::SelectorMismatch { .. } => {
+                    json!({"code": "selector_mismatch"})
+                }
+                forgeplan_core::ingest::SkipReason::MissingRequiredSection { .. } => {
+                    json!({"code": "missing_required_section"})
+                }
+                _ => json!({"code": "other"}),
+            })
+            .collect::<Vec<_>>()
+    )
 }
 
 fn print_text_report(
@@ -725,13 +1026,31 @@ fn print_text_report(
 
 fn print_dry_run(report: &IngestReport, json: bool) -> Result<()> {
     if json {
-        let payload = json!({
-            "drafts": report.drafts.iter().map(draft_to_json).collect::<Vec<_>>(),
-            "skipped": serde_json::to_value(&report.skipped).unwrap_or(json!([])),
-            "errors": serde_json::to_value(&report.errors).unwrap_or(json!([])),
+        let failure_safe_v2 = crate::json_envelope::selected_version()
+            == Some(crate::json_envelope::JsonVersion::V2)
+            && !report.errors.is_empty();
+        let mut payload = json!({
+            "drafts": if failure_safe_v2 {
+                json!([])
+            } else {
+                json!(report.drafts.iter().map(draft_to_json).collect::<Vec<_>>())
+            },
+            "skipped": if failure_safe_v2 {
+                safe_skips(report)
+            } else {
+                serde_json::to_value(&report.skipped)?
+            },
+            "errors": rule_errors_for_output(report)?,
             "_next_action": null,
         });
-        print_json(&payload);
+        if failure_safe_v2 {
+            let object = payload.as_object_mut().expect("report object");
+            object.insert("draft_count".into(), json!(report.drafts.len()));
+            object.insert("committed_count".into(), json!(0));
+            object.insert("committed_ids".into(), json!([]));
+            object.insert("rule_error_count".into(), json!(report.errors.len()));
+        }
+        print_result(payload)?;
         return Ok(());
     }
 
@@ -786,27 +1105,50 @@ fn draft_to_json(d: &IngestArtifactDraft) -> serde_json::Value {
     })
 }
 
-fn print_json(value: &serde_json::Value) {
-    match serde_json::to_string_pretty(value) {
-        Ok(s) => println!("{s}"),
-        Err(_) => println!("{value}"),
-    }
+fn print_result(value: serde_json::Value) -> Result<()> {
+    crate::json_envelope::emit_result(&value)?;
+    Ok(())
 }
 
-fn emit_error(json: bool, message: &str, fix_hint: Option<&str>) {
+fn emit_error(
+    json: bool,
+    code: &str,
+    safe_error: &str,
+    safe_fix: Option<&str>,
+    legacy_error: std::fmt::Arguments<'_>,
+    legacy_fix: Option<std::fmt::Arguments<'_>>,
+) -> Result<()> {
+    if json
+        && crate::json_envelope::selected_version() == Some(crate::json_envelope::JsonVersion::V2)
+    {
+        let details = serde_json::Map::from_iter([
+            ("error".into(), json!(safe_error)),
+            ("fix".into(), json!(safe_fix)),
+            ("_next_action".into(), serde_json::Value::Null),
+        ]);
+        let message = "ingest input or processing failed";
+        crate::json_envelope::emit_failure(&(), code, message, &details)?;
+        eprintln!("Error: {message}");
+        return Ok(());
+    }
     if json {
-        let payload = json!({
-            "error": message,
-            "fix": fix_hint,
+        let legacy = json!({
+            "error": legacy_error.to_string(),
+            "fix": legacy_fix.map(|fix| fix.to_string()),
             "_next_action": null,
         });
-        print_json(&payload);
-    } else {
-        eprintln!("Error: {message}");
-        if let Some(fix) = fix_hint {
-            eprintln!("Fix: {fix}");
-        }
+        crate::json_envelope::emit_failure(
+            &legacy,
+            code,
+            "ingest input or processing failed",
+            &serde_json::Map::new(),
+        )?;
     }
+    eprintln!("Error: {legacy_error}");
+    if let Some(fix) = legacy_fix {
+        eprintln!("Fix: {fix}");
+    }
+    Ok(())
 }
 
 fn kind_label(k: &ArtifactTargetKind) -> String {
@@ -844,6 +1186,50 @@ fn default_depth_for(kind: &ArtifactKind) -> &'static str {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn post_commit_failure_retains_ids_and_link_stages_without_source_payload() {
+        let written = vec![WrittenArtifact {
+            id: "note-committed".into(),
+            kind: "note".into(),
+            title: "sentinel-source-secret".into(),
+            rule_id: "rule".into(),
+            source_path: "sentinel-source-secret.md".into(),
+        }];
+        let links = vec![CompletedLink {
+            source: "note-committed",
+        }];
+        let failed = FailedOperation {
+            stage: "link_write",
+            source_key: Some("note-committed"),
+            requested_target: Some("ADR-002"),
+            relation: Some("informs"),
+            state: "unknown",
+        };
+        let details = post_commit_details(
+            &written,
+            &links,
+            Some(&failed),
+            "diagnostic_blocked",
+            Some("gen-123"),
+        );
+        assert_eq!(details["committed_ids"], json!(["note-committed"]));
+        assert_eq!(
+            details["completed_links"],
+            json!([{"source":"note-committed","input_withheld":true}])
+        );
+        assert_eq!(
+            details["failed_operation"],
+            json!({"stage":"link_write","state":"unknown","input_withheld":true})
+        );
+        let serialized_details = serde_json::to_string(&details).unwrap();
+        assert!(!serialized_details.contains("ADR-001"));
+        assert!(!serialized_details.contains("ADR-002"));
+        assert!(!serialized_details.contains("informs"));
+        assert_eq!(details["reconcile_state"], "diagnostic_blocked");
+        assert_eq!(details["generation_id"], "gen-123");
+        assert!(!serialized_details.contains("sentinel-source-secret"));
+    }
 
     #[test]
     fn glob_simple_star_in_segment() {
@@ -926,6 +1312,7 @@ mod tests {
         let big = "a: ".to_string() + &"x".repeat((MAX_MAPPING_SIZE as usize) + 4096);
         std::fs::write(&p, big).unwrap();
         let err = read_mapping_with_limits(&p).expect_err("should reject");
+        assert_eq!(err.code, "ingest_mapping_size_exceeded");
         assert!(format!("{err}").contains("too large"));
     }
 
@@ -939,6 +1326,7 @@ mod tests {
         }
         std::fs::write(&p, s).unwrap();
         let err = read_mapping_with_limits(&p).expect_err("should reject");
+        assert_eq!(err.code, "ingest_mapping_depth_exceeded");
         assert!(format!("{err}").contains("too deeply nested"));
     }
 
@@ -997,5 +1385,31 @@ mod tests {
         content.push('\n');
         std::fs::write(&p, content).unwrap();
         let _ = read_source_with_limits(&p).expect("string-literal `[` must not count");
+    }
+    #[test]
+    fn failed_operation_withholds_uncommitted_input() {
+        let failed = FailedOperation {
+            stage: "link_write",
+            state: "unknown",
+            source_key: Some("secret-source"),
+            requested_target: Some("secret-target"),
+            relation: Some("secret-relation"),
+        };
+        let value = safe_failed_operation(Some(&failed));
+        assert_eq!(
+            value,
+            json!({"stage":"link_write","state":"unknown","input_withheld":true})
+        );
+        assert!(!value.to_string().contains("secret-"));
+        assert!(safe_failed_operation(None).is_null());
+        let links = [CompletedLink {
+            source: "note-committed",
+        }];
+        let links = safe_completed_links(&links);
+        assert_eq!(
+            links,
+            json!([{"source":"note-committed","input_withheld":true}])
+        );
+        assert!(!links.to_string().contains("secret-"));
     }
 }

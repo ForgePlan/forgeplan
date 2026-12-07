@@ -5,18 +5,9 @@ use forgeplan_core::journal;
 use crate::commands::common;
 
 pub async fn run(kind: Option<&str>, risk: bool, json: bool) -> anyhow::Result<()> {
-    let (_ws, source, _read_guard) = common::open_read_source().await?;
-    // Filters, ordering and the empty-journal output are unchanged; only the
-    // read source differs. A capture failure propagates — an unreadable
-    // workspace must not read as "no decision artifacts found".
-    let entries = match &source {
-        common::ReadSource::Legacy(store) => {
-            journal::build_journal(store, &_read_guard, kind, risk).await?
-        }
-        common::ReadSource::Captured(read) => {
-            journal::build_journal_captured(read, kind, risk).await?
-        }
-    };
+    let (_ws, source, _read_guard) = common::open_read_source(&[]).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let entries = journal::build_journal_captured(read, kind, risk).await?;
 
     if json {
         // Mirrors the `forgeplan_journal` MCP wire shape: {entries, total}
@@ -63,7 +54,7 @@ pub async fn run(kind: Option<&str>, risk: bool, json: bool) -> anyhow::Result<(
             "total": total,
             "_next_action": next_action,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

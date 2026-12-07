@@ -2283,6 +2283,16 @@ fn valid_inventory_digest(digest: &str) -> bool {
 }
 
 fn validate_journal(forgeplan_dir: &Path, id: &str, journal: &RepairJournal) -> Result<()> {
+    validate_journal_with_resolver(id, journal, |path| {
+        resolve_document_path(forgeplan_dir, path).map(|_| ())
+    })
+}
+
+fn validate_journal_with_resolver(
+    id: &str,
+    journal: &RepairJournal,
+    resolve: impl Fn(&str) -> Result<()>,
+) -> Result<()> {
     validate_transaction_id(id)?;
     if journal.transaction_id != id || !journal_digest_matches(journal) {
         bail!("repair journal {id} has an invalid identity or digest");
@@ -2369,7 +2379,7 @@ fn validate_journal(forgeplan_dir: &Path, id: &str, journal: &RepairJournal) -> 
                 operation.path
             );
         }
-        resolve_document_path(forgeplan_dir, &operation.path)?;
+        resolve(&operation.path)?;
         let pre = journal.preimages.get(&operation.path);
         let post = journal.planned_postimages.get(&operation.path);
         if pre.is_some_and(|value| !valid_hash(value))
@@ -2441,6 +2451,553 @@ fn validate_journal(forgeplan_dir: &Path, id: &str, journal: &RepairJournal) -> 
         }
     }
     Ok(())
+}
+
+fn rooted_directory(
+    root: &crate::constellation::source_root::DirRead,
+    path: &str,
+) -> Result<Option<crate::constellation::source_root::DirRead>> {
+    let mut directory = root.try_clone()?;
+    for part in path.split('/') {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.contains('\\')
+            || (cfg!(windows) && part.contains(':'))
+        {
+            bail!("refusing an unsafe repair path: {path}");
+        }
+        match directory.open_dir(std::ffi::OsStr::new(part))? {
+            Some(next) => directory = next,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(directory))
+}
+
+fn rooted_optional_file(
+    root: &crate::constellation::source_root::DirRead,
+    path: &str,
+) -> Result<Option<crate::constellation::source_root::DirReadFile>> {
+    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+    if path.starts_with('/')
+        || name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('\\')
+        || (cfg!(windows) && name.contains(':'))
+    {
+        bail!("refusing an unsafe repair path: {path}");
+    }
+    let directory = if parent.is_empty() {
+        root.try_clone()?
+    } else {
+        let Some(directory) = rooted_directory(root, parent)? else {
+            return Ok(None);
+        };
+        directory
+    };
+    Ok(directory.open_file(std::ffi::OsStr::new(name))?)
+}
+
+fn rooted_file_bytes(file: &crate::constellation::source_root::DirReadFile) -> Result<Vec<u8>> {
+    let before = file.metadata()?;
+    let length =
+        usize::try_from(before.len).map_err(|_| anyhow::anyhow!("repair file is too large"))?;
+    let mut bytes = vec![0; length];
+    let mut offset = 0usize;
+    while offset < length {
+        let count = file.read_at(offset as u64, &mut bytes[offset..])?;
+        if count == 0 {
+            bail!("repair file changed during capture");
+        }
+        offset += count;
+    }
+    let after = file.metadata()?;
+    if before.identity != after.identity
+        || before.len != after.len
+        || before.modified != after.modified
+    {
+        bail!("repair file changed during capture");
+    }
+    Ok(bytes)
+}
+
+/// Capture the same document and sidecar census through the held source root.
+pub(crate) fn census_workspace_rooted(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    deadline: std::time::Instant,
+) -> Result<Census> {
+    use crate::constellation::source_root::DirRead;
+    use std::ffi::OsStr;
+    fn walk(
+        dir: DirRead,
+        prefix: String,
+        deadline: std::time::Instant,
+        callback: &mut impl FnMut(String, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        for entry in dir.entries()? {
+            if std::time::Instant::now() >= deadline {
+                bail!("repair census deadline exceeded");
+            }
+            let name = entry?;
+            let text = name
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 repair census entry"))?;
+            if text.contains('\\') || (cfg!(windows) && text.contains(':')) {
+                bail!("unsafe repair census entry");
+            }
+            let path = format!("{prefix}/{text}");
+            match dir.open_dir(&name) {
+                Ok(Some(child)) => walk(child, path, deadline, callback)?,
+                Ok(None) => bail!("repair census entry disappeared: {path}"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                    let file = dir.open_file(&name)?.ok_or_else(|| {
+                        anyhow::anyhow!("repair census entry disappeared: {path}")
+                    })?;
+                    let bytes = rooted_file_bytes(&file)?;
+                    callback(path, &bytes)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+    let mut documents = Vec::new();
+    for name in crate::workspace::ARTIFACT_DIRS {
+        let Some(dir) = root.dir().open_dir(OsStr::new(name))? else {
+            continue;
+        };
+        let known_kind = REPAIR_KINDS.iter().find(|kind| kind.dir_name() == *name);
+        walk(dir, (*name).to_owned(), deadline, &mut |path, bytes| {
+            if Path::new(&path).extension().and_then(|ext| ext.to_str()) != Some("md") {
+                return Ok(());
+            }
+            let content = std::str::from_utf8(bytes)?;
+            let kind = if let Some(kind) = known_kind {
+                kind.clone()
+            } else {
+                let fm = effective_frontmatter(content)?;
+                fm.get("id")
+                    .and_then(|value| value.as_str())
+                    .and_then(ArtifactKind::from_display_id)
+                    .or_else(|| {
+                        fm.get("kind")
+                            .and_then(|value| value.as_str())
+                            .and_then(|value| value.parse().ok())
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("unsupported document kind in {path}"))?
+            };
+            documents.push(census_document(path, &kind, content)?);
+            Ok(())
+        })?;
+    }
+    documents.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    let mut sidecars = Vec::new();
+    for name in ["claims", "state", "trash"] {
+        let Some(dir) = root.dir().open_dir(OsStr::new(name))? else {
+            continue;
+        };
+        walk(dir, name.to_owned(), deadline, &mut |path, bytes| {
+            let file = Path::new(&path);
+            let extension = file
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("");
+            if !matches!(extension, "yaml" | "yml" | "json" | "md") {
+                return Ok(());
+            }
+            let mut references = Vec::new();
+            if let Some(stem) = file.file_stem().and_then(|value| value.to_str()) {
+                references.push(stem.to_owned());
+            }
+            if extension == "md" {
+                for value in effective_frontmatter(std::str::from_utf8(bytes)?)?.values() {
+                    collect_sidecar_strings(value, &mut references);
+                }
+            } else {
+                let value: serde_yaml::Value = serde_yaml::from_slice(bytes)?;
+                collect_sidecar_strings(&value, &mut references);
+            }
+            sidecars.push(CensusSidecar {
+                relative_path: path,
+                file_sha256: sha256_hex(bytes),
+                references,
+            });
+            Ok(())
+        })?;
+    }
+    sidecars.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    let inventory_digest = inventory_digest(&documents, &sidecars);
+    Ok(Census {
+        documents,
+        sidecars,
+        inventory_digest,
+    })
+}
+
+pub(crate) fn rooted_required_file(
+    root: &crate::constellation::source_root::DirRead,
+    path: &str,
+) -> Result<Vec<u8>> {
+    let file = rooted_optional_file(root, path)?
+        .ok_or_else(|| anyhow::anyhow!("repair file is missing: {path}"))?;
+    rooted_file_bytes(&file)
+}
+
+fn read_valid_journal_rooted(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    id: &str,
+) -> Result<RepairJournal> {
+    validate_transaction_id(id)?;
+    let bytes = rooted_required_file(root.dir(), &format!("identity-repair/{id}/manifest.json"))?;
+    let journal: RepairJournal =
+        serde_json::from_slice(&bytes).with_context(|| format!("parse repair journal {id}"))?;
+    validate_journal_with_resolver(id, &journal, |path| {
+        let _ = rooted_optional_file(root.dir(), path)?;
+        Ok(())
+    })?;
+    Ok(journal)
+}
+
+fn validate_journal_images_rooted(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    journal: &RepairJournal,
+) -> Result<()> {
+    let id = &journal.transaction_id;
+    let prefix = format!("identity-repair/{id}");
+    if rooted_directory(root.dir(), &format!("{prefix}/preimages"))?.is_none() {
+        bail!("repair journal {id} has no preimage directory");
+    }
+    for (path, expected) in &journal.preimages {
+        let name = format!("{prefix}/preimages/{}.pre", sha256_hex(path.as_bytes()));
+        if sha256_hex(&rooted_required_file(root.dir(), &name)?) != *expected {
+            bail!("repair journal {id} has a damaged preimage for {path}");
+        }
+    }
+    if journal.version.is_none() {
+        let receipt_prefix = format!("{prefix}/legacy-upgrade-v1");
+        if rooted_directory(root.dir(), &receipt_prefix)?.is_none() {
+            return Ok(());
+        }
+        let bytes = rooted_required_file(root.dir(), &format!("{receipt_prefix}/receipt.json"))?;
+        let receipt: LegacyUpgradeReceipt = serde_json::from_slice(&bytes)?;
+        let original = &receipt.original;
+        if receipt.version != 1
+            || original.version.is_some()
+            || !journal_digest_matches(original)
+            || original.transaction_id != journal.transaction_id
+            || original.preimages != journal.preimages
+            || original.planned_postimages != journal.planned_postimages
+            || !original
+                .operations
+                .iter()
+                .map(|op| &op.path)
+                .eq(journal.operations.iter().map(|op| &op.path))
+        {
+            bail!("legacy upgrade receipt does not match journal {id}");
+        }
+        if rooted_directory(root.dir(), &format!("{receipt_prefix}/postimages"))?.is_none() {
+            bail!("legacy upgrade receipt has no postimage directory");
+        }
+        for (path, expected) in &journal.planned_postimages {
+            let name = format!(
+                "{receipt_prefix}/postimages/{}.post",
+                sha256_hex(path.as_bytes())
+            );
+            if sha256_hex(&rooted_required_file(root.dir(), &name)?) != *expected {
+                bail!("legacy upgrade receipt has a damaged postimage for {path}");
+            }
+        }
+        return Ok(());
+    }
+    for name in ["postimages", "staged"] {
+        if rooted_directory(root.dir(), &format!("{prefix}/{name}"))?.is_none() {
+            bail!("repair journal {id} has no {name} directory");
+        }
+    }
+    for (path, expected) in &journal.planned_postimages {
+        let name = format!("{prefix}/postimages/{}.post", sha256_hex(path.as_bytes()));
+        if sha256_hex(&rooted_required_file(root.dir(), &name)?) != *expected {
+            bail!("repair journal {id} has a damaged postimage for {path}");
+        }
+    }
+    Ok(())
+}
+
+fn validate_pending_images_rooted(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    journal: &RepairJournal,
+) -> Result<()> {
+    let expected = match journal.status {
+        JournalStatus::CanonicalCommittedIndexPending => &journal.planned_postimages,
+        JournalStatus::RolledBackIndexPending => &journal.preimages,
+        _ => bail!(
+            "repair transaction {} is not awaiting index reconciliation",
+            journal.transaction_id
+        ),
+    };
+    validate_journal_images_rooted(root, journal)?;
+    for operation in &journal.operations {
+        let current = rooted_optional_file(root.dir(), &operation.path)?;
+        let digest = current
+            .as_ref()
+            .map(rooted_file_bytes)
+            .transpose()?
+            .map(|bytes| sha256_hex(&bytes));
+        if digest.as_ref() != expected.get(&operation.path) {
+            bail!(
+                "repair transaction {} has an unexpected file image at {}",
+                journal.transaction_id,
+                operation.path
+            );
+        }
+        if journal.status == JournalStatus::CanonicalCommittedIndexPending
+            && !journal.preimages.contains_key(&operation.path)
+        {
+            let staged = format!(
+                "identity-repair/{}/staged/{}.stage",
+                journal.transaction_id,
+                sha256_hex(operation.path.as_bytes())
+            );
+            let stage = rooted_optional_file(root.dir(), &staged)?
+                .ok_or_else(|| anyhow::anyhow!("repair staged create image is missing"))?;
+            let destination =
+                current.ok_or_else(|| anyhow::anyhow!("repair created destination is missing"))?;
+            if stage.identity()? != destination.identity()? {
+                bail!("unrelated destination at {}", operation.path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_linked_pair_rooted(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    workspace: &Path,
+    old_id: &str,
+    new_id: &str,
+    visited: &mut BTreeSet<String>,
+) -> Result<(RepairJournal, RepairJournal)> {
+    if !root.matches_request(workspace)
+        || visited.len() >= 256
+        || !visited.insert(old_id.to_owned())
+        || visited.contains(new_id)
+        || old_id == new_id
+    {
+        bail!("repair predecessor chain is cyclic, unbound or exceeds its limit");
+    }
+    let old = read_valid_journal_rooted(root, old_id)?;
+    let new = read_valid_journal_rooted(root, new_id)?;
+    let receipt = old
+        .legacy_diagnostic
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("linked rollback {old_id} has no diagnostic receipt"))?;
+    if !matches!(
+        old.status,
+        JournalStatus::RolledBackIndexBlocked | JournalStatus::RolledBack
+    ) || new.legacy_predecessors.len() != 1
+        || new.legacy_predecessors[0].transaction_id != old_id
+        || receipt.successor.as_deref().is_some_and(|id| id != new_id)
+    {
+        bail!("invalid linked repair journals {old_id} and {new_id}");
+    }
+    let mut origin = old.clone();
+    origin.status = JournalStatus::RolledBackIndexBlocked;
+    if let Some(receipt) = origin.legacy_diagnostic.as_mut() {
+        receipt.successor = None;
+    }
+    if compute_journal_digest(&origin) != new.legacy_predecessors[0].blocked_manifest_sha256 {
+        bail!("linked rollback {old_id} does not match the predecessor digest");
+    }
+    crate::artifact::legacy_diagnostic::verify_stored_snapshot_integrity_rooted(
+        root,
+        workspace,
+        old_id,
+        &receipt.snapshot_digest,
+        &receipt.prior_manifest_sha256,
+        &receipt.source_digest,
+    )?;
+    validate_journal_images_rooted(root, &old)?;
+    validate_journal_images_rooted(root, &new)?;
+    if receipt.successor.is_none() {
+        if old.status != JournalStatus::RolledBackIndexBlocked
+            || !matches!(
+                new.status,
+                JournalStatus::InProgress | JournalStatus::RolledBack
+            )
+        {
+            bail!("incomplete repair chain is not recoverable in this state");
+        }
+        for operation in &new.operations {
+            let current = rooted_optional_file(root.dir(), &operation.path)?
+                .as_ref()
+                .map(rooted_file_bytes)
+                .transpose()?
+                .map(|bytes| sha256_hex(&bytes));
+            if current.as_ref() != new.preimages.get(&operation.path) {
+                bail!(
+                    "unbound successor {new_id} has already changed {}",
+                    operation.path
+                );
+            }
+        }
+    } else if new.status == JournalStatus::RolledBackIndexBlocked
+        && let Some(successor) = new
+            .legacy_diagnostic
+            .as_ref()
+            .and_then(|receipt| receipt.successor.as_deref())
+    {
+        validate_linked_pair_rooted(root, workspace, new_id, successor, visited)?;
+    } else if !matches!(
+        new.status,
+        JournalStatus::CanonicalCommitted | JournalStatus::RolledBack
+    ) {
+        for operation in &new.operations {
+            let current = rooted_optional_file(root.dir(), &operation.path)?;
+            let digest = current
+                .as_ref()
+                .map(rooted_file_bytes)
+                .transpose()?
+                .map(|bytes| sha256_hex(&bytes));
+            let before = new.preimages.get(&operation.path);
+            let after = new.planned_postimages.get(&operation.path);
+            if digest.as_ref() != before && digest.as_ref() != after {
+                bail!(
+                    "linked successor {new_id} has an unrelated image at {}",
+                    operation.path
+                );
+            }
+            if before.is_none() && digest.is_some() && digest.as_ref() == after {
+                let staged = format!(
+                    "identity-repair/{new_id}/staged/{}.stage",
+                    sha256_hex(operation.path.as_bytes())
+                );
+                let stage = rooted_optional_file(root.dir(), &staged)?
+                    .ok_or_else(|| anyhow::anyhow!("repair staged create image is missing"))?;
+                let destination = current
+                    .ok_or_else(|| anyhow::anyhow!("repair created destination is missing"))?;
+                if stage.identity()? != destination.identity()? {
+                    bail!("unrelated destination at {}", operation.path);
+                }
+            }
+        }
+    }
+    Ok((old, new))
+}
+
+/// Verify all repair journals through the same held workspace root.
+/// `recovering` is supplied only by the explicit repair entrypoint.
+pub(crate) fn check_repair_journals_rooted(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    workspace: &Path,
+    recovering: Option<&str>,
+) -> Result<()> {
+    if !root.matches_request(workspace) {
+        bail!("repair admission belongs to another workspace");
+    }
+    if let Some(staging) = rooted_directory(root.dir(), "identity-repair-staging")?
+        && staging.entries()?.next().transpose()?.is_some()
+    {
+        bail!(
+            "unresolved repair staging entry; explicit preparation recovery or diagnosis is required"
+        );
+    }
+    let Some(journals) = rooted_directory(root.dir(), "identity-repair")? else {
+        return Ok(());
+    };
+    for entry in journals.entries()? {
+        let name = entry?
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("non-UTF-8 repair journal entry"))?;
+        if name == "decisions.json" {
+            rooted_required_file(root.dir(), "identity-repair/decisions.json")?;
+            continue;
+        }
+        validate_transaction_id(&name)?;
+        let journal = read_valid_journal_rooted(root, &name)?;
+        if rooted_directory(root.dir(), &format!("identity-repair/{name}/preimages"))?.is_none() {
+            bail!("repair journal {name} has no preimage directory");
+        }
+        if recovering == Some(name.as_str()) {
+            continue;
+        }
+        validate_journal_images_rooted(root, &journal)?;
+        if journal.status == JournalStatus::RolledBack
+            && let Some(successor) = journal
+                .legacy_diagnostic
+                .as_ref()
+                .and_then(|receipt| receipt.successor.as_deref())
+        {
+            validate_linked_pair_rooted(root, workspace, &name, successor, &mut BTreeSet::new())?;
+        }
+        let root_write = root.write_dir()?;
+        let journal_root = root_write
+            .open_dir(std::ffi::OsStr::new("identity-repair"))?
+            .ok_or_else(|| anyhow::anyhow!("repair journal root disappeared"))?;
+        let dir = journal_root
+            .open_dir(std::ffi::OsStr::new(&name))?
+            .ok_or_else(|| anyhow::anyhow!("repair journal disappeared"))?;
+        let observed = journals
+            .open_dir(std::ffi::OsStr::new(&name))?
+            .ok_or_else(|| anyhow::anyhow!("repair journal disappeared"))?;
+        if dir.identity()? != observed.identity()? {
+            bail!("repair journal directory was replaced");
+        }
+        dir.sync()?;
+        if journal.is_unfinished() {
+            let linked = journal.status == JournalStatus::RolledBackIndexBlocked
+                && recovering.is_some_and(|successor| {
+                    validate_linked_pair_rooted(
+                        root,
+                        workspace,
+                        &name,
+                        successor,
+                        &mut BTreeSet::new(),
+                    )
+                    .is_ok()
+                });
+            if !linked {
+                bail!(
+                    "repair transaction {name} requires recovery or index reconciliation ({:?})",
+                    journal.status
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn pending_repair_digest_rooted(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    workspace: &Path,
+    id: &str,
+) -> Result<String> {
+    check_repair_journals_rooted(root, workspace, Some(id))?;
+    let journal = read_valid_journal_rooted(root, id)?;
+    validate_pending_images_rooted(root, &journal)?;
+    Ok(journal.manifest_sha256)
+}
+
+pub(crate) fn pending_recovery_status_rooted(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    workspace: &Path,
+    id: &str,
+    digest: &str,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+) -> Result<JournalStatus> {
+    guard.validate_repair(root, id, digest)?;
+    if guard.workspace() != workspace
+        || pending_repair_digest_rooted(root, workspace, id)? != digest
+    {
+        bail!("repair status belongs to a different admission");
+    }
+    let journal = read_valid_journal_rooted(root, id)?;
+    if journal.manifest_sha256 != digest {
+        bail!("repair journal changed while reading status");
+    }
+    guard.validate_repair(root, id, digest)?;
+    Ok(journal.status)
 }
 
 fn read_valid_journal(forgeplan_dir: &Path, id: &str) -> Result<RepairJournal> {
@@ -2956,6 +3513,7 @@ fn validate_blocked_repair_admission_inner(
 }
 
 /// Read the validated pending status while the caller retains its scoped guard.
+#[cfg(test)]
 pub(crate) fn pending_recovery_status(
     forgeplan_dir: &Path,
     id: &str,
@@ -3008,6 +3566,7 @@ impl ValidatedLegacyRepair<'_> {
         &self.source_digest
     }
 
+    #[cfg(test)]
     pub(crate) fn identity_mappings(&self) -> Result<(JournalStatus, Vec<LegacyIdentityMapping>)> {
         self.revalidate(&self.workspace)?;
         let result = identity_mappings_for_journal(&self.workspace, &self.journal_id)?;
@@ -3016,6 +3575,7 @@ impl ValidatedLegacyRepair<'_> {
     }
 
     /// Return exact postimage mappings from the reviewed, linked predecessor.
+    #[cfg(test)]
     pub(crate) fn linked_predecessor_postimage_mappings(
         &self,
     ) -> Result<Option<Vec<LegacyIdentityMapping>>> {
@@ -3040,6 +3600,177 @@ impl ValidatedLegacyRepair<'_> {
         Ok(Some(mappings))
     }
 }
+/// Exact journal and source census bound to an explicitly admitted repair guard.
+pub(crate) struct RootedValidatedLegacyRepair<'g, 'o> {
+    root: &'g crate::constellation::source_root::OpenedSourceRoot,
+    guard: &'g crate::workspace::lock::RootedIndexWorkspaceLock<'o>,
+    journal_id: String,
+    journal_digest: String,
+    inventory_digest: String,
+    deadline: std::time::Instant,
+}
+
+impl RootedValidatedLegacyRepair<'_, '_> {
+    pub(crate) fn root(&self) -> &crate::constellation::source_root::OpenedSourceRoot {
+        self.root
+    }
+    pub(crate) fn workspace(&self) -> &Path {
+        self.guard.workspace()
+    }
+    pub(crate) fn journal_id(&self) -> &str {
+        &self.journal_id
+    }
+    pub(crate) fn journal_digest(&self) -> &str {
+        &self.journal_digest
+    }
+    pub(crate) fn source_digest(&self) -> &str {
+        &self.inventory_digest
+    }
+    pub(crate) fn deadline(&self) -> std::time::Instant {
+        self.deadline
+    }
+
+    pub(crate) fn revalidate(&self) -> Result<()> {
+        if std::time::Instant::now() >= self.deadline {
+            bail!("legacy repair deadline exceeded");
+        }
+        self.guard
+            .validate_repair(self.root, &self.journal_id, &self.journal_digest)?;
+        if pending_repair_digest_rooted(self.root, self.workspace(), &self.journal_id)?
+            != self.journal_digest
+            || census_workspace_rooted(self.root, self.deadline)?.inventory_digest
+                != self.inventory_digest
+        {
+            bail!("legacy repair journal or source census changed");
+        }
+        self.guard
+            .validate_repair(self.root, &self.journal_id, &self.journal_digest)
+    }
+
+    pub(crate) fn identity_mappings(&self) -> Result<(JournalStatus, Vec<LegacyIdentityMapping>)> {
+        self.revalidate()?;
+        let result = identity_mappings_for_journal_rooted(self.root, &self.journal_id)?;
+        self.revalidate()?;
+        Ok(result)
+    }
+
+    pub(crate) fn linked_predecessor_postimage_mappings(
+        &self,
+    ) -> Result<Option<Vec<LegacyIdentityMapping>>> {
+        self.revalidate()?;
+        let journal = read_valid_journal_rooted(self.root, &self.journal_id)?;
+        let Some(predecessor) = journal.legacy_predecessors.first() else {
+            return Ok(None);
+        };
+        validate_linked_pair_rooted(
+            self.root,
+            self.workspace(),
+            &predecessor.transaction_id,
+            &self.journal_id,
+            &mut BTreeSet::new(),
+        )?;
+        let result =
+            identity_mappings_for_journal_rooted(self.root, &predecessor.transaction_id)?.1;
+        self.revalidate()?;
+        Ok(Some(result))
+    }
+}
+
+pub(crate) fn validate_legacy_repair_rooted<'g, 'o>(
+    root: &'g crate::constellation::source_root::OpenedSourceRoot,
+    guard: &'g crate::workspace::lock::RootedIndexWorkspaceLock<'o>,
+    journal_id: &str,
+    deadline: std::time::Instant,
+) -> Result<RootedValidatedLegacyRepair<'g, 'o>> {
+    let digest = pending_repair_digest_rooted(root, guard.workspace(), journal_id)?;
+    guard.validate_repair(root, journal_id, &digest)?;
+    let inventory_digest = census_workspace_rooted(root, deadline)?.inventory_digest;
+    let proof = RootedValidatedLegacyRepair {
+        root,
+        guard,
+        journal_id: journal_id.to_owned(),
+        journal_digest: digest,
+        inventory_digest,
+        deadline,
+    };
+    proof.revalidate()?;
+    Ok(proof)
+}
+
+fn identity_mappings_for_journal_rooted(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    id: &str,
+) -> Result<(JournalStatus, Vec<LegacyIdentityMapping>)> {
+    let journal = read_valid_journal_rooted(root, id)?;
+    validate_journal_images_rooted(root, &journal)?;
+    let prefix = format!("identity-repair/{id}");
+    let upgraded = journal.version.is_none()
+        && rooted_directory(root.dir(), &format!("{prefix}/legacy-upgrade-v1"))?.is_some();
+    let mut mappings = Vec::new();
+    for operation in &journal.operations {
+        let kind = Path::new(&operation.path)
+            .components()
+            .next()
+            .and_then(|component| match component {
+                Component::Normal(name) => name.to_str(),
+                _ => None,
+            });
+        if !kind.is_some_and(|name| crate::workspace::ARTIFACT_DIRS.contains(&name)) {
+            continue;
+        }
+        let hash = sha256_hex(operation.path.as_bytes());
+        let preimage = rooted_required_file(root.dir(), &format!("{prefix}/preimages/{hash}.pre"))?;
+        let postimage = if journal.version == Some(2) {
+            rooted_required_file(root.dir(), &format!("{prefix}/postimages/{hash}.post"))?
+        } else if upgraded {
+            rooted_required_file(
+                root.dir(),
+                &format!("{prefix}/legacy-upgrade-v1/postimages/{hash}.post"),
+            )?
+        } else if journal.status == JournalStatus::CanonicalCommittedIndexPending {
+            rooted_required_file(root.dir(), &operation.path)?
+        } else {
+            bail!(
+                "legacy journal has no verified postimage for {}",
+                operation.path
+            );
+        };
+        if journal.preimages.get(&operation.path) != Some(&sha256_hex(&preimage))
+            || journal.planned_postimages.get(&operation.path) != Some(&sha256_hex(&postimage))
+        {
+            bail!(
+                "journaled identity images do not match for {}",
+                operation.path
+            );
+        }
+        let pre = std::str::from_utf8(&preimage)?;
+        let post = std::str::from_utf8(&postimage)?;
+        let pre_fm = effective_frontmatter(pre)?;
+        let post_fm = effective_frontmatter(post)?;
+        let old_id = pre_fm
+            .get("id")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing preimage id"))?;
+        let new_id = post_fm
+            .get("id")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing postimage id"))?;
+        if old_id != new_id {
+            bail!("display id changed at {}", operation.path);
+        }
+        mappings.push(LegacyIdentityMapping {
+            path: operation.path.clone(),
+            display_id: old_id.to_owned(),
+            old_key: canonical_key_from_document(old_id, pre),
+            new_key: canonical_key_from_document(new_id, post),
+            preimage,
+            postimage,
+        });
+    }
+    Ok((journal.status, mappings))
+}
+
+#[cfg(test)]
 fn identity_mappings_for_journal(
     workspace: &Path,
     journal_id: &str,
@@ -3188,6 +3919,7 @@ fn require_linked_legacy_guard(workspace: &Path, id: &str, guard: &WorkspaceLock
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn validate_legacy_repair<'guard>(
     workspace: &Path,
     guard: &'guard WorkspaceLock,
@@ -3253,6 +3985,7 @@ pub(crate) fn validate_blocked_legacy_repair<'guard>(
     Ok(proof)
 }
 
+#[cfg(test)]
 pub(crate) async fn finish_legacy_diagnostic(
     proof: &ValidatedLegacyRepair<'_>,
     workspace: &Path,
@@ -3293,26 +4026,7 @@ pub(crate) async fn finish_legacy_diagnostic(
     finish_linked_predecessor(proof, true)
 }
 
-pub(crate) fn finish_legacy_repair(
-    proof: ValidatedLegacyRepair<'_>,
-    workspace: &Path,
-    verified: crate::db::store::VerifiedLegacyIndex,
-) -> Result<()> {
-    #[cfg(not(unix))]
-    refuse_unpinned_non_unix_mutation()?;
-    proof.revalidate(workspace)?;
-    if !verified.matches_repair(&proof) {
-        bail!("legacy index proof does not match the admitted repair");
-    }
-    finish_linked_predecessor(&proof, false)?;
-    finish_pending_recovery_inner(
-        &proof.workspace,
-        &proof.journal_id,
-        &proof.journal_digest,
-        proof.guard,
-    )
-}
-
+#[cfg(test)]
 fn finish_linked_predecessor(proof: &ValidatedLegacyRepair<'_>, diagnostic: bool) -> Result<()> {
     let Some(old_id) = legacy_repair_predecessor_hint(&proof.workspace, &proof.journal_id)? else {
         return Ok(());
@@ -3403,6 +4117,7 @@ pub async fn finish_blocked_linked_repair(
 
 /// Finish only after the owner has verified its published index and backlog
 /// against the current capture while retaining this workspace guard.
+#[cfg(test)]
 pub(crate) fn finish_pending_recovery(
     forgeplan_dir: &Path,
     id: &str,
@@ -3425,6 +4140,7 @@ pub(crate) fn finish_pending_recovery(
     finish_pending_recovery_inner(&workspace, id, expected_digest, guard)
 }
 
+#[cfg(test)]
 fn finish_pending_recovery_inner(
     forgeplan_dir: &Path,
     id: &str,
@@ -3446,6 +4162,224 @@ fn finish_pending_recovery_inner(
         _ => bail!("repair transaction {id} is not awaiting index reconciliation"),
     };
     write_manifest(&repair_journal_dir(forgeplan_dir, id), &mut journal)
+}
+
+/// Finish a specifically admitted managed-index repair using only its held root.
+pub(crate) fn finish_pending_recovery_rooted(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    workspace: &Path,
+    id: &str,
+    expected_digest: &str,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+) -> Result<()> {
+    guard.validate_repair(root, id, expected_digest)?;
+    if guard.workspace() != workspace || !root.matches_request(workspace) {
+        bail!("repair completion belongs to a different held workspace");
+    }
+    if pending_repair_digest_rooted(root, workspace, id)? != expected_digest {
+        bail!("repair transaction {id} changed after index admission");
+    }
+    let mut journal = read_valid_journal_rooted(root, id)?;
+    if !journal.legacy_predecessors.is_empty() {
+        bail!("linked legacy repair requires its verified legacy index proof");
+    }
+    journal.status = match journal.status {
+        JournalStatus::CanonicalCommittedIndexPending => JournalStatus::CanonicalCommitted,
+        JournalStatus::RolledBackIndexPending => JournalStatus::RolledBack,
+        _ => bail!("repair transaction {id} is not awaiting index reconciliation"),
+    };
+    publish_repair_manifest_rooted(
+        root,
+        workspace,
+        (id, expected_digest),
+        id,
+        expected_digest,
+        &mut journal,
+        guard,
+    )
+}
+
+fn publish_repair_manifest_rooted(
+    root: &crate::constellation::source_root::OpenedSourceRoot,
+    workspace: &Path,
+    active: (&str, &str),
+    target_id: &str,
+    target_digest: &str,
+    journal: &mut RepairJournal,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::io::Write;
+    let (active_id, active_digest) = active;
+    if journal.transaction_id != target_id
+        || read_valid_journal_rooted(root, target_id)?.manifest_sha256 != target_digest
+    {
+        bail!("repair journal changed before manifest publication");
+    }
+    journal.manifest_sha256 = compute_journal_digest(journal);
+    let mut bytes = serde_json::to_vec_pretty(&journal)?;
+    bytes.push(b'\n');
+    let root_write = root.write_dir()?;
+    let journals = root_write
+        .open_dir(OsStr::new("identity-repair"))?
+        .ok_or_else(|| anyhow::anyhow!("repair journal root disappeared"))?;
+    let dir = journals
+        .open_dir(OsStr::new(target_id))?
+        .ok_or_else(|| anyhow::anyhow!("repair journal disappeared"))?;
+    let observed = rooted_directory(root.dir(), &format!("identity-repair/{target_id}"))?
+        .ok_or_else(|| anyhow::anyhow!("repair journal disappeared"))?;
+    if dir.identity()? != observed.identity()? {
+        bail!("repair journal directory was replaced");
+    }
+    let temp = format!(".manifest-{:016x}.tmp", rand::random::<u64>());
+    let name = OsStr::new(&temp);
+    let mut file = dir.create_file_new(name)?;
+    let publish = (|| -> Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        guard.validate_repair(root, active_id, active_digest)?;
+        if pending_repair_digest_rooted(root, workspace, active_id)? != active_digest
+            || read_valid_journal_rooted(root, target_id)?.manifest_sha256 != target_digest
+        {
+            bail!("repair journal changed before finalization");
+        }
+        dir.rename_to(name, &dir, OsStr::new("manifest.json"), true)?;
+        dir.sync()?;
+        journals.sync()?;
+        root_write.sync()?;
+        let actual = read_valid_journal_rooted(root, target_id)?;
+        if actual.manifest_sha256 != journal.manifest_sha256 {
+            bail!("repair manifest changed during finalization");
+        }
+        Ok(())
+    })();
+    if publish.is_err() {
+        let _ = dir.remove_file(name);
+    }
+    publish
+}
+
+pub(crate) fn finish_legacy_diagnostic_rooted(
+    proof: &RootedValidatedLegacyRepair<'_, '_>,
+    verified: &crate::artifact::legacy_diagnostic::RootedVerifiedDiagnostic<'_>,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+) -> Result<()> {
+    proof.revalidate()?;
+    guard.validate_repair(proof.root(), proof.journal_id(), proof.journal_digest())?;
+    if !verified.matches_repair(proof) || !valid_hash(verified.snapshot_digest()) {
+        bail!("legacy diagnostic does not match the admitted repair");
+    }
+    let confirmed = crate::artifact::legacy_diagnostic::write_legacy_diagnostic_rooted(proof)?;
+    if !confirmed.matches_repair(proof) || confirmed.snapshot_digest() != verified.snapshot_digest()
+    {
+        bail!("legacy diagnostic changed during finalization");
+    }
+    let root = proof.root();
+    let id = proof.journal_id();
+    let digest = proof.journal_digest();
+    let mut journal = read_valid_journal_rooted(root, id)?;
+    if journal.status != JournalStatus::RolledBackIndexPending || journal.manifest_sha256 != digest
+    {
+        bail!("legacy diagnostic completion requires an admitted pending rollback");
+    }
+    if let Some(predecessor) = journal.legacy_predecessors.first() {
+        let (mut old, _) = validate_linked_pair_rooted(
+            root,
+            proof.workspace(),
+            &predecessor.transaction_id,
+            id,
+            &mut BTreeSet::new(),
+        )?;
+        if old.status == JournalStatus::RolledBackIndexBlocked {
+            let old_id = old.transaction_id.clone();
+            let old_digest = old.manifest_sha256.clone();
+            old.status = JournalStatus::RolledBack;
+            publish_repair_manifest_rooted(
+                root,
+                proof.workspace(),
+                (id, digest),
+                &old_id,
+                &old_digest,
+                &mut old,
+                guard,
+            )?;
+        }
+    }
+    proof.revalidate()?;
+    journal.legacy_diagnostic = Some(LegacyDiagnosticReceipt {
+        prior_manifest_sha256: digest.to_owned(),
+        source_digest: proof.source_digest().to_owned(),
+        snapshot_digest: confirmed.snapshot_digest().to_owned(),
+        successor: None,
+    });
+    journal.status = JournalStatus::RolledBackIndexBlocked;
+    publish_repair_manifest_rooted(
+        root,
+        proof.workspace(),
+        (id, digest),
+        id,
+        digest,
+        &mut journal,
+        guard,
+    )
+}
+
+/// Finish a legacy repair only after exact rooted index verification.
+pub(crate) fn finish_legacy_repair_rooted(
+    proof: &RootedValidatedLegacyRepair<'_, '_>,
+    verified: &crate::db::legacy_repair::RootedVerifiedLegacyIndex,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+) -> Result<()> {
+    verified.revalidate(proof, guard)?;
+    let root = proof.root();
+    let id = proof.journal_id();
+    let digest = proof.journal_digest();
+    let mut journal = read_valid_journal_rooted(root, id)?;
+    if let Some(predecessor) = journal.legacy_predecessors.first() {
+        let (mut old, current) = validate_linked_pair_rooted(
+            root,
+            proof.workspace(),
+            &predecessor.transaction_id,
+            id,
+            &mut BTreeSet::new(),
+        )?;
+        if current.manifest_sha256 != digest {
+            bail!("linked repair changed before verified completion");
+        }
+        if old.status == JournalStatus::RolledBackIndexBlocked {
+            let old_digest = old.manifest_sha256.clone();
+            old.status = JournalStatus::RolledBack;
+            verified.revalidate(proof, guard)?;
+            publish_repair_manifest_rooted(
+                root,
+                proof.workspace(),
+                (id, digest),
+                &old.transaction_id.clone(),
+                &old_digest,
+                &mut old,
+                guard,
+            )?;
+        }
+    }
+    verified.revalidate(proof, guard)?;
+    journal = read_valid_journal_rooted(root, id)?;
+    if journal.manifest_sha256 != digest {
+        bail!("repair changed before verified completion");
+    }
+    journal.status = match journal.status {
+        JournalStatus::CanonicalCommittedIndexPending => JournalStatus::CanonicalCommitted,
+        JournalStatus::RolledBackIndexPending => JournalStatus::RolledBack,
+        _ => bail!("repair is not awaiting index reconciliation"),
+    };
+    publish_repair_manifest_rooted(
+        root,
+        proof.workspace(),
+        (id, digest),
+        id,
+        digest,
+        &mut journal,
+        guard,
+    )
 }
 
 /// A fresh transaction identifier: the UTC time plus a random suffix.
@@ -4751,7 +5685,10 @@ fn remove_file_and_sync(path: &Path) -> Result<()> {
 /// Write bytes to a path atomically: a temporary file in the same
 /// directory, fsynced, then renamed over the target.
 fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("create temporary file in {}", parent.display()))?;
@@ -5018,14 +5955,22 @@ fn detect_git_identity_with(
         let no_explicit_git = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"]
             .iter()
             .all(|name| std::env::var_os(name).is_none());
-        if no_explicit_git
-            && stderr.trim()
-                == "fatal: not a git repository (or any of the parent directories): .git"
-            && nearest_boundary.is_none()
-        {
+        let stderr = stderr.trim();
+        let no_repository = stderr
+            == "fatal: not a git repository (or any of the parent directories): .git"
+            || stderr.split_once('\n').is_some_and(|(first, detail)| {
+                first
+                    .trim_end_matches('\r')
+                    .strip_prefix("fatal: not a git repository (or any parent up to mount point ")
+                    .and_then(|mount| mount.strip_suffix(')'))
+                    .is_some_and(|mount| !mount.is_empty())
+                    && detail
+                        == "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set)."
+            });
+        if no_explicit_git && nearest_boundary.is_none() && no_repository {
             return Ok(None);
         }
-        bail!("Git repository discovery failed: {}", stderr.trim());
+        bail!("Git repository discovery failed: {stderr}");
     }
     // Git may skip a malformed nested .git and discover an enclosing
     // repository. Compare its reported worktree root to the nearest physical
@@ -5394,6 +6339,131 @@ mod tests {
         assert_eq!(link_entries(doc).unwrap()[0].target, "PRD-1");
         assert!(set_link_target(doc, 0, "prd-new-k00").is_err());
     }
+    #[cfg(unix)]
+    #[test]
+    fn rooted_pending_journal_uses_held_source_and_checks_image_bytes() {
+        use crate::constellation::{capture::CaptureBudget, source_root::OpenedSourceRoot};
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join(".forgeplan");
+        let dir = workspace.join("identity-repair/txn-1");
+        std::fs::create_dir_all(workspace.join("prds")).unwrap();
+        for part in ["preimages", "postimages", "staged"] {
+            std::fs::create_dir_all(dir.join(part)).unwrap();
+        }
+        let path = "prds/a.md";
+        let pre = b"original";
+        let post = b"repaired";
+        std::fs::write(workspace.join(path), post).unwrap();
+        std::fs::write(preimage_file(&dir, path), pre).unwrap();
+        std::fs::write(postimage_file(&dir, path), post).unwrap();
+        let mut journal = RepairJournal {
+            version: Some(2),
+            transaction_id: "txn-1".into(),
+            manifest_sha256: String::new(),
+            preimages: BTreeMap::from([(path.into(), sha256_hex(pre))]),
+            planned_postimages: BTreeMap::from([(path.into(), sha256_hex(post))]),
+            operations: vec![JournalOperation {
+                path: path.into(),
+                state: OperationState::Published,
+            }],
+            status: JournalStatus::CanonicalCommittedIndexPending,
+            phase: Some(RepairPhase::Applying),
+            moves: Vec::new(),
+            legacy_diagnostic: None,
+            legacy_predecessors: Vec::new(),
+        };
+        journal.manifest_sha256 = compute_journal_digest(&journal);
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let moved = temp.path().join("moved");
+        std::fs::rename(&workspace, &moved).unwrap();
+        std::fs::create_dir_all(workspace.join("prds")).unwrap();
+        std::fs::write(workspace.join(path), b"replacement").unwrap();
+        let selected = read_valid_journal_rooted(&root, "txn-1").unwrap();
+        validate_pending_images_rooted(&root, &selected).unwrap();
+        std::fs::write(moved.join("prds/a.md"), b"unrelated edit").unwrap();
+        assert!(validate_pending_images_rooted(&root, &selected).is_err());
+    }
+
+    #[tokio::test]
+    async fn rooted_repair_admission_blocks_other_writers_and_rejects_damaged_images() {
+        use crate::constellation::{capture::CaptureBudget, source_root::OpenedSourceRoot};
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join(".forgeplan");
+        let dir = workspace.join("identity-repair/txn-1");
+        std::fs::create_dir_all(workspace.join("prds")).unwrap();
+        std::fs::create_dir_all(workspace.join("lance")).unwrap();
+        for part in ["preimages", "postimages", "staged"] {
+            std::fs::create_dir_all(dir.join(part)).unwrap();
+        }
+        let path = "prds/a.md";
+        std::fs::write(workspace.join(path), b"repaired").unwrap();
+        std::fs::write(preimage_file(&dir, path), b"original").unwrap();
+        std::fs::write(postimage_file(&dir, path), b"repaired").unwrap();
+        let mut journal = RepairJournal {
+            version: Some(2),
+            transaction_id: "txn-1".into(),
+            manifest_sha256: String::new(),
+            preimages: BTreeMap::from([(path.into(), sha256_hex(b"original"))]),
+            planned_postimages: BTreeMap::from([(path.into(), sha256_hex(b"repaired"))]),
+            operations: vec![JournalOperation {
+                path: path.into(),
+                state: OperationState::Published,
+            }],
+            status: JournalStatus::CanonicalCommittedIndexPending,
+            phase: Some(RepairPhase::Applying),
+            moves: Vec::new(),
+            legacy_diagnostic: None,
+            legacy_predecessors: Vec::new(),
+        };
+        journal.manifest_sha256 = compute_journal_digest(&journal);
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        assert!(check_repair_journals_rooted(&root, &workspace, None).is_err());
+        assert_eq!(
+            pending_repair_digest_rooted(&root, &workspace, "txn-1").unwrap(),
+            journal.manifest_sha256
+        );
+        assert!(pending_repair_digest_rooted(&root, &workspace, "txn-other").is_err());
+        let owner = crate::constellation::publisher::RootedIndexPublisher::acquire(
+            &root,
+            &workspace,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        assert!(
+            crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+                .await
+                .is_err()
+        );
+        let admission =
+            crate::workspace::lock::begin_rooted_repair_index_admission(&owner, "txn-1", deadline)
+                .await
+                .unwrap();
+        let guard =
+            crate::workspace::lock::acquire_rooted_repair_workspace_lock(&admission, deadline)
+                .await
+                .unwrap();
+        assert_eq!(
+            crate::workspace::lock::rooted_repair_status(&admission, &guard).unwrap(),
+            JournalStatus::CanonicalCommittedIndexPending,
+        );
+        std::fs::write(postimage_file(&dir, path), b"damaged").unwrap();
+        assert!(pending_repair_digest_rooted(&root, &workspace, "txn-1").is_err());
+        assert!(crate::workspace::lock::rooted_repair_status(&admission, &guard).is_err());
+    }
+
     #[test]
     fn journal_digest_covers_the_operation_state() {
         let mut journal = RepairJournal {
@@ -5495,6 +6565,18 @@ mod tests {
         ]);
         let forgeplan = workspace.path().join(".forgeplan");
         let census = census_workspace(&forgeplan).expect("census");
+        let root = crate::constellation::source_root::OpenedSourceRoot::open_registered(
+            &forgeplan,
+            &mut crate::constellation::capture::CaptureBudget::default(),
+        )
+        .unwrap();
+        let rooted = census_workspace_rooted(
+            &root,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(rooted.inventory_digest, census.inventory_digest);
+        assert_eq!(collision_groups(&rooted), collision_groups(&census));
 
         assert_eq!(census.documents.len(), 3);
         let first = census
@@ -6770,6 +7852,488 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    mod v9_crash {
+        use super::*;
+        use crate::constellation::{
+            capture::{CaptureBudget, CaptureLimits},
+            facade::{MaintainCapability, maintain_index},
+            source_root::OpenedSourceRoot,
+        };
+        use std::{net::SocketAddr, os::unix::process::ExitStatusExt, time::Instant};
+        use tokio::{io::AsyncBufReadExt, net::TcpListener, process::Command, time::timeout};
+
+        const BOUND: Duration = Duration::from_secs(30);
+        const BEFORE_ACK: &str = "postimage_synced_before_ack";
+        const BEFORE_INDEX: &str = "canonical_committed_before_index";
+        const LINK: &str = "evidence/EVID-001.md";
+        const FIRST: &str = "prds/PRD-001-a.md";
+        const SECOND: &str = "prds/PRD-001-b.md";
+        const OTHER: &str = "prds/PRD-002.md";
+        const SELECTOR: &str =
+            "artifact::identity_repair::tests::v9_crash::v9_canonical_repair_sigkill";
+
+        #[tokio::test]
+        async fn v9_canonical_repair_sigkill() {
+            if let Some(token) = std::env::var_os("FORGEPLAN_V9_TOKEN") {
+                let token = token.into_string().expect("UTF-8 V9 parent nonce");
+                let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+                assert_eq!(
+                    fs::read_to_string(root.join("v9-token")).expect("private V9 fixture nonce"),
+                    token,
+                    "the child nonce must match the private fixture"
+                );
+                process_child(&root, &token).await;
+                return;
+            }
+
+            for (checkpoint, conflict) in [
+                (BEFORE_ACK, false),
+                (BEFORE_INDEX, false),
+                (BEFORE_INDEX, true),
+            ] {
+                let fixture = colliding_workspace();
+                let root = fixture.path().canonicalize().unwrap();
+                for dir in ["home", "data", "config", "cache", "models", "tmp"] {
+                    fs::create_dir(root.join(dir)).unwrap();
+                }
+                let id = run_child(&root, checkpoint, "writer", conflict, None).await;
+                run_child(&root, checkpoint, "recover", conflict, Some(&id)).await;
+                run_child(&root, checkpoint, "restart", conflict, Some(&id)).await;
+            }
+        }
+
+        async fn run_child(
+            root: &Path,
+            checkpoint: &str,
+            role: &str,
+            conflict: bool,
+            transaction: Option<&str>,
+        ) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let token = format!("{:032x}", rand::random::<u128>());
+            fs::write(root.join("v9-token"), &token).unwrap();
+            // Only parent evidence reaches the outer test log. Child libtest
+            // output and panic diagnostics are available on failure.
+            let log_path = root.join(format!("{role}.log"));
+            let log = fs::File::create(&log_path).unwrap();
+            let diagnostics = || {
+                fs::read_to_string(&log_path)
+                    .unwrap_or_else(|error| format!("could not read child log: {error}"))
+            };
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", SELECTOR, "--nocapture"])
+                .current_dir(root)
+                .env_clear()
+                .env(
+                    "PATH",
+                    std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+                )
+                .env("HOME", root.join("home"))
+                .env("USERPROFILE", root.join("home"))
+                .env("XDG_DATA_HOME", root.join("data"))
+                .env("XDG_CONFIG_HOME", root.join("config"))
+                .env("XDG_CACHE_HOME", root.join("cache"))
+                .env("FORGEPLAN_MODEL_CACHE", root.join("models"))
+                .env("TMPDIR", root.join("tmp"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("FORGEPLAN_V9_TOKEN", &token)
+                .env(
+                    "FORGEPLAN_V9_ENDPOINT",
+                    listener.local_addr().unwrap().to_string(),
+                )
+                .env("FORGEPLAN_V9_CHECKPOINT", checkpoint)
+                .env("FORGEPLAN_V9_ROLE", role)
+                .env("FORGEPLAN_V9_CONFLICT", if conflict { "yes" } else { "no" })
+                .env("FORGEPLAN_V9_TRANSACTION", transaction.unwrap_or_default())
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn exact V9 test child");
+            let pid = child.id().unwrap();
+            let mut frame = String::new();
+            let barrier = timeout(BOUND, async {
+                let (stream, peer) = listener.accept().await.unwrap();
+                assert!(peer.ip().is_loopback());
+                let mut stream = tokio::io::BufReader::new(stream);
+                stream.read_line(&mut frame).await.unwrap();
+                stream
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "V9 child {pid} did not report {role}/{checkpoint}:\n{}",
+                    diagnostics()
+                )
+            });
+            let prefix = format!("{token} {role}/{checkpoint} {pid} ");
+            let id = frame
+                .strip_prefix(&prefix)
+                .and_then(|frame| frame.strip_suffix('\n'))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "V9 handshake did not match PID, nonce, role and checkpoint for \
+                         {role}/{checkpoint}:\n{}",
+                        diagnostics()
+                    )
+                });
+            validate_transaction_id(id).unwrap();
+            if let Some(expected) = transaction {
+                assert_eq!(id, expected, "observer reported the wrong transaction");
+            }
+            if role == "writer" {
+                timeout(BOUND, child.kill())
+                    .await
+                    .expect("SIGKILL/reap deadline")
+                    .expect("SIGKILL writer");
+            }
+            let status = timeout(BOUND, child.wait())
+                .await
+                .expect("child exit deadline")
+                .expect("reap V9 child");
+            drop(barrier);
+            if role == "writer" {
+                assert_eq!(
+                    status.signal(),
+                    Some(9),
+                    "writer did not die by SIGKILL:\n{}",
+                    diagnostics()
+                );
+                println!("V9_CHECKPOINT {checkpoint} pid={pid} transaction={id} signal=9");
+            } else {
+                assert!(
+                    status.success(),
+                    "{role}/{checkpoint} child exited: {status}\n{}",
+                    diagnostics()
+                );
+                println!("V9_CHILD {role}/{checkpoint} transaction={id} conflict={conflict}");
+            }
+            id.to_string()
+        }
+
+        async fn process_child(root: &Path, token: &str) {
+            let endpoint: SocketAddr = std::env::var("FORGEPLAN_V9_ENDPOINT")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(endpoint.ip().is_loopback());
+            let mut channel = std::net::TcpStream::connect_timeout(&endpoint, BOUND).unwrap();
+            channel.set_read_timeout(Some(BOUND)).unwrap();
+            channel.set_write_timeout(Some(BOUND)).unwrap();
+            let checkpoint = std::env::var("FORGEPLAN_V9_CHECKPOINT").unwrap();
+            let partial = match checkpoint.as_str() {
+                BEFORE_ACK => true,
+                BEFORE_INDEX => false,
+                _ => panic!("unknown V9 checkpoint"),
+            };
+            let role = std::env::var("FORGEPLAN_V9_ROLE").unwrap();
+            let conflict = std::env::var("FORGEPLAN_V9_CONFLICT").unwrap() == "yes";
+            let forgeplan = root.join(".forgeplan");
+            let plan_path = root.join("plan.json");
+            let mut report = |id: &str| {
+                let pid = std::process::id();
+                writeln!(channel, "{token} {role}/{checkpoint} {pid} {id}").unwrap();
+                if role == "writer" {
+                    // There is no release message. Even on EOF or timeout, never
+                    // return to the publisher and acknowledge the operation.
+                    let result = channel.read(&mut [0]);
+                    panic!("V9 writer was not killed at {checkpoint}: {result:?}");
+                }
+            };
+            if role == "writer" {
+                let before = workspace_snapshot(&forgeplan);
+                let preview = || {
+                    let census = census_workspace(&forgeplan).unwrap();
+                    let plan =
+                        build_repair_plan(&forgeplan, &census, &decision_for_second_prd()).unwrap();
+                    assert_eq!(
+                        workspace_snapshot(&forgeplan),
+                        before,
+                        "preview wrote files"
+                    );
+
+                    // Each preview mints fresh keys. Check the same repair
+                    // action by path, using the keys reserved by this plan.
+                    assert_eq!(plan.sources.len(), 2);
+                    let [reference] = plan.references.as_slice() else {
+                        panic!("expected exactly one inbound reference in the preview");
+                    };
+                    assert_eq!(
+                        (
+                            reference.source_path.as_str(),
+                            reference.field.as_str(),
+                            reference.occurrence,
+                            reference.from.as_str(),
+                        ),
+                        (LINK, "links", 0, "PRD-001")
+                    );
+                    assert_eq!(reference.mapping.len(), 2);
+                    for path in [FIRST, SECOND] {
+                        let source = plan
+                            .sources
+                            .iter()
+                            .find(|source| source.relative_path == path)
+                            .unwrap_or_else(|| panic!("preview omitted collision member {path}"));
+                        assert_eq!(source.old_key, "PRD-001");
+                        assert_eq!(source.proposed_path, path);
+                        assert!(is_minted_canonical_key(&source.new_key), "{path}");
+                        assert_eq!(reference.mapping[path], source.new_key, "{path}");
+                        assert_eq!(
+                            reference.to == source.new_key,
+                            path == SECOND,
+                            "wrong reviewed link target for candidate {path}"
+                        );
+                    }
+                    plan
+                };
+                let plan = preview();
+                drop(preview());
+                write_plan_json(&plan, &plan_path).unwrap();
+                let outcome = apply_repair_plan_with_publisher(&forgeplan, &plan, |path, bytes| {
+                    publish(path, bytes)?;
+                    if partial {
+                        assert_eq!(path, forgeplan.join(LINK).as_path());
+                        let mut journals = fs::read_dir(repair_journal_root(&forgeplan)).unwrap();
+                        let id = journals.next().unwrap().unwrap().file_name();
+                        assert!(journals.next().is_none(), "expected one transaction");
+                        report(id.to_str().unwrap());
+                    }
+                    Ok(())
+                })
+                .expect("canonical repair");
+                assert!(!partial, "missed the pre-acknowledgment checkpoint");
+                assert_eq!(
+                    outcome.status,
+                    JournalStatus::CanonicalCommittedIndexPending
+                );
+                report(&outcome.transaction_id);
+                unreachable!("writer must not return from its checkpoint");
+            }
+
+            let id = std::env::var("FORGEPLAN_V9_TRANSACTION").unwrap();
+            let plan = read_plan_json(&plan_path).unwrap();
+            let images = expected_images(&plan);
+            let journal_dir = repair_journal_dir(&forgeplan, &id);
+            let journal = inspect_repair_journal(&forgeplan, &id).unwrap();
+            assert_eq!(journal.operations.len(), images.len());
+            for (path, pre, post) in &images {
+                assert_eq!(
+                    journal.preimages[*path],
+                    sha256_hex(pre.as_bytes()),
+                    "{path}"
+                );
+                assert_eq!(
+                    journal.planned_postimages[*path],
+                    sha256_hex(post.as_bytes()),
+                    "{path}"
+                );
+                assert_eq!(
+                    fs::read(preimage_file(&journal_dir, path)).unwrap(),
+                    pre.as_bytes(),
+                    "saved preimage of {path}"
+                );
+                assert_eq!(
+                    fs::read(postimage_file(&journal_dir, path)).unwrap(),
+                    post.as_bytes(),
+                    "saved postimage of {path}"
+                );
+            }
+            let state = |path: &str| {
+                journal
+                    .operations
+                    .iter()
+                    .find(|op| op.path == path)
+                    .unwrap()
+                    .state
+            };
+            let other = document("PRD-002", "prd", "Edited after the crash");
+            let third = || format!("{}\nEdited after canonical publication.\n", images[2].2);
+
+            match role.as_str() {
+                "recover" => {
+                    let status = if partial {
+                        JournalStatus::InProgress
+                    } else {
+                        JournalStatus::CanonicalCommittedIndexPending
+                    };
+                    assert_eq!(journal.status, status);
+                    assert_eq!(journal.phase, Some(RepairPhase::Applying));
+                    for (path, pre, post) in &images {
+                        let (live, recorded) = if partial {
+                            (
+                                if *path == LINK { post } else { pre },
+                                OperationState::Pending,
+                            )
+                        } else {
+                            (post, OperationState::Published)
+                        };
+                        assert_eq!(state(path), recorded, "{path}");
+                        assert_eq!(
+                            fs::read(forgeplan.join(path)).unwrap(),
+                            live.as_bytes(),
+                            "live image of {path} after SIGKILL"
+                        );
+                    }
+                    assert!(
+                        !forgeplan.join("lance").exists(),
+                        "writer attempted index publication"
+                    );
+                    assert_fenced(&forgeplan, &id, status, &journal_dir).await;
+
+                    publish(&forgeplan.join(OTHER), other.as_bytes()).unwrap();
+                    if conflict {
+                        assert!(
+                            !partial,
+                            "conflict fixture must have published the edited path"
+                        );
+                        let third = third();
+                        publish(&forgeplan.join(SECOND), third.as_bytes()).unwrap();
+                        let error = rollback_repair(&forgeplan, &id).unwrap_err().to_string();
+                        assert!(
+                            error.contains(&format!("{SECOND} (unrelated edit: ")),
+                            "{error}"
+                        );
+                        assert!(error.contains(&sha256_hex(third.as_bytes())), "{error}");
+                    } else {
+                        let outcome = rollback_repair(&forgeplan, &id).unwrap();
+                        assert_eq!(outcome.transaction_id, id);
+                        assert_eq!(outcome.status, JournalStatus::RolledBackIndexPending);
+                        assert!(outcome.conflicts.is_empty());
+                        let restored: BTreeSet<_> =
+                            outcome.restored.iter().map(String::as_str).collect();
+                        let expected = if partial {
+                            BTreeSet::from([LINK])
+                        } else {
+                            BTreeSet::from([LINK, FIRST, SECOND])
+                        };
+                        assert_eq!(restored, expected);
+                    }
+                }
+                "restart" => {
+                    assert_eq!(journal.phase, Some(RepairPhase::RollingBack));
+                    assert_eq!(fs::read(forgeplan.join(OTHER)).unwrap(), other.as_bytes());
+                    if conflict {
+                        assert_eq!(journal.status, JournalStatus::Conflict);
+                        assert_eq!(state(SECOND), OperationState::Conflict);
+                        assert_eq!(
+                            fs::read(forgeplan.join(SECOND)).unwrap(),
+                            third().as_bytes()
+                        );
+                    } else {
+                        // Canonical rollback completed; this is not an index
+                        // reconciliation or a public healthy/blocked result.
+                        assert_eq!(journal.status, JournalStatus::RolledBackIndexPending);
+                        for (path, pre, _) in &images {
+                            assert_eq!(state(path), OperationState::RolledBack, "{path}");
+                            assert_eq!(
+                                fs::read(forgeplan.join(path)).unwrap(),
+                                pre.as_bytes(),
+                                "restored image of {path}"
+                            );
+                        }
+                        let census = census_workspace(&forgeplan).unwrap();
+                        let paths: BTreeSet<_> = census
+                            .documents
+                            .iter()
+                            .map(|doc| doc.relative_path.as_str())
+                            .collect();
+                        assert_eq!(paths, BTreeSet::from([LINK, FIRST, SECOND, OTHER]));
+                        assert!(collision_groups(&census).contains_key("PRD-001"));
+                    }
+                    assert_write_fence(&forgeplan, &id, journal.status);
+                    assert_no_index_publication(&forgeplan);
+                }
+                _ => panic!("unknown V9 process role"),
+            }
+            report(&id);
+        }
+
+        fn expected_images(plan: &RepairPlan) -> [(&'static str, String, String); 3] {
+            let key = |path: &str| {
+                let source = plan
+                    .sources
+                    .iter()
+                    .find(|source| source.relative_path == path)
+                    .unwrap();
+                assert_eq!(source.proposed_path, path);
+                source.new_key.as_str()
+            };
+            let prd = |path, title| {
+                let pre = document("PRD-001", "prd", title);
+                let post = pre.replacen("\n---\n", &format!("\nslug: {}\n---\n", key(path)), 1);
+                (path, pre, post)
+            };
+            [
+                (
+                    LINK,
+                    linking_document("EVID-001", "evidence", "PRD-001"),
+                    linking_document("EVID-001", "evidence", key(SECOND)),
+                ),
+                prd(FIRST, "First"),
+                prd(SECOND, "Second"),
+            ]
+        }
+
+        fn assert_write_fence(forgeplan: &Path, id: &str, status: JournalStatus) {
+            let Err(error) = crate::workspace::lock::acquire_workspace_lock_blocking(forgeplan)
+            else {
+                panic!("ordinary write admission must be fenced");
+            };
+            assert_transaction_fence(id, status, &error.to_string());
+        }
+
+        fn assert_transaction_fence(id: &str, status: JournalStatus, error: &str) {
+            let fence = format!(
+                "repair transaction {id} requires recovery or index reconciliation ({status:?})"
+            );
+            assert!(error.contains(&fence), "{error}");
+        }
+
+        async fn assert_fenced(forgeplan: &Path, id: &str, status: JournalStatus, journal: &Path) {
+            let before = workspace_snapshot(journal);
+            let documents =
+                || ["prds", "evidence"].map(|dir| workspace_snapshot(&forgeplan.join(dir)));
+            let before_documents = documents();
+            assert_write_fence(forgeplan, id, status);
+            let error = rollback_repair(forgeplan, "wrong-transaction").unwrap_err();
+            assert_transaction_fence(id, status, &error.to_string());
+
+            let deadline = Instant::now() + BOUND;
+            let mut budget = CaptureBudget::until(deadline);
+            let root = OpenedSourceRoot::open_registered(forgeplan, &mut budget).unwrap();
+            let capability = MaintainCapability::from_opened_root(forgeplan, root).unwrap();
+            let Err(error) = maintain_index(&capability, CaptureLimits::default(), deadline).await
+            else {
+                panic!("ordinary maintenance must be fenced");
+            };
+            assert_transaction_fence(id, status, &error.to_string());
+            assert_eq!(
+                documents(),
+                before_documents,
+                "a refused operation changed Markdown"
+            );
+            assert_eq!(
+                workspace_snapshot(journal),
+                before,
+                "a refused operation changed the journal"
+            );
+            assert_no_index_publication(forgeplan);
+        }
+
+        fn assert_no_index_publication(forgeplan: &Path) {
+            let lance = forgeplan.join("lance");
+            // Acquiring maintenance ownership can create the directory; the
+            // fence must stop it before publishing any index state.
+            if lance.exists() {
+                assert!(
+                    workspace_snapshot(&lance).is_empty(),
+                    "unexpected index state"
+                );
+            }
+        }
+    }
+
     /// An unresolved structural reference onto a remapped key must block
     /// the apply, and it must block it before any file is touched.
     #[test]
@@ -7267,7 +8831,7 @@ mod tests {
     async fn public_legacy_reconcile_preserves_v4_collision_documents() {
         let (workspace, outcome) = real_v4_collision(false).await;
         let forgeplan = workspace.path().join(".forgeplan").canonicalize().unwrap();
-        crate::db::store::LanceStore::reconcile_legacy_repair(&forgeplan, &outcome.transaction_id)
+        crate::db::store::test_reconcile_legacy_repair(&forgeplan, &outcome.transaction_id)
             .await
             .unwrap();
         let source = crate::db::migrate::read_identity_v5_source(&forgeplan)
@@ -7301,11 +8865,9 @@ mod tests {
     async fn public_legacy_reconcile_refuses_ambiguous_evidence_and_preserves_v4() {
         let (workspace, outcome) = real_v4_collision(true).await;
         let forgeplan = workspace.path().join(".forgeplan").canonicalize().unwrap();
-        let result = crate::db::store::LanceStore::reconcile_legacy_repair(
-            &forgeplan,
-            &outcome.transaction_id,
-        )
-        .await;
+        let result =
+            crate::db::store::test_reconcile_legacy_repair(&forgeplan, &outcome.transaction_id)
+                .await;
         assert!(result.is_err());
         assert!(
             crate::db::migrate::read_identity_v5_marker(&forgeplan.join("lance"))

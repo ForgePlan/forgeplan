@@ -1,8 +1,4 @@
-use forgeplan_core::constellation::{
-    capture::CaptureLimits,
-    facade::{MaintainCapability, maintain_index},
-    storage,
-};
+use forgeplan_core::constellation::{capture::CaptureLimits, facade::maintain_index, storage};
 use forgeplan_core::hints::{self, Hint};
 
 use crate::commands::common;
@@ -23,13 +19,9 @@ pub async fn run() -> anyhow::Result<()> {
         // A constellation layout opens and creates NO legacy index: the
         // identity-v5 tables belong to the legacy plane only.
         drop(lock);
-        let capability = MaintainCapability::for_strict_maintenance(ws.canonicalize()?);
-        maintain_index(
-            &capability,
-            CaptureLimits::default(),
-            std::time::Instant::now() + std::time::Duration::from_secs(120),
-        )
-        .await?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let capability = common::open_maintenance_capability(&ws, deadline)?;
+        maintain_index(&capability, CaptureLimits::default(), deadline).await?;
     } else {
         // Legacy layout: the staged identity-v5 migration runs here, under
         // the workspace lock this command already holds. It rebuilds the

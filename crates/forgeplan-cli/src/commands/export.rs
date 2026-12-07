@@ -2,44 +2,69 @@ use forgeplan_core::hints::{self, Hint};
 
 use crate::commands::common;
 
+struct ExportRecords<'a>(&'a [forgeplan_core::db::store::ArtifactRecord]);
+
+impl serde::Serialize for ExportRecords<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for record in self.0 {
+            seq.serialize_element(&ExportRecord(record))?;
+        }
+        seq.end()
+    }
+}
+
+struct ExportRecord<'a>(&'a forgeplan_core::db::store::ArtifactRecord);
+
+impl serde::Serialize for ExportRecord<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let r = self.0;
+        let mut value = serializer.serialize_struct("ExportRecord", 14)?;
+        value.serialize_field("author", &r.author)?;
+        value.serialize_field("body", &r.body)?;
+        value.serialize_field("canonical_key", &r.canonical_key)?;
+        value.serialize_field("created_at", &r.created_at)?;
+        value.serialize_field("depth", &r.depth)?;
+        value.serialize_field("id", &r.id)?;
+        value.serialize_field("kind", &r.kind)?;
+        value.serialize_field("parent_epic", &r.parent_epic)?;
+        value.serialize_field("r_eff_score", &r.r_eff_score)?;
+        value.serialize_field("status", &r.status)?;
+        value.serialize_field("tags", &r.tags)?;
+        value.serialize_field("title", &r.title)?;
+        value.serialize_field("updated_at", &r.updated_at)?;
+        value.serialize_field("valid_until", &r.valid_until)?;
+        value.end()
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ExportBundle<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    _next_action: Option<String>,
+    artifacts: ExportRecords<'a>,
+    relations: &'a [serde_json::Value],
+    version: u8,
+}
+
+fn write_bundle(path: &std::path::Path, bundle: &ExportBundle<'_>) -> anyhow::Result<()> {
+    let file = std::fs::File::create(path)?;
+    let mut writer = std::io::BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, bundle)?;
+    std::io::Write::flush(&mut writer)?;
+    Ok(())
+}
+
 pub async fn run(output: Option<&str>, json_flag: bool) -> anyhow::Result<()> {
-    let (_ws, source, _read_guard) = common::open_read_source().await?;
+    let (_ws, source, _read_guard) = common::open_read_source(&[]).await?;
     let cwd = std::env::current_dir()?;
 
-    let legacy_records;
-    let records = match &source {
-        common::ReadSource::Legacy(store) => {
-            legacy_records = store.list_records(&_read_guard, None).await?;
-            legacy_records.as_slice()
-        }
-        common::ReadSource::Captured(read) => read.records(),
-    };
-    let artifacts: Vec<serde_json::Value> = records
-        .iter()
-        .map(|r| {
-            serde_json::json!({
-                "id": r.id,
-                "canonical_key": r.canonical_key,
-                "kind": r.kind,
-                "status": r.status,
-                "title": r.title,
-                "body": r.body,
-                "depth": r.depth,
-                "author": r.author,
-                "parent_epic": r.parent_epic,
-                "r_eff_score": r.r_eff_score,
-                "valid_until": r.valid_until,
-                "created_at": r.created_at,
-                "updated_at": r.updated_at,
-                "tags": r.tags,
-            })
-        })
-        .collect();
+    let common::ReadSource::Captured(read) = &source;
+    let records = read.records();
 
-    let all_relations = match &source {
-        common::ReadSource::Legacy(store) => store.get_all_relations(&_read_guard).await?,
-        common::ReadSource::Captured(read) => read.get_all_relations(),
-    };
+    let all_relations = read.get_all_relations();
     // The stored endpoints are canonical keys. The bundle keeps the ids it
     // always carried — the display ids a consumer reads — and carries the
     // key beside them, so a document that shares its display id with another
@@ -77,14 +102,15 @@ pub async fn run(output: Option<&str>, json_flag: bool) -> anyhow::Result<()> {
         })
         .collect();
 
-    let artifact_count = artifacts.len();
+    let artifact_count = records.len();
     let relation_count = relations.len();
 
-    let data = serde_json::json!({
-        "version": 1,
-        "artifacts": artifacts,
-        "relations": relations,
-    });
+    let mut data = ExportBundle {
+        _next_action: None,
+        artifacts: ExportRecords(records),
+        relations: &relations,
+        version: 1,
+    };
 
     if json_flag {
         // Mirrors `forgeplan_export`: no --output → the bundle itself plus
@@ -96,40 +122,32 @@ pub async fn run(output: Option<&str>, json_flag: bool) -> anyhow::Result<()> {
             } else {
                 cwd.join(*output_path)
             };
+            let written_to = full_path
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("export path is not valid UTF-8"))?;
             if let Some(parent) = full_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&full_path, serde_json::to_string_pretty(&data)?)?;
-            let safe_path = forgeplan_core::artifact::sanitize::sanitize_path_for_hint(
-                &full_path.display().to_string(),
-            );
+            write_bundle(&full_path, &data)?;
+            let safe_path = forgeplan_core::artifact::sanitize::sanitize_path_for_hint(written_to);
             let confirmation = serde_json::json!({
                 "artifacts": artifact_count,
                 "relations": relation_count,
-                "written_to": full_path.display().to_string(),
+                "written_to": written_to,
                 "_next_action": format!(
                     "Exported to {safe_path}. Restore via `forgeplan import {safe_path}`."
                 ),
             });
-            println!("{}", serde_json::to_string_pretty(&confirmation)?);
+            crate::json_envelope::emit_result(&confirmation)?;
         } else {
-            let mut payload = data;
-            payload
-                .as_object_mut()
-                .expect("export bundle is an object")
-                .insert(
-                    "_next_action".to_string(),
-                    serde_json::Value::String(format!(
-                        "Exported {artifact_count} artifacts + {relation_count} relations. \
-                     Save to disk: `forgeplan export --output backup.json`."
-                    )),
-                );
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            data._next_action = Some(format!(
+                "Exported {artifact_count} artifacts + {relation_count} relations. \
+                 Save to disk: `forgeplan export --output backup.json`."
+            ));
+            crate::json_envelope::emit_result(&data)?;
         }
         return Ok(());
     }
-
-    let json = serde_json::to_string_pretty(&data)?;
 
     let path = output.unwrap_or(".forgeplan/export.json");
     let full_path = if std::path::Path::new(path).is_absolute() {
@@ -141,7 +159,7 @@ pub async fn run(output: Option<&str>, json_flag: bool) -> anyhow::Result<()> {
     if let Some(parent) = full_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&full_path, &json)?;
+    write_bundle(&full_path, &data)?;
 
     println!(
         "Exported {} artifacts, {} relations to {}",

@@ -1,4 +1,5 @@
 use assert_cmd::Command;
+use forgeplan_core::workspace::{acquire_workspace_lock, lock::acquire_workspace_read_lock};
 use serde_json::Value;
 use std::path::Path;
 use tempfile::TempDir;
@@ -777,15 +778,71 @@ fn full_source_import_normalizes_author_without_changing_source_or_blocking_dele
     }
 }
 
+const HISTORICAL_PRD: &str = "prds/PRD-001-auth.md";
+const HISTORICAL_RFC: &str = "rfcs/RFC-001-design.md";
+
+async fn reviewed_v4_workspace(
+    root: &Path,
+) -> (
+    std::path::PathBuf,
+    [forgeplan_core::db::store::ArtifactRecord; 2],
+) {
+    use forgeplan_core::{artifact::frontmatter::parse_frontmatter, db::store::LanceStore};
+
+    let ws = forgeplan_core::db::migrate::populated_identity_v4_workspace_for_test(root)
+        .await
+        .unwrap();
+    // The historical table fixture does not install workspace configuration.
+    // Repair needs a valid config even when no semantic backend is configured.
+    std::fs::write(ws.join("config.yaml"), "{}\n").unwrap();
+    // The historical table fixture predates the ordinary workspace lock.
+    // Seed it through writer admission before inspecting its existing rows.
+    let permit = acquire_workspace_lock(&ws).await.unwrap();
+    let store = LanceStore::open(&ws).await.unwrap();
+    let rows = [
+        store
+            .legacy_record_by_display_id(&permit, "PRD-001")
+            .await
+            .unwrap()
+            .unwrap(),
+        store
+            .legacy_record_by_display_id(&permit, "RFC-001")
+            .await
+            .unwrap()
+            .unwrap(),
+    ];
+    for (path, row) in [HISTORICAL_PRD, HISTORICAL_RFC].into_iter().zip(&rows) {
+        let text = std::fs::read_to_string(ws.join(path)).unwrap();
+        let (frontmatter, body) = parse_frontmatter(&text).unwrap();
+        for (field, indexed) in [
+            ("id", &row.id),
+            ("kind", &row.kind),
+            ("status", &row.status),
+            ("title", &row.title),
+        ] {
+            assert_eq!(
+                frontmatter.get(field).and_then(|value| value.as_str()),
+                Some(indexed.as_str()),
+                "{path}: historical row differs from Markdown in {field}",
+            );
+        }
+        assert_eq!(row.body, body, "{path}: historical indexed body");
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&row.created_at).is_ok(),
+            "{path}: invalid historical creation time {:?}",
+            row.created_at,
+        );
+    }
+    (ws, rows)
+}
+
 #[tokio::test]
 async fn legacy_repair_refuses_to_guess_the_owner_of_an_ambiguous_indexed_relation() {
     let root = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
-    let ws = forgeplan_core::db::migrate::populated_identity_v4_workspace_for_test(root.path())
-        .await
-        .unwrap();
-    // Both documents claim the same outgoing edge. Its legacy row has only
-    // display IDs, so publishing either ownership would invent information.
+    let (ws, _) = reviewed_v4_workspace(root.path()).await;
+    // Both PRDs claim the edge, but the indexed PRD is still the only
+    // match for its historical payload.
     std::fs::write(
         ws.join("prds/PRD-001-auth-policy.md"),
         "---\nid: PRD-001\nkind: prd\nstatus: active\ntitle: Authentication Policy\nslug: prd-auth-system\nlinks:\n  - target: RFC-001\n    relation: informs\n---\n\nPreserve session identity across credential rotation.\n",
@@ -809,18 +866,38 @@ async fn legacy_repair_refuses_to_guess_the_owner_of_an_ambiguous_indexed_relati
         .env("HOME", home.path())
         .output()
         .unwrap();
-    assert_eq!(apply.status.code(), Some(1));
-    let report: Value = serde_json::from_slice(&apply.stdout).unwrap();
+    let stdout = String::from_utf8_lossy(&apply.stdout);
+    let stderr = String::from_utf8_lossy(&apply.stderr);
     assert_eq!(
-        report["observed_status"],
-        "canonical_committed/index_pending"
+        apply.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}",
     );
-    assert_eq!(report["reconciliation_confirmed"], false);
+    let report: Value = serde_json::from_slice(&apply.stdout)
+        .unwrap_or_else(|error| panic!("{error}\nstdout: {stdout}\nstderr: {stderr}"));
+    assert_eq!(
+        report["observed_status"], "canonical_committed/index_pending",
+        "{report}",
+    );
+    assert_eq!(report["reconciliation_confirmed"], false, "{report}");
+    assert_ne!(report["ready"], true, "{report}");
     assert!(
         report["reconciliation_error"]
             .as_str()
-            .unwrap()
-            .contains("cannot be attributed uniquely")
+            .is_some_and(|error| {
+                error.contains(
+                    r#"legacy relation "PRD-001" -> "RFC-001" cannot be attributed uniquely"#,
+                )
+            }),
+        "expected the indexed edge attribution failure: {report}\nstderr: {stderr}",
+    );
+    let transaction_id = report["transaction_id"].as_str().unwrap();
+    let journal =
+        forgeplan_core::artifact::identity_repair::inspect_repair_journal(&ws, transaction_id)
+            .unwrap();
+    assert_eq!(
+        journal.status,
+        forgeplan_core::artifact::identity_repair::JournalStatus::CanonicalCommittedIndexPending,
     );
     let pending = forgeplan_core::artifact::identity_repair::census_workspace(&ws).unwrap();
     assert_eq!(pending.documents.len(), document_count);
@@ -835,36 +912,540 @@ async fn legacy_repair_refuses_to_guess_the_owner_of_an_ambiguous_indexed_relati
     assert_eq!(after.inventory_digest, pending.inventory_digest);
 }
 
-#[test]
-fn managed_update_commits_while_another_index_owner_holds_publication() {
-    let root = workspace();
+#[tokio::test]
+async fn approved_reviewed_repair_preserves_documents_and_reports_index_readiness() {
+    fn physical_image(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        fn visit(root: &Path, dir: &Path, image: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    image.push((relative, b"<directory>".to_vec()));
+                    visit(root, &path, image);
+                } else if kind.is_file() {
+                    image.push((relative, std::fs::read(&path).unwrap()));
+                } else if kind.is_symlink() {
+                    image.push((
+                        relative,
+                        std::fs::read_link(&path)
+                            .unwrap()
+                            .to_string_lossy()
+                            .as_bytes()
+                            .to_vec(),
+                    ));
+                }
+            }
+        }
+        let mut image = Vec::new();
+        visit(root, root, &mut image);
+        image.sort_by(|left, right| left.0.cmp(&right.0));
+        image
+    }
+    let root = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let (ws, historical_rows) = reviewed_v4_workspace(root.path()).await;
+    // Keep the historical evidence owner (PRD-001) unique. The reviewed
+    // PRD-002 collision and RFC-001 collision still need explicit decisions.
+    let legacy_documents = [
+        (
+            "prds/PRD-002-a.md",
+            "---\nid: PRD-002\nkind: prd\nstatus: draft\ntitle: First PRD\n---\n\nFirst PRD body.\n",
+        ),
+        (
+            "prds/PRD-002-b.md",
+            "---\nid: PRD-002\nkind: prd\nstatus: draft\ntitle: Second PRD\n---\n\nSecond PRD body.\n",
+        ),
+        (
+            "rfcs/RFC-001-a.md",
+            "---\nid: RFC-001\nkind: rfc\nstatus: draft\ntitle: First RFC\n---\n\nFirst RFC body.\n",
+        ),
+        (
+            "rfcs/RFC-001-b.md",
+            "---\nid: RFC-001\nkind: rfc\nstatus: draft\ntitle: Second RFC\n---\n\nSecond RFC body.\n",
+        ),
+    ];
+    for (path, content) in legacy_documents {
+        std::fs::write(ws.join(path), content).unwrap();
+    }
+    for kind in ["adrs", "notes"] {
+        std::fs::create_dir_all(ws.join(kind)).unwrap();
+    }
+    let reference_path = "adrs/ADR-099-links.md";
+    let reference = "---\nid: ADR-099\nkind: adr\nstatus: active\ntitle: Reviewed references\nslug: adr-reviewed-references\nlinks:\n  - target: PRD-002\n    relation: informs\n  - target: RFC-001\n    relation: based_on\n---\n\nReferences requiring an explicit owner.\n";
+    std::fs::write(ws.join(reference_path), reference).unwrap();
+    let modern_path = "notes/NOTE-099-modern.md";
+    let modern = "---\nid: NOTE-099\nkind: note\nstatus: active\ntitle: Stable modern key\nslug: note-stable-key\n---\n\nKeep this document unchanged.\n";
+    std::fs::write(ws.join(modern_path), modern).unwrap();
+    let decisions_dir = ws.join("identity-repair");
+    std::fs::create_dir_all(&decisions_dir).unwrap();
+    let source_hash = forgeplan_core::artifact::identity_repair::sha256_hex(reference.as_bytes());
+    let historical_prd_hash = forgeplan_core::artifact::identity_repair::sha256_hex(
+        &std::fs::read(ws.join(HISTORICAL_PRD)).unwrap(),
+    );
+    let decisions = serde_json::json!({
+        "version": 1,
+        "decisions": [
+            {
+                "source_path": reference_path,
+                "occurrence": 0,
+                "source_sha256": source_hash,
+                "field": "links",
+                "from": "PRD-002",
+                "target_path": "prds/PRD-002-a.md"
+            },
+            {
+                "source_path": reference_path,
+                "occurrence": 1,
+                "source_sha256": source_hash,
+                "field": "links",
+                "from": "RFC-001",
+                "target_path": "rfcs/RFC-001-b.md"
+            },
+            {
+                "source_path": HISTORICAL_PRD,
+                "occurrence": 0,
+                "source_sha256": historical_prd_hash,
+                "field": "links",
+                "from": "RFC-001",
+                "target_path": HISTORICAL_RFC
+            }
+        ]
+    });
+    std::fs::write(
+        decisions_dir.join("decisions.json"),
+        serde_json::to_vec_pretty(&decisions).unwrap(),
+    )
+    .unwrap();
+
+    let before_plan = physical_image(&ws);
+    let plan_path = root.path().join("approved-plan.json");
+    let plan_arg = plan_path.to_str().unwrap();
     cli()
-        .args(["new", "note", "Concurrent publication"])
+        .args(["reconcile-ids", "--plan-out", plan_arg, "--json"])
         .current_dir(root.path())
+        .env("HOME", home.path())
         .assert()
         .success();
-    let listed = cli()
-        .args(["list", "--json"])
+    assert_eq!(
+        physical_image(&ws),
+        before_plan,
+        "read-only repair plan changed the workspace"
+    );
+    let plan: Value = serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    let sources = plan["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 5, "{plan}");
+    let source_paths: std::collections::BTreeSet<_> = sources
+        .iter()
+        .map(|source| source["relative_path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        source_paths,
+        [
+            "prds/PRD-002-a.md",
+            "prds/PRD-002-b.md",
+            "rfcs/RFC-001-a.md",
+            "rfcs/RFC-001-b.md",
+            HISTORICAL_RFC,
+        ]
+        .into_iter()
+        .collect(),
+        "{plan}",
+    );
+    let keys: std::collections::BTreeMap<_, _> = sources
+        .iter()
+        .map(|source| {
+            (
+                source["relative_path"].as_str().unwrap().to_string(),
+                source["new_key"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let references = plan["references"].as_array().unwrap();
+    assert_eq!(references.len(), 3, "{plan}");
+    assert_eq!(
+        references
+            .iter()
+            .map(|reference| (
+                reference["source_path"].as_str().unwrap(),
+                reference["occurrence"].as_u64().unwrap(),
+                reference["field"].as_str().unwrap(),
+                reference["from"].as_str().unwrap(),
+            ))
+            .collect::<std::collections::BTreeSet<_>>(),
+        [
+            (reference_path, 0, "links", "PRD-002"),
+            (reference_path, 1, "links", "RFC-001"),
+            (HISTORICAL_PRD, 0, "links", "RFC-001"),
+        ]
+        .into_iter()
+        .collect(),
+        "{plan}",
+    );
+    for (source_path, occurrence, target_path) in [
+        (reference_path, 0, "prds/PRD-002-a.md"),
+        (reference_path, 1, "rfcs/RFC-001-b.md"),
+        (HISTORICAL_PRD, 0, HISTORICAL_RFC),
+    ] {
+        assert!(
+            references.iter().any(|reference| {
+                reference["source_path"] == source_path
+                    && reference["occurrence"].as_u64() == Some(occurrence)
+                    && reference["to"] == keys[target_path]
+                    && reference["mapping"][target_path] == keys[target_path]
+            }),
+            "{plan}"
+        );
+    }
+
+    let apply = cli()
+        .args(["reconcile-ids", "--apply-plan", plan_arg, "--json"])
         .current_dir(root.path())
+        .env("HOME", home.path())
         .output()
         .unwrap();
-    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
-    let key = listed[0]["canonical_key"].as_str().unwrap();
+    let stdout = String::from_utf8_lossy(&apply.stdout);
+    let stderr = String::from_utf8_lossy(&apply.stderr);
+    assert_eq!(
+        apply.status.code(),
+        Some(0),
+        "a fully reviewed repair must rebuild its legacy index\nstdout: {stdout}\nstderr: {stderr}",
+    );
+    let report: Value = serde_json::from_slice(&apply.stdout)
+        .unwrap_or_else(|error| panic!("{error}\nstdout: {stdout}\nstderr: {stderr}"));
+    assert_eq!(report["observed_status"], "canonical_committed", "{report}");
+    assert_eq!(report["reconciliation_confirmed"], true, "{report}");
+    assert_eq!(report["index_rebuilt"], true, "{report}");
+    assert_eq!(report["ready"], true, "{report}");
+
+    for (path, original) in legacy_documents {
+        let bytes = std::fs::read(ws.join(path)).unwrap();
+        let content = String::from_utf8(bytes).unwrap();
+        let historical_id = original
+            .lines()
+            .find(|line| line.starts_with("id: "))
+            .unwrap();
+        assert!(content.lines().any(|line| line == historical_id), "{path}");
+        assert_eq!(
+            content.split_once("\n---\n\n").unwrap().1,
+            original.split_once("\n---\n\n").unwrap().1,
+            "{path} body changed during identity repair",
+        );
+        assert!(
+            content.contains(&keys[path]),
+            "{path} did not receive its reviewed key",
+        );
+    }
+    let repaired = forgeplan_core::artifact::identity_repair::census_workspace(&ws).unwrap();
+    assert_eq!(repaired.documents.len(), 8);
+    let observed_paths: std::collections::BTreeSet<_> = repaired
+        .documents
+        .iter()
+        .map(|doc| doc.relative_path.as_str())
+        .collect();
+    assert_eq!(
+        observed_paths,
+        [
+            HISTORICAL_PRD,
+            HISTORICAL_RFC,
+            "prds/PRD-002-a.md",
+            "prds/PRD-002-b.md",
+            "rfcs/RFC-001-a.md",
+            "rfcs/RFC-001-b.md",
+            reference_path,
+            modern_path,
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let reference_doc = repaired
+        .documents
+        .iter()
+        .find(|doc| doc.relative_path == reference_path)
+        .unwrap();
+    assert_eq!(reference_doc.links.len(), 2);
+    assert_eq!(reference_doc.links[0].occurrence, 0);
+    assert_eq!(reference_doc.links[0].target, keys["prds/PRD-002-a.md"]);
+    assert_eq!(reference_doc.links[0].relation, "informs");
+    assert_eq!(reference_doc.links[1].occurrence, 1);
+    assert_eq!(reference_doc.links[1].target, keys["rfcs/RFC-001-b.md"]);
+    assert_eq!(reference_doc.links[1].relation, "based_on");
+    let repaired_reference = std::fs::read_to_string(ws.join(reference_path)).unwrap();
+    assert_eq!(
+        repaired_reference.split_once("\n---\n\n").unwrap().1,
+        reference.split_once("\n---\n\n").unwrap().1,
+        "reference document body must survive repair",
+    );
+    let modern_doc = repaired
+        .documents
+        .iter()
+        .find(|doc| doc.relative_path == modern_path)
+        .unwrap();
+    assert_eq!(modern_doc.canonical_key, "note-stable-key");
+    assert_eq!(
+        std::fs::read(ws.join(modern_path)).unwrap(),
+        modern.as_bytes()
+    );
+
+    let permit = acquire_workspace_read_lock(&ws).await.unwrap();
+    let store = forgeplan_core::db::store::LanceStore::open(&ws)
+        .await
+        .unwrap();
+    assert!(store.uses_identity_v5(), "{report}");
+    for (path, before) in [HISTORICAL_PRD, HISTORICAL_RFC]
+        .into_iter()
+        .zip(historical_rows)
+    {
+        let key = if path == HISTORICAL_PRD {
+            "prd-auth-system"
+        } else {
+            keys[path].as_str()
+        };
+        let source = repaired
+            .documents
+            .iter()
+            .find(|doc| doc.relative_path == path)
+            .unwrap();
+        assert_eq!(source.canonical_key, key, "{path}");
+        assert_eq!(source.display_id, before.id, "{path}");
+        let canonical = std::fs::read_to_string(ws.join(path)).unwrap();
+        let (frontmatter, body) =
+            forgeplan_core::artifact::frontmatter::parse_frontmatter(&canonical).unwrap();
+        assert_eq!(body, before.body, "{path}");
+        assert_eq!(
+            frontmatter.get("status").and_then(|value| value.as_str()),
+            Some(before.status.as_str()),
+            "{path}",
+        );
+        let indexed = store
+            .get_record_by_canonical_key(&permit, key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(indexed.id, before.id, "{path}");
+        assert_eq!(indexed.status, before.status, "{path}");
+        assert_eq!(indexed.title, before.title, "{path}");
+        assert_eq!(indexed.body, canonical, "{path}");
+        assert_eq!(indexed.created_at, before.created_at, "{path}");
+    }
+    let auth = repaired
+        .documents
+        .iter()
+        .find(|doc| doc.relative_path == HISTORICAL_PRD)
+        .unwrap();
+    assert_eq!(auth.links.len(), 1);
+    assert_eq!(auth.links[0].occurrence, 0);
+    assert_eq!(auth.links[0].target, keys[HISTORICAL_RFC]);
+    assert_eq!(auth.links[0].relation, "informs");
+    assert_eq!(
+        store
+            .get_relations(&permit, &auth.canonical_key)
+            .await
+            .unwrap(),
+        vec![(keys[HISTORICAL_RFC].clone(), "informs".into())],
+    );
+}
+
+#[tokio::test]
+async fn stale_identity_plan_refuses_without_workspace_image_changes() {
+    fn image(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        fn visit(root: &Path, directory: &Path, files: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    files.push((relative, b"<directory>".to_vec()));
+                    visit(root, &path, files);
+                } else if kind.is_file() {
+                    files.push((relative, std::fs::read(path).unwrap()));
+                } else if kind.is_symlink() {
+                    files.push((
+                        relative,
+                        std::fs::read_link(path)
+                            .unwrap()
+                            .to_string_lossy()
+                            .as_bytes()
+                            .to_vec(),
+                    ));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        visit(root, root, &mut files);
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        files
+    }
+
+    let root = workspace();
+    let home = TempDir::new().unwrap();
+    let ws = root.path().join(".forgeplan");
+    document(
+        root.path(),
+        "prds/PRD-001-a.md",
+        "id: PRD-001\nkind: prd\nstatus: draft\ntitle: First",
+    );
+    document(
+        root.path(),
+        "prds/PRD-001-b.md",
+        "id: PRD-001\nkind: prd\nstatus: draft\ntitle: Second",
+    );
+    let plan_path = root.path().join("stale-plan.json");
+    let plan_arg = plan_path.to_str().unwrap();
     cli()
-        .arg("index")
+        .args(["reconcile-ids", "--plan-out", plan_arg, "--json"])
         .current_dir(root.path())
+        .env("HOME", home.path())
         .assert()
         .success();
-    let ws = root.path().join(".forgeplan");
-    let owner_path = std::fs::read_dir(&ws)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name().unwrap().to_str().is_some_and(|name| {
-                name.starts_with(".constellation-owner-") && name.ends_with(".lock")
-            })
-        })
+    let source = ws.join("prds/PRD-001-a.md");
+    std::fs::write(
+        &source,
+        format!(
+            "{}\nChanged after review.\n",
+            std::fs::read_to_string(&source).unwrap()
+        ),
+    )
+    .unwrap();
+    let guard = forgeplan_core::workspace::acquire_workspace_lock(&ws)
+        .await
         .unwrap();
+    drop(guard);
+    let before = image(&ws);
+
+    let apply = cli()
+        .args(["reconcile-ids", "--apply-plan", plan_arg, "--json"])
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+
+    assert_eq!(apply.status.code(), Some(2), "stale plan must be refused");
+    assert_eq!(
+        image(&ws),
+        before,
+        "stale-plan refusal changed the workspace image"
+    );
+}
+#[tokio::test]
+async fn unresolved_reference_plan_refuses_without_workspace_image_changes() {
+    fn image(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        fn visit(root: &Path, directory: &Path, files: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(directory)
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    files.push((relative, b"<directory>".to_vec()));
+                    visit(root, &path, files);
+                } else if kind.is_file() {
+                    files.push((relative, std::fs::read(path).unwrap()));
+                } else if kind.is_symlink() {
+                    files.push((
+                        relative,
+                        std::fs::read_link(path)
+                            .unwrap()
+                            .to_string_lossy()
+                            .as_bytes()
+                            .to_vec(),
+                    ));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        visit(root, root, &mut files);
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        files
+    }
+
+    let root = workspace();
+    let home = TempDir::new().unwrap();
+    let ws = root.path().join(".forgeplan");
+    std::fs::write(
+        ws.join("prds/PRD-001-a.md"),
+        "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: First claimant\n---\n\nFirst body remains.\n",
+    ).unwrap();
+    std::fs::write(
+        ws.join("prds/PRD-001-b.md"),
+        "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Second claimant\n---\n\nSecond body remains.\n",
+    ).unwrap();
+    std::fs::write(
+        ws.join("adrs/ADR-099-reference.md"),
+        "---\nid: ADR-099\nkind: adr\nstatus: active\ntitle: Ambiguous reference\nlinks:\n  - target: PRD-001\n    relation: informs\n---\n\nReference body remains.\n",
+    ).unwrap();
+    let plan_path = root.path().join("unresolved-plan.json");
+    let plan_arg = plan_path.to_str().unwrap();
+    let planned = cli()
+        .args(["reconcile-ids", "--plan-out", plan_arg, "--json"])
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert_eq!(planned.status.code(), Some(1));
+    let plan: Value = serde_json::from_slice(&std::fs::read(&plan_path).unwrap()).unwrap();
+    assert_eq!(plan["references"].as_array().unwrap().len(), 1, "{plan}");
+    assert_eq!(plan["references"][0]["to"], "", "{plan}");
+    let before = image(&ws);
+    let apply = cli()
+        .args(["reconcile-ids", "--apply-plan", plan_arg, "--json"])
+        .current_dir(root.path())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        apply.status.code(),
+        Some(2),
+        "unresolved reference must refuse apply"
+    );
+    assert_eq!(
+        image(&ws),
+        before,
+        "unresolved reference refusal changed the workspace image"
+    );
+}
+#[test]
+fn managed_update_commits_while_another_index_owner_holds_publication() {
+    use forgeplan_core::constellation::manifest::CurrentDescriptor;
+
+    let root = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let command = |args: &[&str]| {
+        let mut command = cli();
+        command
+            .args(args)
+            .current_dir(root.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("FORGEPLAN_DISABLE_PLUGIN_DISCOVERY", "1");
+        command
+    };
+    command(&["init", "-y"]).assert().success();
+    command(&["new", "note", "Concurrent publication"])
+        .assert()
+        .success();
+    let listed = command(&["list", "--json"]).assert().success();
+    let listed: Value = serde_json::from_slice(&listed.get_output().stdout).unwrap();
+    let key = listed[0]["canonical_key"].as_str().unwrap();
+    let display_id = listed[0]["id"].as_str().unwrap();
+    command(&["index"]).assert().success();
+    let ws = root.path().join(".forgeplan");
+    let index = ws.join("lance").canonicalize().unwrap();
+    let current = index.join("CURRENT.json");
+    let current_before = std::fs::read(&current).unwrap();
+    let published: CurrentDescriptor = serde_json::from_slice(&current_before).unwrap();
+    let manifest = index.join(&published.manifest_path);
+    let manifest_before = std::fs::read(&manifest).unwrap();
+    let digest =
+        forgeplan_core::artifact::identity_repair::sha256_hex(index.as_os_str().as_encoded_bytes());
+    let owner_path = ws.join(format!(".constellation-owner-{digest}.lock"));
     let owner = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -872,19 +1453,19 @@ fn managed_update_commits_while_another_index_owner_holds_publication() {
         .unwrap();
     fs2::FileExt::lock_exclusive(&owner).unwrap();
     let updated_body = "CommittedDuringIndexContention_20261110";
-    let updated = cli()
-        .args(["update", key, "--body", updated_body])
-        .current_dir(root.path())
-        .output()
-        .unwrap();
-    assert!(
-        updated.status.success(),
-        "canonical committed plus index contention must not fail the command: {}",
-        String::from_utf8_lossy(&updated.stderr)
+    command(&["update", key, "--body", updated_body])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(format!("Updated: {display_id}")));
+    assert_eq!(
+        std::fs::read(&current).unwrap(),
+        current_before,
+        "update must not publish CURRENT while the index owner is held",
     );
-    assert!(
-        String::from_utf8_lossy(&updated.stderr).contains("index_pending: true"),
-        "a successful canonical write must not claim publication while its owner is held"
+    assert_eq!(
+        std::fs::read(&manifest).unwrap(),
+        manifest_before,
+        "update must not alter the published generation in place",
     );
     let committed = forgeplan_core::artifact::identity_repair::census_workspace(&ws).unwrap();
     assert_eq!(committed.documents.len(), 1);
@@ -893,18 +1474,15 @@ fn managed_update_commits_while_another_index_owner_holds_publication() {
         std::fs::read_to_string(ws.join(&committed.documents[0].relative_path)).unwrap();
     assert!(canonical.contains(updated_body));
     drop(owner);
-    cli()
-        .arg("index")
-        .current_dir(root.path())
-        .assert()
-        .success();
-    let fetched = cli()
-        .args(["get", key, "--json"])
-        .current_dir(root.path())
-        .output()
-        .unwrap();
-    assert!(fetched.status.success());
-    let fetched: Value = serde_json::from_slice(&fetched.stdout).unwrap();
+    command(&["index"]).assert().success();
+    let republished: CurrentDescriptor =
+        serde_json::from_slice(&std::fs::read(&current).unwrap()).unwrap();
+    assert_ne!(republished.generation_id, published.generation_id);
+    let fetched = command(&["get", key, "--json"]).assert().success();
+    let fetched: Value = serde_json::from_slice(&fetched.get_output().stdout).unwrap();
+    assert_eq!(fetched["index"], "constellation");
+    assert_eq!(fetched["persisted"], true);
+    assert_eq!(fetched["generation_id"], republished.generation_id);
     assert_eq!(fetched["canonical_key"], key);
     assert!(fetched["body"].as_str().unwrap().contains(updated_body));
 }

@@ -13,35 +13,43 @@ use forgeplan_core::fpf::ext::rules::{Condition, NumericExpr, Rule, ValueMatch};
 use tempfile::TempDir;
 
 struct Fixture {
-    root: TempDir,
+    temp: TempDir,
+    root: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let fixture = Self {
-            root: TempDir::new().unwrap(),
-        };
-        std::fs::create_dir_all(fixture.root.path().join("home")).unwrap();
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("project");
+        for path in [
+            &root,
+            &temp.path().join("home"),
+            &temp.path().join("models"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let fixture = Self { temp, root };
         fixture.ok(&["init", "-y"]);
         fixture
     }
 
     fn workspace(&self) -> PathBuf {
-        self.root.path().join(".forgeplan")
+        self.root.join(".forgeplan")
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        let home = self.temp.path().join("home");
         Command::cargo_bin("forgeplan")
             .unwrap()
-            .current_dir(self.root.path())
-            .env("HOME", self.root.path().join("home"))
+            .current_dir(&self.root)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", &home)
             .env("NO_COLOR", "1")
             .env("CLICOLOR_FORCE", "0")
             .env("HF_HUB_OFFLINE", "1")
-            .env(
-                "FORGEPLAN_MODEL_CACHE",
-                self.root.path().join("model-cache"),
-            )
+            .env("FORGEPLAN_MODEL_CACHE", self.temp.path().join("models"))
             .args(args)
             .output()
             .unwrap()
@@ -366,7 +374,7 @@ fn absent_knowledge_base_does_not_create_tables_or_block_artifact_policy() {
     fixture.seed_graph();
     std::fs::rename(
         fixture.workspace().join("lance/fpf_spec.lance"),
-        fixture.root.path().join("saved-fpf-spec.lance"),
+        fixture.root.join("saved-fpf-spec.lance"),
     )
     .unwrap();
     fixture.ok(&["fpf", "list"]);
@@ -468,7 +476,7 @@ fn corrupt_existing_knowledge_base_is_not_reported_as_missing_or_empty() {
             fixture.migrate();
         }
         let table = fixture.workspace().join("lance/fpf_spec.lance");
-        std::fs::rename(&table, fixture.root.path().join("saved-fpf-spec.lance")).unwrap();
+        std::fs::rename(&table, fixture.root.join("saved-fpf-spec.lance")).unwrap();
         std::fs::create_dir_all(&table).unwrap();
         std::fs::write(table.join("unreadable-table"), "not a Lance dataset").unwrap();
         let before = read_state(&fixture.workspace());
@@ -568,24 +576,47 @@ async fn corrupt_knowledge_base_manifests_are_refused_without_a_panic() {
 }
 
 #[test]
-fn captured_reports_follow_file_edits_without_republishing_or_opening_shadow_tables() {
+fn captured_reports_publish_only_edited_source_without_opening_shadow_tables() {
+    use forgeplan_core::artifact::identity_repair::sha256_hex;
+    use forgeplan_core::constellation::storage;
+
+    const PRD_PATH: &str = "prds/PRD-014-auth-boundary.md";
     let fixture = Fixture::new();
     fixture.seed_graph();
     fixture.configure_rules();
     fixture.migrate();
-    let shadow = fixture.workspace().join("lance/artifacts.lance");
+    let workspace = fixture.workspace();
+    let index = workspace.join("lance");
+    let shadow = index.join("artifacts.lance");
+    let witness = shadow.join("must-not-be-opened");
     std::fs::create_dir_all(&shadow).unwrap();
-    std::fs::write(shadow.join("must-not-be-opened"), "not a legacy table").unwrap();
-    let before = read_state(&fixture.workspace());
+    std::fs::write(&witness, "not a legacy table").unwrap();
+    let shadow_before = tree(&shadow);
+    let published_sources = || {
+        let current = storage::read_current(&index).unwrap().unwrap();
+        let manifest = storage::read_manifest(&index, &current).unwrap();
+        assert_eq!(manifest.generation_id, current.generation_id);
+        manifest
+            .source_entries
+            .into_iter()
+            .map(|entry| (entry.relative_path, entry.source_digest))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = read_state(&workspace);
     let original = fixture.json(&["fpf", "check", "PRD-014", "--json"]);
     assert_eq!(original["winning"]["name"], "linked-draft");
+    assert_eq!(read_state(&workspace), before);
 
-    fixture.write(
-        "prds/PRD-014-auth-boundary.md",
-        "---\nid: PRD-014\nslug: prd-auth-boundary\nkind: prd\ntitle: Auth boundary\n\
-         status: active\ndepth: standard\ncreated_at: 2026-01-01T00:00:00Z\n---\n\n\
-         ## Problem\n\nThe source is now active and no longer linked.\n",
-    );
+    let mut expected_sources = published_sources();
+    let edited = "---\nid: PRD-014\nslug: prd-auth-boundary\nkind: prd\ntitle: Auth boundary\n\
+                  status: active\ndepth: standard\ncreated_at: 2026-01-01T00:00:00Z\n---\n\n\
+                  ## Problem\n\nThe source is now active and no longer linked.\n";
+    let edited_digest = sha256_hex(edited.as_bytes());
+    let previous_digest = expected_sources
+        .insert(PRD_PATH.to_owned(), edited_digest.clone())
+        .expect("the original generation contains the PRD");
+    assert_ne!(previous_digest, edited_digest);
+    fixture.write(PRD_PATH, edited);
     let changed = fixture.json(&["fpf", "check", "PRD-014", "--json"]);
     assert_eq!(changed["status"], "active");
     assert_eq!(changed["winning"]["name"], "active-policy");
@@ -595,27 +626,25 @@ fn captured_reports_follow_file_edits_without_republishing_or_opening_shadow_tab
         changed["unmatched"],
         serde_json::json!(["linked-draft", "unlinked-draft"])
     );
+    let published = read_state(&workspace);
+    assert_ne!(
+        published.current, before.current,
+        "fpf check returned changed data without publishing it"
+    );
+    assert_eq!(published.entries, before.entries);
+    assert_eq!(published_sources(), expected_sources);
     let dashboard = fixture.ok(&["fpf", "dashboard"]);
     assert!(dashboard.contains("[Unlinked] 3 members, cohesion 0%: ADR-009, PRD-014, RFC-008"));
     assert!(dashboard.contains("3 artifacts total: 2 active, 1 draft"));
     let rules = fixture.json(&["fpf", "rules", "--json"]);
     assert_eq!(rules["count"], 3);
-    // RFC-021 lazy-sync: the reads above republished the edited markdown
-    // into a fresh generation — CURRENT.json changes by design. What must
-    // hold: no legacy shadow table was opened, and none was created.
-    let after = read_state(&fixture.workspace());
-    assert_ne!(
-        after.current, before.current,
-        "reads did not republish the edited markdown"
+    assert_eq!(read_state(&workspace), published);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(PRD_PATH)).unwrap(),
+        edited
     );
-    for entry in &after.entries {
-        assert!(
-            !entry.starts_with("artifacts.lance") && !entry.starts_with("relations.lance"),
-            "read created a legacy table {entry}"
-        );
-    }
-    // The reconcile may reap the planted legacy shadow directory — either way
-    // the read must not have opened it as a table (checked via entries above).
+    assert_eq!(tree(&shadow), shadow_before);
+    assert_eq!(std::fs::read(&witness).unwrap(), b"not a legacy table");
 }
 
 #[test]
@@ -656,7 +685,7 @@ fn migrated_get_resolves_collision_inventory_without_listing_it() {
 }
 
 #[test]
-fn migrated_get_rejects_corrupt_managed_index_for_unique_and_missing_selectors() {
+fn migrated_get_rejects_corruption_before_selector_resolution() {
     use forgeplan_core::constellation::{manifest::TABLE_ARTIFACTS_V1, storage};
     for collision in [false, true] {
         for damage in ["current", "manifest", "table"] {
@@ -687,24 +716,21 @@ fn migrated_get_rejects_corrupt_managed_index_for_unique_and_missing_selectors()
                 }
                 _ => unreachable!(),
             }
-            for selector in ["rfc-session-store", "PRD-999"] {
-                let result = fixture.run(&["get", selector]);
-                assert!(
-                    !result.status.success(),
-                    "{damage}, collision={collision}, {selector}"
-                );
-                assert_ne!(
-                    result.status.code(),
-                    Some(3),
-                    "{damage}, collision={collision}, {selector}"
-                );
-            }
+            let damaged = read_state(&fixture.workspace());
+            let mut selectors = vec!["rfc-session-store", "PRD-999"];
             if collision {
-                let result = fixture.run(&["get", "PRD-020"]);
-                assert_eq!(result.status.code(), Some(4));
-                let error = String::from_utf8_lossy(&result.stderr);
-                assert!(error.contains("Alpha") && error.contains("Beta"), "{error}");
+                selectors.extend(["PRD-020", "prd-contested"]);
             }
+            for selector in selectors {
+                let result = fixture.run(&["get", selector]);
+                let error = failure(&result);
+                assert!(result.stdout.is_empty(), "{damage}, {selector}");
+                assert!(
+                    error.contains("index_generation_unavailable"),
+                    "{damage}, collision={collision}, {selector}: {error}"
+                );
+            }
+            assert_eq!(read_state(&fixture.workspace()), damaged);
         }
     }
 }

@@ -17,6 +17,7 @@ use tempfile::TempDir;
 
 const ID: &str = "PRD-001";
 const SLUG: &str = "prd-phase-repair";
+const DOCUMENT: &str = "prds/PRD-001-phase-repair.md";
 
 struct Fixture {
     _tmp: TempDir,
@@ -48,11 +49,7 @@ impl Fixture {
             "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Phase repair\n\
              slug: prd-phase-repair\nassigned_number: null\ndepth: standard\n---\n\n{prose}"
         );
-        std::fs::write(
-            fixture.workspace().join("prds/PRD-001-phase-repair.md"),
-            &content,
-        )
-        .unwrap();
+        std::fs::write(fixture.workspace().join(DOCUMENT), &content).unwrap();
         // Opening the verified writer imports the canonical file; do not insert it twice.
         let workspace = fixture.workspace();
         tokio::runtime::Builder::new_current_thread()
@@ -76,8 +73,7 @@ impl Fixture {
         assert_eq!(canonical_key, SLUG);
         fixture.canonical_key = canonical_key;
         assert_eq!(
-            std::fs::read_to_string(fixture.workspace().join("prds/PRD-001-phase-repair.md"))
-                .unwrap(),
+            std::fs::read_to_string(fixture.workspace().join(DOCUMENT)).unwrap(),
             content
         );
         if migrated {
@@ -559,10 +555,11 @@ fn conflicting_phase_advances_serialize_without_losing_transition_history() {
 
 #[cfg(unix)]
 #[test]
-fn state_and_lock_symlink_conflicts_refuse_advances_without_changing_the_targets() {
+fn phase_refuses_symlinked_state_and_only_consumes_the_lock_for_writes() {
     for migrated in [false, true] {
         let fixture = Fixture::new(migrated);
         fixture.ok(&["phase-advance", ID, "--to", "code"]);
+        let expected = fixture.json(&["phase", SLUG, "--json"]);
         let original = std::fs::read(fixture.state_path()).unwrap();
         let victim = fixture.root.join("outside-phase.yaml");
         std::fs::write(&victim, &original).unwrap();
@@ -575,24 +572,38 @@ fn state_and_lock_symlink_conflicts_refuse_advances_without_changing_the_targets
             "symlink",
         );
         assert_eq!(std::fs::read(&victim).unwrap(), original);
-        assert!(
-            std::fs::symlink_metadata(fixture.state_path())
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert_eq!(std::fs::read_link(fixture.state_path()).unwrap(), victim);
+        fixture.assert_index_unchanged();
 
         std::fs::remove_file(fixture.state_path()).unwrap();
         std::fs::write(fixture.state_path(), &original).unwrap();
         let lock = fixture.workspace().join(".lock");
         std::fs::remove_file(&lock).unwrap();
-        std::os::unix::fs::symlink(&victim, &lock).unwrap();
-        fixture.fails(&["phase", SLUG, "--json"], 1, "lock");
+        let lock_target = fixture.root.join("outside-lock");
+        let lock_bytes = b"not a workspace lock";
+        std::fs::write(&lock_target, lock_bytes).unwrap();
+        std::os::unix::fs::symlink(&lock_target, &lock).unwrap();
+
+        // A fresh rooted read has no reason to open the workspace lock.
+        assert_eq!(fixture.json(&["phase", SLUG, "--json"]), expected);
+        assert_eq!(std::fs::read(&lock_target).unwrap(), lock_bytes);
+        assert_eq!(std::fs::read_link(&lock).unwrap(), lock_target);
         fixture.fails(
             &["phase-advance", SLUG, "--to", "test", "--json"],
             1,
             "lock",
         );
+        if migrated {
+            // Once canonical content changes, a managed read must publish
+            // before answering. That write must refuse the symlinked lock.
+            let document = fixture.workspace().join(DOCUMENT);
+            let edited = std::fs::read_to_string(&document).unwrap() + "\nCanonical edit.\n";
+            std::fs::write(&document, &edited).unwrap();
+            fixture.fails(&["phase", SLUG, "--json"], 1, "storage_io");
+            assert_eq!(std::fs::read_to_string(document).unwrap(), edited);
+        }
+        assert_eq!(std::fs::read(&lock_target).unwrap(), lock_bytes);
+        assert_eq!(std::fs::read_link(&lock).unwrap(), lock_target);
         assert_eq!(std::fs::read(fixture.state_path()).unwrap(), original);
         assert_eq!(std::fs::read(&victim).unwrap(), original);
         fixture.assert_index_unchanged();

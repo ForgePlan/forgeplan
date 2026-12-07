@@ -47,11 +47,24 @@ impl RoutingDispatcher {
     /// captures, file-first mutations, the workspace lock and either index
     /// owner all resolve from that directory, not its project-root parent.
     pub fn new(workspace_root: PathBuf) -> Self {
+        Self::build(workspace_root, false)
+    }
+
+    /// Build a dispatcher that returns skill requests to the machine caller.
+    pub fn for_machine(workspace_root: PathBuf) -> Self {
+        Self::build(workspace_root, true)
+    }
+
+    fn build(workspace_root: PathBuf, machine_handoff: bool) -> Self {
         let forgeplan_dir = workspace_root.join(".forgeplan");
         Self {
             plugin: PluginDispatcher::new(workspace_root.clone()),
             agent: AgentDispatcher::new(workspace_root.clone()),
-            skill: SkillDispatcher::new(workspace_root.clone()),
+            skill: if machine_handoff {
+                SkillDispatcher::with_machine_handoff(workspace_root.clone())
+            } else {
+                SkillDispatcher::new(workspace_root.clone())
+            },
             command: CommandDispatcher::new(workspace_root),
             forgeplan_core: ForgeplanCoreDispatcher::new(forgeplan_dir),
         }
@@ -166,6 +179,25 @@ mod tests {
             outcome.success,
             "skill route must report success for stub: {outcome:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn machine_dispatch_returns_skill_request_without_claiming_completion() {
+        let dispatcher = RoutingDispatcher::for_machine(PathBuf::from("/tmp"));
+        let step = step_with(
+            "s",
+            Delegation::Skill {
+                name: "skill-x".into(),
+                pack: Some("pack-y".into()),
+            },
+        );
+        match dispatcher.dispatch(&step).await {
+            Err(DispatchError::SkillHandoff(request)) => {
+                assert_eq!(request.name, "skill-x");
+                assert_eq!(request.pack.as_deref(), Some("pack-y"));
+            }
+            other => panic!("expected skill handoff, got {other:?}"),
+        }
     }
 
     /// Routing for `Delegation::Command` with empty argv reaches the
