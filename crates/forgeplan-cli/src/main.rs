@@ -2225,10 +2225,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 #[cfg(test)]
 mod machine_selector_tests {
     use super::*;
-    use clap::CommandFactory;
+    use clap::{Arg, Command};
 
     #[test]
     fn options_consuming_values_and_literal_terminator_hide_selectors() {
+        // The scanner only needs option metadata; the real CLI declarations
+        // are exercised in cli_machine_output_contract as a subprocess.
+        let declarations = Command::new("forgeplan")
+            .subcommand(Command::new("list").arg(Arg::new("tag").long("tag")));
         let args = [
             "forgeplan",
             "list",
@@ -2237,19 +2241,20 @@ mod machine_selector_tests {
             "--json-version=2",
         ]
         .map(std::ffi::OsString::from);
-        let selected = machine_selectors(&args, &Cli::command());
+        let selected = machine_selectors(&args, &declarations);
         assert!(!selected.json);
         assert!(selected.version.is_none());
         assert!(!selected.invalid_version);
         let args = ["forgeplan", "list", "--tag", "--", "--json"].map(std::ffi::OsString::from);
-        let selected = machine_selectors(&args, &Cli::command());
+        let selected = machine_selectors(&args, &declarations);
         assert!(!selected.json);
         let args = ["forgeplan", "list", "--tag", "--json"].map(std::ffi::OsString::from);
-        assert!(machine_selectors(&args, &Cli::command()).json);
+        assert!(machine_selectors(&args, &declarations).json);
     }
 
     #[test]
     fn duplicate_and_missing_version_are_invalid() {
+        let declarations = Command::new("forgeplan").subcommand(Command::new("session"));
         for args in [
             vec!["forgeplan", "session", "--json-version"],
             vec![
@@ -2260,62 +2265,7 @@ mod machine_selector_tests {
             ],
         ] {
             let args: Vec<_> = args.into_iter().map(std::ffi::OsString::from).collect();
-            assert!(machine_selectors(&args, &Cli::command()).invalid_version);
-        }
-    }
-
-    #[test]
-    fn semantic_setup_requires_an_explicit_nonconflicting_flag() {
-        use clap::Parser;
-        let plain = Cli::try_parse_from(["forgeplan", "setup"]).unwrap();
-        assert!(matches!(
-            plain.command,
-            Commands::Setup {
-                semantic: false,
-                ..
-            }
-        ));
-        let explicit = Cli::try_parse_from(["forgeplan", "setup", "--semantic"]).unwrap();
-        assert!(matches!(
-            explicit.command,
-            Commands::Setup { semantic: true, .. }
-        ));
-        for flag in ["--skip-model", "--skip-alias", "--skip-hooks"] {
-            assert!(Cli::try_parse_from(["forgeplan", "setup", "--semantic", flag]).is_err());
-        }
-    }
-    #[test]
-    fn vector_repair_is_explicit_and_excludes_other_index_modes() {
-        use clap::Parser;
-        let parsed = Cli::try_parse_from([
-            "forgeplan",
-            "index",
-            "--repair-vectors",
-            "--deadline-secs",
-            "12",
-        ])
-        .unwrap();
-        assert!(matches!(
-            parsed.command,
-            Commands::Index {
-                repair_vectors: true,
-                deadline_secs: 12,
-                ..
-            }
-        ));
-        for args in [
-            &["forgeplan", "index", "--repair-vectors", "--list"][..],
-            &["forgeplan", "index", "--repair-vectors", "--generations"][..],
-            &["forgeplan", "index", "--repair-vectors", "--gc", "1"][..],
-            &[
-                "forgeplan",
-                "index",
-                "--repair-vectors",
-                "--embed-profile",
-                "profile",
-            ][..],
-        ] {
-            assert!(Cli::try_parse_from(args).is_err());
+            assert!(machine_selectors(&args, &declarations).invalid_version);
         }
     }
 }

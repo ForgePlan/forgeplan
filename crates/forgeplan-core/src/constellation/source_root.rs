@@ -1375,8 +1375,9 @@ mod platform {
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{
         FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NAMES_INFORMATION, FILE_NON_DIRECTORY_FILE,
-        FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-        FileNamesInformation, NtCreateFile, NtQueryDirectoryFile,
+        FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
+        FILE_RENAME_INFORMATION_0, FILE_SYNCHRONOUS_IO_NONALERT, FileNamesInformation,
+        FileRenameInformation, NtCreateFile, NtQueryDirectoryFile, NtSetInformationFile,
     };
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Foundation::{
@@ -1398,8 +1399,7 @@ mod platform {
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileDispositionInfo, FileIdInfo, FileRenameInfo,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FileIdInfo,
         GetFileInformationByHandle, GetFileInformationByHandleEx, SYNCHRONIZE,
         SetFileInformationByHandle,
     };
@@ -2318,40 +2318,42 @@ mod platform {
                 DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                 FILE_OPEN,
             )?;
-            let name: Vec<u16> = to.encode_wide().collect();
-            let bytes = name
-                .len()
-                .checked_mul(2)
+            // Use the native rename operation for the held, relative root.
+            // The Win32 wrapper rejected this form on Windows Server 2022.
+            let bytes = to
+                .encode_wide()
+                .count()
+                .checked_mul(std::mem::size_of::<u16>())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "name too long"))?;
-            let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-            let length = offset
+            let length = std::mem::size_of::<FILE_RENAME_INFORMATION>()
                 .checked_add(bytes)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "name too long"))?
-                .max(std::mem::size_of::<FILE_RENAME_INFO>());
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "name too long"))?;
             let length_u32 = u32::try_from(length)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name too long"))?;
             let mut buffer = vec![0u64; length.div_ceil(std::mem::size_of::<u64>())];
-            let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-            unsafe {
-                (*info).Anonymous = FILE_RENAME_INFO_0 {
+            let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+            let mut status_block = IO_STATUS_BLOCK::default();
+            let status = unsafe {
+                (*info).Anonymous = FILE_RENAME_INFORMATION_0 {
                     ReplaceIfExists: replace,
                 };
                 (*info).RootDirectory = dest.0.file.as_raw_handle() as _;
                 (*info).FileNameLength = bytes as u32;
-                std::ptr::copy_nonoverlapping(
-                    name.as_ptr(),
-                    (info as *mut u8).add(offset).cast::<u16>(),
-                    name.len(),
-                );
-                if SetFileInformationByHandle(
+                let offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+                let name = info.cast::<u8>().add(offset).cast::<u16>();
+                for (i, code_unit) in to.encode_wide().enumerate() {
+                    name.add(i).write(code_unit);
+                }
+                NtSetInformationFile(
                     file.as_raw_handle() as _,
-                    FileRenameInfo,
+                    &mut status_block,
                     info.cast(),
                     length_u32,
-                ) == 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
+                    FileRenameInformation,
+                )
+            };
+            if status < 0 {
+                return Err(status_error(status));
             }
             Ok(())
         }
@@ -3320,7 +3322,9 @@ mod tests {
             std::io::ErrorKind::InvalidData
         );
         let first = std::time::UNIX_EPOCH + std::time::Duration::new(25, 123);
-        let later = first + std::time::Duration::from_nanos(1);
+        // Windows SystemTime represents whole 100 ns ticks.
+        let tick_ns = if cfg!(windows) { 100 } else { 1 };
+        let later = first + std::time::Duration::from_nanos(tick_ns);
         let encoded = persistent_identity(&identity, Ok(first)).unwrap();
         assert!(encoded.starts_with("v1:"));
         assert_eq!(encoded, persistent_identity(&identity, Ok(first)).unwrap());

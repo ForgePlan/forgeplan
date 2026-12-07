@@ -4,6 +4,11 @@ on:
   push:
     branches: ['ci/identity-windows-*']
   workflow_dispatch:
+    inputs:
+      focused_regressions:
+        description: 'Check only CLI argument parsing and the native source namespace (not a release gate)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -106,17 +111,44 @@ jobs:
           "TEMP=$temp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "TMP=$temp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Check workspace default configuration
-        if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.environment.outcome == 'success' && !inputs.focused_regressions }}
         run: |
           cargo check --locked --workspace --all-targets 2>&1 | Tee-Object ci-logs/check-default.txt
           if ($LASTEXITCODE -ne 0) { throw "Default cargo check failed: $LASTEXITCODE" }
       - name: Check workspace semantic configuration
-        if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.environment.outcome == 'success' && !inputs.focused_regressions }}
         run: |
           cargo check --locked --workspace --all-targets --features semantic-search 2>&1 | Tee-Object ci-logs/check-semantic.txt
           if ($LASTEXITCODE -ne 0) { throw "Semantic cargo check failed: $LASTEXITCODE" }
-      - name: Run native identity and filesystem tests
+      - name: Run CLI startup and argument contract tests
         if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $log = 'ci-logs/test-cli-startup.txt'
+          cargo test --locked -p forgeplan --features 'semantic-search,forgeplan-core/test-helpers' --test cli_machine_output_contract parser_contract_ 2>&1 | Tee-Object $log
+          if ($LASTEXITCODE -ne 0) { throw "CLI startup test failed: $LASTEXITCODE" }
+          if (-not (Select-String -Path $log -Pattern '^test result: ok\. 3 passed; 0 failed;')) {
+            throw 'All CLI startup and argument contract tests must run and pass'
+          }
+      - name: Run focused native source namespace tests
+        if: ${{ !cancelled() && steps.environment.outcome == 'success' && inputs.focused_regressions }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $log = 'ci-logs/test-source-root-focused.txt'
+          $cases = @(
+            'constellation::source_root::tests::writable_namespace_creates_exclusively_and_atomically_replaces',
+            'constellation::source_root::tests::staged_table_directory_moves_to_live_without_overwriting_backup',
+            'constellation::source_root::tests::persistent_grant_identity_refuses_missing_or_unrepresentable_birth_time',
+            'constellation::source_root::tests::unsupported_windows_namespace_durability_refuses_before_write'
+          )
+          cargo test --locked -p forgeplan-core --lib --features 'semantic-search,test-helpers' -- --exact @cases 2>&1 | Tee-Object $log
+          if ($LASTEXITCODE -ne 0) { throw "Native source namespace tests failed: $LASTEXITCODE" }
+          $summary = '^test result: ok\. {0} passed; 0 failed;' -f $cases.Count
+          if (-not (Select-String -Path $log -Pattern $summary)) {
+            throw 'The complete focused source namespace set must run and pass'
+          }
+      - name: Run native identity and filesystem tests
+        if: ${{ !cancelled() && steps.environment.outcome == 'success' && !inputs.focused_regressions }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $failures = @()
@@ -145,7 +177,7 @@ jobs:
           }
           if ($failures.Count -gt 0) { throw "Core suite failures: $($failures -join '; ')" }
       - name: Run public CLI and MCP identity regressions
-        if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.environment.outcome == 'success' && !inputs.focused_regressions }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $failures = @()

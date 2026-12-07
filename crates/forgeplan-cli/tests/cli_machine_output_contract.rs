@@ -2737,6 +2737,91 @@ fn explicit_semantic_setup_without_workspace_creates_no_authority() {
 }
 
 #[test]
+fn parser_contract_semantic_setup_rejects_conflicting_flags() {
+    let tmp = Fixture::new();
+    let plain = run(
+        tmp.path(),
+        &["setup", "--skip-model", "--skip-alias", "--skip-hooks"],
+    );
+    assert!(plain.status.success(), "{plain:?}");
+    assert!(String::from_utf8_lossy(&plain.stdout).contains("Skipping the model download"));
+
+    for flag in ["--skip-model", "--skip-alias", "--skip-hooks"] {
+        let output = run(tmp.path(), &["setup", "--semantic", flag]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{flag}: {stderr}");
+        assert!(
+            stderr.contains("cannot be used with") && stderr.contains(flag),
+            "{stderr}"
+        );
+    }
+    assert!(!tmp.path().join(".forgeplan").exists());
+    assert!(
+        !fixture_home(tmp.path())
+            .join(".forgeplan-semantic")
+            .exists()
+    );
+}
+
+#[test]
+fn parser_contract_vector_repair_requires_its_own_index_mode() {
+    let tmp = Fixture::new();
+    let workspace = forgeplan_core::workspace::init_workspace(tmp.path(), "parser-contract")
+        .expect("create a Markdown workspace without a legacy store");
+    fs::create_dir(workspace.join("lance")).unwrap();
+    let current = workspace.join("lance/CURRENT.json");
+    assert!(!current.exists());
+    let repair = run(
+        tmp.path(),
+        &["index", "--repair-vectors", "--deadline-secs", "12"],
+    );
+    let stderr = String::from_utf8_lossy(&repair.stderr);
+    assert_eq!(repair.status.code(), Some(1), "{stderr}");
+    let expected = if cfg!(windows) {
+        "durable handle-relative Windows namespace operations are unavailable"
+    } else {
+        "vector repair requires an existing published generation"
+    };
+    assert!(stderr.contains(expected), "{stderr}");
+
+    for (mode, value) in [
+        ("--list", None),
+        ("--generations", None),
+        ("--gc", Some("1")),
+        ("--embed-profile", Some("profile")),
+    ] {
+        let mut args = vec!["index", "--repair-vectors", mode];
+        args.extend(value);
+        let output = run(tmp.path(), &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{mode}: {stderr}");
+        assert!(
+            stderr.contains("cannot be used with") && stderr.contains(mode),
+            "{stderr}"
+        );
+    }
+    assert!(
+        !current.exists(),
+        "repair refusal must not publish an index"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn parser_contract_windows_init_refuses_legacy_before_leaving_workspace_state() {
+    let tmp = Fixture::new();
+    let output = run(tmp.path(), &["init", "-y"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("legacy identity initialization is unavailable on Windows"),
+        "{stderr}"
+    );
+    assert!(!tmp.path().join(".forgeplan").exists());
+    assert!(!tmp.path().join(".gitignore").exists());
+}
+
+#[test]
 fn constellation_v2_preserves_federated_reports_and_measures_pack_envelope() {
     let tmp = Fixture::new();
     init(tmp.path());
