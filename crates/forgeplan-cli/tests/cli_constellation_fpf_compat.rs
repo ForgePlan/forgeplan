@@ -413,7 +413,14 @@ fn absent_knowledge_base_does_not_create_tables_or_block_artifact_policy() {
     };
     fixture.seed_graph();
     #[cfg(not(windows))]
-    fixture.project_legacy_files();
+    {
+        fixture.project_legacy_files();
+        std::fs::rename(
+            fixture.workspace().join("lance/fpf_spec.lance"),
+            fixture.root.join("saved-fpf-spec.lance"),
+        )
+        .unwrap();
+    }
     assert!(!fixture.workspace().join("lance/fpf_spec.lance").exists());
     assert!(
         fixture
