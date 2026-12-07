@@ -295,31 +295,55 @@ fn the_unavailable_layout_has_no_budgets_at_all() {
 
 #[test]
 fn the_assembled_input_never_exceeds_the_actual_limit_with_special_tokens() {
-    let (_, tokenizer, budgets) = tokenizer(96);
+    let (fixture, tokenizer, budgets) = tokenizer(96);
     let limit = budgets.max_tokens;
+    let oracle = tokenizers::Tokenizer::from_file(fixture.path().join("tokenizer.json"))
+        .expect("load the fixture tokenizer for an independent count");
 
-    // A title and heading far longer than the header budget, and a body of
-    // many tokens: the two ways the old builder overflowed.
+    // Keep the large document on the real windowing path. One oversized
+    // window is enough to exercise tail trimming in the input builder.
     let huge_title = "the ".repeat(400);
     let huge_heading = "section ".repeat(400);
-    let body = "body ".repeat(2_000);
+    let sample = "body ";
+    let document = sample.repeat(2_000);
+    let windows = tokenizer
+        .token_windows(&document, &budgets)
+        .expect("windows");
+    let mut end = 0;
+    for window in windows {
+        assert_eq!(
+            window.start, end,
+            "windows must cover the body without gaps"
+        );
+        assert!(window.end > end, "each window must consume body bytes");
+        end = window.end;
+    }
+    assert_eq!(end, document.len(), "the last window must keep the tail");
+
+    let body = &document[..(limit / sample.len() + 1) * sample.len()];
+    let raw = oracle
+        .encode(body, false)
+        .expect("count the oversized window");
+    assert!(raw.len() > limit);
 
     for (title, heading) in [
         (huge_title.as_str(), Some(huge_heading.as_str())),
         (huge_title.as_str(), None),
         ("short", Some(huge_heading.as_str())),
     ] {
-        let input = section_input_text(&tokenizer, &budgets, title, heading, body.as_str())
+        let input = section_input_text(&tokenizer, &budgets, title, heading, body)
             .expect("a workable profile must build an input");
-        let counted = tokenizer.count_with_special_tokens(&input).expect("count");
+        let counted = oracle
+            .encode(input.as_str(), true)
+            .expect("count the assembled input with special tokens")
+            .len();
         assert!(
             counted <= limit,
             "the final input carried {counted} tokens against an actual limit of {limit}"
         );
-        assert!(
-            !input.is_empty(),
-            "the body must survive; an empty input would be a silent tail loss"
-        );
+        // Only the body fixture contains 'b'.
+        let body_start = input.find('b').expect("a header-only input loses the body");
+        assert!(body.starts_with(&input[body_start..]));
     }
 }
 
