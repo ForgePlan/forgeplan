@@ -9,6 +9,10 @@ on:
         description: 'Check only CLI argument parsing and the native source namespace (not a release gate)'
         type: boolean
         default: false
+      test_groups:
+        description: 'Comma-separated log names without test- or .txt, from an earlier run (diagnostic only)'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -25,7 +29,7 @@ env:
 
 jobs:
   identity-windows:
-    name: Identity on native Windows NTFS
+    name: ${{ (inputs.focused_regressions || inputs.test_groups) && 'Identity on native Windows NTFS (diagnostic)' || 'Identity on native Windows NTFS' }}
     runs-on: windows-2022
     timeout-minutes: 90
     defaults:
@@ -111,48 +115,29 @@ jobs:
           "TEMP=$temp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "TMP=$temp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Check workspace default configuration
-        if: ${{ !cancelled() && steps.environment.outcome == 'success' && !inputs.focused_regressions }}
+        if: ${{ !cancelled() && steps.environment.outcome == 'success' && !inputs.focused_regressions && !inputs.test_groups }}
         run: |
           cargo check --locked --workspace --all-targets 2>&1 | Tee-Object ci-logs/check-default.txt
           if ($LASTEXITCODE -ne 0) { throw "Default cargo check failed: $LASTEXITCODE" }
       - name: Check workspace semantic configuration
-        if: ${{ !cancelled() && steps.environment.outcome == 'success' && !inputs.focused_regressions }}
+        if: ${{ !cancelled() && steps.environment.outcome == 'success' && !inputs.focused_regressions && !inputs.test_groups }}
         run: |
           cargo check --locked --workspace --all-targets --features semantic-search 2>&1 | Tee-Object ci-logs/check-semantic.txt
           if ($LASTEXITCODE -ne 0) { throw "Semantic cargo check failed: $LASTEXITCODE" }
-      - name: Run CLI startup and argument contract tests
+      - name: Run native identity test groups
         if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
+        env:
+          IDENTITY_FOCUSED_REGRESSIONS: ${{ inputs.focused_regressions }}
+          IDENTITY_TEST_GROUPS: ${{ inputs.test_groups }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          $log = 'ci-logs/test-cli-startup.txt'
-          cargo test --locked -p forgeplan --features 'semantic-search,forgeplan-core/test-helpers' --test cli_machine_output_contract parser_contract_ 2>&1 | Tee-Object $log
-          if ($LASTEXITCODE -ne 0) { throw "CLI startup test failed: $LASTEXITCODE" }
-          if (-not (Select-String -Path $log -Pattern '^test result: ok\. 3 passed; 0 failed;')) {
-            throw 'All CLI startup and argument contract tests must run and pass'
+          $rust = @('test', '--locked')
+          $lib = $rust + @('-p', 'forgeplan-core', '--lib', '--features', 'semantic-search,test-helpers')
+          $features = 'semantic-search,forgeplan-core/test-helpers'
+          $groups = [ordered]@{
+            'cli-startup' = $rust + @('-p', 'forgeplan', '--features', $features, '--test', 'cli_machine_output_contract', 'parser_contract_')
           }
-      - name: Run focused native source namespace tests
-        if: ${{ !cancelled() && steps.environment.outcome == 'success' && inputs.focused_regressions }}
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $log = 'ci-logs/test-source-root-focused.txt'
-          $cases = @(
-            'constellation::source_root::tests::writable_namespace_creates_exclusively_and_atomically_replaces',
-            'constellation::source_root::tests::staged_table_directory_moves_to_live_without_overwriting_backup',
-            'constellation::source_root::tests::persistent_grant_identity_refuses_missing_or_unrepresentable_birth_time',
-            'constellation::source_root::tests::unsupported_windows_namespace_durability_refuses_before_write'
-          )
-          cargo test --locked -p forgeplan-core --lib --features 'semantic-search,test-helpers' -- --exact @cases 2>&1 | Tee-Object $log
-          if ($LASTEXITCODE -ne 0) { throw "Native source namespace tests failed: $LASTEXITCODE" }
-          $summary = '^test result: ok\. {0} passed; 0 failed;' -f $cases.Count
-          if (-not (Select-String -Path $log -Pattern $summary)) {
-            throw 'The complete focused source namespace set must run and pass'
-          }
-      - name: Run native identity and filesystem tests
-        if: ${{ !cancelled() && steps.environment.outcome == 'success' && !inputs.focused_regressions }}
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $failures = @()
-          $filters = @(
+          foreach ($filter in @(
             'artifact::canonical_key::tests',
             'artifact::sidecar::tests',
             'artifact::identity_repair::tests',
@@ -162,46 +147,66 @@ jobs:
             'scan::import::tests',
             'constellation::durability::',
             'constellation::source_root::tests'
-          )
-          foreach ($filter in $filters) {
-            $name = $filter.Replace('::', '-')
-            $log = "ci-logs/test-$name.txt"
-            cargo test --locked -p forgeplan-core --lib --features 'semantic-search,test-helpers' $filter -- --nocapture 2>&1 | Tee-Object $log
-            $exit = $LASTEXITCODE
-            if ($exit -ne 0) {
-              $failures += "$filter (cargo exit $exit)"
-              continue
-            }
-            $results = Select-String -Path $log -Pattern '^test result: ok\. [1-9][0-9]* passed;'
-            if (-not $results) { $failures += "$filter (RUN DID NOT HAPPEN)" }
+          )) {
+            $groups[$filter.Replace('::', '-')] = $lib + @($filter, '--', '--nocapture')
           }
-          if ($failures.Count -gt 0) { throw "Core suite failures: $($failures -join '; ')" }
-      - name: Run public CLI and MCP identity regressions
-        if: ${{ !cancelled() && steps.environment.outcome == 'success' && !inputs.focused_regressions }}
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $failures = @()
-          $tests = @(
+          foreach ($case in @(
             @('forgeplan', 'identity_cli_review_regressions'),
             @('forgeplan', 'cli_phase_advance'),
             @('forgeplan', 'cli_constellation_fpf_compat'),
             @('forgeplan-mcp', 'identity_resolution_mcp'),
             @('forgeplan-mcp', 'constellation_migrated_read')
+          )) {
+            $package, $test = $case
+            $groups["$package-$test"] = $rust + @('-p', $package, '--features', $features, '--test', $test, '--', '--nocapture')
+          }
+          $full = @($groups.Keys)
+          $namespace = @(
+            'constellation::source_root::tests::writable_namespace_creates_exclusively_and_atomically_replaces',
+            'constellation::source_root::tests::staged_table_directory_moves_to_live_without_overwriting_backup',
+            'constellation::source_root::tests::persistent_grant_identity_refuses_missing_or_unrepresentable_birth_time',
+            'constellation::source_root::tests::unsupported_windows_namespace_durability_refuses_before_write'
           )
-          foreach ($case in $tests) {
-            $package = $case[0]
-            $test = $case[1]
-            $log = "ci-logs/test-$package-$test.txt"
-            cargo test --locked -p $package --features 'semantic-search,forgeplan-core/test-helpers' --test $test -- --nocapture 2>&1 | Tee-Object $log
+          $groups['source-root-focused'] = $lib + @('--', '--exact') + $namespace
+
+          if ($env:IDENTITY_FOCUSED_REGRESSIONS -ceq 'true') {
+            if ($env:IDENTITY_TEST_GROUPS) { throw 'Choose either focused_regressions or test_groups' }
+            $mode = 'namespace-diagnostic'
+            $selected = @('cli-startup', 'source-root-focused')
+          } elseif ($env:IDENTITY_TEST_GROUPS) {
+            $mode = 'selected-diagnostic'
+            $selected = @($env:IDENTITY_TEST_GROUPS.Split(',') | ForEach-Object { $_.Trim() })
+            if (@($selected | Sort-Object -Unique).Count -ne $selected.Count -or
+                @($selected | Where-Object { $_ -cnotin $groups.Keys }).Count -ne 0) {
+              throw "Use distinct group names from: $($groups.Keys -join ', ')"
+            }
+          } else {
+            $mode = 'full'
+            $selected = $full
+          }
+          $mode | Tee-Object ci-logs/test-scope.txt
+          $selected | Tee-Object ci-logs/requested-groups.txt
+
+          $failures = @()
+          foreach ($name in $selected) {
+            $log = "ci-logs/test-$name.txt"
+            $arguments = $groups[$name]
+            cargo @arguments 2>&1 | Tee-Object $log
             $exit = $LASTEXITCODE
             if ($exit -ne 0) {
-              $failures += "$package/$test (cargo exit $exit)"
+              $failures += "$name (cargo exit $exit)"
               continue
             }
-            $results = Select-String -Path $log -Pattern '^test result: ok\. [1-9][0-9]* passed;'
-            if (-not $results) { $failures += "$package/$test (RUN DID NOT HAPPEN)" }
+            $count = switch ($name) {
+              'cli-startup' { '3' }
+              'source-root-focused' { $namespace.Count }
+              default { '[1-9][0-9]*' }
+            }
+            if (-not (Select-String -Path $log -Pattern "^test result: ok\. $count passed; 0 failed;")) {
+              $failures += "$name (RUN DID NOT HAPPEN OR TESTS MISSING)"
+            }
           }
-          if ($failures.Count -gt 0) { throw "Public suite failures: $($failures -join '; ')" }
+          if ($failures.Count -gt 0) { throw "Windows suite failures: $($failures -join '; ')" }
       - name: Record final free disk space
         if: always()
         run: |
@@ -211,7 +216,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: identity-windows-${{ github.sha }}
+          name: ${{ (inputs.focused_regressions || inputs.test_groups) && format('identity-windows-diagnostic-{0}', github.sha) || format('identity-windows-{0}', github.sha) }}
           path: ci-logs/
           if-no-files-found: error
           retention-days: 14

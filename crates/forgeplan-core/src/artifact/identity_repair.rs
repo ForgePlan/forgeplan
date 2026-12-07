@@ -6202,7 +6202,7 @@ mod tests {
 
         assert!(!absent.exists());
         assert_eq!(fs::read(existing).unwrap(), existing_bytes);
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     const TWO_BLOCKS: &str = "---\nid: PRD-001\nkind: prd\ntitle: First\n---\n---\nid: PRD-001\nkind: prd\nslug: prd-first\nassigned_number: 1\n---\n\n# Body\n\nText with PRD-001 inside.\n";

@@ -933,8 +933,7 @@ mod tests {
         assert!(!workspace.join("lance").exists());
         if cfg!(windows) {
             let error = RootedWriteBackend::open_or_create(&root, &workspace)
-                .err()
-                .expect("Windows must refuse rooted namespace creation");
+                .expect_err("Windows must refuse rooted namespace creation");
             assert_windows_namespace_refusal(error);
             assert!(!workspace.join("lance").exists());
             return;
@@ -962,8 +961,7 @@ mod tests {
                 .map(|entry| entry.unwrap().file_name())
                 .collect::<std::collections::BTreeSet<_>>();
             let error = RootedWriteBackend::open_legacy(&root, &workspace)
-                .err()
-                .expect("Windows must refuse legacy rooted namespace operations");
+                .expect_err("Windows must refuse legacy rooted namespace operations");
             assert_windows_namespace_refusal(error);
             let after = std::fs::read_dir(workspace.join("lance"))
                 .unwrap()
@@ -1053,8 +1051,7 @@ mod tests {
             let error = RootedWriteBackend::open_legacy_repair_tree(
                 &root, &workspace, &identity, &held, &plan, &child,
             )
-            .err()
-            .expect("Windows must refuse rooted legacy repair operations");
+            .expect_err("Windows must refuse rooted legacy repair operations");
             assert!(
                 matches!(error, ConstellationError::IndexGenerationUnavailable { .. }),
                 "{error:?}"
@@ -1168,8 +1165,7 @@ mod tests {
                 txn,
                 LegacyRebuildTree::UnpublishedStage,
             )
-            .err()
-            .expect("Windows must refuse rooted legacy operations");
+            .expect_err("Windows must refuse rooted legacy operations");
             assert!(
                 matches!(error, ConstellationError::IndexGenerationUnavailable { .. }),
                 "{error:?}"
@@ -1266,8 +1262,7 @@ mod tests {
                 .map(|entry| entry.unwrap().file_name())
                 .collect::<std::collections::BTreeSet<_>>();
             let error = RootedWriteBackend::open_legacy(&root, &workspace)
-                .err()
-                .expect("Windows must refuse legacy rooted namespace operations");
+                .expect_err("Windows must refuse legacy rooted namespace operations");
             assert_windows_namespace_refusal(error);
             let after = std::fs::read_dir(workspace.join("lance"))
                 .unwrap()
@@ -1324,8 +1319,7 @@ mod tests {
                 .map(|entry| entry.unwrap().file_name())
                 .collect::<std::collections::BTreeSet<_>>();
             let error = RootedWriteBackend::open(&root, &workspace)
-                .err()
-                .expect("Windows must refuse rooted namespace creation");
+                .expect_err("Windows must refuse rooted namespace creation");
             assert_windows_namespace_refusal(error);
             let after = std::fs::read_dir(workspace.join("lance"))
                 .unwrap()

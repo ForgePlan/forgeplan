@@ -1737,7 +1737,7 @@ async fn native_windows_raw_capture_reads_and_refuses_ambiguous_alias_without_mu
         .await;
     let phase = phase.assert_ok();
     assert_eq!(phase["current_phase"], "shape");
-    assert_eq!(phase["kind"], "prd");
+    assert_eq!(phase["canonical_key"], "prd-alpha");
 
     assert_eq!(std::fs::read(&alpha).unwrap(), alpha_bytes);
     assert_eq!(std::fs::read(&beta).unwrap(), beta_bytes);

@@ -19,7 +19,26 @@ fn workspace() -> TempDir {
 }
 
 fn bare_workspace() -> TempDir {
-    TempDir::new().unwrap()
+    let tmp = TempDir::new().unwrap();
+    let workspace = tmp.path().join(".forgeplan");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("config.yaml"), "{}\n").unwrap();
+    tmp
+}
+
+fn prepare_read_fixture(root: &Path) {
+    if cfg!(unix) {
+        cli().arg("index").current_dir(root).assert().success();
+    }
+}
+
+fn assert_read_fixture_not_indexed_on_windows(root: &Path) {
+    if cfg!(windows) {
+        assert!(
+            !root.join(".forgeplan/lance").exists(),
+            "read created an index in a Markdown-only workspace"
+        );
+    }
 }
 
 fn document(root: &Path, path: &str, frontmatter: &str) {
@@ -164,7 +183,12 @@ fn validate_explicit_selectors_keep_typed_errors_and_canonical_identity() {
             .current_dir(tmp.path())
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{selector}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(!String::from_utf8_lossy(&output.stdout).contains("No artifacts found"));
     }
     for key in ["prd-alpha", "prd-beta"] {
@@ -174,11 +198,7 @@ fn validate_explicit_selectors_keep_typed_errors_and_canonical_identity() {
             &format!("id: PRD-001\nslug: {key}\nkind: prd\nstatus: draft\ntitle: {key}"),
         );
     }
-    cli()
-        .arg("index")
-        .current_dir(tmp.path())
-        .assert()
-        .success();
+    prepare_read_fixture(tmp.path());
     let ambiguous = cli()
         .args(["validate", "PRD-001", "--json"])
         .current_dir(tmp.path())
@@ -201,6 +221,7 @@ fn validate_explicit_selectors_keep_typed_errors_and_canonical_identity() {
     assert_eq!(results[0]["artifact_id"], "PRD-001");
     assert_eq!(results[0]["id"], "PRD-001");
     assert_eq!(results[0]["canonical_key"], "prd-alpha");
+    assert_read_fixture_not_indexed_on_windows(tmp.path());
 }
 
 #[test]
@@ -216,11 +237,7 @@ fn tree_resolves_normalized_parent_and_rejects_ambiguous_parent() {
         "rfcs/RFC-001-child.md",
         "id: RFC-001\nslug: rfc-child\nkind: rfc\nstatus: draft\ntitle: Child\nparent_epic: epic-1",
     );
-    cli()
-        .arg("index")
-        .current_dir(tmp.path())
-        .assert()
-        .success();
+    prepare_read_fixture(tmp.path());
     let output = cli()
         .args(["tree", "epic-main", "--json"])
         .current_dir(tmp.path())
@@ -255,6 +272,7 @@ fn tree_resolves_normalized_parent_and_rejects_ambiguous_parent() {
         stderr.contains("epic-main") && stderr.contains("epic-other"),
         "{stderr}"
     );
+    assert_read_fixture_not_indexed_on_windows(tmp.path());
 }
 
 #[test]
@@ -270,11 +288,7 @@ fn tree_preserves_valid_unresolved_structural_parent() {
         "rfcs/RFC-002-remote.md",
         "id: RFC-002\nslug: rfc-remote\nkind: rfc\nstatus: draft\ntitle: Remote\nparent_epic: EPIC-001@remote",
     );
-    cli()
-        .arg("index")
-        .current_dir(tmp.path())
-        .assert()
-        .success();
+    prepare_read_fixture(tmp.path());
     let output = cli()
         .args(["tree", "--json"])
         .current_dir(tmp.path())
@@ -300,6 +314,7 @@ fn tree_preserves_valid_unresolved_structural_parent() {
             .iter()
             .any(|root| root["canonical_key"] == "rfc-remote")
     );
+    assert_read_fixture_not_indexed_on_windows(tmp.path());
 }
 
 #[test]
@@ -325,11 +340,7 @@ fn keyword_search_applies_composite_filters_before_limit() {
         "prds/PRD-004-active.md",
         "id: PRD-004\nslug: prd-active-two\nkind: prd\nstatus: active\ndepth: deep\ntitle: Needle",
     );
-    cli()
-        .arg("index")
-        .current_dir(tmp.path())
-        .assert()
-        .success();
+    prepare_read_fixture(tmp.path());
     let output = cli()
         .args([
             "search",
@@ -403,6 +414,7 @@ fn keyword_search_applies_composite_filters_before_limit() {
     let filtered: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(filtered["results"].as_array().unwrap().len(), 1);
     assert_eq!(filtered["results"][0]["status"], excluded_first);
+    assert_read_fixture_not_indexed_on_windows(tmp.path());
 }
 
 #[cfg(not(feature = "semantic-search"))]
@@ -414,11 +426,7 @@ fn semantic_search_never_returns_lexical_hits_when_backend_is_unavailable() {
         "prds/PRD-001-alpha.md",
         "id: PRD-001\nslug: prd-alpha\nkind: prd\nstatus: draft\ntitle: Needle",
     );
-    cli()
-        .arg("index")
-        .current_dir(tmp.path())
-        .assert()
-        .success();
+    prepare_read_fixture(tmp.path());
     let output = cli()
         .args(["search", "Needle", "--semantic", "--json"])
         .current_dir(tmp.path())
@@ -426,6 +434,7 @@ fn semantic_search_never_returns_lexical_hits_when_backend_is_unavailable() {
         .unwrap();
     assert!(!output.status.success());
     assert!(!String::from_utf8_lossy(&output.stdout).contains("prd-alpha"));
+    assert_read_fixture_not_indexed_on_windows(tmp.path());
 }
 
 #[test]
@@ -449,11 +458,7 @@ fn dispatch_uses_captured_frontmatter_and_resolves_epic_aliases() {
             ),
         );
     }
-    cli()
-        .arg("index")
-        .current_dir(tmp.path())
-        .assert()
-        .success();
+    prepare_read_fixture(tmp.path());
     let output = cli()
         .args(["dispatch", "--agents", "2", "--epic", "EPIC-001", "--json"])
         .current_dir(tmp.path())
@@ -474,6 +479,7 @@ fn dispatch_uses_captured_frontmatter_and_resolves_epic_aliases() {
     assert_eq!(keys, ["prd-alpha", "prd-beta"], "{plan}");
     assert_eq!(plan["skipped_parse_errors"], 0);
     assert!(plan["serial_queue"].as_array().unwrap().is_empty());
+    assert_read_fixture_not_indexed_on_windows(tmp.path());
 }
 
 async fn legacy_dispatch_workspace(blocked: bool) -> TempDir {

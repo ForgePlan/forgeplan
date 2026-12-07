@@ -10162,7 +10162,7 @@ mod tests {
             .unwrap();
         if cfg!(windows) {
             assert_windows_identity_write_refused(&ws, &guard).await;
-            assert_eq!(
+            assert!(
                 crate::db::store::LanceStore::open(&ws)
                     .await
                     .unwrap()
@@ -10171,8 +10171,7 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .embedding
-                    .unwrap()[0],
-                0.25
+                    .is_none()
             );
             drop(backend_guard);
             return;

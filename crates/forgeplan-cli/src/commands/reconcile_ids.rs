@@ -1434,6 +1434,8 @@ fn run_plan_out(args: &ReconcileIdsArgs) -> Result<i32> {
             let message = "repair plan publication was not confirmed";
             #[cfg(not(unix))]
             let message = format!("{error:#}");
+            #[cfg(not(unix))]
+            let message = message.as_str();
             let publication_state = if cfg!(unix) { "unknown" } else { "not_started" };
             let legacy = serde_json::json!({"ok": false, "error": message});
             let serde_json::Value::Object(details) = serde_json::json!({
@@ -1446,7 +1448,7 @@ fn run_plan_out(args: &ReconcileIdsArgs) -> Result<i32> {
             crate::json_envelope::emit_failure(
                 &legacy,
                 "reconcile_plan_failed",
-                &message,
+                message,
                 &details,
             )?;
             eprintln!("Error: {message}");

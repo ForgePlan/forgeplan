@@ -441,10 +441,13 @@ async fn an_explicit_workspace_param_searches_that_workspace_not_the_default() {
     #[cfg(windows)]
     let before_y = workspace_snapshot(&y);
     let server = server_at(default_tmp.path()).await;
+    // The Windows fixture is Markdown-only. This checks workspace isolation,
+    // not access to the runner account's shared semantic model state.
+    let mode = if cfg!(windows) { "keyword" } else { "smart" };
     let scoped = server
         .call_tool_json(
             "forgeplan_search",
-            json!({ "query": "targetworkspacesentinel", "workspace": y.to_string_lossy() }),
+            json!({ "query": "targetworkspacesentinel", "mode": mode, "workspace": y.to_string_lossy() }),
         )
         .await;
     let scoped_payload = scoped.assert_ok();
@@ -462,7 +465,7 @@ async fn an_explicit_workspace_param_searches_that_workspace_not_the_default() {
     let unscoped = server
         .call_tool_json(
             "forgeplan_search",
-            json!({ "query": "targetworkspacesentinel" }),
+            json!({ "query": "targetworkspacesentinel", "mode": mode }),
         )
         .await;
     assert_eq!(
