@@ -726,6 +726,12 @@ pub(crate) async fn semantic_test_grant(workspace: &Path) -> anyhow::Result<Test
             None
         }
     };
+    // The grant store verifies the parent itself, not just its private children.
+    #[cfg(unix)]
+    let parent = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()?;
+    #[cfg(not(unix))]
     let parent = tempfile::tempdir()?;
     let mut budget = CaptureBudget::default();
     let root = OpenedSourceRoot::open_registered(&workspace, &mut budget)?;

@@ -370,6 +370,12 @@ async fn identity_source_reconcile_tracks_keys_and_preserves_historical_receipts
     )
     .unwrap();
 
+    #[cfg(unix)]
+    let user_parent = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    #[cfg(not(unix))]
     let user_parent = tempfile::tempdir().unwrap();
     let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
     let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
