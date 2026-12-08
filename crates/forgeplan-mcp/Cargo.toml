@@ -18,7 +18,7 @@ name = "forgeplan_mcp"
 path = "src/lib.rs"
 
 [dependencies]
-forgeplan-core = { path = "../forgeplan-core", version = "0.39.0" }
+forgeplan-core = { path = "../forgeplan-core", version = "0.39.1" }
 rmcp = { version = "3.9", features = ["server", "transport-io"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -32,7 +32,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 semantic-search = ["forgeplan-core/semantic-search"]
 
 [dev-dependencies]
-forgeplan-core = { path = "../forgeplan-core", version = "0.39.0", features = ["test-helpers"] }
+forgeplan-core = { path = "../forgeplan-core", version = "0.39.1", features = ["test-helpers"] }
 tempfile = "3"
 serde_yaml.workspace = true
 # Phase 2.4: enable the rmcp `client` role for E2E integration tests so we

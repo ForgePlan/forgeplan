@@ -92,12 +92,19 @@ semantic search via BGE-M3, typed links, lifecycle with validation gates.
 
 ## Current status
 
-Текущий source snapshot — `0.39.0` (опубликованный релиз,
-ранее `0.39.0+constellation.s1.1` на dev). Записи релизов ниже — датированная история, не новый прогон.
+Версия исходников — `0.39.1`. Записи релизов ниже — датированная история,
+а не свежий прогон текущего дерева.
 В captured interface этого среза: 120 CLI command paths без root help,
 76 full MCP tools и отдельные 9 constellation-read tools.
 Регистрация не доказывает поддержку каждого handler: совместимость нужно
 проверять реальными сценариями на обоих форматах хранения.
+
+- **v0.39.1** (2026-12-08) — исправления чтения CLI/MCP, семантического
+  поиска и запуска Windows; обновлены зависимости Rust и сайта. Локальную
+  приёмку можно продолжить без повтора подтверждённых групп. В Linux CI
+  интеграции прошли 5 590 тестов в 161 бинарнике, 14 пропущены.
+  Подробности и ограничения — в [CHANGELOG.md](CHANGELOG.md).
+
 - **v0.39.0** (2026-11-20) — **Constellation доведён до S1 и индекс теперь
   поддерживает себя сам**. Constellation S1: artifact identity, F11 adapter,
   S14 fault proofs, RU corpus. RFC-021: read-команды сами reconcile'ят

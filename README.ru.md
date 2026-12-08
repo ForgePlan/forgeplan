@@ -226,22 +226,13 @@ forgeplan new prd "OAuth2 Authentication"
 
 Сайт содержит пользовательские инструкции по задачам; `docs/` — методологию,
 архитектуру и эксплуатационные контракты для участников разработки.
-Constellation описан для scoped-сборки `0.39.0+constellation.s1.1`,
-а не для опубликованной версии `0.38.0`.
+Документация Constellation описывает интерфейс `0.39.x`.
 
 ## Dogfood
 
-<table>
-<tr>
-<td align="center"><b>394</b><br>tracked артефактов</td>
-<td align="center"><b>3243</b><br>тестов проходят</td>
-<td align="center"><b>81</b><br>CLI команда</td>
-<td align="center"><b>73</b><br>MCP tools</td>
-</tr>
-</table>
-
-Это исторические счётчики репозитория, не новый замер и не результат приёмки
-Constellation-сборки.
+В [CI интеграции 0.39.1](https://github.com/ForgePlan/forgeplan/actions/runs/47912323887)
+прошли 5 590 Rust-тестов в 161 бинарнике, 14 пропущены. Это результат прогона
+Linux с настройками по умолчанию, без семантического и Windows-профилей.
 
 Этот репозиторий использует ForgePlan для управления самим собой. Каждый PRD, RFC, ADR и Evidence лежит в
 [`.forgeplan/`](./.forgeplan/) — можно просматривать напрямую или через `forgeplan list`.
