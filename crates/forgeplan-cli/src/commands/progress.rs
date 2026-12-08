@@ -1,20 +1,14 @@
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use forgeplan_core::db::store::ArtifactRecord;
 use forgeplan_core::hints::{self, Hint};
 use forgeplan_core::progress::{self, ArtifactProgress, CheckboxCount};
 
 use crate::commands::common;
 
 pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
-    let (ws, source, _read_guard) = common::open_read_source().await?;
-    let records: Cow<'_, [ArtifactRecord]> = match &source {
-        common::ReadSource::Legacy(store) => {
-            Cow::Owned(store.list_records(&_read_guard, None).await?)
-        }
-        common::ReadSource::Captured(read) => Cow::Borrowed(read.records()),
-    };
+    let (ws, source, _read_guard) = common::open_read_source(id.as_slice()).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let records = read.records();
 
     if records.is_empty() && id.is_none() {
         let hints_vec = vec![
@@ -26,7 +20,7 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
                 "progress": [],
                 "_next_action": hints::primary_action(&hints_vec),
             });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            crate::json_envelope::emit_result(&payload)?;
         } else {
             println!("No artifacts found.");
             print!("{}", hints::render_next_action_line(&hints_vec));
@@ -136,7 +130,7 @@ Fix: forgeplan list",
             "progress": data,
             "_next_action": next_action,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

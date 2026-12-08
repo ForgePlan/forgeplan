@@ -111,6 +111,49 @@ fn canonical_key_collision_exits_four_and_names_both_claimants_in_each_command()
 }
 
 #[test]
+fn report_and_phase_advance_diagnose_alias_collisions_without_using_partial_corpus() {
+    let root = workspace_with_documents(&[
+        ("first.md", "PRD-001", "prd-shared", "First claimant"),
+        ("second.md", "PRD-002", "prd-shared", "Second claimant"),
+        ("existing.md", "PRD-003", "prd-existing", "Existing"),
+    ]);
+
+    let mut report = ["context", "prd-001"];
+    let mut advance = ["phase-advance", "prd-001", "--to", "shape"];
+    for args in [report.as_mut_slice(), advance.as_mut_slice()] {
+        let collision = run(root.path(), args);
+        let stderr = String::from_utf8_lossy(&collision.stderr);
+        assert_eq!(collision.status.code(), Some(4), "{args:?}: {stderr}");
+        for candidate in [
+            "prd-shared — First claimant (prds/first.md)",
+            "prd-shared — Second claimant (prds/second.md)",
+        ] {
+            assert!(stderr.contains(candidate), "{args:?}: {stderr}");
+        }
+
+        for selector in ["prd-existing", "PRD-404"] {
+            args[1] = selector;
+            let output = run(root.path(), args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("canonical corpus contains conflicting identities"),
+                "{args:?}: {stderr}"
+            );
+            assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        }
+    }
+
+    let state_dir = root.path().join(".forgeplan/state");
+    if state_dir.try_exists().unwrap() {
+        assert!(
+            std::fs::read_dir(state_dir).unwrap().next().is_none(),
+            "a refused phase advance wrote phase state"
+        );
+    }
+}
+
+#[test]
 fn absent_selector_exits_three_in_each_command() {
     let root =
         workspace_with_documents(&[("PRD-001-existing.md", "PRD-001", "prd-existing", "Existing")]);

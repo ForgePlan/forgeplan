@@ -272,41 +272,74 @@ async fn open_legacy_sink(
         .map_err(|e| DispatchError::Transport(format!("LanceStore::open_for_write failed: {e}")))
 }
 
-/// The canonical edit already stands. Publication errors must not disguise
-/// that success, and the caller must release its workspace lock first.
-async fn reconcile_after_mutation(workspace_root: &Path) {
-    let canonical = match workspace_root.canonicalize() {
-        Ok(path) => path,
-        Err(error) => {
-            tracing::warn!(%error, "native playbook write stands; run `forgeplan index` to publish it");
-            return;
+/// Reconcile after the workspace guard is released; failures cannot undo the
+/// canonical mutation and are reported as partial execution.
+async fn reconcile_after_mutation(
+    workspace_root: &Path,
+    migrated: bool,
+    outcome: &mut DispatchOutcome,
+) {
+    let result: anyhow::Result<()> = async {
+        use crate::constellation::{capture, read_selection};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let canonical = workspace_root.canonicalize()?;
+        let root = crate::constellation::source_root::OpenedSourceRoot::open_registered(
+            &canonical,
+            &mut capture::CaptureBudget::until(deadline),
+        )?;
+        let capability = MaintainCapability::from_opened_root(canonical, root)?;
+        let capture = capture::capture_canonical_census_at_with_budget(
+            &capture::CaptureRequest::new(capability.workspace()),
+            CaptureLimits::default(),
+            &mut capture::CaptureBudget::until(deadline),
+            capability.opened_root()?,
+        )
+        .await?;
+        let config = read_selection::decode_captured_config(&capture)?;
+        if config.embedding.is_some() {
+            #[cfg(feature = "semantic-search")]
+            {
+                use crate::constellation::{authority::Operation, runtime};
+                let home = runtime::semantic_user_home()?;
+                let authorization = runtime::load_optional_semantic_authority_for(
+                    capability.clone(),
+                    &home,
+                    Operation::CachedMaintenance,
+                    deadline,
+                )
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("semantic authorization is unavailable"))?;
+                let settled = runtime::settle_semantics(&authorization, deadline).await?;
+                let matches_layout = matches!(
+                    (migrated, settled),
+                    (true, runtime::SemanticSettle::Managed(_))
+                        | (false, runtime::SemanticSettle::LegacyV5(_))
+                );
+                if !matches_layout {
+                    anyhow::bail!("settled index layout changed");
+                }
+            }
+            #[cfg(not(feature = "semantic-search"))]
+            anyhow::bail!("semantic backend is unavailable in this build");
+        } else if migrated {
+            maintain_index(&capability, CaptureLimits::default(), deadline).await?;
         }
-    };
-    let capability = MaintainCapability::for_strict_maintenance(canonical);
-    if let Err(error) = maintain_index(
-        &capability,
-        CaptureLimits::default(),
-        std::time::Instant::now() + std::time::Duration::from_secs(120),
-    )
-    .await
-    {
-        tracing::warn!(%error, "native playbook write stands; run `forgeplan index` to publish it");
+        Ok(())
     }
-}
-
-/// The workspace guard must already be released: the drain takes its own lock.
-async fn drain_after_legacy_mutation(workspace_root: &Path, outcome: &mut DispatchOutcome) {
-    if let Err(error) = LanceStore::drain_identity_semantic_backlog(workspace_root).await {
+    .await;
+    if result.is_err() {
+        let detail = if outcome.success || outcome.output_path.is_some() {
+            "canonical mutation committed; index or semantic backlog drain failed or is unconfirmed"
+        } else {
+            "canonical mutation may have committed; index or semantic backlog drain failed or is unconfirmed"
+        };
         outcome.success = false;
-        let detail = format!(
-            "canonical mutation may have committed; semantic backlog drain failed: {error:#}"
-        );
         match &mut outcome.stderr {
             Some(stderr) => {
                 stderr.push_str("; ");
-                stderr.push_str(&detail);
+                stderr.push_str(detail);
             }
-            None => outcome.stderr = Some(detail),
+            None => outcome.stderr = Some(detail.to_string()),
         }
     }
 }
@@ -534,9 +567,9 @@ async fn run_ingest(
         },
     };
     if migrated && attempted {
-        reconcile_after_mutation(workspace_root).await;
-    } else if !migrated {
-        drain_after_legacy_mutation(workspace_root, &mut outcome).await;
+        reconcile_after_mutation(workspace_root, true, &mut outcome).await;
+    } else if !migrated && attempted {
+        reconcile_after_mutation(workspace_root, false, &mut outcome).await;
     }
     Ok(outcome)
 }
@@ -844,9 +877,9 @@ async fn run_new(
         )),
     };
     if migrated {
-        reconcile_after_mutation(workspace_root).await;
+        reconcile_after_mutation(workspace_root, true, &mut outcome).await;
     } else {
-        drain_after_legacy_mutation(workspace_root, &mut outcome).await;
+        reconcile_after_mutation(workspace_root, false, &mut outcome).await;
     }
     Ok(outcome)
 }
@@ -968,9 +1001,7 @@ async fn run_activate(
     let migrated = store.is_none();
     drop(store);
     drop(lock);
-    if migrated && result.is_ok() {
-        reconcile_after_mutation(workspace_root).await;
-    }
+    let committed = result.is_ok();
     let mut outcome = match result {
         Ok(result) => DispatchOutcome {
             success: true,
@@ -988,8 +1019,10 @@ async fn run_activate(
             "activate failed (canonical mutation may have committed): {e}"
         )),
     };
-    if !migrated {
-        drain_after_legacy_mutation(workspace_root, &mut outcome).await;
+    if migrated && committed {
+        reconcile_after_mutation(workspace_root, true, &mut outcome).await;
+    } else if !migrated {
+        reconcile_after_mutation(workspace_root, false, &mut outcome).await;
     }
     Ok(outcome)
 }
@@ -1126,7 +1159,7 @@ mod tests {
         let path = outcome.output_path.clone().unwrap();
         let committed = std::fs::read(&path).unwrap();
         std::fs::write(ws.join("config.yaml"), "invalid: [\n").unwrap();
-        drain_after_legacy_mutation(&ws, &mut outcome).await;
+        reconcile_after_mutation(&ws, false, &mut outcome).await;
         assert!(!outcome.success);
         assert_eq!(outcome.output_path.as_ref(), Some(&path));
         assert!(

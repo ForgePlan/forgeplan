@@ -291,10 +291,21 @@ fn remember_listing_keeps_id_order_columns_counts_and_author_shortening() {
 
 #[test]
 fn remember_recall_forget_round_trip_keeps_literal_body_and_consumer_fields() {
+    use forgeplan_core::artifact::{frontmatter::parse_frontmatter, identity_repair::sha256_hex};
+    use forgeplan_core::constellation::storage;
+
     for migrated in [false, true] {
         let workspace = Workspace::new(migrated);
+        let index = workspace.ws().join("lance");
+        let published = || {
+            let current = storage::read_current(&index).unwrap().unwrap();
+            storage::read_manifest(&index, &current).unwrap()
+        };
+        // This fixture has no semantic grant for mutation-time reconciliation.
+        // For a managed layout, recall must publish the changed canonical files.
         let text = "literal body round trip\n\nUnicode café tail  \n";
         workspace.ok(&["remember", text, "--category", "procedure"]);
+        let before_recall = read_state(&workspace);
         let recalled = workspace.json(&["recall", "--json"]);
         assert_eq!(recalled["memories"].as_array().unwrap().len(), 1);
         let id = recalled["memories"][0]["id"].as_str().unwrap();
@@ -309,9 +320,31 @@ fn remember_recall_forget_round_trip_keeps_literal_body_and_consumer_fields() {
         // The supplied body is preserved byte for byte (creation no longer
         // appends a newline of its own), so the file ENDS with it.
         assert!(canonical.ends_with(text), "{canonical:?}");
+        let (frontmatter, _) = parse_frontmatter(&canonical).unwrap();
+        let created_at = frontmatter
+            .get("created_at")
+            .or_else(|| frontmatter.get("created"))
+            .and_then(|value| value.as_str())
+            .expect("remember records creation time in its source");
+        assert_eq!(recalled["memories"][0]["created_at"], created_at);
+
         let before = read_state(&workspace);
+        if migrated {
+            assert_ne!(
+                before.0, before_recall.0,
+                "recall did not publish the memory"
+            );
+            let manifest = published();
+            assert_eq!(manifest.source_entries.len(), 1);
+            let entry = &manifest.source_entries[0];
+            assert_eq!(entry.canonical_key, frontmatter["slug"].as_str().unwrap());
+            assert_eq!(entry.source_digest, sha256_hex(canonical.as_bytes()));
+        } else {
+            assert_eq!(before, before_recall);
+        }
         let recalled = workspace.json(&["recall", "cAfÉ", "--category", "PROCEDURE", "--json"]);
         assert_memory_fields(&recalled["memories"][0]);
+        assert_eq!(recalled["memories"][0]["created_at"], created_at);
         assert_eq!(
             without_timestamp(recalled),
             json!({
@@ -330,6 +363,7 @@ fn remember_recall_forget_round_trip_keeps_literal_body_and_consumer_fields() {
         assert_eq!(fetched["id"], id);
         assert_eq!(fetched["kind"], "memory");
         assert_eq!(fetched["author"], AUTHOR);
+        assert_eq!(fetched["created_at"], created_at);
         let fetched_body = fetched["body"].as_str().unwrap();
         let logical_body = if fetched_body.starts_with("---") {
             forgeplan_core::artifact::frontmatter::parse_frontmatter(fetched_body)
@@ -340,7 +374,7 @@ fn remember_recall_forget_round_trip_keeps_literal_body_and_consumer_fields() {
         };
         assert_eq!(logical_body, text);
         assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), canonical);
-        assert_migrated_reads_unchanged(&workspace, &before);
+        assert_eq!(read_state(&workspace), before);
 
         workspace.ok(&["remember", "--forget", id]);
         assert!(
@@ -349,8 +383,22 @@ fn remember_recall_forget_round_trip_keeps_literal_body_and_consumer_fields() {
         );
         let after_forget = read_state(&workspace);
         assert_empty_recall(&workspace.json(&["recall", "--json"]));
+        let after_recall = read_state(&workspace);
+        if migrated {
+            assert_ne!(
+                after_recall.0, after_forget.0,
+                "recall did not publish deletion"
+            );
+            assert!(published().source_entries.is_empty());
+        } else {
+            assert_eq!(after_recall, after_forget);
+        }
         workspace.ok(&["remember", "--list"]);
-        assert_migrated_reads_unchanged(&workspace, &after_forget);
+        if migrated {
+            assert_migrated_reads_unchanged(&workspace, &after_recall);
+        } else {
+            assert_eq!(read_state(&workspace), after_recall);
+        }
     }
 }
 
@@ -374,17 +422,12 @@ fn absent_category_author_and_legacy_timestamp_are_not_fabricated() {
         assert_eq!(memory["author"], Value::Null);
         assert_eq!(memory["category"], "fact");
         assert_eq!(memory["text"], "Anonymous   café memory.");
-        if migrated {
-            // The legacy DB's creation time was never recorded in this file.
-            assert_eq!(memory["created_at"], "");
-            assert_eq!(
-                workspace.json(&["get", "mem-anonymous", "--json"])["body"],
-                "Anonymous   café memory.\n"
-            );
-        } else {
-            chrono::DateTime::parse_from_rfc3339(memory["created_at"].as_str().unwrap())
-                .expect("legacy row retains its actual creation timestamp");
-        }
+        // Reindex creates a projection row, not a document creation date.
+        // Both layouts read the file, which has no creation date.
+        assert_eq!(memory["created_at"], "");
+        let fetched = workspace.json(&["get", "mem-anonymous", "--json"]);
+        assert_eq!(fetched["created_at"], "");
+        assert_eq!(fetched["body"], "Anonymous   café memory.\n");
         // Display defaults do not change the existing explicit-category filter.
         assert_empty_recall(&workspace.json(&["recall", "--category", "fact", "--json"]));
         let listed = workspace.ok(&["remember", "--list"]);
@@ -396,13 +439,21 @@ fn absent_category_author_and_legacy_timestamp_are_not_fabricated() {
         assert!(row.split_whitespace().any(|cell| cell == "-"), "{listed}");
         assert!(row.ends_with("Anonymous   café memory."), "{listed}");
         assert_eq!(std::fs::read_to_string(path).unwrap(), source);
-        assert_migrated_reads_unchanged(&workspace, &before);
+        assert_eq!(read_state(&workspace), before);
     }
 }
 
 #[test]
 fn captured_reads_sort_source_dates_and_observe_live_body_via_lazy_republish() {
     let workspace = Workspace::new(true);
+    let generation = |current: &Option<Vec<u8>>| {
+        let current = current.as_deref().expect("managed CURRENT.json is missing");
+        serde_json::from_slice::<forgeplan_core::constellation::manifest::CurrentDescriptor>(
+            current,
+        )
+        .expect("managed CURRENT.json must contain a valid descriptor")
+        .generation_id
+    };
     let source = |id: &str, date: Option<&str>, text: &str| {
         let date = date
             .map(|value| format!("created_at: {value}\n"))
@@ -420,11 +471,16 @@ fn captured_reads_sort_source_dates_and_observe_live_body_via_lazy_republish() {
     workspace.write("memory/mem-beta.md", &beta);
     workspace.write("memory/mem-gamma.md", &gamma);
     workspace.write("memory/mem-delta.md", &delta);
-    // The writes above happened after migration — the workspace is dirty,
-    // so the first read lazily republishes. `before` is the pre-publish
-    // pointer; `settled` is re-read after the reads below have published.
+    // The dirty read must publish before returning, not leave publication to a
+    // later recall, list, or get.
     let before = read_state(&workspace);
     let recalled = workspace.json(&["recall", "--json"]);
+    let settled = read_state(&workspace);
+    assert_ne!(
+        generation(&settled.0),
+        generation(&before.0),
+        "first recall did not publish the new memories"
+    );
     assert_eq!(
         memory_ids(&recalled),
         ["mem-beta", "mem-gamma", "mem-alpha", "mem-delta"]
@@ -457,10 +513,6 @@ fn captured_reads_sort_source_dates_and_observe_live_body_via_lazy_republish() {
         workspace.json(&["get", "mem-alpha", "--json"])["body"],
         "older body\n"
     );
-    // First read republished the dirty post-migration writes; the pointer has
-    // settled now and later reads must leave it alone.
-    let settled = read_state(&workspace);
-    assert_ne!(settled.0, before.0, "first read did not republish");
     assert_migrated_reads_unchanged(&workspace, &settled);
 
     let edited = source(
@@ -470,6 +522,12 @@ fn captured_reads_sort_source_dates_and_observe_live_body_via_lazy_republish() {
     );
     std::fs::write(&path, &edited).unwrap();
     assert_empty_recall(&workspace.json(&["recall", "older body", "--json"]));
+    let after = read_state(&workspace);
+    assert_ne!(
+        generation(&after.0),
+        generation(&settled.0),
+        "recall did not publish the offline edit"
+    );
     let live = workspace.json(&["recall", "fresh", "--json"]);
     assert_eq!(memory_ids(&live), ["mem-alpha"]);
     assert_eq!(live["memories"][0]["text"], "fresh   café body");
@@ -483,15 +541,7 @@ fn captured_reads_sort_source_dates_and_observe_live_body_via_lazy_republish() {
             .contains("fresh   café body")
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
-    // RFC-021 lazy-sync: the reads above republished the offline edit into a
-    // fresh generation — CURRENT.json differs from `before` by design. Legacy
-    // tables must still not appear.
-    let after = read_state(&workspace);
-    if workspace.ws().join("lance/CURRENT.json").exists() {
-        assert_ne!(after.0, before.0, "reads did not republish the edit");
-        assert!(!workspace.ws().join("lance/artifacts.lance").exists());
-        assert!(!workspace.ws().join("lance/relations.lance").exists());
-    }
+    assert_migrated_reads_unchanged(&workspace, &after);
 }
 
 #[test]

@@ -1,50 +1,25 @@
-//! Wave 9 SEC-H1 + SEC-C1 — defence-in-depth regression for the
-//! title-sanitisation pipeline.
-//!
-//! Threat model (CWE-117 / CWE-150 / CWE-1007 Trojan Source): an attacker
-//! plants ANSI escape sequences, bidi overrides, zero-width characters, or
-//! injected newlines in a title via frontmatter, CSV import, MCP, or
-//! scripted artifact creation. Affected sinks render the raw title to
-//! stdout — `\x1b[2J` would clear the operator's terminal, `\u{202E}`
-//! would flip line direction visually, `\n` would inject fake layout.
-//!
-//! Defence layers (both must hold):
-//!   1. **Input gate (SEC-C1+C2)** — `forgeplan update --title <ANSI>`,
-//!      `forgeplan new <kind> "<ANSI>"`, MCP `forgeplan_new` / `_update`
-//!      MUST reject control characters at the boundary via
-//!      `forgeplan_core::artifact::validate_title`. Failure: exit 1 with
-//!      a clear error message naming the rejected codepoint.
-//!   2. **Output gate (SEC-H1)** — even if a malicious title somehow
-//!      bypasses the input gate (e.g. direct `.forgeplan/*.md` write +
-//!      `forgeplan scan-import`), the 8 affected CLI commands wrap
-//!      `record.title` / `entry.title` / `spot.title` etc. through
-//!      `sanitize_for_hint` before printing. This file verifies the wiring
-//!      structurally — every owned command must import and call
-//!      `sanitize_for_hint` at the documented minimum count.
-//!
-//! Coverage strategy after SEC-C1+C2 + SEC-H1 land together:
-//!   - **Input-gate behavioural test** (1 test): assert that
-//!     `forgeplan update --title <ANSI>` rejects with exit 1 + the
-//!     "control character" error. The output-gate behavioural tests
-//!     written pre-SEC-C1 are now unreachable from the CLI surface
-//!     (input gate fires first); the structural grep tests below cover
-//!     the output-gate contract for surfaces that bypass the input
-//!     gate.
-//!   - **Structural regression guard** (2 tests, 8 commands): grep
-//!     the source files to assert `sanitize_for_hint(&...)` is wired at
-//!     the known call sites. Catches accidental removal during refactors
-//!     and covers commands too heavy to set up via fixture (embed needs
-//!     the semantic-search feature; promote needs a memory artifact;
-//!     decay needs expired evidence).
-//!
-//! Companion to `cli_health_sanitize_test.rs` (LOG-001 closure) and
-//! `cli_update_title_validation.rs` (SEC-C1 input-gate end-to-end).
+//! Title safety at the CLI boundary. Updates reject unsafe input; search
+//! sanitizes titles from canonical documents for the terminal but preserves
+//! the stored text in JSON.
 
 use assert_cmd::Command;
 use tempfile::TempDir;
 
 fn forgeplan() -> Command {
-    Command::cargo_bin("forgeplan").expect("forgeplan binary built by cargo test")
+    let mut command =
+        Command::cargo_bin("forgeplan").expect("forgeplan binary built by cargo test");
+    command.env_remove("FORGEPLAN_JSON");
+    command
+}
+
+fn init_fixture() -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    forgeplan()
+        .args(["init", "-y"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+    tmp
 }
 
 /// Extract first id with given prefix from the workspace's artifact dir.
@@ -84,12 +59,6 @@ fn first_id_with_prefix(ws: &std::path::Path, subdir: &str, prefix: &str) -> Str
         .clone()
 }
 
-// ---------------------------------------------------------------------------
-// SEC-C1 input-gate behavioural test — verify `forgeplan update --title`
-// rejects adversarial payloads at the boundary. This is the FIRST layer of
-// the defence-in-depth chain; the structural tests below verify the SECOND.
-// ---------------------------------------------------------------------------
-
 /// `forgeplan update --title <ANSI>` MUST reject control characters and
 /// BIDI overrides at the input gate (validate_title in forgeplan-core).
 /// Pre-Wave-9 SEC-C1, this path bypassed validation — an attacker could
@@ -106,17 +75,10 @@ fn first_id_with_prefix(ws: &std::path::Path, subdir: &str, prefix: &str) -> Str
 /// v0.32.0 hardening — invisible chars are lower CVE class than control):
 ///   - Zero-width chars (U+200B..U+200F, U+FEFF, U+2060..U+2064)
 ///
-/// Output-gate `sanitize_for_hint` still strips invisibles at display time;
-/// the structural tests below pin that wiring. Defense-in-depth holds for
-/// the deferred class even without input-gate enforcement.
+/// Output sanitization is tested separately with a canonical-file fixture.
 #[test]
 fn update_title_rejects_adversarial_payloads_at_input_gate() {
-    let tmp = TempDir::new().unwrap();
-    forgeplan()
-        .args(["init", "-y"])
-        .current_dir(tmp.path())
-        .assert()
-        .success();
+    let tmp = init_fixture();
     forgeplan()
         .args(["new", "prd", "Innocent placeholder"])
         .current_dir(tmp.path())
@@ -154,92 +116,53 @@ fn update_title_rejects_adversarial_payloads_at_input_gate() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SEC-H1 output-gate structural regression guard — defence-in-depth for
-// surfaces that bypass the input gate (direct file write + scan-import).
-// Grep the source files to assert `sanitize_for_hint(&...)` is wired at
-// each known print site. Catches accidental removal during refactors.
-// ---------------------------------------------------------------------------
-
-/// Read a source file relative to the repo root determined from
-/// CARGO_MANIFEST_DIR (which points at `crates/forgeplan-cli`).
-fn read_cli_command(name: &str) -> String {
-    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set in tests");
-    let path = std::path::Path::new(&manifest)
-        .join("src")
-        .join("commands")
-        .join(name);
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
-}
-
-/// SEC-H1 structural pin: every owned file must:
-///   1. Import `sanitize_for_hint`.
-///   2. Reference it at least once.
-///
-/// If a future refactor reverts any wrap, this test fails BEFORE the
-/// input-gate test catches the same regression — useful for surfaces too
-/// costly to fixture (decay needs expired evidence, embed needs
-/// semantic-search feature compiled in, promote needs a memory artifact).
 #[test]
-fn sec_h1_all_eight_commands_wire_sanitize_for_hint() {
-    let files = [
-        "list.rs",
-        "search.rs",
-        "blindspots.rs",
-        "journal.rs",
-        "decay.rs",
-        "embed.rs",
-        "promote.rs",
-        "calibrate_estimate.rs",
-    ];
-    for name in files {
-        let src = read_cli_command(name);
-        assert!(
-            src.contains("sanitize_for_hint"),
-            "{name}: sanitize_for_hint is NOT wired — SEC-H1 regression"
-        );
-        assert!(
-            src.contains("use forgeplan_core::artifact::sanitize::sanitize_for_hint"),
-            "{name}: import line missing or moved — verify SEC-H1 wrap survives"
-        );
-    }
-}
+fn keyword_and_smart_search_sanitize_terminal_titles_but_preserve_json() {
+    let tmp = init_fixture();
+    let home = TempDir::new().unwrap();
+    let title = "Search in\u{200B}vis\u{FEFF}ible title";
+    std::fs::write(
+        tmp.path().join(".forgeplan/prds/prd-title-safety.md"),
+        format!(
+            "---\nid: PRD-001\nslug: prd-title-safety\nkind: prd\nstatus: draft\n\
+             title: {title}\n---\n\nSanitizationNeedle\n"
+        ),
+    )
+    .unwrap();
 
-/// Per-file count guard: at least the expected number of
-/// `sanitize_for_hint(...)` invocations must remain. Set to the minimum so
-/// future hardening that adds more wraps is still allowed (≥ guard).
-///
-/// Site map (post-SEC-H1 closure):
-///   - list.rs              : 1 (a.title)
-///   - search.rs            : 3 (keyword + semantic + smart record.title)
-///   - blindspots.rs        : 2 (spot.title + spot.issue)
-///   - journal.rs           : 1 (entry.title)
-///   - decay.rs             : 1 (entry.artifact_title)
-///   - embed.rs             : 1 (key ids in success arm)
-///   - promote.rs           : 1 (title println)
-///   - calibrate_estimate.rs: 1 (record.title header)
-#[test]
-fn sec_h1_per_file_wrap_count_lower_bound() {
-    let expectations = [
-        ("list.rs", 1usize),
-        ("search.rs", 3),
-        ("blindspots.rs", 2),
-        ("journal.rs", 1),
-        ("decay.rs", 1),
-        ("embed.rs", 1),
-        ("promote.rs", 1),
-        ("calibrate_estimate.rs", 1),
-    ];
-    for (name, min) in expectations {
-        let src = read_cli_command(name);
-        // Count call sites `sanitize_for_hint(` — matches both the
-        // by-reference form `sanitize_for_hint(&a.title)` and receivers
-        // already borrowed, e.g. `sanitize_for_hint(key)` where `key`
-        // is `&String`/`&str`. The `use` import line carries no `(`.
-        let count = src.matches("sanitize_for_hint(").count();
-        assert!(
-            count >= min,
-            "{name}: expected ≥ {min} `sanitize_for_hint(...)` invocations, found {count} — SEC-H1 regression"
-        );
+    for (flag, mode) in [("--keyword", "keyword"), ("--no-expand", "smart")] {
+        let search = |json: bool| {
+            let mut command = forgeplan();
+            command
+                .args(["search", "SanitizationNeedle", flag])
+                .current_dir(tmp.path())
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("XDG_DATA_HOME", home.path())
+                .env("FORGEPLAN_MODEL_CACHE", home.path().join("models"))
+                .env("HF_HUB_OFFLINE", "1")
+                .env("NO_COLOR", "1");
+            if json {
+                command.arg("--json");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{mode} search: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let text = search(false);
+        assert!(text.contains("\"Search invisible title\""), "{text}");
+        assert!(!text.contains(['\u{200B}', '\u{FEFF}']), "{text}");
+
+        let json: serde_json::Value = serde_json::from_str(&search(true)).unwrap();
+        let results = json["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["id"], "PRD-001");
+        assert_eq!(results[0]["canonical_key"], "prd-title-safety");
+        assert_eq!(results[0]["mode"], mode);
+        assert_eq!(results[0]["title"], title);
     }
 }

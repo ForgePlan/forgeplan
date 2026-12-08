@@ -1,0 +1,6 @@
+# Keep the real 30-second init --force budget, but measure it without other
+# tests contending for the CPU and filesystem. The integrity test uses a
+# separate 1,000-artifact workspace and otherwise runs alongside it in CI.
+[[profile.default.overrides]]
+filter = 'package(=forgeplan) & binary(=cli_init_perf_stress) & test(=init_force_backup_1000_artifacts_under_30s)'
+threads-required = "num-test-threads"

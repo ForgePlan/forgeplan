@@ -182,7 +182,13 @@ async fn run_file_first(
     common::note_constellation_owns_index();
     // Lock released before reconcile — see `common::reconcile_after_file_mutation`.
     drop(lock);
-    let published = common::reconcile_after_file_mutation(&ws).await;
+    common::reconcile_after_file_mutation(&ws)
+        .await
+        .map_err(|error| {
+            anyhow::Error::new(error).context(format!(
+                "supersession of {canonical} by {by_canonical} committed"
+            ))
+        })?;
 
     println!("  Superseded {canonical} → {by_canonical}");
 
@@ -212,8 +218,5 @@ async fn run_file_first(
     ];
     print!("{}", hints::render_next_action_line(&next_hints));
 
-    if !published.is_published() {
-        println!("  ! derived index not yet updated");
-    }
     Ok(())
 }

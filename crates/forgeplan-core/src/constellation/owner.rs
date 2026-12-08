@@ -322,6 +322,84 @@ impl OwnerGuard {
 /// explicit `Drop` could only add a way to get it wrong — unlocking
 /// explicitly, or touching the inode on the way out.
 ///
+/// Acquire the existing owner lock through the already opened workspace.
+/// The root capability is a mechanism, not an authorization grant.
+pub(crate) fn acquire_owner_rooted(
+    root: &super::source_root::OpenedSourceRoot,
+    workspace: &Path,
+    budget: Duration,
+) -> Result<OwnerGuard, ConstellationError> {
+    if !root.matches_request(workspace) {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "owner workspace does not match the opened root".into(),
+        });
+    }
+    let location = IndexLocation::new(&workspace.join("lance"));
+    let dir = root.write_dir().map_err(|error| ConstellationError::Io {
+        detail: format!("cannot bind owner directory: {error}"),
+    })?;
+    let name = std::ffi::OsStr::new(&location.owner_lock_name);
+    let open = || {
+        dir.open_lock_file(name)
+            .map_err(|error| ConstellationError::Io {
+                detail: format!("cannot open rooted owner lock: {error}"),
+            })
+    };
+    let file = match open()? {
+        Some(file) => file,
+        None => match dir.create_lock_file_new(name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                open()?.ok_or_else(|| ConstellationError::Io {
+                    detail: "rooted owner lock disappeared while opening".into(),
+                })?
+            }
+            Err(error) => {
+                return Err(ConstellationError::Io {
+                    detail: format!("cannot create rooted owner lock: {error}"),
+                });
+            }
+        },
+    };
+    let started = Instant::now();
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => break,
+            Err(error) if is_contended(&error) => {
+                if started.elapsed() >= budget {
+                    return Err(ConstellationError::IndexBusy {
+                        detail: "rooted index owner is held by another process".into(),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                return Err(ConstellationError::Io {
+                    detail: format!("cannot lock rooted owner file: {error}"),
+                });
+            }
+        }
+    }
+    let named = open()?.ok_or_else(|| ConstellationError::Io {
+        detail: "rooted owner lock disappeared after acquisition".into(),
+    })?;
+    let actual = super::durability::physical_identity_of(&file)
+        .map_err(|detail| ConstellationError::Io { detail })?;
+    let named_identity = super::durability::physical_identity_of(&named)
+        .map_err(|detail| ConstellationError::Io { detail })?;
+    if actual != named_identity {
+        return Err(ConstellationError::Io {
+            detail: "rooted owner lock was replaced during acquisition".into(),
+        });
+    }
+    drop(named);
+    Ok(OwnerGuard {
+        _file: file,
+        path: location.owner_lock_path(),
+        epoch: OWNER_EPOCH.fetch_add(1, Ordering::SeqCst),
+    })
+}
+
 /// Acquire the physical owner of `location`.
 ///
 /// The child index root is **not** created here — an existing canonical parent
@@ -458,6 +536,25 @@ pub(crate) fn is_contended(error: &std::io::Error) -> bool {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn rooted_owner_uses_one_lock_and_rejects_a_different_workspace() {
+        use super::super::capture::CaptureBudget;
+        use super::super::source_root::OpenedSourceRoot;
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir(&workspace).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let guard = acquire_owner_rooted(&root, &workspace, Duration::from_millis(10)).unwrap();
+        assert!(matches!(
+            acquire_owner_rooted(&root, &workspace, Duration::from_millis(10)),
+            Err(ConstellationError::IndexBusy { .. })
+        ));
+        assert!(acquire_owner_rooted(&root, &workspace.join("foreign"), Duration::ZERO).is_err());
+        drop(guard);
+        assert!(acquire_owner_rooted(&root, &workspace, Duration::from_millis(10)).is_ok());
+    }
 
     #[test]
     fn owner_lock_name_is_sha256_of_the_canonical_root() {

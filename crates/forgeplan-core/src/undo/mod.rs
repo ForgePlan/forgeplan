@@ -667,31 +667,46 @@ pub async fn soft_delete_capture_with_relations(
         consumed: false,
     };
 
-    // Write receipt first (crash invariant).
+    // Publish the receipt before the intent: a refusal here must not block
+    // future deletes on a live projection that was never moved.
     write_receipt(workspace, &receipt).await?;
-
-    // Move projection file into trash ONLY for Delete — supersede and
-    // deprecate leave the markdown in place.
-    let projection_pathbuf = std::path::PathBuf::from(&projection_path);
-    if matches!(op, DestructiveOp::Delete) {
-        if legacy_sink.is_some() {
-            crate::db::migrate::begin_identity_delete_intent(
-                workspace,
-                guard,
-                &record.canonical_key,
-                &projection_pathbuf,
-            )
-            .await
-            .context(
-                "could not record durable identity delete intent; canonical file was not moved",
-            )?;
+    let projection_path = Path::new(&projection_path);
+    if matches!(op, DestructiveOp::Delete)
+        && legacy_sink.is_some()
+        && let Err(error) = crate::db::migrate::begin_identity_delete_intent(
+            workspace,
+            guard,
+            &record.canonical_key,
+            projection_path,
+        )
+        .await
+    {
+        // We haven't attempted the move. Keep a durable, unselectable copy
+        // of this exact receipt rather than shadowing valid undo history.
+        let invalidate = || -> anyhow::Result<()> {
+            let ctx = safe_restore::Context::open(workspace, &receipt_id)?;
+            if ctx.receipt_bytes != serde_json::to_vec_pretty(&receipt)? {
+                anyhow::bail!("delete receipt changed after publication");
+            }
+            ctx.consume()
+        };
+        if let Err(invalidation) = invalidate() {
+            return Err(error.context(format!(
+                "could not record durable identity delete intent; canonical file was not moved; \
+                 unable to invalidate receipt {receipt_id}: {invalidation:#}"
+            )));
         }
-        trash_projection(workspace, &receipt_id, &projection_pathbuf)
+        return Err(error.context(
+            "could not record durable identity delete intent; canonical file was not moved",
+        ));
+    }
+    if matches!(op, DestructiveOp::Delete) {
+        trash_projection(workspace, &receipt_id, projection_path)
             .await
             .with_context(|| {
                 format!(
                     "could not move canonical projection {} to trash",
-                    projection_pathbuf.display()
+                    projection_path.display()
                 )
             })?;
     }
@@ -1227,12 +1242,13 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let receipt = find_latest_for(&ws, &record.canonical_key)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!receipt.consumed);
-        assert!(!Path::new(&receipt.trashed_projection).exists());
+        assert!(
+            find_latest_for(&ws, &record.canonical_key)
+                .await
+                .unwrap()
+                .is_none(),
+            "a refused pre-move intent must not appear in undo history"
+        );
     }
 
     #[tokio::test]

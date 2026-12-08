@@ -5,19 +5,10 @@ use crate::commands::common;
 
 /// `forgeplan blocked [id] [--json]` — show blocked artifacts and their dependencies.
 pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
-    let (workspace, source, _read_guard) = common::open_read_source().await?;
-    let all_relations = match &source {
-        common::ReadSource::Legacy(store) => store.get_all_relations(&_read_guard).await?,
-        common::ReadSource::Captured(read) => read.get_all_relations(),
-    };
-    let legacy_records;
-    let all_records = match &source {
-        common::ReadSource::Legacy(store) => {
-            legacy_records = store.list_records(&_read_guard, None).await?;
-            legacy_records.as_slice()
-        }
-        common::ReadSource::Captured(read) => read.records(),
-    };
+    let (workspace, source, _read_guard) = common::open_read_source(id.as_slice()).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let all_relations = read.get_all_relations();
+    let all_records = read.records();
     let resolved_ids = all_records
         .iter()
         .filter(|r| matches!(r.status.as_str(), "active" | "deprecated" | "superseded"))
@@ -60,7 +51,7 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
                 "_next_action": hints::primary_action(&hint_list),
                 "hints": hint_list,
             });
-            println!("{}", serde_json::to_string_pretty(&data)?);
+            crate::json_envelope::emit_result(&data)?;
             return Ok(());
         }
         if blocked_by.is_empty() {
@@ -113,7 +104,7 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
                 "_next_action": hints::primary_action(&hint_list),
                 "hints": hint_list,
             });
-            println!("{}", serde_json::to_string_pretty(&data)?);
+            crate::json_envelope::emit_result(&data)?;
             return Ok(());
         }
 

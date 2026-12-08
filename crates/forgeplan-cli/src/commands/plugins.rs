@@ -32,11 +32,11 @@ pub async fn run_list(json: bool) -> Result<()> {
         // Same next action regardless of installed count: doctor surfaces
         // both "all good" and "missing → install" follow-ups.
         let next = Some("forgeplan plugins doctor");
-        print_json(&json!({
+        print_json(json!({
             "installed": installed,
             "registry_size": registry.len(),
             "_next_action": next,
-        }));
+        }))?;
         return Ok(());
     }
 
@@ -160,12 +160,12 @@ pub async fn run_doctor(json: bool) -> Result<()> {
     };
 
     if json {
-        print_json(&json!({
+        print_json(json!({
             "ok": report.ok.iter().map(DoctorOk::to_json).collect::<Vec<_>>(),
             "missing": report.missing.iter().map(DoctorMissing::to_json).collect::<Vec<_>>(),
             "outdated": report.outdated.iter().map(DoctorOutdated::to_json).collect::<Vec<_>>(),
             "_next_action": next_action.as_deref(),
-        }));
+        }))?;
     } else {
         print_doctor_text(&report);
         if let Some(first_missing) = report.missing.first() {
@@ -244,6 +244,11 @@ fn compute_doctor_report(registry: &PluginRegistry, installed: &[InstalledPlugin
             },
         }
     }
+    // All entries in a bucket have equal rank. Stable name order also makes
+    // the first missing plugin's install recommendation deterministic.
+    ok.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    missing.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    outdated.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
     DoctorReport {
         ok,
@@ -313,10 +318,19 @@ pub async fn run_info(name: &str, json: bool) -> Result<()> {
         Some(i) => i,
         None => {
             if json {
-                print_json(&json!({
-                    "error": format!("plugin '{name}' not in registry"),
-                    "_next_action": "forgeplan plugins list",
-                }));
+                let message = format!("plugin '{name}' not in registry");
+                let payload = json!({"error": message, "_next_action": "forgeplan plugins list"});
+                let details = serde_json::Map::from_iter([
+                    ("error".into(), json!(message)),
+                    ("_next_action".into(), json!("forgeplan plugins list")),
+                ]);
+                crate::json_envelope::emit_failure(
+                    &payload,
+                    "plugin_not_found",
+                    &message,
+                    &details,
+                )?;
+                eprintln!("Error: plugin '{name}' not in registry");
             } else {
                 eprintln!("Error: plugin '{name}' not in registry");
                 eprintln!("Or: forgeplan plugins list");
@@ -334,7 +348,7 @@ pub async fn run_info(name: &str, json: bool) -> Result<()> {
             "installed": installed_match,
             "_next_action": next_action_for_info(&installed_match, info),
         });
-        print_json(&payload);
+        print_json(payload)?;
         return Ok(());
     }
 
@@ -386,11 +400,9 @@ fn next_action_for_info(installed: &Option<InstalledPlugin>, info: &PluginInfo) 
 // Helpers
 // ────────────────────────────────────────────────────────────────────────────
 
-fn print_json(value: &serde_json::Value) {
-    match serde_json::to_string_pretty(value) {
-        Ok(s) => println!("{s}"),
-        Err(_) => println!("{value}"),
-    }
+fn print_json(value: serde_json::Value) -> Result<()> {
+    crate::json_envelope::emit_result(&value)?;
+    Ok(())
 }
 
 fn truncate(s: &str, max: usize) -> String {

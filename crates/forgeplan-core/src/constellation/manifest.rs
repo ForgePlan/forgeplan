@@ -175,6 +175,72 @@ impl PendingArtifactJobs {
     }
 }
 
+/// Durable state of the artifact-prefix vector quarantine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorRepairState {
+    Quarantined,
+    Completed,
+}
+
+/// One member's progress; an unresolved binding is never considered done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorRepairMemberState {
+    Pending,
+    Unresolved,
+    Done,
+    Superseded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VectorRepairMember {
+    /// Exact observed nullable physical-row binding before quarantine.
+    pub observed: super::jobs::StoredBinding,
+    pub state: VectorRepairMemberState,
+    /// The admission token currently authorizing this member's repair job.
+    pub job_token: Option<String>,
+}
+
+/// A complete cohort and its original immutable publication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VectorRepairRecord {
+    pub version: u32,
+    pub repair_id: String,
+    pub baseline: CurrentDescriptor,
+    pub baseline_versions: TableVersions,
+    pub state: VectorRepairState,
+    #[serde(deserialize_with = "deserialize_repair_members")]
+    pub members: BTreeMap<String, VectorRepairMember>,
+}
+
+fn deserialize_repair_members<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, VectorRepairMember>, D::Error> {
+    struct UniqueMembers;
+    impl<'de> serde::de::Visitor<'de> for UniqueMembers {
+        type Value = BTreeMap<String, VectorRepairMember>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of unique vector repair members")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut members = BTreeMap::new();
+            while let Some((key, member)) = map.next_entry()? {
+                if members.insert(key, member).is_some() {
+                    return Err(serde::de::Error::custom("duplicate vector repair member"));
+                }
+            }
+            Ok(members)
+        }
+    }
+    deserializer.deserialize_map(UniqueMembers)
+}
+
 /// A path-keyed claimant retained without duplicating its document body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictSource {
@@ -221,6 +287,8 @@ struct WireManifest {
     #[serde(default)]
     semantic_blocked_paths: Vec<String>,
     pending_jobs: BTreeMap<String, PendingArtifactJobs>,
+    #[serde(default)]
+    vector_repair_v1: Option<VectorRepairRecord>,
     coverage: WireCoverage,
     diagnostics: Vec<SourceDiagnostic>,
     evaluated_at: String,
@@ -252,6 +320,8 @@ struct WireManifestRef<'a> {
     identity_retirements: &'a BTreeMap<String, u64>,
     semantic_blocked_paths: &'a [String],
     pending_jobs: &'a BTreeMap<String, PendingArtifactJobs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vector_repair_v1: &'a Option<VectorRepairRecord>,
     coverage: WireCoverageRef<'a>,
     diagnostics: &'a [SourceDiagnostic],
     evaluated_at: &'a str,
@@ -272,6 +342,7 @@ impl Serialize for GenerationManifest {
             tombstones: &self.tombstones,
             identity_retirements: &self.identity_retirements,
             pending_jobs: &self.pending_jobs,
+            vector_repair_v1: &self.vector_repair_v1,
             semantic_blocked_paths: &self.semantic_blocked_paths,
             coverage: if self.conflict_inventory.is_empty() {
                 WireCoverageRef::Normal(self.coverage)
@@ -313,6 +384,7 @@ impl<'de> Deserialize<'de> for GenerationManifest {
             tombstones: wire.tombstones,
             identity_retirements: wire.identity_retirements,
             pending_jobs: wire.pending_jobs,
+            vector_repair_v1: wire.vector_repair_v1,
             coverage,
             conflict_inventory,
             semantic_blocked_paths: wire.semantic_blocked_paths,
@@ -321,6 +393,9 @@ impl<'de> Deserialize<'de> for GenerationManifest {
         };
         manifest
             .validate_pending_jobs()
+            .map_err(serde::de::Error::custom)?;
+        manifest
+            .validate_vector_repair()
             .map_err(serde::de::Error::custom)?;
         if diagnostic {
             manifest
@@ -378,6 +453,8 @@ pub struct GenerationManifest {
     /// A non-empty flat per-input payload from the earlier candidate shape is
     /// refused rather than reinterpreted, while empty maps remain valid.
     pub pending_jobs: BTreeMap<String, PendingArtifactJobs>,
+    /// Cohort state survives every publication and restart until completion.
+    pub vector_repair_v1: Option<VectorRepairRecord>,
     pub coverage: Coverage,
     pub conflict_inventory: Vec<ConflictSource>,
     pub semantic_blocked_paths: Vec<String>,
@@ -422,6 +499,7 @@ impl GenerationManifest {
             tombstones: Vec::new(),
             identity_retirements: BTreeMap::new(),
             pending_jobs: BTreeMap::new(),
+            vector_repair_v1: None,
             coverage: captured.coverage,
             conflict_inventory,
             semantic_blocked_paths,
@@ -459,6 +537,245 @@ impl GenerationManifest {
         Ok(())
     }
 
+    pub(crate) fn validate_vector_repair(&self) -> Result<(), ConstellationError> {
+        let Some(repair) = &self.vector_repair_v1 else {
+            return Ok(());
+        };
+        let invalid = |detail: &str| ConstellationError::IndexProtocolMismatch {
+            detail: format!("invalid vector repair record: {detail}"),
+        };
+        if repair.version != 1
+            || repair.repair_id.is_empty()
+            || repair.baseline.format_version != FORMAT_VERSION
+            || repair.baseline.checkout_id != self.checkout_id
+            || repair.baseline.index_epoch != self.index_epoch
+            || repair.baseline.generation_id.is_empty()
+            || repair.baseline.manifest_path.is_empty()
+            || repair.baseline.manifest_sha256.len() != 64
+            || !repair
+                .baseline
+                .manifest_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || repair.members.len() > 2048
+            || !repair.baseline_versions.is_publishable()
+        {
+            return Err(invalid("malformed version, baseline, or repair identity"));
+        }
+        let mut entries = BTreeMap::new();
+        for entry in &self.source_entries {
+            if entries
+                .insert(entry.canonical_key.as_str(), entry)
+                .is_some()
+            {
+                return Err(invalid("duplicate source entry"));
+            }
+        }
+        for (key, member) in &repair.members {
+            if key.is_empty() || super::jobs::section_parent_key(key).is_some() {
+                return Err(invalid("member is not an artifact-prefix key"));
+            }
+            let job = self
+                .pending_jobs
+                .get(key)
+                .and_then(|group| group.inputs.get(key));
+            match (member.state, member.job_token.as_deref()) {
+                (VectorRepairMemberState::Pending, Some(token)) if !token.is_empty() => {
+                    if !job.is_some_and(|job| {
+                        job.captured_input_ref == token
+                            && job.canonical_key == *key
+                            && job.checkout_id == self.checkout_id
+                            && job.index_epoch == self.index_epoch
+                            && entries.get(key.as_str()).is_some_and(|entry| {
+                                job.checkout_id == entry.checkout_id
+                                    && job.index_epoch == entry.index_epoch
+                                    && job.incarnation == entry.incarnation
+                                    && job.row_revision == entry.row_revision
+                                    && job.source_digest == entry.source_digest
+                                    && Some(job.input_digest.as_str())
+                                        == entry.input_digest.as_deref()
+                            })
+                    }) {
+                        return Err(invalid(
+                            "pending member does not match its durable job token",
+                        ));
+                    }
+                }
+                (VectorRepairMemberState::Pending | VectorRepairMemberState::Unresolved, None)
+                    if job.is_none() => {}
+                (VectorRepairMemberState::Done | VectorRepairMemberState::Superseded, None)
+                    if job.is_none_or(|job| {
+                        job.captured_input_ref
+                            .strip_prefix(&repair.repair_id)
+                            .and_then(|rest| rest.strip_prefix(':'))
+                            != Some(key.as_str())
+                    }) => {}
+                _ => return Err(invalid("member state and job token disagree")),
+            }
+            if repair.state == VectorRepairState::Completed
+                && matches!(
+                    member.state,
+                    VectorRepairMemberState::Pending | VectorRepairMemberState::Unresolved
+                )
+            {
+                return Err(invalid("completed repair still has unresolved members"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Retire an exact repair job after its conditional row update succeeded.
+    /// The caller publishes this manifest and that row update together.
+    #[cfg(any(test, feature = "semantic-search"))]
+    pub(super) fn retire_repair_job(
+        &mut self,
+        job: &EmbeddingJob,
+    ) -> Result<(), ConstellationError> {
+        self.validate_vector_repair()?;
+        let invalid = || ConstellationError::IndexProtocolMismatch {
+            detail: "repair completion does not match the durable member and job".into(),
+        };
+        let repair = self.vector_repair_v1.as_mut().ok_or_else(invalid)?;
+        let member = repair
+            .members
+            .get_mut(&job.canonical_key)
+            .ok_or_else(invalid)?;
+        if repair.state != VectorRepairState::Quarantined
+            || member.state != VectorRepairMemberState::Pending
+            || member.job_token.as_deref() != Some(job.captured_input_ref.as_str())
+        {
+            return Err(invalid());
+        }
+        let group = self
+            .pending_jobs
+            .get_mut(&job.canonical_key)
+            .ok_or_else(invalid)?;
+        if group.inputs.get(&job.canonical_key) != Some(job) {
+            return Err(invalid());
+        }
+        group.inputs.remove(&job.canonical_key);
+        if group.inputs.is_empty() {
+            self.pending_jobs.remove(&job.canonical_key);
+        }
+        member.state = VectorRepairMemberState::Done;
+        member.job_token = None;
+        if repair.members.values().all(|member| {
+            matches!(
+                member.state,
+                VectorRepairMemberState::Done | VectorRepairMemberState::Superseded
+            )
+        }) {
+            repair.state = VectorRepairState::Completed;
+        }
+        Ok(())
+    }
+
+    /// Persist retry metadata for the exact repair job; no token is reminted.
+    #[cfg(any(test, feature = "semantic-search"))]
+    pub(super) fn fail_repair_job(
+        &mut self,
+        job: &EmbeddingJob,
+        retry_after: String,
+    ) -> Result<(), ConstellationError> {
+        self.validate_vector_repair()?;
+        let invalid = || ConstellationError::IndexProtocolMismatch {
+            detail: "repair failure does not match the durable member and job".into(),
+        };
+        let repair = self.vector_repair_v1.as_ref().ok_or_else(invalid)?;
+        let member = repair.members.get(&job.canonical_key).ok_or_else(invalid)?;
+        if repair.state != VectorRepairState::Quarantined
+            || member.state != VectorRepairMemberState::Pending
+            || member.job_token.as_deref() != Some(job.captured_input_ref.as_str())
+        {
+            return Err(invalid());
+        }
+        let current = self
+            .pending_jobs
+            .get_mut(&job.canonical_key)
+            .and_then(|group| group.inputs.get_mut(&job.canonical_key))
+            .ok_or_else(invalid)?;
+        if current != job {
+            return Err(invalid());
+        }
+        *current = job.failed_at(retry_after)?;
+        Ok(())
+    }
+
+    /// Refuse a publication that drops or rewrites a previously observed repair.
+    pub(crate) fn validate_repair_continuity(
+        &self,
+        previous: &GenerationManifest,
+    ) -> Result<(), ConstellationError> {
+        let Some(old) = &previous.vector_repair_v1 else {
+            return Ok(());
+        };
+        let invalid = || ConstellationError::IndexProtocolMismatch {
+            detail: "vector repair progress was lost or moved backwards".to_string(),
+        };
+        let new = self.vector_repair_v1.as_ref().ok_or_else(invalid)?;
+        if old.version != new.version
+            || old.repair_id != new.repair_id
+            || old.baseline != new.baseline
+            || old.baseline_versions != new.baseline_versions
+            || old.members.len() != new.members.len()
+            || (old.state == VectorRepairState::Completed
+                && new.state != VectorRepairState::Completed)
+        {
+            return Err(invalid());
+        }
+        for (key, old_member) in &old.members {
+            let member = new.members.get(key).ok_or_else(invalid)?;
+            if old_member.observed != member.observed
+                || matches!(
+                    old_member.state,
+                    VectorRepairMemberState::Done | VectorRepairMemberState::Superseded
+                ) && old_member.state != member.state
+            {
+                return Err(invalid());
+            }
+            if member.state == VectorRepairMemberState::Done
+                && old_member.state != VectorRepairMemberState::Done
+                && (old_member.state != VectorRepairMemberState::Pending
+                    || old_member.job_token.is_none())
+            {
+                return Err(invalid());
+            }
+            if old_member.state == VectorRepairMemberState::Pending
+                && member.state == VectorRepairMemberState::Pending
+                && old_member.job_token.is_some()
+                && old_member.job_token != member.job_token
+            {
+                return Err(invalid());
+            }
+            if old_member.job_token.is_some() && old_member.job_token == member.job_token {
+                let old_job = previous
+                    .pending_jobs
+                    .get(key)
+                    .and_then(|group| group.inputs.get(key))
+                    .ok_or_else(invalid)?;
+                let new_job = self
+                    .pending_jobs
+                    .get(key)
+                    .and_then(|group| group.inputs.get(key))
+                    .ok_or_else(invalid)?;
+                if !new_job.matches_binding(
+                    old_job.index_epoch,
+                    &old_job.checkout_id,
+                    &old_job.canonical_key,
+                    old_job.incarnation,
+                    old_job.row_revision,
+                    &old_job.source_digest,
+                    &old_job.input_digest,
+                    &old_job.profile_id,
+                ) || new_job.attempt < old_job.attempt
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Verify this manifest is something a reader may check out.
     ///
     /// A partial scan must never produce a published "complete" generation,
@@ -481,6 +798,7 @@ impl GenerationManifest {
             });
         }
         self.validate_pending_jobs()?;
+        self.validate_vector_repair()?;
         if self.is_diagnostic() {
             self.validate_diagnostic_inventory()?;
         } else if !self.coverage.is_complete()
@@ -995,6 +1313,7 @@ mod tests {
             evaluated_at: "2026-10-17T00:00:00.000Z".to_string(),
             source_set_digest: "srcset".to_string(),
             config_digest: "cfg".to_string(),
+            config_disposition: super::super::capture::ConfigDisposition::Present,
             layout: crate::embed::tokenizer::SectionLayout::from_metadata(
                 "tok".to_string(),
                 "tokcfg".to_string(),
@@ -1013,7 +1332,7 @@ mod tests {
                 kind: "prd".to_string(),
                 status: "draft".to_string(),
                 title: "Auth".to_string(),
-                body: Arc::from("Body."),
+                body: super::super::capture::CapturedText::try_copy_from("Body.").unwrap(),
                 depth: Some("standard".to_string()),
                 author: None,
                 parent_epic: None,
@@ -1027,7 +1346,7 @@ mod tests {
                 outgoing: [OutgoingEdge::new("RFC-002", "informs")]
                     .into_iter()
                     .collect(),
-                raw_bytes: Arc::from(&b"x"[..]),
+                raw_bytes: super::super::capture::CapturedBytes::try_copy_from(b"x").unwrap(),
                 source_digest: "sd".to_string(),
                 input_digest: "id".to_string(),
                 profile_id: None,
@@ -1066,6 +1385,278 @@ mod tests {
             filesystem_support: crate::constellation::capture::FilesystemSupport::Supported,
             attempts: 1,
         }
+    }
+
+    #[test]
+    fn repair_record_roundtrips_and_rejects_unresolved_completion() {
+        let mut manifest =
+            GenerationManifest::from_capture(&captured(), "gen-1", TableVersions::new(3, 2, 1));
+        let baseline = CurrentDescriptor::for_manifest(
+            &manifest,
+            1,
+            "generations/gen-1.json",
+            "a".repeat(64),
+            None,
+        );
+        let member = VectorRepairMember {
+            observed: super::super::jobs::StoredBinding::default(),
+            state: VectorRepairMemberState::Unresolved,
+            job_token: None,
+        };
+        manifest.vector_repair_v1 = Some(VectorRepairRecord {
+            version: 1,
+            repair_id: "repair-1".into(),
+            baseline,
+            baseline_versions: TableVersions::new(3, 2, 1),
+            state: VectorRepairState::Quarantined,
+            members: [("PRD-001".into(), member)].into_iter().collect(),
+        });
+        let encoded = serde_json::to_vec(&manifest).unwrap();
+        let decoded: GenerationManifest = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.vector_repair_v1, manifest.vector_repair_v1);
+        manifest.vector_repair_v1.as_mut().unwrap().state = VectorRepairState::Completed;
+        assert!(manifest.validate_for_publication().is_err());
+        assert!(
+            serde_json::from_slice::<GenerationManifest>(&serde_json::to_vec(&manifest).unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn repair_continuity_refuses_lost_or_rewritten_cohort() {
+        let mut previous =
+            GenerationManifest::from_capture(&captured(), "gen-1", TableVersions::new(3, 2, 1));
+        let baseline = CurrentDescriptor::for_manifest(
+            &previous,
+            1,
+            "generations/gen-1.json",
+            "a".repeat(64),
+            None,
+        );
+        previous.vector_repair_v1 = Some(VectorRepairRecord {
+            version: 1,
+            repair_id: "repair-1".into(),
+            baseline,
+            baseline_versions: TableVersions::new(3, 2, 1),
+            state: VectorRepairState::Quarantined,
+            members: [(
+                "PRD-001".into(),
+                VectorRepairMember {
+                    observed: super::super::jobs::StoredBinding::default(),
+                    state: VectorRepairMemberState::Unresolved,
+                    job_token: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        });
+        let mut next = previous.clone();
+        assert!(next.validate_repair_continuity(&previous).is_ok());
+        next.vector_repair_v1 = None;
+        assert!(next.validate_repair_continuity(&previous).is_err());
+        next = previous.clone();
+        next.vector_repair_v1.as_mut().unwrap().members.clear();
+        assert!(next.validate_repair_continuity(&previous).is_err());
+        next = previous.clone();
+        next.vector_repair_v1
+            .as_mut()
+            .unwrap()
+            .members
+            .get_mut("PRD-001")
+            .unwrap()
+            .observed
+            .input_digest = Some("changed".into());
+        assert!(next.validate_repair_continuity(&previous).is_err());
+        next = previous.clone();
+        next.vector_repair_v1
+            .as_mut()
+            .unwrap()
+            .members
+            .get_mut("PRD-001")
+            .unwrap()
+            .state = VectorRepairMemberState::Done;
+        assert!(next.validate_repair_continuity(&previous).is_err());
+    }
+
+    #[test]
+    fn completed_repair_rejects_a_remaining_artifact_job() {
+        use super::super::jobs::{Binding, EmbeddingJob, StoredBinding};
+        let mut manifest =
+            GenerationManifest::from_capture(&captured(), "gen-1", TableVersions::new(3, 2, 1));
+        let baseline = CurrentDescriptor::for_manifest(
+            &manifest,
+            1,
+            "generations/gen-1.json",
+            "a".repeat(64),
+            None,
+        );
+        let binding = Binding {
+            index_epoch: 4,
+            checkout_id: "local-abc".into(),
+            canonical_key: "PRD-001".into(),
+            incarnation: 1,
+            row_revision: 1,
+            source_digest: "sd".into(),
+            input_digest: "id".into(),
+            profile_id: "profile".into(),
+        };
+        let job = EmbeddingJob::for_binding(&binding, "repair-1").unwrap();
+        manifest.pending_jobs.insert(
+            "PRD-001".into(),
+            PendingArtifactJobs {
+                inputs: [("PRD-001".into(), job)].into_iter().collect(),
+            },
+        );
+        manifest.vector_repair_v1 = Some(VectorRepairRecord {
+            version: 1,
+            repair_id: "repair-1".into(),
+            baseline,
+            baseline_versions: TableVersions::new(3, 2, 1),
+            state: VectorRepairState::Completed,
+            members: [(
+                "PRD-001".into(),
+                VectorRepairMember {
+                    observed: StoredBinding::default(),
+                    state: VectorRepairMemberState::Done,
+                    job_token: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        });
+        assert!(manifest.validate_for_publication().is_err());
+        assert!(
+            serde_json::from_slice::<GenerationManifest>(&serde_json::to_vec(&manifest).unwrap())
+                .is_err()
+        );
+        let mut later = manifest.clone();
+        later
+            .pending_jobs
+            .get_mut("PRD-001")
+            .unwrap()
+            .inputs
+            .get_mut("PRD-001")
+            .unwrap()
+            .captured_input_ref = "later:PRD-001".into();
+        assert!(later.validate_for_publication().is_ok());
+        let token = manifest.pending_jobs["PRD-001"].inputs["PRD-001"]
+            .captured_input_ref
+            .clone();
+        let repair = manifest.vector_repair_v1.as_mut().unwrap();
+        repair.state = VectorRepairState::Quarantined;
+        let member = repair.members.get_mut("PRD-001").unwrap();
+        member.state = VectorRepairMemberState::Pending;
+        member.job_token = Some(token);
+        assert!(manifest.validate_for_publication().is_ok());
+        let mut unresolved = manifest.clone();
+        unresolved.pending_jobs.clear();
+        let member = unresolved
+            .vector_repair_v1
+            .as_mut()
+            .unwrap()
+            .members
+            .get_mut("PRD-001")
+            .unwrap();
+        member.state = VectorRepairMemberState::Unresolved;
+        member.job_token = None;
+        assert!(unresolved.validate_for_publication().is_ok());
+        assert!(manifest.validate_repair_continuity(&unresolved).is_ok());
+        let mut retired = manifest.clone();
+        let exact = retired.pending_jobs["PRD-001"].inputs["PRD-001"].clone();
+        let mut stale = exact.clone();
+        stale.attempt = 1;
+        assert!(retired.retire_repair_job(&stale).is_err());
+        let mut failed = manifest.clone();
+        failed
+            .fail_repair_job(&exact, "2030-01-01T00:00:00Z".into())
+            .unwrap();
+        let failed_job = &failed.pending_jobs["PRD-001"].inputs["PRD-001"];
+        assert_eq!(failed_job.attempt, 1);
+        assert_eq!(failed_job.captured_input_ref, exact.captured_input_ref);
+        assert_eq!(
+            failed_job.retry_after.as_deref(),
+            Some("2030-01-01T00:00:00Z")
+        );
+        assert!(
+            failed
+                .fail_repair_job(&exact, "2030-01-02T00:00:00Z".into())
+                .is_err()
+        );
+        assert!(failed.validate_repair_continuity(&manifest).is_ok());
+        let mut section = exact.clone();
+        section.canonical_key = "PRD-001#s0".into();
+        retired
+            .pending_jobs
+            .get_mut("PRD-001")
+            .unwrap()
+            .inputs
+            .insert(section.canonical_key.clone(), section.clone());
+        retired.retire_repair_job(&exact).unwrap();
+        assert_eq!(
+            retired.vector_repair_v1.as_ref().unwrap().state,
+            VectorRepairState::Completed
+        );
+        assert_eq!(
+            retired.pending_jobs["PRD-001"].inputs["PRD-001#s0"],
+            section
+        );
+        assert!(retired.retire_repair_job(&exact).is_err());
+        let previous = manifest.clone();
+        let job = manifest
+            .pending_jobs
+            .get_mut("PRD-001")
+            .unwrap()
+            .inputs
+            .get_mut("PRD-001")
+            .unwrap();
+        job.attempt = 1;
+        assert!(manifest.validate_repair_continuity(&previous).is_ok());
+        let mut replaced = manifest.clone();
+        replaced
+            .vector_repair_v1
+            .as_mut()
+            .unwrap()
+            .members
+            .get_mut("PRD-001")
+            .unwrap()
+            .job_token = Some("new:PRD-001".into());
+        replaced
+            .pending_jobs
+            .get_mut("PRD-001")
+            .unwrap()
+            .inputs
+            .get_mut("PRD-001")
+            .unwrap()
+            .captured_input_ref = "new:PRD-001".into();
+        assert!(replaced.validate_repair_continuity(&previous).is_err());
+        let mut rewound = manifest.clone();
+        rewound
+            .pending_jobs
+            .get_mut("PRD-001")
+            .unwrap()
+            .inputs
+            .get_mut("PRD-001")
+            .unwrap()
+            .attempt = 0;
+        assert!(rewound.validate_repair_continuity(&manifest).is_err());
+        manifest
+            .pending_jobs
+            .get_mut("PRD-001")
+            .unwrap()
+            .inputs
+            .get_mut("PRD-001")
+            .unwrap()
+            .profile_id = "other".into();
+        assert!(manifest.validate_repair_continuity(&previous).is_err());
+        manifest
+            .pending_jobs
+            .get_mut("PRD-001")
+            .unwrap()
+            .inputs
+            .get_mut("PRD-001")
+            .unwrap()
+            .input_digest = "different".into();
+        assert!(manifest.validate_for_publication().is_err());
     }
 
     #[test]

@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use chrono::{NaiveDate, Utc};
 
 use forgeplan_core::artifact::frontmatter::Frontmatter;
@@ -15,14 +13,8 @@ use crate::ui;
 pub async fn run_all(json: bool) -> anyhow::Result<()> {
     use forgeplan_core::artifact::types::DECISION_KINDS_EVIDENCE;
 
-    // PROB-058 AC-2: acquire workspace lock so concurrent CLI invocations
-    // (operator running `score-all` while a multi-agent dispatch runs `link`
-    // в parallel — PRD-057) cannot race on `update_r_eff_score` writes.
-    //
-    // On a constellation-migrated workspace there is no `r_eff_score` column
-    // to race over — the derived index publishes R_eff from the captured
-    // graph — so the command answers from a fresh capture instead and writes
-    // no cache. It takes no lock for that reason: it performs no mutation.
+    // Score the rooted canonical capture; persist scores only for matching
+    // legacy cache rows while holding the workspace lock.
     let (ws, lock, store) = common::open_store_locked_tolerating_constellation().await?;
     let store = if store.is_some() {
         drop(store);
@@ -34,19 +26,8 @@ pub async fn run_all(json: bool) -> anyhow::Result<()> {
     if store.is_none() {
         common::note_constellation_owns_index();
     }
-    let read = if store.is_none() {
-        Some(
-            forgeplan_core::constellation::facade::open_workspace_read_with_permit(&ws, &lock)
-                .await?,
-        )
-    } else {
-        None
-    };
-    let records: Vec<forgeplan_core::db::store::ArtifactRecord> = match (&store, &read) {
-        (Some(store), _) => store.list_records(&lock, None).await?,
-        (None, Some(read)) => read.list_records(None),
-        (None, None) => unreachable!("a migrated workspace has a captured read"),
-    };
+    let common::ReadSource::Captured(read) = common::read_source_for(&ws, &lock).await?;
+    let records = read.list_records(None);
 
     let decision_records: Vec<_> = records
         .iter()
@@ -61,13 +42,11 @@ pub async fn run_all(json: bool) -> anyhow::Result<()> {
             // `"results" in payload` was false for an empty workspace and
             // true for a populated one — the schema was stable only when
             // there was work to report.
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "results": Vec::<serde_json::Value>::new(),
-                    "errors": Vec::<serde_json::Value>::new(),
-                }))?
-            );
+            let payload = serde_json::json!({
+                "results": Vec::<serde_json::Value>::new(),
+                "errors": Vec::<serde_json::Value>::new(),
+            });
+            crate::json_envelope::emit_result(&payload)?;
         } else {
             println!("  No active decision artifacts found.");
         }
@@ -84,45 +63,53 @@ pub async fn run_all(json: bool) -> anyhow::Result<()> {
     let mut results = Vec::new();
     let mut errors: Vec<serde_json::Value> = Vec::new();
     for record in &decision_records {
-        // PRD-075 FR-004: score-all uses the same recursive report as
-        // `score <id>` on the captured canonical workspace. Unlike the legacy
-        // path, it does not persist a score column that this layout does not have.
-        let r_eff = match &store {
-            Some(store) => {
-                match forgeplan_core::scoring::sync_score_target(
-                    store,
-                    &lock,
-                    &record.canonical_key,
-                )
-                .await
+        let report = match reff::assurance_report_captured(&record.canonical_key, &read).await {
+            Ok(report) => report,
+            Err(e) => {
+                let msg = e.to_string();
+                eprintln!("  Warning: could not score {}: {msg}", record.id);
+                let output_message = if crate::json_envelope::selected_version()
+                    == Some(crate::json_envelope::JsonVersion::V2)
                 {
-                    Ok(report) => report.r_eff,
-                    Err(e) => {
-                        // Round 8 audit MED-4: surface failed artifacts in JSON instead
-                        // of silently dropping them, so scripted consumers cannot
-                        // mistake partial success for full success.
-                        let msg = e.to_string();
-                        eprintln!("  Warning: could not score {}: {msg}", record.id);
-                        errors.push(serde_json::json!({"id": record.id, "error": msg}));
-                        continue;
-                    }
-                }
-            }
-            None => {
-                let read = read
-                    .as_ref()
-                    .expect("a migrated workspace has a captured read");
-                match reff::assurance_report_captured(&record.canonical_key, read).await {
-                    Ok(report) => report.r_eff,
-                    Err(e) => {
-                        let msg = e.to_string();
-                        eprintln!("  Warning: could not score {}: {msg}", record.id);
-                        errors.push(serde_json::json!({"id": record.id, "error": msg}));
-                        continue;
-                    }
-                }
+                    "scoring failed"
+                } else {
+                    &msg
+                };
+                errors.push(serde_json::json!({"id": record.id, "error": output_message}));
+                continue;
             }
         };
+        if let Some(store) = &store {
+            let cache_result = match store
+                .resolve_canonical_key(&lock, &record.canonical_key)
+                .await
+            {
+                Ok(Some(key)) if key == record.canonical_key => {
+                    store
+                        .update_r_eff_score(&lock, &record.canonical_key, report.r_eff)
+                        .await
+                }
+                Ok(Some(_)) => Err(anyhow::anyhow!(
+                    "legacy index does not match the selected artifact identity"
+                )),
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if let Err(e) = cache_result {
+                let msg = e.to_string();
+                eprintln!("  Warning: could not score {}: {msg}", record.id);
+                let output_message = if crate::json_envelope::selected_version()
+                    == Some(crate::json_envelope::JsonVersion::V2)
+                {
+                    "scoring failed"
+                } else {
+                    &msg
+                };
+                errors.push(serde_json::json!({"id": record.id, "error": output_message}));
+                continue;
+            }
+        }
+        let r_eff = report.r_eff;
 
         if !json {
             let symbol = if r_eff >= 0.5 {
@@ -145,7 +132,7 @@ pub async fn run_all(json: bool) -> anyhow::Result<()> {
             "results": results,
             "errors": errors,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
     } else {
         let high = results
             .iter()
@@ -163,37 +150,56 @@ pub async fn run_all(json: bool) -> anyhow::Result<()> {
 }
 
 pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
-    let target_id_input = id.ok_or_else(|| anyhow::anyhow!("Usage: forgeplan score <ID>"))?;
-
-    // PROB-058 AC-2: acquire workspace lock — `score` writes `r_eff_score` and
-    // must serialize against concurrent `link` / `activate` to avoid
-    // latest-writer-wins data loss.
-    //
-    // On a constellation-migrated workspace there is no `r_eff_score` column
-    // to race over: the canonical Markdown is the artifact and the derived
-    // index owns the projection, so this command performs no mutation there.
-    // It releases the lock before capturing, answers from ONE capture, and
-    // never opens the retired store.
-    let (ws, lock, store) = common::open_store_locked_tolerating_constellation().await?;
-
-    let view = match store {
-        Some(store) => {
-            let resolution = common::resolve_against_workspace(&ws, target_id_input).await?;
-            let (key, _) = common::require_found_identity(target_id_input, &resolution)?;
-            drop(store);
-            let prepared = common::prepare_store_locked_checked(&ws, &lock, &[(&key, true)])
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("legacy index ownership changed during scoring"))?;
-            score_from_store(&key, &prepared, &lock).await?
+    let Some(target_id_input) = id else {
+        if json
+            && crate::json_envelope::selected_version()
+                == Some(crate::json_envelope::JsonVersion::V2)
+        {
+            crate::json_envelope::emit_failure(
+                &(),
+                "invalid_arguments",
+                "command failed",
+                &serde_json::Map::new(),
+            )?;
+            eprintln!("Error: invalid_arguments: command failed");
+            std::process::exit(1);
         }
-        None => {
-            common::note_constellation_owns_index();
-            let read =
-                forgeplan_core::constellation::facade::open_workspace_read_with_permit(&ws, &lock)
-                    .await?;
-            score_from_read(target_id_input, &read).await?
-        }
+        anyhow::bail!("Usage: forgeplan score <ID>");
     };
+
+    let (ws, lock, store) = common::open_store_locked_tolerating_constellation().await?;
+    if store.is_none() {
+        common::note_constellation_owns_index();
+    }
+    let common::ReadSource::Captured(read) = common::read_source_for(&ws, &lock).await?;
+    let view = score_from_read(target_id_input, &read).await?;
+
+    // Keep the legacy score cache in step when it already contains this exact
+    // canonical row. A newly discovered Markdown document has no legacy row to
+    // update, so its score is still computed from the captured source without
+    // weakening the reopened-index identity check.
+    if let Some(store) = store {
+        let key = view.target.canonical_key.as_str();
+        match store.resolve_canonical_key(&lock, key).await? {
+            Some(stored_key) if stored_key == key => {
+                drop(store);
+                let prepared = common::prepare_store_locked_checked(&ws, &lock, &[(key, true)])
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("legacy index ownership changed during scoring")
+                    })?;
+                if let Err(error) = prepared
+                    .update_r_eff_score(&lock, key, view.report.r_eff)
+                    .await
+                {
+                    eprintln!("  Warning: could not persist R_eff score: {error}");
+                    eprintln!("Fix: forgeplan score --all");
+                }
+            }
+            Some(_) => anyhow::bail!("legacy index does not match the selected artifact identity"),
+            None => {}
+        }
+    }
 
     render_score(view, json)
 }
@@ -215,65 +221,9 @@ fn not_found(input: &str) -> anyhow::Error {
     anyhow::anyhow!("Artifact '{input}' not found\nFix: forgeplan list")
 }
 
-/// Legacy workspace: the score is computed **and persisted** to the store's
-/// cached column, byte-for-byte as before.
-async fn score_from_store(
-    input: &str,
-    store: &forgeplan_core::db::store::LanceStore,
-    lock: &forgeplan_core::workspace::lock::WorkspaceLock,
-) -> anyhow::Result<ScoreView> {
-    // PROB-060 / SPEC-005 Phase 1.5b — slug-aware lookup.
-    let target_id_owned = input.to_string();
-    let target_id = target_id_owned.as_str();
-    let target = store
-        .get_record(lock, target_id)
-        .await?
-        .ok_or_else(|| not_found(target_id))?;
-
-    // PROB-060 / SPEC-005 / ADR-012 (W1.B, CD-5) — pick the canonical
-    // reference form for hint emission: slug pre-merge, display id
-    // post-merge. Body comes from the store; refs_form_from_body is
-    // non-fatal on legacy / malformed frontmatter.
-    let target_ref =
-        forgeplan_core::artifact::frontmatter::refs_form_from_body(&target.body, &target.id);
-
-    // --- Recursive R_eff via AssuranceReport ---
-    // PRD-075 FR-004 + Round 8 audit MED-1: the shared helper persists the
-    // score AND returns the report so we avoid a second recursive walk for
-    // display. On persist failure we fall back to a fresh recursive walk so
-    // the user still sees a breakdown — but we annotate it with a warning so
-    // the displayed value cannot silently disagree with stored cache.
-    let report = match forgeplan_core::scoring::sync_score_target(store, lock, target_id).await {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("  Warning: could not persist R_eff score: {e}");
-            eprintln!("Fix: forgeplan score --all");
-            let mut visited = HashSet::new();
-            reff::r_eff_recursive(target_id, store, lock, &mut visited).await?
-        }
-    };
-
-    let graph = reff::AssuranceSource::Store(store, lock);
-    let evidence_items = reff::linked_evidence_items(&graph, target_id).await?;
-    let link_count = reff::relation_link_count(&graph, target_id).await?;
-    let fgr_score = compute_fgr(&target, report.r_eff, link_count)?;
-
-    Ok(ScoreView {
-        target,
-        target_ref,
-        report,
-        evidence_items,
-        fgr_score,
-    })
-}
-
-/// Migrated workspace: the same report, computed by the same recursive
-/// engine over one captured read view.
-///
-/// No `LanceStore` is opened and no score column exists to write — the
-/// derived index is the projection of record here — but every field of the
-/// report means what it means on a legacy workspace, because it is the same
-/// algorithm over the same records and edges.
+/// Compute the same recursive report from the captured canonical read for
+/// either workspace layout. The caller separately persists the score only
+/// when a matching legacy cache row already exists.
 async fn score_from_read(
     input: &str,
     read: &forgeplan_core::constellation::workspace_read::WorkspaceRead,
@@ -448,7 +398,7 @@ fn render_score(view: ScoreView, json: bool) -> anyhow::Result<()> {
             },
             "_next_action": next_action_json,
         });
-        println!("{}", serde_json::to_string_pretty(&json_data)?);
+        crate::json_envelope::emit_result(&json_data)?;
         return Ok(());
     }
 

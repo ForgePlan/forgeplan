@@ -5,6 +5,7 @@ on:
     branches: [dev]
   pull_request:
     branches: [dev, main]
+  workflow_dispatch:  # Run on the exact main merge commit before tagging a release.
 
 permissions:
   contents: read
@@ -98,7 +99,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
         with:
-          node-version: 22
+          node-version: '22.23.5'
           cache: npm
           cache-dependency-path: website/package-lock.json
 
@@ -284,7 +285,8 @@ jobs:
     name: Tests
     runs-on: ubuntu-latest
     needs: check
-    timeout-minutes: 20
+    # A cold run finished nextest and doctests at 19m44s (#598).
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -325,6 +327,10 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          # Restore shared caches on PRs. Do not spend the PR gate uploading
+          # a large cache scoped to a disposable merge ref.
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@5bf6ce016fd2e72eefc647cbca1e4213f65955b8  # v2.87.5
@@ -332,7 +338,8 @@ jobs:
           tool: cargo-nextest
 
       - name: cargo nextest run
-        run: cargo nextest run --workspace --all-targets
+        # Report all regressions from this build instead of revealing them one per run.
+        run: cargo nextest run --workspace --all-targets --no-fail-fast
 
       - name: cargo test (doc-tests)
         # nextest does not run doc-tests yet

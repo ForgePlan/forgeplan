@@ -62,8 +62,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use forgeplan_core::constellation::capture::CaptureLimits;
+use forgeplan_core::constellation::capture::{CaptureBudget, CaptureLimits};
 use forgeplan_core::constellation::facade::{MaintainCapability, maintain_index};
+use forgeplan_core::constellation::source_root::OpenedSourceRoot;
 use forgeplan_core::db::auxiliary::AuxiliaryStore;
 use forgeplan_core::db::store::{FpfChunk, LanceStore};
 use serde_json::{Value, json};
@@ -261,22 +262,16 @@ async fn migrated_workspace() -> (TempDir, PathBuf, PathBuf, String) {
 /// un-awaited call builds a future that never runs, so the workspace would
 /// still be unmigrated when the next line asserts otherwise.
 async fn publish(ws: &Path) {
-    // The **workspace** directory, not its parent. `for_strict_maintenance`
-    // takes the markdown workspace and derives `index_root` as
-    // `workspace.join("lance")` itself; handed the parent it published into
-    // `<root>/lance`, beside the `.forgeplan/` it was supposed to publish into,
-    // and every migration assertion downstream then read a workspace that was
-    // still legacy.
-    let capability = MaintainCapability::for_strict_maintenance(
-        ws.canonicalize().expect("workspace canonicalizes"),
-    );
-    maintain_index(
-        &capability,
-        CaptureLimits::default(),
-        Instant::now() + Duration::from_secs(120),
-    )
-    .await
-    .expect("publish the constellation index");
+    let canonical = ws.canonicalize().expect("workspace canonicalizes");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut budget = CaptureBudget::until(deadline);
+    let root =
+        OpenedSourceRoot::open_registered(&canonical, &mut budget).expect("open workspace root");
+    let capability = MaintainCapability::from_opened_root(canonical, root)
+        .expect("bind maintenance capability to opened root");
+    maintain_index(&capability, CaptureLimits::default(), deadline)
+        .await
+        .expect("publish the constellation index");
 }
 
 /// The tables `LanceStore::init` owns. A migrated read must never bring one
@@ -445,43 +440,74 @@ fn snapshot_workspace(root: &Path, exclude_activity_logs: bool) -> BTreeMap<Path
     files
 }
 
-fn read_activity_entries(workspace_dir: &Path) -> Vec<forgeplan_core::activity::ActivityEntry> {
-    let logs_dir = workspace_dir.join("logs");
-    let Ok(entries) = std::fs::read_dir(logs_dir) else {
-        return Vec::new();
+fn read_activity_entries(
+    home: &forgeplan_core::activity::LogHome,
+    workspace_dir: &Path,
+) -> Vec<forgeplan_core::activity::ActivityEntry> {
+    let path = forgeplan_core::activity::log_file_for(
+        home,
+        forgeplan_core::activity::LogScope::Project(workspace_dir),
+        chrono::Utc::now(),
+    )
+    .expect("project activity path");
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => panic!("read activity log: {error}"),
     };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("tools-") && name.ends_with(".jsonl"))
-        })
-        .collect();
-    paths.sort();
-
-    paths
-        .into_iter()
-        .flat_map(|path| {
-            std::fs::read_to_string(path)
-                .expect("read activity log")
-                .lines()
-                .filter_map(|line| {
-                    serde_json::from_str::<forgeplan_core::activity::ActivityEntry>(line).ok()
-                })
-                .collect::<Vec<forgeplan_core::activity::ActivityEntry>>()
-        })
+    text.lines()
+        .map(|line| serde_json::from_str(line).expect("valid activity entry"))
         .collect()
 }
 
+/// Read the Server bucket: entries for RPCs that ended before any workspace
+/// was selected, so they carry no project attribution.
+fn read_server_activity_entries(
+    home: &forgeplan_core::activity::LogHome,
+) -> Vec<forgeplan_core::activity::ActivityEntry> {
+    let path = forgeplan_core::activity::log_file_for(
+        home,
+        forgeplan_core::activity::LogScope::Server,
+        chrono::Utc::now(),
+    )
+    .expect("server activity path");
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => panic!("read server activity log: {error}"),
+    };
+    text.lines()
+        .map(|line| serde_json::from_str(line).expect("valid activity entry"))
+        .collect()
+}
+
+async fn wait_for_server_activity_entries(
+    home: &forgeplan_core::activity::LogHome,
+    count: usize,
+) -> Vec<forgeplan_core::activity::ActivityEntry> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let entries = read_server_activity_entries(home);
+        if entries.len() >= count {
+            return entries;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {count} server activity entries; found {}",
+            entries.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn wait_for_activity_entries(
+    home: &forgeplan_core::activity::LogHome,
     workspace_dir: &Path,
     count: usize,
 ) -> Vec<forgeplan_core::activity::ActivityEntry> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let entries = read_activity_entries(workspace_dir);
+        let entries = read_activity_entries(home, workspace_dir);
         if entries.len() >= count {
             return entries;
         }
@@ -1731,7 +1757,7 @@ steps:
 
     let server = server_at(&x_root).await;
     let before_x = snapshot_workspace(&x_ws, false);
-    let before_y = snapshot_workspace(&y_ws, true);
+    let before_y = snapshot_workspace(&y_ws, false);
     assert!(
         legacy_tables(&x_ws).is_empty(),
         "X fixture starts without legacy tables"
@@ -1741,11 +1767,11 @@ steps:
         "Y fixture starts without legacy tables"
     );
     assert!(
-        read_activity_entries(&x_ws).is_empty(),
+        read_activity_entries(&server.audit_home, &x_ws).is_empty(),
         "X activity log starts empty"
     );
     assert!(
-        read_activity_entries(&y_ws).is_empty(),
+        read_activity_entries(&server.audit_home, &y_ws).is_empty(),
         "Y activity log starts empty"
     );
 
@@ -1868,9 +1894,9 @@ steps:
         "dry-run and rejected Y calls preserve every X byte, including logs"
     );
     assert_eq!(
-        snapshot_workspace(&y_ws, true),
+        snapshot_workspace(&y_ws, false),
         before_y,
-        "dry-run and rejected Y calls change no Y state other than activity logs"
+        "dry-run and rejected Y calls change no Y state"
     );
 
     let native_search = server
@@ -1974,9 +2000,14 @@ steps:
     );
     assert!(!x_ws.join("claims/PRD-001.yaml").exists());
 
-    let expected_playbook_calls = if cfg!(unix) { 7 } else { 6 };
+    // The ADR-009 consent refusal fires before workspace selection, so that
+    // single RPC is attributed to the Server bucket instead of Y: Y keeps
+    // every other playbook call — 6 on Unix where the symlink-escape call
+    // exists, 5 elsewhere — and Server holds exactly the one matching
+    // tool_err. One entry per RPC, one bucket per entry.
+    let expected_playbook_calls = if cfg!(unix) { 6 } else { 5 };
     let expected_calls = expected_playbook_calls + 3;
-    let y_entries = wait_for_activity_entries(&y_ws, expected_calls).await;
+    let y_entries = wait_for_activity_entries(&server.audit_home, &y_ws, expected_calls).await;
     assert_eq!(y_entries.len(), expected_calls);
     assert_eq!(
         y_entries
@@ -2023,8 +2054,23 @@ steps:
             .count(),
         expected_calls - 6
     );
+    // The consent refusal is the one RPC that ends before workspace
+    // selection: exactly one Server-bucket entry, the matching playbook
+    // tool_err, and no project attribution on it.
+    let server_entries = wait_for_server_activity_entries(&server.audit_home, 1).await;
+    assert_eq!(
+        server_entries.len(),
+        1,
+        "the consent refusal is the only Server-bucket entry: {server_entries:?}"
+    );
+    assert_eq!(server_entries[0].tool, "forgeplan_playbook_run");
+    assert_eq!(server_entries[0].status, "tool_err");
     assert!(
-        read_activity_entries(&x_ws).is_empty(),
+        server_entries[0].workspace.is_empty(),
+        "a preselection refusal carries no project attribution: {server_entries:?}"
+    );
+    assert!(
+        read_activity_entries(&server.audit_home, &x_ws).is_empty(),
         "Y-directed calls must not append to X's activity log"
     );
 
@@ -2049,7 +2095,7 @@ async fn parameterless_phase5_call_keeps_default_activity_workspace() {
         .await;
     listed.assert_ok();
 
-    let entries = wait_for_activity_entries(&ws, 1).await;
+    let entries = wait_for_activity_entries(&server.audit_home, &ws, 1).await;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].tool, "forgeplan_playbook_list");
     assert_eq!(
@@ -2098,13 +2144,13 @@ async fn init_activity_uses_the_server_root_not_an_ignored_workspace_argument() 
     .expect("init response path exists");
     assert_eq!(returned_ws, expected_x_ws);
 
-    let x_entries = wait_for_activity_entries(&x_ws, 1).await;
+    let x_entries = wait_for_activity_entries(&server.audit_home, &x_ws, 1).await;
     assert_eq!(x_entries.len(), 1);
     assert_eq!(x_entries[0].tool, "forgeplan_init");
     assert_eq!(x_entries[0].status, "ok");
     assert_eq!(x_entries[0].workspace, expected_x_ws.display().to_string());
     assert!(
-        read_activity_entries(&y_ws).is_empty(),
+        read_activity_entries(&server.audit_home, &y_ws).is_empty(),
         "the ignored workspace argument and valid environment Y do not redirect init"
     );
     assert_eq!(

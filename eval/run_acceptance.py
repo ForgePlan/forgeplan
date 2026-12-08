@@ -18,8 +18,8 @@ What it does, in order:
 2. `cargo check --workspace --all-targets` with package-qualified profile
    features, so no package receives a feature it does not declare.
 3. For each selected group: `cargo test … --no-run --message-format=json`,
-   collect **every** compiler artifact, then execute each test executable
-   directly with `--test-threads=1` and record its real exit code and counts.
+   collect **every** compiler artifact, then execute each test binary from its
+   package directory with `--test-threads=1`, an isolated HOME and test scratch.
 4. Same for doctests, which the executable runner does not cover.
 
 What it deliberately does not do:
@@ -41,6 +41,8 @@ Usage:
     binary and integration targets; test=false is compile-only NOT_APPLICABLE.
     New unstaged inputs outside the built-in writer list/metadata target paths
     must be passed with --include-source before the frozen run.
+    If the compiler's TMPDIR is inside the checkout, pass --test-scratch with
+    a directory outside any Forgeplan workspace (e.g. /private/tmp on macOS).
 
 Exit code is 0 only when every executed group reported a real run and a real
 pass. `--dry-run` performs metadata discovery only; it never builds or tests.
@@ -56,7 +58,9 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -80,11 +84,21 @@ _OWNED_NEW_PATHS = (
 )
 _CRATES = ("forgeplan-core", "forgeplan-cli", "forgeplan-mcp")
 _SAFE_ENV_KEYS = (
-    "RUSTUP_TOOLCHAIN", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "RUSTFLAGS",
-    "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "PROTOC",
-    "DYLD_FALLBACK_LIBRARY_PATH", "FORGEPLAN_MODEL_CACHE",
-    "FORGEPLAN_REQUIRE_MODEL_IN_TESTS",
+    "RUSTUP_TOOLCHAIN", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL",
+    "CARGO_TARGET_DIR", "PROTOC", "FORGEPLAN_MODEL_CACHE",
+    "FORGEPLAN_REQUIRE_MODEL_IN_TESTS", "RUST_MIN_STACK", "TMPDIR", "CARGO_MANIFEST_DIR",
+    "FORGEPLAN_JSON_CONTRACT_CAPTURE",
 )
+_BUILD_CONFIG_FILES = (".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml")
+_BUILD_ENV_KEYS = {
+    "AR", "CC", "CFLAGS", "CPPFLAGS", "CXX", "CXXFLAGS", "LDFLAGS", "PATH",
+    "CARGO", "CARGO_ENCODED_RUSTFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS", "CARGO_HOME",
+    "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTDOC", "RUSTDOCFLAGS",
+    "RUSTFLAGS", "RUSTUP_HOME", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET",
+    "DYLD_FALLBACK_LIBRARY_PATH", "PKG_CONFIG_PATH",
+}
+_BUILD_ENV_PREFIXES = ("CC_", "CXX_", "AR_", "CFLAGS_", "CXXFLAGS_",
+                       "CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_TARGET_")
 
 # Features are package-scoped. Passing `test-helpers` to every workspace
 # package makes Cargo reject the CLI and MCP targets, which do not declare it.
@@ -192,7 +206,32 @@ def log(message: str) -> None:
 
 def save_report(report: dict, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(report, indent=2, default=str))
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=2, default=str)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def command_environment(env: Mapping[str, str]) -> dict[str, str]:
+    result = {key: env[key] for key in _SAFE_ENV_KEYS if key in env}
+    for key, value in env.items():
+        if key not in result and (key in _BUILD_ENV_KEYS or key.startswith(_BUILD_ENV_PREFIXES)):
+            # Report changes in compiler flags without exposing their values.
+            result[key] = "sha256:" + hashlib.sha256(os.fsencode(value)).hexdigest()
+    return result
+
+
+def checkpoint_environment(test_parent: Path) -> dict[str, str]:
+    result = command_environment(os.environ)
+    result.pop("FORGEPLAN_REQUIRE_MODEL_IN_TESTS", None)
+    mask = os.umask(0o777)
+    os.umask(mask)
+    result["umask"] = f"{mask:03o}"
+    result["test_scratch_parent"] = str(test_parent)
+    return result
 
 
 def free_bytes(path: Path) -> int:
@@ -200,10 +239,12 @@ def free_bytes(path: Path) -> int:
     return st.f_bavail * st.f_frsize
 
 def _source_category(relative: str) -> Optional[str]:
-    if relative in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+    if relative in ("Cargo.toml", "Cargo.lock", *_BUILD_CONFIG_FILES) or relative.startswith("templates/"):
         return "production"
     if relative.startswith("eval/"):
         return "harness"
+    if relative.startswith("marketplace/playbooks/"):
+        return "tests"
     for crate in _CRATES:
         prefix = f"crates/{crate}/"
         if not relative.startswith(prefix):
@@ -220,13 +261,14 @@ def source_inventory() -> dict[str, list[str]]:
     """Tracked relevant paths plus explicitly admitted unstaged source files."""
     tracked = subprocess.run(
         ["git", "ls-files", "-z", "--", "Cargo.toml", "Cargo.lock",
-         "rust-toolchain.toml", "crates/forgeplan-core", "crates/forgeplan-cli",
-         "crates/forgeplan-mcp", "eval"],
+         *_BUILD_CONFIG_FILES, "templates", "marketplace/playbooks",
+         "crates/forgeplan-core", "crates/forgeplan-cli", "crates/forgeplan-mcp", "eval"],
         cwd=str(REPO), capture_output=True, check=False,
     )
     if tracked.returncode:
         raise Failure("cannot obtain the exact tracked source inventory")
     paths = {os.fsdecode(path) for path in tracked.stdout.split(b"\0") if path}
+    paths.update(name for name in _BUILD_CONFIG_FILES if os.path.lexists(REPO / name))
     explicit = _EXPLICIT_SOURCE_PATHS | _METADATA_SOURCE_PATHS
     explicit |= {REPO / path for path in _OWNED_NEW_PATHS if (REPO / path).is_file()}
     for path in explicit:
@@ -411,7 +453,9 @@ def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
         proc.kill()
 
 
-def run(cmd: list[str], cwd: Path, timeout: int) -> CommandResult:
+def run(
+    cmd: list[str], cwd: Path, timeout: int, *, env: dict[str, str] | None = None,
+) -> CommandResult:
     log(f"  $ {' '.join(cmd)}")
     before = source_fingerprints()
     popen_options: dict = {}
@@ -423,6 +467,7 @@ def run(cmd: list[str], cwd: Path, timeout: int) -> CommandResult:
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -451,13 +496,14 @@ def run(cmd: list[str], cwd: Path, timeout: int) -> CommandResult:
     after = source_fingerprints()
     if _COMMAND_LOG_DIR is not None:
         with (_COMMAND_LOG_DIR / "commands.jsonl").open("a", encoding="utf-8") as stream:
+            child_env = os.environ if env is None else env
             stream.write(json.dumps({
                 "command": cmd, "cwd": str(cwd), "exit": proc.returncode,
                 "timed_out": timed_out, "disk_stopped": disk_stopped,
                 "elapsed_s": time.monotonic() - started, "logs": logs,
                 "source_fingerprints_before": before,
                 "source_fingerprints_after": after,
-                "environment": {key: os.environ[key] for key in _SAFE_ENV_KEYS if key in os.environ},
+                "environment": command_environment(child_env),
             }) + "\n")
     if before != after:
         raise Failure(
@@ -687,7 +733,7 @@ def command_evidence(proc: CommandResult, command: list[str], cwd: Path) -> dict
         "command": command, "cwd": str(cwd), "exit": proc.returncode,
         "timed_out": proc.timed_out, "disk_stopped": proc.disk_stopped,
         "elapsed_s": proc.elapsed_s, "logs": proc.logs,
-        "environment": {key: os.environ[key] for key in _SAFE_ENV_KEYS if key in os.environ},
+        "environment": command_environment(os.environ),
         "disk_before": proc.disk_before, "disk_after": proc.disk_after,
         "source_fingerprints_before": proc.source_fingerprints_before,
         "source_fingerprints_after": proc.source_fingerprints_after,
@@ -869,23 +915,67 @@ def parse_test_counts(stdout: str) -> dict[str, int]:
     return counts
 
 
+def _libtest_counts(stdout: str) -> dict[str, int]:
+    # A test can relay a child harness's output before its own final summary.
+    # Each invocation of execute() runs exactly one top-level Rust harness.
+    summary = next(
+        (line for line in reversed(stdout.splitlines()) if line.lstrip().startswith("test result:")),
+        "",
+    )
+    return parse_test_counts(summary)
+
+
 def text_output(value: str | bytes | None) -> str:
     if isinstance(value, bytes):
         return value.decode(errors="replace")
     return value or ""
 
-def execute(executable: str, timeout: int) -> dict:
-    """Record the actual process exit; ignored/zero cases never imply PASS."""
+def test_scratch_parent(requested: str | None) -> Path:
+    parent = Path(requested or tempfile.gettempdir()).expanduser().resolve()
+    if (not parent.is_dir() or parent.is_relative_to(REPO.resolve())
+            or any((path / ".forgeplan").is_dir() for path in (parent, *parent.parents))):
+        raise Failure("use --test-scratch with an existing directory outside any Forgeplan workspace")
+    return parent
+
+
+def isolated_test_env(scratch: Path) -> dict[str, str]:
+    home, temporary = scratch / "home", scratch / "tmp"
+    home.mkdir(mode=0o700)
+    temporary.mkdir(mode=0o700)
+    inherited_selectors = {"FORGEPLAN_HOME", "FORGEPLAN_WORKSPACE",
+                           "FORGEPLAN_PROJECT", "FORGEPLAN_CONSTELLATION"}
+    env = {key: value for key, value in os.environ.items()
+           if key not in inherited_selectors and not key.startswith("GIT_")}
+    # Canonical capture probes tokenizer metadata even without semantic-search.
+    # Only the required-model profile may inherit the prewarmed cache.
+    if env.get("FORGEPLAN_REQUIRE_MODEL_IN_TESTS") != "1":
+        env["FORGEPLAN_MODEL_CACHE"] = str(home / "models")
+    env.setdefault("CARGO_HOME", str(Path.home() / ".cargo"))
+    env.setdefault("RUSTUP_HOME", str(Path.home() / ".rustup"))
+    env.update(HOME=str(home), USERPROFILE=str(home),
+               XDG_CONFIG_HOME=str(home / "config"), XDG_CACHE_HOME=str(home / "cache"),
+               XDG_DATA_HOME=str(home / "data"), XDG_STATE_HOME=str(home / "state"),
+               TMPDIR=str(temporary), TMP=str(temporary), TEMP=str(temporary),
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+    return env
+
+
+def execute(executable: str, timeout: int, *, manifest: Path, test_parent: Path) -> dict:
+    """Use Cargo's package cwd with a private fixture environment and capture the actual exit."""
     try:
         binary_before = binary_sha256(executable)
     except OSError as error:
         raise Failure(f"test executable unavailable; RUN DID NOT HAPPEN: {executable}") from error
     before = free_bytes(REPO)
-    proc = run([executable, "--test-threads=1", "--nocapture"], REPO, timeout)
-    counts = parse_test_counts(proc.stdout)
+    command = [executable, "--test-threads=1", "--nocapture"]
+    with tempfile.TemporaryDirectory(prefix="forgeplan-rust-test-", dir=test_parent) as scratch:
+        env = isolated_test_env(Path(scratch))
+        env.update(CARGO_MANIFEST_DIR=str(manifest.parent), CARGO_MANIFEST_PATH=str(manifest))
+        proc = run(command, manifest.parent, timeout, env=env)
+    counts = _libtest_counts(proc.stdout)
     binary_after = binary_sha256(executable)
     return {
-        **command_evidence(proc, [executable, "--test-threads=1", "--nocapture"], REPO),
+        **command_evidence(proc, command, manifest.parent),
         "executable": executable, "counts": counts,
         "ran_nothing": counts["passed"] + counts["failed"] == 0,
         "free_before": before, "free_after": free_bytes(REPO),
@@ -897,7 +987,7 @@ def execute(executable: str, timeout: int) -> dict:
 
 
 def doctests(
-    manifest_dir: Path, target_directory: Path, profile: str, timeout: int
+    manifest_dir: Path, target_directory: Path, profile: str, timeout: int, *, test_parent: Path,
 ) -> dict:
     features = ",".join(workspace_features_for(profile))
     cmd = [
@@ -915,7 +1005,8 @@ def doctests(
     ]
     cmd.extend(["--", "--test-threads=1"])
     before = free_bytes(REPO)
-    proc = run(cmd, manifest_dir, timeout)
+    with tempfile.TemporaryDirectory(prefix="forgeplan-doctest-", dir=test_parent) as scratch:
+        proc = run(cmd, manifest_dir, timeout, env=isolated_test_env(Path(scratch)))
     counts = parse_test_counts(proc.stdout)
     ran_nothing = counts["passed"] == 0 and counts["failed"] == 0
     return {
@@ -946,8 +1037,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--patch", type=Path, help="owned/integrated patch to fingerprint")
     parser.add_argument("--profile", default="no-semantic", choices=["no-semantic", "semantic", "all"])
     parser.add_argument("--out", required=True, help="directory for result.json and logs")
-    parser.add_argument("--model-cache", default=str(Path.home() / ".forgeplan" / "models"))
+    parser.add_argument("--model-cache", default=str(Path.home() / ".forgeplan" / "models"),
+                        help="prewarmed cache for the profile that requires the real model")
     parser.add_argument("--target-dir", default=None)
+    parser.add_argument("--test-scratch", help="parent for disposable fixture HOME/TMP outside the checkout")
     parser.add_argument("--timeout", type=int, default=3300, help="per-command wall clock bound")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
@@ -964,6 +1057,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run and out_dir.exists() and any(out_dir.iterdir()):
         raise Failure("output directory must be new or empty; preserving previous receipts")
     started = time.time()
+    if args.model_cache:
+        # Explicit, never guessed from a platform path: the model cache is
+        # per-machine and a silent miss turns every semantic case into a
+        # misleading "unavailable".
+        os.environ["FORGEPLAN_MODEL_CACHE"] = str(Path(args.model_cache).expanduser())
     if not args.dry_run:
         _ACTIVE_REPORT_PATH = out_dir / "result.json"
         _ACTIVE_REPORT = {
@@ -972,17 +1070,12 @@ def main(argv: list[str] | None = None) -> int:
             "phase": args.phase,
             "profile": args.profile,
             "worktree": str(REPO),
+            "checkpoint_environment": checkpoint_environment(test_scratch_parent(args.test_scratch)),
             "runs": [],
             "failures": [],
             "result": "RUNNING",
         }
         save_report(_ACTIVE_REPORT, _ACTIVE_REPORT_PATH)
-
-    if args.model_cache:
-        # Explicit, never guessed from a platform path: the model cache is
-        # per-machine and a silent miss turns every semantic case into a
-        # misleading "unavailable".
-        os.environ["FORGEPLAN_MODEL_CACHE"] = str(Path(args.model_cache).expanduser())
 
     free_start = free_bytes(REPO)
     if not args.dry_run and free_start < REQUIRED_MIN_FREE_BYTES:
@@ -993,6 +1086,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     metadata = cargo_metadata(REPO)
+    manifests = {package["name"]: Path(package["manifest_path"]) for package in metadata["packages"]}
     all_groups, compile_only = workspace_groups(metadata) if args.suite == "workspace" else ([], [])
     _METADATA_SOURCE_PATHS = {
         Path(target["src_path"]).absolute()
@@ -1061,6 +1155,9 @@ def main(argv: list[str] | None = None) -> int:
         report["declared_test_targets"] = sorted(declared)
         log(json.dumps(report["declared_test_targets"], indent=2))
         return 0
+
+    test_parent = test_scratch_parent(args.test_scratch)
+    report["test_scratch_parent"] = str(test_parent)
 
     if args.suite == "workspace":
         for requested in requested_phases:
@@ -1195,7 +1292,8 @@ def main(argv: list[str] | None = None) -> int:
                 report["runs"].append(group_result)
                 save_report(report, _ACTIVE_REPORT_PATH)
                 for executable in executables:
-                    result = execute(executable, args.timeout)
+                    result = execute(executable, args.timeout, manifest=manifests[group["package"]],
+                                     test_parent=test_parent)
                     group_result["executables"].append(result)
                     log(
                         f"   {Path(executable).name}: exit={result['exit']} "
@@ -1244,10 +1342,11 @@ def main(argv: list[str] | None = None) -> int:
                             or result["source_changed"] or result["binary_changed"]
                             for result in group_result["executables"]
                         ) else "PASS"
+                save_report(report, _ACTIVE_REPORT_PATH)
             # The group was checkpointed before execution so partial results survive.
 
             log(f"== {phase} / {profile} — doctests")
-            doc = doctests(REPO, target, profile, args.timeout)
+            doc = doctests(REPO, target, profile, args.timeout, test_parent=test_parent)
             if doc["exit"] != 0 or doc["counts"]["failed"] or doc["timed_out"] or doc.get("disk_stopped"):
                 report["failures"].append(f"{phase}/{profile}: doctests exited {doc['exit']}")
             if doc["ran_nothing"]:

@@ -405,12 +405,12 @@ mod tests {
         // The reverse path: the document enters the constellation *through*
         // the adapter — the only way a document gets in.
         adapter
-            .write_bytes("ext/prd-042.md", doc.clone().into_bytes())
+            .write_bytes("prds/PRD-042.md", doc.clone().into_bytes())
             .unwrap();
 
         let scope = AdapterScope::open(&adapter);
         let identity = scope
-            .canonical_identity("ext/prd-042.md")
+            .canonical_identity("prds/PRD-042.md")
             .expect("a document created through the adapter must read as canonical");
 
         // The twin test: the same bytes on disk, parsed by the same shared
@@ -438,7 +438,7 @@ mod tests {
         // A second write to an existing path is refused whatever the bytes —
         // identical or not; a pin never moves.
         let err = adapter
-            .write_bytes("prds/PRD-042.md", doc.into_bytes())
+            .write_bytes("prds/PRD-042.md", b"different replacement bytes".to_vec())
             .unwrap_err();
         assert_eq!(
             err,
@@ -447,6 +447,21 @@ mod tests {
             }
         );
         assert_eq!(adapter.documents.len(), 1, "the pin survived the refusal");
+        let reopened = AdapterScope::open(&adapter);
+        assert_eq!(reopened.source_id(), "ext-4");
+        assert_eq!(
+            reopened.pinned_bytes("prds/PRD-042.md").unwrap(),
+            doc.as_bytes()
+        );
+        let identity = reopened.canonical_identity("prds/PRD-042.md").unwrap();
+        assert_eq!(identity.canonical_key, SLUG);
+        assert_eq!(identity.display_id, "PRD-042");
+        assert_eq!(
+            crate::artifact::identity_repair::sha256_hex(
+                &reopened.pinned_bytes("prds/PRD-042.md").unwrap()
+            ),
+            crate::artifact::identity_repair::sha256_hex(doc.as_bytes())
+        );
     }
 
     #[test]

@@ -4,11 +4,9 @@ use forgeplan_core::hints::{self, Hint};
 use crate::commands::common;
 
 pub async fn run(json: bool) -> anyhow::Result<()> {
-    let (_, source, _read_guard) = common::open_read_source().await?;
-    let stale_records = match &source {
-        common::ReadSource::Legacy(store) => store.find_stale(&_read_guard).await?,
-        common::ReadSource::Captured(read) => read.find_stale(),
-    };
+    let (_, source, _read_guard) = common::open_read_source(&[]).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let stale_records = read.find_stale();
 
     if stale_records.is_empty() {
         // PRD-071: empty stale list is terminal — no action to take.
@@ -17,7 +15,7 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
                 "stale": [],
                 "_next_action": null,
             });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            crate::json_envelope::emit_result(&payload)?;
         } else {
             println!("No stale artifacts found. All valid_until dates are current.");
             println!("Done.");
@@ -53,7 +51,7 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
             "stale": data,
             "_next_action": hints::primary_action(&next_hints),
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

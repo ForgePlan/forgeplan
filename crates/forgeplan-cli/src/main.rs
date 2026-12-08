@@ -27,6 +27,9 @@ fn load_workspace_env() {
 )]
 #[command(version, propagate_version = true)]
 struct Cli {
+    /// Select the machine-output wire version.
+    #[arg(long, global = true, value_name = "VERSION")]
+    json_version: Option<std::ffi::OsString>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -51,6 +54,12 @@ enum Commands {
         /// Cap result set (most recent N). 1..=5000, default 500.
         #[arg(long, default_value_t = 500)]
         limit: u32,
+        /// Query the journal for a named constellation instead of a project.
+        #[arg(long, conflicts_with = "server")]
+        constellation: Option<String>,
+        /// Query the server-wide journal.
+        #[arg(long, conflicts_with = "constellation")]
+        server: bool,
         /// Output as JSON for machine consumption
         #[arg(long)]
         json: bool,
@@ -62,6 +71,12 @@ enum Commands {
         /// Time window in hours (1..=720, default 24)
         #[arg(long, default_value_t = 24)]
         since_hours: u32,
+        /// Query the journal for a named constellation instead of a project.
+        #[arg(long, conflicts_with = "server")]
+        constellation: Option<String>,
+        /// Query the server-wide journal.
+        #[arg(long, conflicts_with = "constellation")]
+        server: bool,
         /// Output as JSON for machine consumption
         #[arg(long)]
         json: bool,
@@ -572,6 +587,9 @@ enum Commands {
     ///
     /// Idempotent, and neither step is required for ForgePlan to work.
     Setup {
+        /// Explicitly authorize semantic access for this workspace and prepare its configured model.
+        #[arg(long, conflicts_with_all = ["skip_model", "skip_alias", "skip_hooks"])]
+        semantic: bool,
         /// Skip the embedding-model download.
         #[arg(long)]
         skip_model: bool,
@@ -895,6 +913,9 @@ enum Commands {
         #[arg(long, conflicts_with_all = ["embed_profile", "list", "generations"],
                value_name = "KEEP")]
         gc: Option<usize>,
+        /// Explicitly repair invalid or quarantined vectors.
+        #[arg(long, conflicts_with_all = ["embed_profile", "list", "generations", "gc"])]
+        repair_vectors: bool,
     },
     /// Generate embeddings for all artifacts (semantic search)
     Embed,
@@ -1213,16 +1234,456 @@ enum FpfCommands {
     },
 }
 
+#[derive(Default)]
+struct MachineSelectors {
+    version: Option<std::ffi::OsString>,
+    json: bool,
+    native_json: bool,
+    invalid_version: bool,
+}
+
+// Use clap's option declarations to avoid interpreting option values as flags.
+fn machine_selectors(args: &[std::ffi::OsString], root: &clap::Command) -> MachineSelectors {
+    let mut command = root;
+    let mut result = MachineSelectors::default();
+    let mut args = args.iter().skip(1).peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let Some(text) = arg.to_str() else { continue };
+        if text == "--json-version" || text.starts_with("--json-version=") {
+            if result.version.is_some() || result.invalid_version {
+                result.invalid_version = true;
+            }
+            let value = if let Some((_, value)) = text.split_once('=') {
+                Some(std::ffi::OsString::from(value))
+            } else if args
+                .peek()
+                .is_some_and(|next| !next.to_string_lossy().starts_with('-'))
+            {
+                args.next().cloned()
+            } else {
+                None
+            };
+            match value {
+                Some(value) if result.version.is_none() && !result.invalid_version => {
+                    result.version = Some(value)
+                }
+                _ => result.invalid_version = true,
+            }
+            continue;
+        }
+        if text == "--json" || text.starts_with("--json=") {
+            result.json = true;
+            continue;
+        }
+        if let Some(name) = text.strip_prefix("--") {
+            let (name, attached) = name
+                .split_once('=')
+                .map_or((name, None), |(name, value)| (name, Some(value)));
+            if command.get_name() == "release-notes" && name == "output" {
+                result.native_json = attached.map_or_else(
+                    || args.peek().is_some_and(|value| value.as_os_str() == "json"),
+                    |value| value == "json",
+                );
+            }
+            if attached.is_none()
+                && let Some(option) = command.get_arguments().find(|option| {
+                    option.get_long() == Some(name) && option.get_action().takes_values()
+                })
+                && args.peek().is_some_and(|next| {
+                    next.as_os_str() != "--"
+                        && (option.is_allow_hyphen_values_set()
+                            || !next.to_string_lossy().starts_with('-'))
+                })
+            {
+                args.next();
+            }
+            continue;
+        }
+        if let Some(short) = text.strip_prefix('-') {
+            for (offset, flag) in short.char_indices() {
+                if let Some(option) = command.get_arguments().find(|option| {
+                    option.get_short() == Some(flag) && option.get_action().takes_values()
+                }) {
+                    if offset + flag.len_utf8() == short.len()
+                        && args.peek().is_some_and(|next| {
+                            next.as_os_str() != "--"
+                                && (option.is_allow_hyphen_values_set()
+                                    || !next.to_string_lossy().starts_with('-'))
+                        })
+                    {
+                        args.next();
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some(next) = command.find_subcommand(text) {
+            command = next;
+        }
+    }
+    result
+}
+
+fn emit_machine_error(version: forgeplan::json_envelope::JsonVersion, code: &str, message: &str) {
+    let legacy = serde_json::json!({"ok": false, "error": format!("{code}: {message}")});
+    if let Err(error) = forgeplan::json_envelope::emit_failure_version(
+        version,
+        &legacy,
+        code,
+        message,
+        &serde_json::Map::new(),
+    ) {
+        eprintln!("Error emitting machine response: {error}");
+    }
+    eprintln!("Error: {code}: {message}");
+}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    match run().await {
+    #[cfg(feature = "semantic-search")]
+    match forgeplan_core::embed::run_internal_model_worker_if_requested() {
+        Ok(true) => return std::process::ExitCode::SUCCESS,
+        Ok(false) => {}
+        Err(_) => {
+            eprintln!("Error: internal model worker failed");
+            return std::process::ExitCode::from(1);
+        }
+    }
+    use clap::{CommandFactory, FromArgMatches};
+    use forgeplan::json_envelope::{JsonVersion, select_version};
+
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let declarations = Cli::command();
+    let selectors = machine_selectors(&args, &declarations);
+    let parsed = declarations.clone().try_get_matches_from(&args);
+    if let Err(error) = &parsed
+        && !error.use_stderr()
+    {
+        let code = error.exit_code();
+        if let Err(print_error) = error.print() {
+            eprintln!("Error writing clap diagnostic: {print_error}");
+        }
+        return std::process::ExitCode::from(code as u8);
+    }
+    let environment = std::env::var_os("FORGEPLAN_JSON");
+    let selected = if selectors.invalid_version {
+        Err("missing or repeated JSON version")
+    } else {
+        select_version(
+            selectors.version.as_deref(),
+            selectors.json || selectors.native_json,
+            environment.as_deref(),
+        )
+    };
+    let selected = match selected {
+        Ok(selected) => selected,
+        Err(message) => {
+            emit_machine_error(JsonVersion::V1, "invalid_json_selection", message);
+            return std::process::ExitCode::from(2);
+        }
+    };
+    let matches = match parsed {
+        Ok(matches) => matches,
+        Err(error) => {
+            if let Some(version) = selected {
+                let message = if version == JsonVersion::V2 {
+                    "invalid command arguments".to_string()
+                } else {
+                    error.to_string()
+                };
+                emit_machine_error(version, "invalid_arguments", &message);
+            }
+            let code = error.exit_code();
+            if selected != Some(JsonVersion::V2)
+                && let Err(print_error) = error.print()
+            {
+                eprintln!("Error writing clap diagnostic: {print_error}");
+            }
+            return std::process::ExitCode::from(code as u8);
+        }
+    };
+    let mut declaration = &declarations;
+    let mut leaf = &matches;
+    while let Some((name, child)) = leaf.subcommand() {
+        if let Some(next) = declaration.find_subcommand(name) {
+            declaration = next;
+        }
+        leaf = child;
+    }
+    // `release-notes --output json` already selects its v1 formatter.
+    // Do not inject an undeclared `--json` flag or opt it into v2.
+    let native_v1 = selectors.native_json && selected == Some(JsonVersion::V1);
+    let needs_injection = selected.is_some() && !selectors.json && !native_v1;
+    if let Some(version) = selected {
+        if !native_v1
+            && !declaration
+                .get_arguments()
+                .any(|arg| arg.get_long() == Some("json"))
+        {
+            emit_machine_error(
+                version,
+                "unsupported_json_operation",
+                "this command does not declare machine output",
+            );
+            return std::process::ExitCode::from(2);
+        }
+        if needs_injection {
+            let at = args
+                .iter()
+                .position(|arg| arg == "--")
+                .unwrap_or(args.len());
+            args.insert(at, "--json".into());
+        }
+    }
+    let decoded = if needs_injection {
+        Cli::try_parse_from(args)
+    } else {
+        Cli::from_arg_matches(&matches)
+    };
+    let cli = match decoded {
+        Ok(cli) => cli,
+        Err(error) => {
+            if let Some(version) = selected {
+                let message = if version == JsonVersion::V2 {
+                    "invalid command arguments".to_string()
+                } else {
+                    error.to_string()
+                };
+                emit_machine_error(version, "invalid_arguments", &message);
+            } else if let Err(print_error) = error.print() {
+                eprintln!("Error writing clap diagnostic: {print_error}");
+            }
+            return std::process::ExitCode::from(2);
+        }
+    };
+    let _ = &cli.json_version;
+    if matches!(
+        &cli.command,
+        Commands::Session { reset: true, .. } | Commands::Coverage { backfill: true, .. }
+    ) && let Some(version) = selected
+    {
+        emit_machine_error(
+            version,
+            "unsupported_json_operation",
+            "machine output is not supported for this operation",
+        );
+        return std::process::ExitCode::from(2);
+    }
+    if selected == Some(JsonVersion::V2)
+        && !(matches!(
+            matches.subcommand_name(),
+            Some(
+                "activity"
+                    | "activity-stats"
+                    | "claims"
+                    | "plugins"
+                    | "migrate-dry-run"
+                    | "migrate-secrets"
+                    | "restore"
+                    | "undo-last"
+                    | "playbook"
+                    | "ci-assign-id"
+                    | "coverage"
+                    | "session"
+                    | "reason"
+                    | "log"
+                    | "score"
+                    | "ingest"
+                    | "reconcile-ids"
+                    | "anomalies"
+                    | "search"
+                    | "get"
+                    | "dispatch"
+                    | "blindspots"
+                    | "blocked"
+                    | "claim"
+                    | "context"
+                    | "contradictions"
+                    | "decay"
+                    | "drift"
+                    | "estimate"
+                    | "export"
+                    | "fgr"
+                    | "gaps"
+                    | "graph"
+                    | "health"
+                    | "journal"
+                    | "list"
+                    | "order"
+                    | "orphans"
+                    | "phase"
+                    | "phase-advance"
+                    | "progress"
+                    | "recall"
+                    | "release"
+                    | "stale"
+                    | "status"
+                    | "tree"
+                    | "validate"
+            )
+        ) || matches!(
+            &cli.command,
+            Commands::Fpf(FpfCommands::Rules { .. } | FpfCommands::Check { .. })
+        ) || matches.subcommand_name() == Some("constellation")
+            && matches!(
+                matches
+                    .subcommand()
+                    .and_then(|(_, child)| child.subcommand_name()),
+                Some("get" | "search" | "graph" | "impact" | "pack")
+            ))
+    {
+        emit_machine_error(
+            JsonVersion::V2,
+            "unsupported_json_operation",
+            "this command has not yet adopted version 2 output",
+        );
+        return std::process::ExitCode::from(2);
+    }
+    if forgeplan::json_envelope::set_selected_version(selected).is_err() {
+        eprintln!("Error: machine-output selection was already initialized");
+        return std::process::ExitCode::from(1);
+    }
+    match run(cli).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            // SPEC-013 "JSON envelope on error path": when the invocation
-            // carried `--json`, stdout must stay parseable — the error goes
-            // out as `{ok:false,error:...}` there and as prose on stderr.
-            // Without the flag the original stderr-only behavior is kept.
-            forgeplan::json_envelope::report_error(&error);
+            if matches!(
+                error.downcast_ref::<forgeplan::json_envelope::EmissionError>(),
+                Some(forgeplan::json_envelope::EmissionError::Publish(_))
+            ) {
+                eprintln!("Error: {error:#}");
+                return std::process::ExitCode::from(1);
+            }
+            match selected {
+                Some(JsonVersion::V2) => {
+                    if let Some(failure) =
+                        forgeplan::commands::common::resolution_failure_details(&error)
+                    {
+                        let candidates: Vec<_> = failure
+                            .candidates
+                            .iter()
+                            .map(|candidate| {
+                                serde_json::json!({
+                                    "canonical_key": candidate.canonical_key,
+                                    "display_id": candidate.display_id,
+                                    "title": candidate.title,
+                                    "relative_path": candidate.relative_path.to_string_lossy(),
+                                })
+                            })
+                            .collect();
+                        let details = serde_json::Map::from_iter([
+                            ("input".into(), serde_json::json!(failure.input)),
+                            ("candidates".into(), serde_json::json!(candidates)),
+                        ]);
+                        let legacy =
+                            serde_json::json!({"ok": false, "error": "artifact resolution failed"});
+                        if let Err(emission) = forgeplan::json_envelope::emit_failure(
+                            &legacy,
+                            failure.code,
+                            "artifact resolution failed",
+                            &details,
+                        ) {
+                            eprintln!("Error emitting machine response: {emission}");
+                        }
+                    } else if let Some(unavailable) =
+                        error.downcast_ref::<forgeplan::commands::search::SemanticUnavailable>()
+                    {
+                        let details = match unavailable {
+                            forgeplan::commands::search::SemanticUnavailable::FeatureDisabled => {
+                                serde_json::Map::new()
+                            }
+                            forgeplan::commands::search::SemanticUnavailable::NoEligibleRows {
+                                eligible_rows,
+                                expected_rows,
+                            } => serde_json::Map::from_iter([
+                                ("eligible_rows".into(), serde_json::json!(eligible_rows)),
+                                ("expected_rows".into(), serde_json::json!(expected_rows)),
+                            ]),
+                        };
+                        let legacy = serde_json::json!({"ok": false, "error": "semantic results unavailable"});
+                        if let Err(emission) = forgeplan::json_envelope::emit_failure(
+                            &legacy,
+                            "semantic_unavailable",
+                            &unavailable.to_string(),
+                            &details,
+                        ) {
+                            eprintln!("Error emitting machine response: {emission}");
+                        }
+                    } else if let Some((code, details)) = matches
+                        .subcommand()
+                        .filter(|(name, _)| *name == "constellation")
+                        .and_then(|(_, child)| child.subcommand_name())
+                        .and_then(|leaf| {
+                            forgeplan::commands::constellation::json_v2_failure(&error, leaf)
+                        })
+                    {
+                        let legacy = serde_json::json!({"ok": false, "error": "command failed"});
+                        if let Err(emission) = forgeplan::json_envelope::emit_failure(
+                            &legacy,
+                            code,
+                            "command failed",
+                            details,
+                        ) {
+                            eprintln!("Error emitting machine response: {emission}");
+                        }
+                    } else {
+                        let code = if error
+                            .downcast_ref::<forgeplan::json_envelope::EmissionError>()
+                            .is_some()
+                        {
+                            "internal"
+                        } else {
+                            match matches.subcommand_name() {
+                                Some("activity" | "activity-stats") => "activity_io_error",
+                                Some("list" | "claims" | "status" | "graph" | "stale") => {
+                                    "read_failed"
+                                }
+                                Some("decay") => "scoring_failed",
+                                Some(
+                                    "progress" | "validate" | "score" | "context" | "get"
+                                    | "reason",
+                                ) => "source_or_resolution_error",
+                                Some("estimate") => "estimate_failed",
+                                Some("claim") => "claim_failed",
+                                Some("search") => "search_failed",
+                                Some("restore" | "undo-last") => "restore_failed",
+                                _ => "internal",
+                            }
+                        };
+                        emit_machine_error(JsonVersion::V2, code, "command failed");
+                    }
+                }
+                Some(JsonVersion::V1) => {
+                    let (legacy, code, message) = if let Some(unavailable) =
+                        error.downcast_ref::<forgeplan::commands::search::SemanticUnavailable>()
+                    {
+                        (
+                            serde_json::json!({"ok": false, "error": format!("semantic_unavailable: {unavailable}")}),
+                            "semantic_unavailable",
+                            "semantic results unavailable",
+                        )
+                    } else {
+                        (
+                            serde_json::json!({"ok": false, "error": format!("{error:#}")}),
+                            "internal",
+                            "command failed",
+                        )
+                    };
+                    if let Err(emission) = forgeplan::json_envelope::emit_failure(
+                        &legacy,
+                        code,
+                        message,
+                        &serde_json::Map::new(),
+                    ) {
+                        eprintln!("Error emitting machine response: {emission}");
+                    }
+                    eprintln!("Error: {error:#}");
+                }
+                None => eprintln!("Error: {error:#}"),
+            }
             std::process::ExitCode::from(
                 forgeplan::commands::common::resolution_exit_code(&error).unwrap_or(1),
             )
@@ -1230,14 +1691,12 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-async fn run() -> anyhow::Result<()> {
+async fn run(cli: Cli) -> anyhow::Result<()> {
     // Load .env from workspace first (.forgeplan/.env via walk-up from cwd),
     // then fall back to cwd .env. Neither call overrides shell env vars —
     // precedence: shell env > workspace .env > cwd .env.
     load_workspace_env();
     dotenvy::dotenv().ok();
-
-    let cli = Cli::parse();
 
     match cli.command {
         Commands::Activity {
@@ -1245,13 +1704,28 @@ async fn run() -> anyhow::Result<()> {
             tool,
             status,
             limit,
+            constellation,
+            server,
             json,
         } => {
-            commands::activity::run(since_hours, tool.as_deref(), status.as_deref(), limit, json)
-                .await
+            commands::activity::run(
+                since_hours,
+                tool.as_deref(),
+                status.as_deref(),
+                limit,
+                json,
+                constellation.as_deref(),
+                server,
+            )
+            .await
         }
-        Commands::ActivityStats { since_hours, json } => {
-            commands::activity_stats::run(since_hours, json).await
+        Commands::ActivityStats {
+            since_hours,
+            json,
+            constellation,
+            server,
+        } => {
+            commands::activity_stats::run(since_hours, json, constellation.as_deref(), server).await
         }
         Commands::Restore { id, json } => commands::restore::run(&id, json).await,
         Commands::UndoLast { within_hours, json } => {
@@ -1375,10 +1849,10 @@ async fn run() -> anyhow::Result<()> {
         Commands::Session { reset, json } => {
             if reset {
                 commands::session::run_reset();
+                Ok(())
             } else {
-                commands::session::run_status(json);
+                commands::session::run_status(json)
             }
-            Ok(())
         }
         Commands::Progress { id, json } => commands::progress::run(id.as_deref(), json).await,
         Commands::Claim {
@@ -1507,10 +1981,24 @@ async fn run() -> anyhow::Result<()> {
         Commands::Reopen { id, reason } => commands::reopen::run(&id, &reason).await,
         Commands::SetupSkill => commands::setup_skill::run().await,
         Commands::Setup {
+            semantic,
             skip_model,
             skip_alias,
             skip_hooks,
-        } => commands::setup::run(skip_model, skip_alias, skip_hooks).await,
+        } => {
+            if semantic {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+                let workspace = commands::common::find_workspace_path()?;
+                let home = dirs::home_dir()
+                    .filter(|path| path.is_dir())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Cannot determine an existing home directory")
+                    })?;
+                commands::setup::run_semantic_setup(&workspace, &home, deadline).await
+            } else {
+                commands::setup::run(skip_model, skip_alias, skip_hooks).await
+            }
+        }
         Commands::Fpf(sub) => match sub {
             FpfCommands::Dashboard => commands::fpf::run_dashboard().await,
             FpfCommands::Ingest { path } => commands::fpf::run_ingest(path.as_deref()).await,
@@ -1612,8 +2100,11 @@ async fn run() -> anyhow::Result<()> {
             offset,
             generations,
             gc,
+            repair_vectors,
         } => {
-            if list {
+            if repair_vectors {
+                commands::index::repair_vectors(deadline_secs).await
+            } else if list {
                 commands::index::list(offset).await
             } else if generations {
                 commands::index::generations()
@@ -1728,5 +2219,53 @@ async fn run() -> anyhow::Result<()> {
             PluginsAction::Doctor { json } => commands::plugins::run_doctor(json).await,
             PluginsAction::Info { name, json } => commands::plugins::run_info(&name, json).await,
         },
+    }
+}
+
+#[cfg(test)]
+mod machine_selector_tests {
+    use super::*;
+    use clap::{Arg, Command};
+
+    #[test]
+    fn options_consuming_values_and_literal_terminator_hide_selectors() {
+        // The scanner only needs option metadata; the real CLI declarations
+        // are exercised in cli_machine_output_contract as a subprocess.
+        let declarations = Command::new("forgeplan")
+            .subcommand(Command::new("list").arg(Arg::new("tag").long("tag")));
+        let args = [
+            "forgeplan",
+            "list",
+            "--tag=--json",
+            "--",
+            "--json-version=2",
+        ]
+        .map(std::ffi::OsString::from);
+        let selected = machine_selectors(&args, &declarations);
+        assert!(!selected.json);
+        assert!(selected.version.is_none());
+        assert!(!selected.invalid_version);
+        let args = ["forgeplan", "list", "--tag", "--", "--json"].map(std::ffi::OsString::from);
+        let selected = machine_selectors(&args, &declarations);
+        assert!(!selected.json);
+        let args = ["forgeplan", "list", "--tag", "--json"].map(std::ffi::OsString::from);
+        assert!(machine_selectors(&args, &declarations).json);
+    }
+
+    #[test]
+    fn duplicate_and_missing_version_are_invalid() {
+        let declarations = Command::new("forgeplan").subcommand(Command::new("session"));
+        for args in [
+            vec!["forgeplan", "session", "--json-version"],
+            vec![
+                "forgeplan",
+                "session",
+                "--json-version=1",
+                "--json-version=1",
+            ],
+        ] {
+            let args: Vec<_> = args.into_iter().map(std::ffi::OsString::from).collect();
+            assert!(machine_selectors(&args, &declarations).invalid_version);
+        }
     }
 }

@@ -137,6 +137,48 @@ const EXIT_NO_CANDIDATES: i32 = 2;
 const EXIT_CONFIG_ERROR: i32 = 3;
 const EXIT_INVARIANT_VIOLATION: i32 = 4;
 
+#[derive(Debug)]
+struct AssignmentInvariantViolation(String);
+
+impl std::fmt::Display for AssignmentInvariantViolation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AssignmentInvariantViolation {}
+
+#[derive(Debug)]
+struct AssignmentApplyFailure {
+    source: anyhow::Error,
+    completed: Vec<Assignment>,
+    current_slug: Option<String>,
+    frontmatter_state: &'static str,
+    rename_state: &'static str,
+}
+
+impl std::fmt::Display for AssignmentApplyFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#}", self.source)
+    }
+}
+
+impl std::error::Error for AssignmentApplyFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+fn emit_ci_error(
+    message: &str,
+    code: &str,
+    details: serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let legacy = serde_json::json!({"ok": false, "error": message});
+    crate::json_envelope::emit_failure(&legacy, code, message, &details)?;
+    Ok(())
+}
+
 /// JSON output schema version (CD-3).
 const JSON_SCHEMA_VERSION: u32 = 1;
 
@@ -234,10 +276,30 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
     // PROB-060 Phase 0b SEC-1 [CWE-88]: validate refs early, before any
     // process spawn. Failures map to CD-1 exit code 3 (config/git error).
     if let Err(e) = validate_git_ref(&args.base) {
+        if args.json {
+            emit_ci_error(
+                &format!("invalid --base ref: {e}"),
+                "invalid_git_ref",
+                serde_json::Map::from_iter([
+                    ("ref_kind".into(), "base".into()),
+                    ("ref_value".into(), args.base.clone().into()),
+                ]),
+            )?;
+        }
         eprintln!("ci-assign-id: invalid --base ref: {e}");
         return Ok(EXIT_CONFIG_ERROR);
     }
     if let Err(e) = validate_git_ref(&args.head) {
+        if args.json {
+            emit_ci_error(
+                &format!("invalid --head ref: {e}"),
+                "invalid_git_ref",
+                serde_json::Map::from_iter([
+                    ("ref_kind".into(), "head".into()),
+                    ("ref_value".into(), args.head.clone().into()),
+                ]),
+            )?;
+        }
         eprintln!("ci-assign-id: invalid --head ref: {e}");
         return Ok(EXIT_CONFIG_ERROR);
     }
@@ -273,10 +335,7 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
             commit_message_suggested: String::new(),
         };
         if args.json {
-            println!(
-                "{}",
-                render_json_summary(&output).context("render JSON summary")?
-            );
+            crate::json_envelope::emit_result(&output)?;
         } else {
             eprintln!(
                 "ci-assign-id: no candidate artifacts found in {}",
@@ -291,7 +350,14 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
     // CRIT-2 Layer B: catch invariant violations and return EXIT_INVARIANT_VIOLATION
     let plan = match compute_assignment_plan(&workspace, &args.base, &candidates) {
         Ok(p) => p,
-        Err(e) if e.to_string().contains("CRIT-2 invariant violation") => {
+        Err(e) if e.downcast_ref::<AssignmentInvariantViolation>().is_some() => {
+            if args.json {
+                emit_ci_error(
+                    &e.to_string(),
+                    "invariant_violation",
+                    serde_json::Map::new(),
+                )?;
+            }
             eprintln!("{}", e);
             return Ok(EXIT_INVARIANT_VIOLATION);
         }
@@ -312,15 +378,35 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
     } else {
         None
     };
-    let (assignments, collisions) = apply_plan(&workspace, &plan, args.dry_run).map_err(|error| {
-        if args.dry_run {
-            error.context("applying assignment plan")
-        } else {
-            error.context(
-                "applying assignment plan failed; canonical files may be partially committed, semantic backlog may be pending",
-            )
+    let (assignments, collisions) = match apply_plan(&workspace, &plan, args.dry_run) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if args.json
+                && crate::json_envelope::selected_version()
+                    == Some(crate::json_envelope::JsonVersion::V2)
+                && let Some(failure) = error.downcast_ref::<AssignmentApplyFailure>()
+            {
+                let serde_json::Value::Object(details) = serde_json::json!({
+                    "stage": "apply_plan",
+                    "completed": failure.completed,
+                    "current_slug": failure.current_slug,
+                    "frontmatter_state": failure.frontmatter_state,
+                    "rename_state": failure.rename_state,
+                }) else {
+                    unreachable!()
+                };
+                let message = "applying assignment plan failed";
+                emit_ci_error(message, "internal", details)?;
+                eprintln!("ci-assign-id: {message}");
+                return Ok(1);
+            }
+            return Err(error.context(if args.dry_run {
+                "applying assignment plan"
+            } else {
+                "applying assignment plan failed; canonical files may be partially committed, semantic backlog may be pending"
+            }));
         }
-    })?;
+    };
 
     drop(guard);
     if !args.dry_run
@@ -332,8 +418,27 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
         })
         && forgeplan_dir.join("config.yaml").exists()
         && !crate::commands::common::index_migrated(&forgeplan_dir)
+        && let Err(error) =
+            crate::commands::common::drain_legacy_semantic_after_mutation(&forgeplan_dir).await
     {
-        crate::commands::common::drain_legacy_semantic_after_mutation(&forgeplan_dir).await?;
+        if args.json
+            && crate::json_envelope::selected_version()
+                == Some(crate::json_envelope::JsonVersion::V2)
+        {
+            let serde_json::Value::Object(details) = serde_json::json!({
+                "stage": "semantic_drain",
+                "completed": assignments,
+                "collisions": collisions,
+                "drain_state": "failed",
+            }) else {
+                unreachable!()
+            };
+            let message = "semantic drain failed after assignments";
+            emit_ci_error(message, "internal", details)?;
+            eprintln!("ci-assign-id: {message}");
+            return Ok(1);
+        }
+        return Err(error);
     }
 
     // 4. Build output.
@@ -378,7 +483,7 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
     };
 
     if args.json {
-        println!("{}", render_json_summary(&output).context("render JSON")?);
+        crate::json_envelope::emit_result(&output)?;
     } else {
         for c in &collisions {
             eprintln!(
@@ -748,12 +853,13 @@ pub fn compute_assignment_plan_with_bases(
                     base_ref,
                     existing
                 );
-                anyhow::bail!(
+                return Err(AssignmentInvariantViolation(format!(
                     "CRIT-2 invariant violation: pre-set assigned_number on new artifact '{}' \
                      (file: {})",
                     c.slug,
                     redact_path(workspace, &c.path)
-                );
+                ))
+                .into());
             }
         }
     }
@@ -949,6 +1055,9 @@ pub fn apply_plan(
 ) -> Result<(Vec<Assignment>, Vec<Collision>)> {
     let mut assignments = Vec::new();
     let mut collisions = Vec::new();
+    let mut current_index = None;
+    let mut frontmatter_state = "not_attempted";
+    let mut rename_state = "not_attempted";
 
     // Canonicalize the workspace once. If canonicalize fails (e.g. the
     // workspace was deleted out from under us), we can still proceed for
@@ -960,84 +1069,219 @@ pub fn apply_plan(
     // the key rather than a file name guessed from the slug.
     let claims = frontmatter_claims(workspace);
 
-    for item in plan {
-        let kind_template_key = item.candidate.kind.template_key().to_string();
-        let mut current_path = item.candidate.path.clone();
-        let path_str = current_path.to_string_lossy().into_owned();
+    let result = (|| -> Result<()> {
+        for (index, item) in plan.iter().enumerate() {
+            current_index = Some(index);
+            frontmatter_state = "not_attempted";
+            rename_state = "not_attempted";
+            let kind_template_key = item.candidate.kind.template_key().to_string();
+            let mut current_path = item.candidate.path.clone();
+            let path_str = current_path.to_string_lossy().into_owned();
 
-        if let Some(suggested) = &item.collision {
-            let own = redact_path(workspace, &current_path);
-            let conflicting: Vec<&String> = claims
-                .get(&item.candidate.slug)
-                .map(|paths| paths.iter().filter(|path| **path != own).collect())
-                .unwrap_or_default();
-            let conflicts_with = if conflicting.is_empty() {
-                format!(
-                    ".forgeplan/{}/{}.md",
-                    item.candidate.kind.dir_name(),
-                    item.candidate.slug
-                )
-            } else {
-                conflicting
-                    .iter()
-                    .map(|path| path.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            collisions.push(Collision {
-                slug: item.candidate.slug.clone(),
-                kind: kind_template_key.clone(),
-                path: path_str.clone(),
-                conflicts_with_base_path: conflicts_with,
-                suggested_resolution: suggested.clone(),
-            });
-            // The collision is the planner's verdict: no number is
-            // assigned, and no file is renamed.
-            continue;
-        }
-
-        // Phase 2.2 [CD-4]: compute the desired post-assignment basename
-        // up front. Used both to decide whether a rename is needed and
-        // (in non-dry-run) to actually invoke `git mv` / `std::fs::rename`.
-        let target_basename = target_filename(
-            &item.candidate.kind,
-            &item.candidate.slug,
-            item.assigned_number,
-        );
-        let current_basename = current_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-        let needs_rename = current_basename != target_basename;
-
-        if item.already_assigned {
-            // Phase 2.2 recovery path: frontmatter is already correct,
-            // but a previous run may have crashed between rewrite and
-            // rename. If the basename still doesn't match the target,
-            // rename now (non-dry-run) and report `renamed`. Otherwise
-            // it's a true no-op.
-            let action = if !dry_run && needs_rename {
-                let target_path = match rename_target_path(
-                    workspace,
-                    canonical_workspace.as_deref(),
-                    &current_path,
-                    &target_basename,
-                )? {
-                    Some(p) => p,
-                    None => {
-                        // Idempotent: target already exists and is the
-                        // same file (e.g. cross-FS quirk). Treat as
-                        // already-renamed.
-                        current_path.clone()
-                    }
+            if let Some(suggested) = &item.collision {
+                let own = redact_path(workspace, &current_path);
+                let conflicting: Vec<&String> = claims
+                    .get(&item.candidate.slug)
+                    .map(|paths| paths.iter().filter(|path| **path != own).collect())
+                    .unwrap_or_default();
+                let conflicts_with = if conflicting.is_empty() {
+                    format!(
+                        ".forgeplan/{}/{}.md",
+                        item.candidate.kind.dir_name(),
+                        item.candidate.slug
+                    )
+                } else {
+                    conflicting
+                        .iter()
+                        .map(|path| path.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 };
-                rename_artifact_file(workspace, &current_path, &target_path)?;
-                current_path = target_path;
-                "renamed".to_string()
+                collisions.push(Collision {
+                    slug: item.candidate.slug.clone(),
+                    kind: kind_template_key.clone(),
+                    path: path_str.clone(),
+                    conflicts_with_base_path: conflicts_with,
+                    suggested_resolution: suggested.clone(),
+                });
+                // The collision is the planner's verdict: no number is
+                // assigned, and no file is renamed.
+                continue;
+            }
+
+            // Phase 2.2 [CD-4]: compute the desired post-assignment basename
+            // up front. Used both to decide whether a rename is needed and
+            // (in non-dry-run) to actually invoke `git mv` / `std::fs::rename`.
+            let target_basename = target_filename(
+                &item.candidate.kind,
+                &item.candidate.slug,
+                item.assigned_number,
+            );
+            let current_basename = current_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let needs_rename = current_basename != target_basename;
+
+            if item.already_assigned {
+                // Phase 2.2 recovery path: frontmatter is already correct,
+                // but a previous run may have crashed between rewrite and
+                // rename. If the basename still doesn't match the target,
+                // rename now (non-dry-run) and report `renamed`. Otherwise
+                // it's a true no-op.
+                let action = if !dry_run && needs_rename {
+                    let target_path = match rename_target_path(
+                        workspace,
+                        canonical_workspace.as_deref(),
+                        &current_path,
+                        &target_basename,
+                    )? {
+                        Some(p) => p,
+                        None => {
+                            // Idempotent: target already exists and is the
+                            // same file (e.g. cross-FS quirk). Treat as
+                            // already-renamed.
+                            current_path.clone()
+                        }
+                    };
+                    rename_state = "unknown";
+                    rename_artifact_file(workspace, &current_path, &target_path)?;
+                    rename_state = if current_path == target_path {
+                        "not_needed"
+                    } else {
+                        "committed"
+                    };
+                    current_path = target_path;
+                    "renamed".to_string()
+                } else {
+                    "skipped_already_assigned".to_string()
+                };
+                assignments.push(Assignment {
+                    slug: item.candidate.slug.clone(),
+                    kind: kind_template_key,
+                    path: current_path.to_string_lossy().into_owned(),
+                    predicted_number: item.candidate.predicted_number,
+                    assigned_number: item.assigned_number,
+                    max_in_base: item.max_in_base,
+                    action,
+                });
+                continue;
+            }
+
+            if !dry_run {
+                // [SEC-6 CWE-367] symlink check: refuse to follow symlinks.
+                // symlink_metadata never traverses, unlike metadata().
+                let lmeta = std::fs::symlink_metadata(&current_path).with_context(|| {
+                    format!(
+                        "ci-assign-id: stat {} (symlink check)",
+                        redact_path(workspace, &current_path)
+                    )
+                })?;
+                if lmeta.file_type().is_symlink() {
+                    anyhow::bail!(
+                        "ci-assign-id: refusing to follow symlink artifact {} [SEC-6]",
+                        redact_path(workspace, &current_path)
+                    );
+                }
+
+                // [SEC-6] path traversal: canonicalize the candidate and
+                // verify it stays under the canonicalized workspace.
+                if let Some(ws_canon) = canonical_workspace.as_ref() {
+                    let path_canon = std::fs::canonicalize(&current_path).with_context(|| {
+                        format!(
+                            "ci-assign-id: canonicalize {}",
+                            redact_path(workspace, &current_path)
+                        )
+                    })?;
+                    if !path_canon.starts_with(ws_canon) {
+                        anyhow::bail!(
+                            "ci-assign-id: path {} escapes workspace [SEC-6 invariant violation]",
+                            redact_path(workspace, &current_path)
+                        );
+                    }
+                }
+
+                let content = std::fs::read_to_string(&current_path).with_context(|| {
+                    format!(
+                        "ci-assign-id: read {} for assigned_number rewrite",
+                        redact_path(workspace, &current_path)
+                    )
+                })?;
+                let new_content = set_assigned_number(&content, item.assigned_number)
+                    .with_context(|| {
+                        format!(
+                            "ci-assign-id: set_assigned_number on {} to {}",
+                            redact_path(workspace, &current_path),
+                            item.assigned_number
+                        )
+                    })?;
+
+                // [Round 3 Sec FINDING-12] Atomic publish via `NamedTempFile::new_in`.
+                // POSIX rename is atomic for files on the same filesystem; we
+                // rely on that to avoid half-written artifacts on crash.
+                // Previous implementation used a deterministic `<path>.md.tmp`
+                // sibling — concurrent ci-assign-id runs (parallel jobs in
+                // matrix builds, or two workflow invocations on the same
+                // ref) could collide on that path. `NamedTempFile::new_in`
+                // mints a unique random suffix per call so writes don't
+                // trample each other; the file is auto-removed on any error
+                // path before `persist`.
+                let parent = current_path.parent().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "ci-assign-id: artifact path has no parent dir: {}",
+                        redact_path(workspace, &current_path)
+                    )
+                })?;
+                let tmp = tempfile::NamedTempFile::new_in(parent).with_context(|| {
+                    format!(
+                        "ci-assign-id: create tmp in {}",
+                        redact_path(workspace, parent)
+                    )
+                })?;
+                std::fs::write(tmp.path(), new_content).with_context(|| {
+                    format!(
+                        "ci-assign-id: write tmp {}",
+                        redact_path(workspace, tmp.path())
+                    )
+                })?;
+                frontmatter_state = "unknown";
+                tmp.persist(&current_path).map_err(|e| {
+                    anyhow::anyhow!(
+                        "ci-assign-id: rename {} -> {}: {}",
+                        redact_path(workspace, e.file.path()),
+                        redact_path(workspace, &current_path),
+                        e.error
+                    )
+                })?;
+                frontmatter_state = "committed";
+
+                // Phase 2.2 [CD-4]: rename file to its display-id-prefixed
+                // target now that frontmatter is committed. Idempotent on
+                // matching basename.
+                if needs_rename
+                    && let Some(target_path) = rename_target_path(
+                        workspace,
+                        canonical_workspace.as_deref(),
+                        &current_path,
+                        &target_basename,
+                    )?
+                {
+                    rename_state = "unknown";
+                    rename_artifact_file(workspace, &current_path, &target_path)?;
+                    rename_state = "committed";
+                    current_path = target_path;
+                }
+            }
+
+            let action = if dry_run {
+                "would_assign".to_string()
+            } else if needs_rename {
+                "renamed_and_assigned".to_string()
             } else {
-                "skipped_already_assigned".to_string()
+                "assigned".to_string()
             };
+
             assignments.push(Assignment {
                 slug: item.candidate.slug.clone(),
                 kind: kind_template_key,
@@ -1047,127 +1291,18 @@ pub fn apply_plan(
                 max_in_base: item.max_in_base,
                 action,
             });
-            continue;
         }
-
-        if !dry_run {
-            // [SEC-6 CWE-367] symlink check: refuse to follow symlinks.
-            // symlink_metadata never traverses, unlike metadata().
-            let lmeta = std::fs::symlink_metadata(&current_path).with_context(|| {
-                format!(
-                    "ci-assign-id: stat {} (symlink check)",
-                    redact_path(workspace, &current_path)
-                )
-            })?;
-            if lmeta.file_type().is_symlink() {
-                anyhow::bail!(
-                    "ci-assign-id: refusing to follow symlink artifact {} [SEC-6]",
-                    redact_path(workspace, &current_path)
-                );
-            }
-
-            // [SEC-6] path traversal: canonicalize the candidate and
-            // verify it stays under the canonicalized workspace.
-            if let Some(ws_canon) = canonical_workspace.as_ref() {
-                let path_canon = std::fs::canonicalize(&current_path).with_context(|| {
-                    format!(
-                        "ci-assign-id: canonicalize {}",
-                        redact_path(workspace, &current_path)
-                    )
-                })?;
-                if !path_canon.starts_with(ws_canon) {
-                    anyhow::bail!(
-                        "ci-assign-id: path {} escapes workspace [SEC-6 invariant violation]",
-                        redact_path(workspace, &current_path)
-                    );
-                }
-            }
-
-            let content = std::fs::read_to_string(&current_path).with_context(|| {
-                format!(
-                    "ci-assign-id: read {} for assigned_number rewrite",
-                    redact_path(workspace, &current_path)
-                )
-            })?;
-            let new_content =
-                set_assigned_number(&content, item.assigned_number).with_context(|| {
-                    format!(
-                        "ci-assign-id: set_assigned_number on {} to {}",
-                        redact_path(workspace, &current_path),
-                        item.assigned_number
-                    )
-                })?;
-
-            // [Round 3 Sec FINDING-12] Atomic publish via `NamedTempFile::new_in`.
-            // POSIX rename is atomic for files on the same filesystem; we
-            // rely on that to avoid half-written artifacts on crash.
-            // Previous implementation used a deterministic `<path>.md.tmp`
-            // sibling — concurrent ci-assign-id runs (parallel jobs in
-            // matrix builds, or two workflow invocations on the same
-            // ref) could collide on that path. `NamedTempFile::new_in`
-            // mints a unique random suffix per call so writes don't
-            // trample each other; the file is auto-removed on any error
-            // path before `persist`.
-            let parent = current_path.parent().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "ci-assign-id: artifact path has no parent dir: {}",
-                    redact_path(workspace, &current_path)
-                )
-            })?;
-            let tmp = tempfile::NamedTempFile::new_in(parent).with_context(|| {
-                format!(
-                    "ci-assign-id: create tmp in {}",
-                    redact_path(workspace, parent)
-                )
-            })?;
-            std::fs::write(tmp.path(), new_content).with_context(|| {
-                format!(
-                    "ci-assign-id: write tmp {}",
-                    redact_path(workspace, tmp.path())
-                )
-            })?;
-            tmp.persist(&current_path).map_err(|e| {
-                anyhow::anyhow!(
-                    "ci-assign-id: rename {} -> {}: {}",
-                    redact_path(workspace, e.file.path()),
-                    redact_path(workspace, &current_path),
-                    e.error
-                )
-            })?;
-
-            // Phase 2.2 [CD-4]: rename file to its display-id-prefixed
-            // target now that frontmatter is committed. Idempotent on
-            // matching basename.
-            if needs_rename
-                && let Some(target_path) = rename_target_path(
-                    workspace,
-                    canonical_workspace.as_deref(),
-                    &current_path,
-                    &target_basename,
-                )?
-            {
-                rename_artifact_file(workspace, &current_path, &target_path)?;
-                current_path = target_path;
-            }
+        Ok(())
+    })();
+    if let Err(source) = result {
+        return Err(AssignmentApplyFailure {
+            source,
+            completed: assignments,
+            current_slug: current_index.map(|index| plan[index].candidate.slug.clone()),
+            frontmatter_state,
+            rename_state,
         }
-
-        let action = if dry_run {
-            "would_assign".to_string()
-        } else if needs_rename {
-            "renamed_and_assigned".to_string()
-        } else {
-            "assigned".to_string()
-        };
-
-        assignments.push(Assignment {
-            slug: item.candidate.slug.clone(),
-            kind: kind_template_key,
-            path: current_path.to_string_lossy().into_owned(),
-            predicted_number: item.candidate.predicted_number,
-            assigned_number: item.assigned_number,
-            max_in_base: item.max_in_base,
-            action,
-        });
+        .into());
     }
 
     Ok((assignments, collisions))
@@ -1712,6 +1847,45 @@ mod tests {
         assert!(
             assignments[0].path.ends_with("PRD-074-x.md"),
             "Assignment.path should reflect post-rename filename"
+        );
+    }
+
+    #[test]
+    fn failed_apply_preserves_confirmed_prior_assignment_and_current_stage() {
+        let tmp = TempDir::new().unwrap();
+        let first = tmp.path().join("PRD-001-first.md");
+        fs::write(&first, artifact("prd-first", 1, None)).unwrap();
+        let plan: Vec<_> = [
+            ("prd-first", first.clone(), 1),
+            ("prd-missing", tmp.path().join("PRD-002-missing.md"), 2),
+        ]
+        .into_iter()
+        .map(|(slug, path, number)| PlanItem {
+            candidate: Candidate {
+                slug: slug.to_owned(),
+                kind: ArtifactKind::Prd,
+                path,
+                predicted_number: Some(number),
+                current_assigned: None,
+            },
+            assigned_number: number,
+            max_in_base: None,
+            already_assigned: false,
+            collision: None,
+        })
+        .collect();
+        let error = apply_plan(tmp.path(), &plan, false).unwrap_err();
+        let failure = error.downcast_ref::<AssignmentApplyFailure>().unwrap();
+        assert_eq!(failure.completed.len(), 1);
+        assert_eq!(failure.completed[0].slug, "prd-first");
+        assert_eq!(failure.completed[0].action, "assigned");
+        assert_eq!(failure.current_slug.as_deref(), Some("prd-missing"));
+        assert_eq!(failure.frontmatter_state, "not_attempted");
+        assert_eq!(failure.rename_state, "not_attempted");
+        assert!(
+            fs::read_to_string(first)
+                .unwrap()
+                .contains("assigned_number: 1")
         );
     }
 
@@ -3319,6 +3493,13 @@ mod tests {
         assert!(
             result.is_err(),
             "substring-overlap candidate must trigger CRIT-2 INVARIANT VIOLATION at integration site"
+        );
+        assert!(
+            result
+                .as_ref()
+                .unwrap_err()
+                .downcast_ref::<AssignmentInvariantViolation>()
+                .is_some()
         );
         let err_msg = format!("{:?}", result.unwrap_err());
         assert!(

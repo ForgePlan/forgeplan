@@ -231,22 +231,14 @@ Three entry points — pick the one that matches what you need right now.
 | **Pilot a migration** | [Portable runbook (RU)](docs/operations/CONSTELLATION-PILOT.ru.md) |
 
 The website is the task-oriented user documentation; `docs/` holds contributor
-methodology, architecture and operational contracts. Constellation pages describe
-the published `0.39.0` release.
+methodology, architecture and operational contracts. The Constellation pages
+describe the `0.39.x` interface.
 
 ## Dogfood
 
-<table>
-<tr>
-<td align="center"><b>437</b><br>tracked artifacts</td>
-<td align="center"><b>3349</b><br>tests passing</td>
-<td align="center"><b>82</b><br>CLI commands</td>
-<td align="center"><b>73</b><br>MCP tools</td>
-</tr>
-</table>
-
-These are historical repository counters, not a fresh measurement or acceptance
-result for the Constellation build.
+The [0.39.1 integration CI](https://github.com/ForgePlan/forgeplan/actions/runs/47912323887)
+passed 5,590 Rust tests in 161 binaries and skipped 14. These counts are from
+the default-feature Linux run, not the semantic or Windows runs.
 
 This repository uses ForgePlan to manage itself. Every PRD, RFC, ADR, and Evidence lives in
 [`.forgeplan/`](./.forgeplan/) — browse them or run `forgeplan list` locally.

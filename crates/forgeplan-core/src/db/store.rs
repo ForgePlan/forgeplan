@@ -20,9 +20,316 @@ use crate::artifact::canonical_key::{
 use crate::artifact::store::ArtifactSummary;
 use crate::changelog::ChangeLogEntry;
 use crate::db::auxiliary::verify_table_manifests;
-pub(crate) use crate::db::legacy_repair::VerifiedLegacyIndex;
 use crate::db::{convert, migrate, schema};
 use crate::workspace::lock::{WorkspaceLock, WorkspaceReadPermit};
+
+#[cfg(feature = "semantic-search")]
+type RootedSemanticWork = (String, String, String, String, String);
+
+/// A verified v5 observation, bound to the held root and captured source bytes.
+#[cfg(feature = "semantic-search")]
+#[derive(Debug, Clone)]
+pub struct IdentitySemanticReadiness {
+    root: crate::constellation::source_root::OpenedSourceRoot,
+    index_identity: crate::constellation::source_root::PhysicalIdentity,
+    marker: crate::db::migrate::IdentityV5Marker,
+    workspace_identity: String,
+    source_digest: String,
+    config_digest: String,
+    profile_digest: String,
+    snapshot_digest: String,
+    table_version: u64,
+    relations_version: u64,
+    evidence_version: u64,
+}
+
+#[cfg(feature = "semantic-search")]
+impl IdentitySemanticReadiness {
+    pub fn root(&self) -> &crate::constellation::source_root::OpenedSourceRoot {
+        &self.root
+    }
+    pub fn workspace_identity(&self) -> &str {
+        &self.workspace_identity
+    }
+    pub fn source_digest(&self) -> &str {
+        &self.source_digest
+    }
+    pub fn config_digest(&self) -> &str {
+        &self.config_digest
+    }
+    pub fn profile_digest(&self) -> &str {
+        &self.profile_digest
+    }
+    pub fn snapshot_digest(&self) -> &str {
+        &self.snapshot_digest
+    }
+    pub fn table_version(&self) -> u64 {
+        self.table_version
+    }
+    pub fn relations_version(&self) -> u64 {
+        self.relations_version
+    }
+    pub fn evidence_version(&self) -> u64 {
+        self.evidence_version
+    }
+
+    /// Check a later read's captured bytes against this exact held-root proof.
+    pub fn matches_capture(
+        &self,
+        capture: &crate::constellation::capture::CanonicalSourceCapture,
+    ) -> anyhow::Result<bool> {
+        if !capture.matches_root(&self.root)
+            || capture.config_digest() != self.config_digest
+            || self.root.persistent_identity()? != self.workspace_identity
+        {
+            return Ok(false);
+        }
+        Ok(migrate::identity_v5_source_from_capture(capture)?.source_digest == self.source_digest)
+    }
+}
+
+#[cfg(feature = "semantic-search")]
+async fn open_confined_identity_table(
+    workspace: &Path,
+    name: &str,
+    backend: &Arc<crate::constellation::read_backend::ConfinedReadBackend>,
+) -> anyhow::Result<Table> {
+    let path = workspace.join("lance").join(format!("{name}.lance"));
+    let uri = reqwest::Url::from_file_path(&path)
+        .map_err(|_| anyhow::anyhow!("invalid confined identity dataset URL"))?;
+    let uri = format!("file-object-store:{}", &uri.as_str()["file:".len()..]);
+    let params = lancedb::table::ReadParams {
+        session: Some(backend.session()),
+        ..Default::default()
+    };
+    let native = lancedb::table::NativeTable::open_with_params(
+        &uri,
+        name,
+        Vec::new(),
+        None,
+        Some(params),
+        None,
+        None,
+        false,
+        None,
+    )
+    .await?;
+    let base: Arc<dyn lancedb::table::BaseTable> = Arc::new(native);
+    Ok(Table::from(base))
+}
+
+#[cfg(feature = "semantic-search")]
+fn read_confined_identity_marker(
+    index: &crate::constellation::source_root::DirRead,
+    stage: &crate::constellation::read_backend::ReadStage,
+) -> anyhow::Result<migrate::IdentityV5Marker> {
+    let file = index
+        .open_file_checked(
+            std::ffi::OsStr::new(migrate::IDENTITY_V5_MARKER_FILE),
+            &|| stage.check(),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("identity marker disappeared"))?;
+    let before = file.metadata()?;
+    let length = usize::try_from(before.len)?;
+    let mut bytes = vec![0; length];
+    let mut offset = 0usize;
+    while offset < length {
+        stage.check()?;
+        let count = file.read_at(offset as u64, &mut bytes[offset..])?;
+        if count == 0 {
+            anyhow::bail!("identity marker changed while reading");
+        }
+        offset += count;
+    }
+    let after = file.metadata()?;
+    if before.identity != after.identity
+        || before.len != after.len
+        || before.modified != after.modified
+    {
+        anyhow::bail!("identity marker changed while reading");
+    }
+    migrate::decode_identity_v5_marker(&bytes, Path::new(migrate::IDENTITY_V5_MARKER_FILE))?
+        .ok_or_else(|| anyhow::anyhow!("identity marker is unavailable"))
+}
+
+async fn acquire_rooted_v5_owner(
+    capability: &crate::constellation::facade::MaintainCapability,
+    deadline: std::time::Instant,
+) -> anyhow::Result<crate::constellation::publisher::RootedIndexPublisher> {
+    let root = capability.opened_root()?.clone();
+    let workspace = capability.workspace().to_path_buf();
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        anyhow::bail!("semantic drain deadline exceeded");
+    }
+    let owner = tokio::task::spawn_blocking(move || {
+        crate::constellation::publisher::RootedIndexPublisher::acquire(&root, &workspace, remaining)
+    })
+    .await??;
+    if std::time::Instant::now() >= deadline {
+        anyhow::bail!("semantic drain deadline exceeded");
+    }
+    Ok(owner)
+}
+
+async fn rooted_identity_records(db: &Connection) -> anyhow::Result<Vec<ArtifactRecord>> {
+    let table = db
+        .open_table(migrate::IDENTITY_V5_ARTIFACTS_TABLE)
+        .execute()
+        .await?;
+    let batches = collect_batches(table.query().execute().await?).await?;
+    let mut records = Vec::new();
+    for batch in &batches {
+        if batch.schema() != schema::artifacts_schema() {
+            anyhow::bail!("identity-v5 artifacts schema differs from the published schema");
+        }
+        for row in 0..batch.num_rows() {
+            records.push(
+                extract_record(batch, row)
+                    .ok_or_else(|| anyhow::anyhow!("identity-v5 artifact row is malformed"))?,
+            );
+        }
+    }
+    Ok(records)
+}
+
+#[cfg(feature = "semantic-search")]
+fn observed_semantic_predicate(batch: &RecordBatch, row: usize, record: &ArtifactRecord) -> String {
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+    let mut predicate = format!(
+        "canonical_key = {} AND title = {} AND body = {}",
+        quote(&record.canonical_key),
+        quote(&record.title),
+        quote(&record.body),
+    );
+    for name in [
+        "semantic_state",
+        "semantic_input_digest",
+        "semantic_profile_digest",
+        "semantic_vector_digest",
+        "semantic_job_id",
+        "semantic_attempt_token",
+    ] {
+        match get_string(batch, name, row) {
+            Some(value) => predicate.push_str(&format!(" AND {name} = {}", quote(&value))),
+            None => predicate.push_str(&format!(" AND {name} IS NULL")),
+        }
+    }
+    predicate
+}
+
+#[cfg(feature = "semantic-search")]
+async fn claim_rooted_semantic_work(
+    table: &Table,
+    profile: &migrate::IdentityV5EmbeddingProvenance,
+    deadline: std::time::Instant,
+) -> anyhow::Result<Vec<RootedSemanticWork>> {
+    let batches = collect_batches(table.query().execute().await?).await?;
+    let mut work = Vec::new();
+    'batches: for batch in &batches {
+        for row in 0..batch.num_rows() {
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("semantic drain deadline exceeded");
+            }
+            let record = extract_record(batch, row)
+                .ok_or_else(|| anyhow::anyhow!("semantic index contains an invalid row"))?;
+            let state = get_string(batch, "semantic_state", row);
+            if state
+                .as_deref()
+                .is_some_and(|value| !["ready", "pending", "running", "failed"].contains(&value))
+            {
+                anyhow::bail!("unknown semantic job state for '{}'", record.canonical_key);
+            }
+            let text = record.embedding_text(profile.chunk_size);
+            let input = migrate::identity_input_digest(&text);
+            if state.as_deref() == Some("ready")
+                && get_string(batch, "semantic_profile_digest", row).as_deref()
+                    == Some(profile.profile_digest.as_str())
+                && verify_row_local_semantic_provenance(batch, row, &record, profile).is_ok()
+            {
+                continue;
+            }
+            let job = semantic_random_token()?;
+            let attempt = semantic_random_token()?;
+            let updated = table
+                .update()
+                .only_if(observed_semantic_predicate(batch, row, &record))
+                .column("semantic_input_digest", format!("'{input}'"))
+                .column(
+                    "semantic_profile_digest",
+                    format!("'{}'", profile.profile_digest),
+                )
+                .column("semantic_vector_digest", "NULL")
+                .column("semantic_job_id", format!("'{job}'"))
+                .column("semantic_attempt_token", format!("'{attempt}'"))
+                .column("semantic_state", "'running'")
+                .execute()
+                .await?;
+            if updated.rows_updated != 1 {
+                anyhow::bail!(
+                    "semantic job claim changed {} rows for '{}'",
+                    updated.rows_updated,
+                    record.canonical_key
+                );
+            }
+            work.push((record.canonical_key, input, job, attempt, text));
+            if work.len() == 64 {
+                break 'batches;
+            }
+        }
+    }
+    Ok(work)
+}
+
+#[cfg(feature = "semantic-search")]
+async fn complete_rooted_semantic_work(
+    table: &Table,
+    profile: &migrate::IdentityV5EmbeddingProvenance,
+    work: &[RootedSemanticWork],
+    vectors: Vec<Vec<f32>>,
+    deadline: std::time::Instant,
+) -> anyhow::Result<()> {
+    if vectors.len() != work.len() {
+        anyhow::bail!("semantic backend returned the wrong number of vectors");
+    }
+    for ((key, input, job, attempt, _), vector) in work.iter().zip(vectors) {
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("semantic drain deadline exceeded");
+        }
+        let predicate = format!(
+            "canonical_key = '{}' AND semantic_input_digest = '{input}' AND semantic_profile_digest = '{}' AND semantic_job_id = '{job}' AND semantic_attempt_token = '{attempt}' AND semantic_state = 'running'",
+            key.replace('\'', "''"),
+            profile.profile_digest,
+        );
+        let literal = format!(
+            "[{}]",
+            vector
+                .iter()
+                .map(|value| format!("{value:?}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let updated = table
+            .update()
+            .only_if(predicate)
+            .column("embedding", literal)
+            .column(
+                "semantic_vector_digest",
+                format!("'{}'", migrate::identity_vector_digest(&vector)),
+            )
+            .column("semantic_state", "'ready'")
+            .column("semantic_attempt_token", "NULL")
+            .execute()
+            .await?;
+        if updated.rows_updated != 1 {
+            anyhow::bail!(
+                "semantic completion changed {} rows for '{key}'; stale result was not published",
+                updated.rows_updated
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Validate that an artifact ID is safe for use in SQL-like filters AND
 /// safe to compose into filesystem paths (audit 2026-05-01 #1 — was a
@@ -370,6 +677,214 @@ pub(crate) fn semantic_backend_for_test(
         .map_err(|_| anyhow::anyhow!("semantic test backend registry is poisoned"))?
         .get(&workspace)
         .cloned())
+}
+
+/// Private fixture grant plus an optional workspace-scoped deterministic backend.
+#[cfg(test)]
+pub(crate) struct TestSemanticGrant {
+    pub(crate) authorized: crate::constellation::authority::AuthorizedWorkspace,
+    _parent: tempfile::TempDir,
+    #[cfg(feature = "semantic-search")]
+    _backend: Option<SemanticTestBackendGuard>,
+}
+
+#[cfg(test)]
+pub(crate) async fn semantic_test_grant(workspace: &Path) -> anyhow::Result<TestSemanticGrant> {
+    use crate::constellation::{
+        authority::{Operation, grant_semantic_setup, load_grant},
+        capture::{
+            CaptureBudget, CaptureLimits, CaptureRequest, capture_canonical_census_at_with_budget,
+        },
+        facade::MaintainCapability,
+        source_root::OpenedSourceRoot,
+    };
+    let workspace = workspace.canonicalize()?;
+    #[cfg(feature = "semantic-search")]
+    let backend = {
+        let mut config = crate::workspace::load_config(&workspace)?;
+        if config.embedding.is_none() {
+            config.embedding = Some(crate::config::types::EmbeddingConfig {
+                model: "forgeplan-test".into(),
+                ..Default::default()
+            });
+            std::fs::write(
+                workspace.join("config.yaml"),
+                serde_yaml::to_string(&config)?,
+            )?;
+        }
+        if config
+            .embedding
+            .as_ref()
+            .is_some_and(|value| value.model == "forgeplan-test")
+            && semantic_backend_for_test(&workspace)?.is_none()
+        {
+            Some(install_semantic_backend_for_test(
+                &workspace,
+                Arc::new(|_| Ok(vec![0.5; schema::EMBEDDING_DIM as usize])),
+            )?)
+        } else {
+            None
+        }
+    };
+    // The grant store verifies the parent itself, not just its private children.
+    #[cfg(unix)]
+    let parent = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()?;
+    #[cfg(not(unix))]
+    let parent = tempfile::tempdir()?;
+    let mut budget = CaptureBudget::default();
+    let root = OpenedSourceRoot::open_registered(&workspace, &mut budget)?;
+    let capture = capture_canonical_census_at_with_budget(
+        &CaptureRequest::new(&workspace),
+        CaptureLimits::default(),
+        &mut budget,
+        &root,
+    )
+    .await?;
+    let capability = MaintainCapability::from_opened_root(workspace, root)?;
+    grant_semantic_setup(parent.path(), &capability, &capture)?;
+    let authorized = load_grant(
+        parent.path(),
+        capability,
+        &capture,
+        Operation::CachedMaintenance,
+    )?;
+    Ok(TestSemanticGrant {
+        authorized,
+        _parent: parent,
+        #[cfg(feature = "semantic-search")]
+        _backend: backend,
+    })
+}
+
+#[cfg(test)]
+pub(crate) async fn test_reconcile_legacy_repair(workspace: &Path, id: &str) -> anyhow::Result<()> {
+    use crate::constellation::{
+        capture::CaptureBudget, facade::MaintainCapability, source_root::OpenedSourceRoot,
+    };
+    let workspace = workspace.canonicalize()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let semantic = crate::workspace::load_config(&workspace)
+        .ok()
+        .and_then(|config| config.embedding)
+        .is_some_and(|embedding| {
+            embedding.model != "forgeplan-test"
+                || semantic_backend_for_test(&workspace)
+                    .ok()
+                    .flatten()
+                    .is_some()
+        });
+    if semantic {
+        let fixture = semantic_test_grant(&workspace).await?;
+        LanceStore::reconcile_legacy_repair(
+            fixture.authorized.maintenance_capability(),
+            id,
+            Some(&fixture.authorized),
+            deadline,
+        )
+        .await
+    } else {
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::until(deadline))?;
+        let capability = MaintainCapability::from_opened_root(&workspace, root)?;
+        LanceStore::reconcile_legacy_repair(&capability, id, None, deadline).await
+    }
+}
+
+/// Exercise the real automatic drain, or its root-bound structural phase in a
+/// build without an inference engine.
+#[cfg(test)]
+pub(crate) async fn test_v5_automatic_reconcile(workspace: &Path) -> anyhow::Result<()> {
+    let fixture = semantic_test_grant(workspace).await?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    #[cfg(feature = "semantic-search")]
+    {
+        LanceStore::drain_identity_semantic_backlog(&fixture.authorized, deadline).await
+    }
+    #[cfg(not(feature = "semantic-search"))]
+    {
+        let authorized = &fixture.authorized;
+        let capability = authorized.maintenance_capability();
+        let root = capability.opened_root()?;
+        let control = crate::constellation::runtime::DrainControl::never();
+        loop {
+            let owner = acquire_rooted_v5_owner(capability, deadline).await?;
+            let guard =
+                crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline).await?;
+            let index = guard.index_dir()?;
+            if let Some(transaction) = migrate::pending_legacy_semantic_rebuild_rooted(&index)? {
+                migrate::resume_legacy_semantic_rebuild_rooted(
+                    capability,
+                    Some(authorized),
+                    &owner,
+                    &guard,
+                    &transaction,
+                    deadline,
+                    &control,
+                )
+                .await?;
+                continue;
+            }
+            let (_, source) = migrate::capture_identity_v5_source_rooted(
+                root,
+                capability.workspace(),
+                &mut crate::constellation::capture::CaptureBudget::until(deadline),
+            )
+            .await?;
+            let marker = migrate::read_identity_v5_marker_rooted(&index)?
+                .ok_or_else(|| anyhow::anyhow!("identity-v5 readiness is missing"))?;
+            let writer = owner.open_legacy_writer(&guard).await?;
+            let needs = migrate::identity_source_reconcile_needed_captured(
+                writer.connection(&guard)?,
+                &source,
+                &marker,
+                migrate::has_identity_delete_intents_rooted(&index, capability.workspace())?,
+            )
+            .await?;
+            drop(writer);
+            if !needs {
+                return Ok(());
+            }
+            let transaction = migrate::prepare_legacy_semantic_rebuild_rooted(
+                capability,
+                Some(authorized),
+                &owner,
+                &guard,
+                migrate::RootedReconcileMode::Automatic,
+                deadline,
+                &control,
+            )
+            .await?;
+            if !migrate::resume_legacy_semantic_rebuild_rooted(
+                capability,
+                Some(authorized),
+                &owner,
+                &guard,
+                &transaction,
+                deadline,
+                &control,
+            )
+            .await?
+            {
+                anyhow::bail!("automatic source rebuild was discarded before publication");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_v5_explicit_reconcile(
+    workspace: &Path,
+) -> anyhow::Result<Vec<IdentityV5ReconcileChange>> {
+    let fixture = semantic_test_grant(workspace).await?;
+    let capability = fixture.authorized.maintenance_capability();
+    LanceStore::reconcile_identity_v5_source(
+        capability,
+        Some(&fixture.authorized),
+        std::time::Instant::now() + Duration::from_secs(120),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1003,13 +1518,39 @@ fn table_generation(
     anyhow::bail!("physical table identity is unavailable on this platform")
 }
 
-impl LanceStore {
-    fn writer_connection(&self) -> anyhow::Result<&Connection> {
-        self._db
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("writer connection requires a guarded write handle"))
-    }
+#[cfg(feature = "semantic-search")]
+struct CancelIdentityWorkerOnDrop(crate::embed::ModelWorkerControl);
 
+#[cfg(feature = "semantic-search")]
+impl Drop for CancelIdentityWorkerOnDrop {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.cancel_and_reap() {
+            tracing::error!("failed to stop identity-v5 semantic worker: {error}");
+        }
+    }
+}
+
+#[cfg(feature = "semantic-search")]
+async fn controlled_identity_profile(
+    policy: &crate::constellation::authority::ModelPolicy,
+    workspace: &Path,
+    deadline: std::time::Instant,
+    drain: &crate::constellation::runtime::DrainControl,
+) -> anyhow::Result<migrate::IdentityV5EmbeddingProvenance> {
+    migrate::resolve_identity_profile_controlled(policy, workspace, deadline, drain).await
+}
+
+#[cfg(feature = "semantic-search")]
+struct StopDrainOnDrop(crate::constellation::runtime::DrainControl);
+
+#[cfg(feature = "semantic-search")]
+impl Drop for StopDrainOnDrop {
+    fn drop(&mut self) {
+        self.0.request_stop();
+    }
+}
+
+impl LanceStore {
     async fn connect_for_write(
         workspace: &Path,
         guard: &WorkspaceLock,
@@ -1705,6 +2246,27 @@ impl LanceStore {
         self.create_artifact(guard, artifact).await
     }
 
+    /// Insert a schema-4 fixture row without migrating its table.
+    #[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
+    pub async fn insert_v4_artifact_for_test(
+        &self,
+        guard: &WorkspaceLock,
+        artifact: &NewArtifact,
+    ) -> anyhow::Result<()> {
+        guard.matches_workspace(&self.workspace)?;
+        if self.identity_v5 {
+            anyhow::bail!("fixture requires a schema-4 workspace");
+        }
+        let schema = self.artifacts.schema().await?;
+        let modern = convert::artifact_to_batch(artifact, &Utc::now().to_rfc3339())?;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            modern.columns()[..schema.fields().len()].to_vec(),
+        )?;
+        self.artifacts.add(vec![batch]).execute().await?;
+        Ok(())
+    }
+
     /// Test-only escape hatch for raw relation insertion. Same rationale as
     /// `create_artifact_for_test`.
     #[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
@@ -1907,7 +2469,14 @@ impl LanceStore {
         selector: &str,
     ) -> anyhow::Result<Option<ArtifactRecord>> {
         let candidates = self.alias_candidates(permit).await?;
-        let Some(resolved) = resolve_artifact(selector, &candidates)? else {
+        let resolved = resolve_artifact(selector, &candidates).map_err(|problem| {
+            if matches!(&problem, crate::artifact::canonical_key::ResolveError::Ambiguous { .. } | crate::artifact::canonical_key::ResolveError::ConflictingCanonicalKey { .. }) {
+                anyhow::Error::new(problem).context("legacy artifact census is ambiguous; plan identity repair with forgeplan reconcile-ids --plan-out")
+            } else {
+                anyhow::Error::new(problem)
+            }
+        })?;
+        let Some(resolved) = resolved else {
             return Ok(None);
         };
         let identity = resolved.identity;
@@ -1917,10 +2486,19 @@ impl LanceStore {
             .count()
             != 1
         {
-            anyhow::bail!(
-                "legacy index cannot distinguish display id '{}'",
-                identity.display_id
-            );
+            if let Err(problem) = resolve_artifact(&identity.display_id, &candidates) {
+                return Err(anyhow::Error::new(problem).context(
+                    "legacy artifact census is ambiguous; plan identity repair with forgeplan reconcile-ids --plan-out",
+                ));
+            }
+            return Err(anyhow::Error::new(
+                crate::artifact::canonical_key::ResolveError::IncompleteCapture {
+                    message: format!(
+                        "legacy artifact '{}' has no unique canonical document",
+                        identity.display_id
+                    ),
+                },
+            ));
         }
         let predicate = format!("id = '{}'", identity.display_id.replace('\'', "''"));
         let batches =
@@ -2057,82 +2635,147 @@ impl LanceStore {
         Ok(())
     }
 
-    /// Finish one journal-bound legacy repair before ordinary reads resume.
-    pub async fn reconcile_legacy_repair(workspace: &Path, journal_id: &str) -> anyhow::Result<()> {
-        #[cfg(windows)]
-        anyhow::bail!("legacy identity repair is unavailable on Windows");
-        crate::db::legacy_repair::reconcile_legacy_repair(workspace, journal_id).await
+    /// Load a semantic grant only when this explicit legacy repair requires one.
+    pub async fn semantic_authority_for_legacy_repair(
+        capability: &crate::constellation::facade::MaintainCapability,
+        journal_id: &str,
+        user_config_parent: Option<&Path>,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<Option<crate::constellation::authority::AuthorizedWorkspace>> {
+        crate::db::legacy_repair::semantic_authority_for_legacy_repair(
+            capability,
+            journal_id,
+            user_config_parent,
+            deadline,
+        )
+        .await
     }
-    /// Reconcile a complete identity-v5 source census against its published
-    /// rows through the immutable fixed-table rebuild transaction.
+
+    /// Finish one journal-bound legacy repair before ordinary reads resume.
+    pub async fn reconcile_legacy_repair(
+        capability: &crate::constellation::facade::MaintainCapability,
+        journal_id: &str,
+        authorized: Option<&crate::constellation::authority::AuthorizedWorkspace>,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<()> {
+        crate::db::legacy_repair::reconcile_legacy_repair(
+            capability, journal_id, authorized, deadline,
+        )
+        .await
+    }
+    /// Reconcile canonical Markdown through the root-bound v5 transaction.
+    ///
+    /// Semantic authority is optional: without it this publishes only the
+    /// canonical structural rows and leaves changed vectors pending. A grant,
+    /// when supplied, is checked against the same opened source root.
     pub async fn reconcile_identity_v5_source(
-        workspace: &Path,
+        capability: &crate::constellation::facade::MaintainCapability,
+        authorized: Option<&crate::constellation::authority::AuthorizedWorkspace>,
+        deadline: std::time::Instant,
     ) -> anyhow::Result<Vec<IdentityV5ReconcileChange>> {
-        #[cfg(windows)]
-        anyhow::bail!("identity-v5 source reconciliation is unavailable on Windows");
+        use crate::constellation::authority::{ModelPolicy, Operation};
+        if let Some(authorized) = authorized {
+            authorized.authorize(Operation::CachedMaintenance)?;
+        }
+        let root = capability.opened_root()?;
+        let workspace = capability.workspace();
+        if let Some(authorized) = authorized
+            && (!root.same_binding(authorized.maintenance_capability().opened_root()?)
+                || root.persistent_identity()? != authorized.workspace_identity())
+        {
+            anyhow::bail!("source reconciliation authority does not match the held root");
+        }
+        let control = crate::constellation::runtime::DrainControl::never();
         loop {
-            if let Some(transaction) = migrate::pending_legacy_semantic_rebuild(workspace)? {
-                let owner = crate::workspace::lock::acquire_legacy_semantic_rebuild_lock(
-                    workspace,
+            let owner = acquire_rooted_v5_owner(capability, deadline).await?;
+            let guard =
+                crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline).await?;
+            let index = guard.index_dir()?;
+            if let Some(transaction) = migrate::pending_legacy_semantic_rebuild_rooted(&index)? {
+                migrate::resume_legacy_semantic_rebuild_rooted(
+                    capability,
+                    authorized,
+                    &owner,
+                    &guard,
                     &transaction,
+                    deadline,
+                    &control,
                 )
                 .await?;
-                migrate::resume_legacy_semantic_rebuild(workspace, &owner, &transaction).await?;
-                drop(owner);
                 continue;
             }
-            let guard = crate::workspace::lock::acquire_workspace_lock(workspace).await?;
-            let store = Self::open_for_write(workspace, &guard).await?;
-            if !store.identity_v5 {
-                anyhow::bail!("source reconciliation requires a published identity-v5 index");
-            }
-            let source = migrate::read_identity_v5_source(workspace).await?;
-            if migrate::verify_identity_v5_source(&source).is_blocked() {
-                anyhow::bail!("source reconciliation requires a complete, unambiguous census");
-            }
-            let before = store.list_records(&guard, None).await?;
-            let needs_reconcile = migrate::identity_source_reconcile_needed(
+            let (capture, source) = migrate::capture_identity_v5_source_rooted(
+                root,
                 workspace,
-                store.writer_connection()?,
-                &source,
+                &mut crate::constellation::capture::CaptureBudget::until(deadline),
             )
             .await?;
-            if !needs_reconcile {
-                if migrate::read_identity_v5_source(workspace)
-                    .await?
-                    .source_digest
-                    != source.source_digest
+            if let Some(authorized) = authorized
+                && ModelPolicy::from_capture(&capture)? != *authorized.model_policy()
+            {
+                anyhow::bail!("captured model policy differs from the granted policy");
+            }
+            let marker = migrate::read_identity_v5_marker_rooted(&index)?.ok_or_else(|| {
+                anyhow::anyhow!("source reconciliation requires a published identity-v5 index")
+            })?;
+            let writer = owner.open_legacy_writer(&guard).await?;
+            let db = writer.connection(&guard)?;
+            let before = rooted_identity_records(db).await?;
+            let needs = migrate::identity_source_reconcile_needed_captured(
+                db,
+                &source,
+                &marker,
+                migrate::has_identity_delete_intents_rooted(&index, workspace)?,
+            )
+            .await?;
+            if !needs {
+                let (latest, after) = migrate::capture_identity_v5_source_rooted(
+                    root,
+                    workspace,
+                    &mut crate::constellation::capture::CaptureBudget::until(deadline),
+                )
+                .await?;
+                if after.source_digest != source.source_digest
+                    || authorized.is_some_and(|authorization| {
+                        ModelPolicy::from_capture(&latest)
+                            .map_or(true, |policy| policy != *authorization.model_policy())
+                    })
                 {
-                    anyhow::bail!("canonical source changed during reconciliation scan");
+                    anyhow::bail!(
+                        "canonical source or authorized policy changed during reconciliation scan"
+                    );
                 }
-                drop(store);
-                drop(guard);
                 return Ok(Vec::new());
             }
-            let (transaction, rows) = migrate::prepare_identity_source_reconcile(
-                workspace,
+            drop(writer);
+            let transaction = migrate::prepare_legacy_semantic_rebuild_rooted(
+                capability,
+                authorized,
+                &owner,
                 &guard,
-                store.writer_connection()?,
-                &source,
+                migrate::RootedReconcileMode::Explicit,
+                deadline,
+                &control,
             )
             .await?;
-            let mut after = Vec::new();
-            for batch in &rows[0] {
-                for row in 0..batch.num_rows() {
-                    after.push(extract_record(batch, row).ok_or_else(|| {
-                        anyhow::anyhow!("prepared reconcile artifact row is malformed")
-                    })?);
-                }
-            }
-            let changes = identity_v5_reconcile_changes(before, after)?;
-            drop(store);
-            drop(guard);
-            let owner = crate::workspace::lock::acquire_legacy_semantic_rebuild_lock(
-                workspace,
+            if !migrate::resume_legacy_semantic_rebuild_rooted(
+                capability,
+                authorized,
+                &owner,
+                &guard,
                 &transaction,
+                deadline,
+                &control,
             )
-            .await?;
-            migrate::resume_legacy_semantic_rebuild(workspace, &owner, &transaction).await?;
+            .await?
+            {
+                anyhow::bail!("explicit source reconciliation was discarded before publication");
+            }
+            let writer = owner.open_legacy_writer(&guard).await?;
+            let after = rooted_identity_records(writer.connection(&guard)?).await?;
+            let changes = identity_v5_reconcile_changes(before, after)?;
+            drop(writer);
+            drop(guard);
             drop(owner);
             #[cfg(test)]
             wait_at_identity_reconcile_test_boundary(workspace).await;
@@ -2140,376 +2783,538 @@ impl LanceStore {
         }
     }
 
-    /// Reconcile the legacy semantic backlog after a canonical mutation.
-    /// The caller must release its workspace guard before invoking this method.
-    pub async fn drain_identity_semantic_backlog(workspace: &Path) -> anyhow::Result<()> {
-        #[cfg(windows)]
-        anyhow::bail!("legacy identity reconciliation is unavailable on Windows");
-        loop {
-            if let Some(transaction) = migrate::pending_legacy_semantic_rebuild(workspace)? {
-                let owner = crate::workspace::lock::acquire_legacy_semantic_rebuild_lock(
-                    workspace,
-                    &transaction,
-                )
-                .await?;
-                migrate::resume_legacy_semantic_rebuild(workspace, &owner, &transaction).await?;
-                drop(owner);
-                continue;
-            }
-            let guard = crate::workspace::lock::acquire_workspace_lock(workspace).await?;
-            let store = Self::open_for_write(workspace, &guard).await?;
-            let (source, needs_rebuild) = store.scan_identity_structure(&guard).await?;
-            if needs_rebuild {
-                migrate::prepare_legacy_semantic_rebuild(
-                    workspace,
-                    &guard,
-                    store.writer_connection()?,
-                    &source,
-                )
-                .await?;
-                drop(store);
-                drop(guard);
-                continue;
-            }
-            let marker = migrate::read_identity_v5_marker(&workspace.join("lance"))?
-                .ok_or_else(|| anyhow::anyhow!("identity-v5 readiness is missing"))?;
-            let config = crate::workspace::load_config(workspace)?;
-            if config.embedding.is_none() && marker.embeddings.is_none() {
-                return Ok(());
-            }
-            #[cfg(not(feature = "semantic-search"))]
-            {
-                let _ = (store, guard);
-                anyhow::bail!("configured semantic embedding backend is unavailable in this build");
-            }
-            #[cfg(feature = "semantic-search")]
-            {
-                return store
-                    .drain_identity_semantic_locked(&guard, marker.embeddings.is_some())
-                    .await;
-            }
+    /// Verify rooted v5 semantic readiness without modifying rows or obtaining a model.
+    #[cfg(feature = "semantic-search")]
+    pub async fn verify_identity_semantic_ready(
+        authorized: &crate::constellation::authority::AuthorizedWorkspace,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<IdentitySemanticReadiness> {
+        use crate::constellation::authority::{ModelPolicy, Operation};
+        authorized.authorize(Operation::CachedMaintenance)?;
+        let capability = authorized.maintenance_capability();
+        let root = capability.opened_root()?;
+        let workspace = capability.workspace();
+        if root.persistent_identity()? != authorized.workspace_identity() {
+            anyhow::bail!("semantic authorization does not match the held workspace");
         }
-    }
-
-    /// Compare a complete captured corpus with two table reads, not one source
-    /// census and several SQL queries per document. The caller verifies the
-    /// source digest again after this pass while retaining the workspace guard.
-    async fn sync_identity_snapshot(
-        &self,
-        guard: &WorkspaceLock,
-        source: &migrate::IdentityV5Source,
-    ) -> anyhow::Result<bool> {
-        use crate::constellation::capture::{OutgoingEdge, parse_artifact_file};
-        use std::collections::BTreeSet;
-
-        let comparison = crate::projection::ProjectionBatch::new(guard, self)?;
-        let candidates = migrate::identity_v5_candidates(source);
-        let chunk_size = crate::workspace::load_config(&self.workspace)?
-            .embedding
-            .map(|embedding| embedding.chunk_size)
-            .unwrap_or(crate::constellation::jobs::DEFAULT_BODY_PREFIX_CHARS);
-        let expected: BTreeMap<_, _> = source
-            .documents
-            .iter()
-            .map(|document| (document.canonical_key.as_str(), document))
-            .collect();
-        if expected.len() != source.documents.len() {
-            anyhow::bail!("semantic source repeats a canonical key");
-        }
-        let mut relations: BTreeMap<String, BTreeSet<OutgoingEdge>> = BTreeMap::new();
-        let mut differs = false;
-        for batch in collect_batches(self.relations.query().execute().await?).await? {
-            for row in 0..batch.num_rows() {
-                let from = required_utf8(&batch, row, "relations", "source_id")?;
-                let to = required_utf8(&batch, row, "relations", "target_id")?;
-                let relation = required_utf8(&batch, row, "relations", "relation_type")?;
-                required_utf8(&batch, row, "relations", "created_at")?;
-                if !relations
-                    .entry(from.to_string())
-                    .or_default()
-                    .insert(OutgoingEdge::new(to, relation))
-                {
-                    // Old indexes can hold repeated rows of the same logical
-                    // edge. Rebuild them transactionally, without editing files.
-                    differs = true;
-                }
-            }
-        }
-        let mut seen = BTreeSet::new();
-        let mut records = Vec::with_capacity(expected.len());
-        let mut membership_differs = false;
-        for batch in collect_batches(self.artifacts.query().execute().await?).await? {
-            for row in 0..batch.num_rows() {
-                let key = required_utf8(&batch, row, "artifacts", "canonical_key")?;
-                required_utf8(&batch, row, "artifacts", "title")?;
-                required_large_utf8(&batch, row, "artifacts", "body")?;
-                if !seen.insert(key.to_string()) {
-                    anyhow::bail!("semantic index repeats canonical key '{key}'");
-                }
-                let record = extract_record(&batch, row)
-                    .ok_or_else(|| anyhow::anyhow!("semantic index contains an invalid row"))?;
-                if record.canonical_key != key {
-                    anyhow::bail!("semantic index row has a mismatched key");
-                }
-                membership_differs |= !expected.contains_key(key);
-                records.push(record);
-            }
-        }
-        if membership_differs {
-            // A staged rebuild must verify removed rows and delete intents
-            // before projection sync can erase any of their original edges.
-            comparison.revalidate()?;
-            return Ok(true);
-        }
-        if differs {
-            // Check the original logical edge set before any repair writes.
-            // Do not use the full rebuild validator here: a simultaneous
-            // external body edit is writable drift, not an invalid edge.
-            for (from, stored) in &relations {
-                let document = expected.get(from.as_str()).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "semantic rebuild relation from '{from}' differs from canonical source"
-                    )
-                })?;
-                let declared = document
-                    .links
-                    .iter()
-                    .map(|(target, relation)| {
-                        Ok(OutgoingEdge::new(
-                            migrate::resolve_reference(&candidates, target)?,
-                            relation,
-                        ))
-                    })
-                    .collect::<anyhow::Result<BTreeSet<_>>>()?;
-                if let Some(edge) = stored.difference(&declared).next() {
-                    anyhow::bail!(
-                        "semantic rebuild relation from '{from}' {edge:?} differs from canonical source"
-                    );
-                }
-            }
-        }
-        let empty_edges = BTreeSet::new();
-        for record in records {
-            let key = record.canonical_key.as_str();
-            let document = expected[key];
-            let parsed = parse_artifact_file(
-                &document.relative_path,
-                Arc::<[u8]>::from(document.full_text.as_bytes()),
-                chunk_size,
-            )
-            .map_err(|diagnostic| anyhow::anyhow!("{diagnostic}"))?;
-            let drift = crate::projection::compare_projection_with_snapshot(
-                &comparison,
-                &record,
-                crate::projection::ProjectionSnapshot {
-                    parsed: &parsed,
-                    candidates: &candidates,
-                    stored_edges: relations.get(key).unwrap_or(&empty_edges),
-                    chunk_size,
-                },
-            )
-            .await?;
-            if !drift.unwritable.is_empty() {
-                anyhow::bail!(
-                    "semantic source '{key}' has unwritable projection drift: {:?}",
-                    drift.unwritable
-                );
-            }
-        }
-        comparison.revalidate()?;
-        Ok(differs || seen.len() != expected.len())
-    }
-
-    async fn scan_identity_structure(
-        &self,
-        guard: &WorkspaceLock,
-    ) -> anyhow::Result<(migrate::IdentityV5Source, bool)> {
-        guard.matches_workspace(&self.workspace)?;
-        let source = migrate::read_identity_v5_source(&self.workspace).await?;
-        if migrate::verify_identity_v5_source(&source).is_blocked() {
-            anyhow::bail!("semantic source capture contains duplicate or unmappable identities");
-        }
-        let differs = self.sync_identity_snapshot(guard, &source).await?;
-        if migrate::read_identity_v5_source(&self.workspace)
-            .await?
-            .source_digest
-            != source.source_digest
+        let owner = acquire_rooted_v5_owner(capability, deadline).await?;
+        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline).await?;
+        let index = guard.index_dir()?;
+        if migrate::pending_legacy_semantic_rebuild_rooted(&index)?.is_some()
+            || migrate::has_identity_delete_intents_rooted(&index, workspace)?
         {
-            anyhow::bail!("canonical source changed during semantic structural scan");
+            anyhow::bail!("semantic readiness unavailable: source reconciliation is pending");
         }
-        Ok((
-            source,
-            differs || migrate::has_identity_delete_intents(&self.workspace)?,
-        ))
-    }
-
-    #[cfg(feature = "semantic-search")]
-    async fn strict_semantic_rescan(&self, guard: &WorkspaceLock) -> anyhow::Result<String> {
-        guard.matches_workspace(&self.workspace)?;
-        let source = migrate::read_identity_v5_source(&self.workspace).await?;
-        let report = migrate::verify_identity_v5_source(&source);
-        if report.is_blocked() {
-            anyhow::bail!("semantic source capture contains duplicate or unmappable identities");
+        let (capture, source) = migrate::capture_identity_v5_source_rooted(
+            root,
+            workspace,
+            &mut crate::constellation::capture::CaptureBudget::until(deadline),
+        )
+        .await?;
+        if ModelPolicy::from_capture(&capture)? != *authorized.model_policy() {
+            anyhow::bail!("semantic readiness policy differs from the captured workspace");
         }
-        if self.sync_identity_snapshot(guard, &source).await? {
-            anyhow::bail!("semantic index has extra, duplicate or missing canonical rows");
-        }
-        let after = migrate::read_identity_v5_source(&self.workspace).await?;
-        if after.source_digest != source.source_digest {
-            anyhow::bail!("canonical source changed during semantic rescan");
-        }
-        Ok(source.source_digest)
-    }
-
-    #[cfg(feature = "semantic-search")]
-    async fn drain_identity_semantic_locked(
-        &self,
-        guard: &crate::workspace::lock::WorkspaceLock,
-        existing_profile: bool,
-    ) -> anyhow::Result<()> {
-        let workspace = self.workspace.clone();
-        let profile = tokio::task::spawn_blocking(move || {
-            migrate::configured_identity_profile(&workspace, existing_profile)
-        })
-        .await??
-        .ok_or_else(|| anyhow::anyhow!("semantic profile is not configured"))?;
-        let source_digest = self.strict_semantic_rescan(guard).await?;
-        migrate::publish_identity_semantic_profile(&self.workspace, &profile, guard)?;
-        let batches = collect_batches(self.artifacts.query().execute().await?).await?;
-        let mut work: Vec<(String, String, String, String, String)> = Vec::new();
-        for batch in &batches {
-            for row in 0..batch.num_rows() {
-                let record = extract_record(batch, row)
-                    .ok_or_else(|| anyhow::anyhow!("semantic index contains an invalid row"))?;
-                let state = get_string(batch, "semantic_state", row);
-                if state.as_deref().is_some_and(|value| {
-                    !["ready", "pending", "running", "failed"].contains(&value)
-                }) {
-                    anyhow::bail!("unknown semantic job state for '{}'", record.canonical_key);
-                }
-                let text = record.embedding_text(profile.chunk_size);
-                let input_digest = migrate::identity_input_digest(&text);
-                let row_profile = get_string(batch, "semantic_profile_digest", row);
-                if state.as_deref() == Some("ready")
-                    && row_profile.as_deref() == Some(profile.profile_digest.as_str())
-                {
-                    verify_row_local_semantic_provenance(batch, row, &record, &profile)?;
-                    continue;
-                }
-                let job = semantic_random_token()?;
-                let attempt = semantic_random_token()?;
-                let predicate = format!(
-                    "canonical_key = '{}' AND title = '{}' AND body = '{}'",
-                    record.canonical_key.replace('\'', "''"),
-                    record.title.replace('\'', "''"),
-                    record.body.replace('\'', "''")
-                );
-                let result = self
-                    .artifacts
-                    .update()
-                    .only_if(predicate)
-                    .column("semantic_input_digest", format!("'{input_digest}'"))
-                    .column(
-                        "semantic_profile_digest",
-                        format!("'{}'", profile.profile_digest),
-                    )
-                    .column("semantic_vector_digest", "NULL")
-                    .column("semantic_job_id", format!("'{job}'"))
-                    .column("semantic_attempt_token", format!("'{attempt}'"))
-                    .column("semantic_state", "'running'")
-                    .execute()
-                    .await?;
-                if result.rows_updated != 1 {
-                    anyhow::bail!(
-                        "semantic job claim changed {} rows for '{}'",
-                        result.rows_updated,
-                        record.canonical_key
-                    );
-                }
-                work.push((record.canonical_key, input_digest, job, attempt, text));
-            }
-        }
-        if !work.is_empty() {
-            let inputs = work.iter().map(|entry| entry.4.clone()).collect::<Vec<_>>();
-            let workspace = self.workspace.clone();
-            let pinned = profile.clone();
-            let vectors = tokio::task::spawn_blocking(move || {
-                migrate::embed_identity_batch(&workspace, &pinned, &inputs)
-            })
-            .await??;
-            if vectors.len() != work.len() {
-                anyhow::bail!("semantic backend returned the wrong number of vectors");
-            }
-            if migrate::read_identity_v5_source(&self.workspace)
-                .await?
-                .source_digest
-                != source_digest
-            {
-                anyhow::bail!("canonical source changed during semantic embedding");
-            }
-            let marker = migrate::read_identity_v5_marker(&self.workspace.join("lance"))?
-                .ok_or_else(|| {
-                    anyhow::anyhow!("identity-v5 marker disappeared during embedding")
-                })?;
-            if marker
+        let marker = migrate::read_identity_v5_marker_rooted(&index)?
+            .ok_or_else(|| anyhow::anyhow!("semantic readiness marker is missing"))?;
+        let profile_control = crate::constellation::runtime::DrainControl::never();
+        let profile = controlled_identity_profile(
+            authorized.model_policy(),
+            workspace,
+            deadline,
+            &profile_control,
+        )
+        .await?;
+        if marker
+            .embeddings
+            .as_ref()
+            .is_none_or(|recorded| recorded.profile_digest != profile.profile_digest)
+            || marker
                 .semantic
                 .as_ref()
                 .and_then(|semantic| semantic.active_profile_digest.as_deref())
                 != Some(profile.profile_digest.as_str())
-            {
-                anyhow::bail!("semantic profile changed during embedding");
-            }
-            for ((key, input, job, attempt, _), vector) in work.iter().zip(vectors) {
-                let predicate = format!(
-                    "canonical_key = '{}' AND semantic_input_digest = '{input}' AND semantic_profile_digest = '{}' AND semantic_job_id = '{job}' AND semantic_attempt_token = '{attempt}' AND semantic_state = 'running'",
-                    key.replace('\'', "''"),
-                    profile.profile_digest
-                );
-                let literal = format!(
-                    "[{}]",
-                    vector
-                        .iter()
-                        .map(|value| format!("{value:?}"))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                );
-                let result = self
-                    .artifacts
-                    .update()
-                    .only_if(predicate)
-                    .column("embedding", literal)
-                    .column(
-                        "semantic_vector_digest",
-                        format!("'{}'", migrate::identity_vector_digest(&vector)),
-                    )
-                    .column("semantic_state", "'ready'")
-                    .column("semantic_attempt_token", "NULL")
-                    .execute()
-                    .await?;
-                if result.rows_updated != 1 {
-                    anyhow::bail!(
-                        "semantic completion changed {} rows for '{key}'; stale result was not published",
-                        result.rows_updated
-                    );
-                }
-            }
-        }
-        if migrate::read_identity_v5_source(&self.workspace)
-            .await?
-            .source_digest
-            != source_digest
         {
-            anyhow::bail!("canonical source changed before semantic completion");
+            anyhow::bail!("semantic readiness profile is not current");
         }
-        let final_rows = collect_batches(self.artifacts.query().execute().await?).await?;
-        for batch in &final_rows {
+        let writer = owner.open_legacy_writer(&guard).await?;
+        let db = writer.connection(&guard)?;
+        if migrate::identity_source_reconcile_needed_captured(db, &source, &marker, false).await? {
+            anyhow::bail!("semantic readiness source has moved");
+        }
+        let table = db
+            .open_table(migrate::IDENTITY_V5_ARTIFACTS_TABLE)
+            .execute()
+            .await?;
+        let version = table.version().await?;
+        let relations = db
+            .open_table(migrate::IDENTITY_V5_RELATIONS_TABLE)
+            .execute()
+            .await?;
+        let evidence = db
+            .open_table(migrate::IDENTITY_V5_EVIDENCE_TABLE)
+            .execute()
+            .await?;
+        let relations_version = relations.version().await?;
+        let evidence_version = evidence.version().await?;
+        let batches = collect_batches(table.query().execute().await?).await?;
+        let mut expected: std::collections::BTreeSet<&str> = source
+            .documents
+            .iter()
+            .map(|document| document.canonical_key.as_str())
+            .collect();
+        for batch in &batches {
             for row in 0..batch.num_rows() {
+                if std::time::Instant::now() >= deadline {
+                    anyhow::bail!("semantic readiness deadline exceeded");
+                }
                 let record = extract_record(batch, row)
-                    .ok_or_else(|| anyhow::anyhow!("semantic index contains an invalid row"))?;
+                    .ok_or_else(|| anyhow::anyhow!("invalid semantic artifact row"))?;
+                if !expected.remove(record.canonical_key.as_str()) {
+                    anyhow::bail!("semantic readiness has a duplicate or unbound row");
+                }
                 verify_row_local_semantic_provenance(batch, row, &record, &profile)?;
             }
         }
-        Ok(())
+        if !expected.is_empty() {
+            anyhow::bail!("semantic readiness is missing source rows");
+        }
+        let (latest, after) = migrate::capture_identity_v5_source_rooted(
+            root,
+            workspace,
+            &mut crate::constellation::capture::CaptureBudget::until(deadline),
+        )
+        .await?;
+        if after.source_digest != source.source_digest
+            || ModelPolicy::from_capture(&latest)? != *authorized.model_policy()
+            || migrate::read_identity_v5_marker_rooted(&index)?.as_ref() != Some(&marker)
+            || table.version().await? != version
+            || relations.version().await? != relations_version
+            || evidence.version().await? != evidence_version
+        {
+            anyhow::bail!("semantic readiness changed during verification");
+        }
+        guard.validate()?;
+        Ok(IdentitySemanticReadiness {
+            root: root.clone(),
+            index_identity: index.identity()?,
+            marker,
+            workspace_identity: authorized.workspace_identity().to_owned(),
+            source_digest: source.source_digest,
+            config_digest: capture.config_digest().to_owned(),
+            profile_digest: profile.profile_digest,
+            snapshot_digest: profile.snapshot_digest,
+            table_version: version,
+            relations_version,
+            evidence_version,
+        })
+    }
+
+    /// Search a verified v5 observation through its private, exact-version reader.
+    /// The query never obtains a model and rejects any later source/index movement.
+    #[cfg(feature = "semantic-search")]
+    pub async fn query_identity_semantic(
+        authorized: &crate::constellation::authority::AuthorizedWorkspace,
+        readiness: &IdentitySemanticReadiness,
+        capture: &crate::constellation::capture::CanonicalSourceCapture,
+        query: &str,
+        limit: usize,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<Vec<VectorSearchHit>> {
+        let query_control = crate::constellation::runtime::DrainControl::never();
+        let _stop_on_drop = StopDrainOnDrop(query_control.clone());
+        use crate::constellation::{
+            authority::{ModelPolicy, Operation},
+            read_backend::{ConfinedReadBackend, ReadStage},
+        };
+        authorized.authorize(Operation::CachedMaintenance)?;
+        let capability = authorized.maintenance_capability();
+        let root = capability.opened_root()?;
+        let workspace = capability.workspace();
+        if !root.same_binding(readiness.root())
+            || authorized.workspace_identity() != readiness.workspace_identity()
+            || !readiness.matches_capture(capture)?
+            || ModelPolicy::from_capture(capture)? != *authorized.model_policy()
+        {
+            anyhow::bail!("semantic query does not match the verified source and authority");
+        }
+        let profile = controlled_identity_profile(
+            authorized.model_policy(),
+            workspace,
+            deadline,
+            &query_control,
+        )
+        .await?;
+        if profile.profile_digest != readiness.profile_digest
+            || profile.snapshot_digest != readiness.snapshot_digest
+        {
+            anyhow::bail!("semantic query model snapshot differs from the verified profile");
+        }
+        let stage = Arc::new(ReadStage::new(deadline));
+        let index = root
+            .dir()
+            .open_dir_checked(std::ffi::OsStr::new("lance"), &|| stage.check())?
+            .ok_or_else(|| anyhow::anyhow!("identity index disappeared"))?;
+        if index.identity()? != readiness.index_identity
+            || read_confined_identity_marker(&index, &stage)? != readiness.marker
+        {
+            anyhow::bail!("identity index changed after semantic verification");
+        }
+        let backend = Arc::new(ConfinedReadBackend::from_index_legacy(
+            root,
+            workspace,
+            &index,
+            stage.clone(),
+        )?);
+        let table =
+            open_confined_identity_table(workspace, migrate::IDENTITY_V5_ARTIFACTS_TABLE, &backend)
+                .await?;
+        if table.version().await? != readiness.table_version {
+            anyhow::bail!("identity artifact version changed after semantic verification");
+        }
+        table.checkout(readiness.table_version).await?;
+        let policy = authorized.model_policy().clone();
+        let worker_workspace = workspace.to_path_buf();
+        let worker_profile = profile.clone();
+        let input = vec![query.to_owned()];
+        let worker = crate::embed::ModelWorkerControl::new();
+        let child_worker = worker.clone();
+        let worker_control = query_control.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            migrate::embed_identity_batch_authorized_controlled(
+                &policy,
+                &worker_workspace,
+                &worker_profile,
+                &input,
+                deadline,
+                &child_worker,
+                &worker_control,
+            )
+        });
+        let _cancel_worker = CancelIdentityWorkerOnDrop(worker.clone());
+        let mut vectors = crate::constellation::runtime::await_controlled_model_task(
+            task,
+            &worker,
+            &query_control,
+            deadline,
+            "identity-v5 query inference",
+        )
+        .await?;
+        let vector = vectors
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("query embedding is missing"))?;
+        let rows = table
+            .vector_search(vector.as_slice())?
+            .distance_type(lancedb::DistanceType::Cosine)
+            .limit(limit.max(1))
+            .execute()
+            .await?;
+        let batches = collect_batches(rows).await?;
+        let mut hits = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                let record = extract_record(batch, row)
+                    .ok_or_else(|| anyhow::anyhow!("vector query returned an invalid row"))?;
+                verify_row_local_semantic_provenance(batch, row, &record, &profile)?;
+                let distance = get_f32(batch, "_distance", row)
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| anyhow::anyhow!("vector query returned an invalid distance"))?
+                    as f64;
+                hits.push(VectorSearchHit { record, distance });
+            }
+        }
+        let (latest, _) = migrate::capture_identity_v5_source_rooted(
+            root,
+            workspace,
+            &mut crate::constellation::capture::CaptureBudget::until(deadline),
+        )
+        .await?;
+        if !readiness.matches_capture(&latest)?
+            || ModelPolicy::from_capture(&latest)? != *authorized.model_policy()
+            || read_confined_identity_marker(&index, &stage)? != readiness.marker
+            || controlled_identity_profile(
+                authorized.model_policy(),
+                workspace,
+                deadline,
+                &query_control,
+            )
+            .await?
+            .profile_digest
+                != readiness.profile_digest
+        {
+            anyhow::bail!("semantic source, marker, or profile moved during query");
+        }
+        for (name, expected) in [
+            (
+                migrate::IDENTITY_V5_ARTIFACTS_TABLE,
+                readiness.table_version,
+            ),
+            (
+                migrate::IDENTITY_V5_RELATIONS_TABLE,
+                readiness.relations_version,
+            ),
+            (
+                migrate::IDENTITY_V5_EVIDENCE_TABLE,
+                readiness.evidence_version,
+            ),
+        ] {
+            if open_confined_identity_table(workspace, name, &backend)
+                .await?
+                .version()
+                .await?
+                != expected
+            {
+                anyhow::bail!("identity table changed during semantic query");
+            }
+        }
+        let named = root
+            .dir()
+            .open_dir_checked(std::ffi::OsStr::new("lance"), &|| stage.check())?
+            .ok_or_else(|| anyhow::anyhow!("identity index disappeared during semantic query"))?;
+        if named.identity()? != readiness.index_identity {
+            anyhow::bail!("identity index was replaced during semantic query");
+        }
+        stage.check()?;
+        Ok(hits)
+    }
+
+    /// Reconcile and drain the v5 semantic backlog under a persisted grant.
+    /// The caller releases its workspace lock before invoking this operation.
+    pub async fn drain_identity_semantic_backlog(
+        authorized: &crate::constellation::authority::AuthorizedWorkspace,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<()> {
+        let control = crate::constellation::runtime::DrainControl::never();
+        Self::drain_identity_semantic_backlog_controlled(authorized, deadline, &control).await
+    }
+
+    /// Like the one-shot drain, but a host can interrupt and reap its active child.
+    pub async fn drain_identity_semantic_backlog_controlled(
+        authorized: &crate::constellation::authority::AuthorizedWorkspace,
+        deadline: std::time::Instant,
+        control: &crate::constellation::runtime::DrainControl,
+    ) -> anyhow::Result<()> {
+        use crate::constellation::authority::Operation;
+        authorized.authorize(Operation::CachedMaintenance)?;
+        let capability = authorized.maintenance_capability();
+        let root = capability.opened_root()?;
+        let workspace = capability.workspace();
+        if root.persistent_identity()? != authorized.workspace_identity() {
+            anyhow::bail!("semantic authorization does not match the held workspace");
+        }
+        #[cfg(not(feature = "semantic-search"))]
+        {
+            let _ = (deadline, workspace, control);
+            anyhow::bail!("configured semantic embedding backend is unavailable in this build");
+        }
+        #[cfg(feature = "semantic-search")]
+        {
+            use crate::constellation::authority::ModelPolicy;
+
+            // A model acquisition can be performed only under the independent
+            // ModelObtain grant; the runtime verifies the captured model policy.
+            #[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
+            let test_model = authorized.model_policy().model() == "forgeplan-test";
+            #[cfg(not(any(test, all(feature = "test-helpers", debug_assertions))))]
+            let test_model = false;
+            if !test_model {
+                crate::constellation::runtime::resolve_authorized_profile_controlled(
+                    authorized, deadline, control,
+                )
+                .await?;
+            }
+            loop {
+                if control.give_up().is_some() {
+                    anyhow::bail!("semantic drain interrupted");
+                }
+                if std::time::Instant::now() >= deadline {
+                    anyhow::bail!("semantic drain deadline exceeded");
+                }
+                let owner = acquire_rooted_v5_owner(capability, deadline).await?;
+                let guard =
+                    crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline).await?;
+                let index = guard.index_dir()?;
+                if let Some(transaction) = migrate::pending_legacy_semantic_rebuild_rooted(&index)?
+                {
+                    migrate::resume_legacy_semantic_rebuild_rooted(
+                        capability,
+                        Some(authorized),
+                        &owner,
+                        &guard,
+                        &transaction,
+                        deadline,
+                        control,
+                    )
+                    .await?;
+                    continue;
+                }
+                let (capture, source) = migrate::capture_identity_v5_source_rooted(
+                    root,
+                    workspace,
+                    &mut crate::constellation::capture::CaptureBudget::until(deadline),
+                )
+                .await?;
+                if ModelPolicy::from_capture(&capture)? != *authorized.model_policy() {
+                    anyhow::bail!("captured model policy differs from the granted policy");
+                }
+                let marker = migrate::read_identity_v5_marker_rooted(&index)?
+                    .ok_or_else(|| anyhow::anyhow!("identity-v5 readiness is missing"))?;
+                let writer = owner.open_legacy_writer(&guard).await?;
+                let db = writer.connection(&guard)?;
+                let has_intents = migrate::has_identity_delete_intents_rooted(&index, workspace)?;
+                if migrate::identity_source_reconcile_needed_captured(
+                    db,
+                    &source,
+                    &marker,
+                    has_intents,
+                )
+                .await?
+                {
+                    drop(writer);
+                    let transaction = migrate::prepare_legacy_semantic_rebuild_rooted(
+                        capability,
+                        Some(authorized),
+                        &owner,
+                        &guard,
+                        migrate::RootedReconcileMode::Automatic,
+                        deadline,
+                        control,
+                    )
+                    .await?;
+                    if !migrate::resume_legacy_semantic_rebuild_rooted(
+                        capability,
+                        Some(authorized),
+                        &owner,
+                        &guard,
+                        &transaction,
+                        deadline,
+                        control,
+                    )
+                    .await?
+                    {
+                        anyhow::bail!(
+                            "automatic semantic rebuild was discarded before publication"
+                        );
+                    }
+                    continue;
+                }
+                let profile = controlled_identity_profile(
+                    authorized.model_policy(),
+                    workspace,
+                    deadline,
+                    control,
+                )
+                .await?;
+                migrate::publish_identity_semantic_profile_rooted(&guard, &profile)?;
+                let table = db
+                    .open_table(migrate::IDENTITY_V5_ARTIFACTS_TABLE)
+                    .execute()
+                    .await?;
+                let claim = claim_rooted_semantic_work(&table, &profile, deadline).await;
+                writer.sync(&guard)?;
+                let mut work = claim?;
+                if work.is_empty() {
+                    let (latest, after) = migrate::capture_identity_v5_source_rooted(
+                        root,
+                        workspace,
+                        &mut crate::constellation::capture::CaptureBudget::until(deadline),
+                    )
+                    .await?;
+                    if after.source_digest != source.source_digest
+                        || ModelPolicy::from_capture(&latest)? != *authorized.model_policy()
+                    {
+                        continue;
+                    }
+                    return Ok(());
+                }
+                drop(table);
+                drop(writer);
+                drop(guard);
+                drop(owner);
+                let inputs = work
+                    .iter_mut()
+                    .map(|entry| std::mem::take(&mut entry.4))
+                    .collect::<Vec<_>>();
+                let policy = authorized.model_policy().clone();
+                let inference_workspace = workspace.to_path_buf();
+                let inference_profile = profile.clone();
+                let worker_control = crate::embed::ModelWorkerControl::new();
+                let child_control = worker_control.clone();
+                let drain_control = control.clone();
+                let task = tokio::task::spawn_blocking(move || {
+                    migrate::embed_identity_batch_authorized_controlled(
+                        &policy,
+                        &inference_workspace,
+                        &inference_profile,
+                        &inputs,
+                        deadline,
+                        &child_control,
+                        &drain_control,
+                    )
+                });
+                let vectors = crate::constellation::runtime::await_controlled_model_task(
+                    task,
+                    &worker_control,
+                    control,
+                    deadline,
+                    "identity-v5 semantic drain inference",
+                )
+                .await?;
+                let owner = acquire_rooted_v5_owner(capability, deadline).await?;
+                let guard =
+                    crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline).await?;
+                let (latest, after) = migrate::capture_identity_v5_source_rooted(
+                    root,
+                    workspace,
+                    &mut crate::constellation::capture::CaptureBudget::until(deadline),
+                )
+                .await?;
+                if after.source_digest != source.source_digest
+                    || ModelPolicy::from_capture(&latest)? != *authorized.model_policy()
+                {
+                    continue;
+                }
+                let index = guard.index_dir()?;
+                let marker = migrate::read_identity_v5_marker_rooted(&index)?
+                    .ok_or_else(|| anyhow::anyhow!("identity-v5 readiness disappeared"))?;
+                if marker
+                    .semantic
+                    .as_ref()
+                    .and_then(|semantic| semantic.active_profile_digest.as_deref())
+                    != Some(profile.profile_digest.as_str())
+                    || controlled_identity_profile(
+                        authorized.model_policy(),
+                        workspace,
+                        deadline,
+                        control,
+                    )
+                    .await?
+                    .profile_digest
+                        != profile.profile_digest
+                {
+                    anyhow::bail!("authorized semantic profile changed during inference");
+                }
+                let writer = owner.open_legacy_writer(&guard).await?;
+                let db = writer.connection(&guard)?;
+                if migrate::identity_source_reconcile_needed_captured(
+                    db,
+                    &after,
+                    &marker,
+                    migrate::has_identity_delete_intents_rooted(&index, workspace)?,
+                )
+                .await?
+                {
+                    continue;
+                }
+                let table = db
+                    .open_table(migrate::IDENTITY_V5_ARTIFACTS_TABLE)
+                    .execute()
+                    .await?;
+                let completion =
+                    complete_rooted_semantic_work(&table, &profile, &work, vectors, deadline).await;
+                writer.sync(&guard)?;
+                completion?;
+            }
+        }
     }
 
     /// Insert a new artifact, returning its ID.
@@ -3543,7 +4348,16 @@ impl LanceStore {
                             .filter(|candidate| candidate.display_id == record.id)
                             .count();
                         if matches != 1 {
-                            anyhow::bail!("legacy index cannot uniquely map '{}'", record.id);
+                            if let Err(problem) = resolve_artifact(&record.id, candidates) {
+                                return Err(anyhow::Error::new(problem).context(
+                                    "legacy artifact census is ambiguous; plan identity repair with forgeplan reconcile-ids --plan-out",
+                                ));
+                            }
+                            return Err(anyhow::Error::new(
+                                crate::artifact::canonical_key::ResolveError::IncompleteCapture {
+                                    message: format!("legacy artifact '{}' has no unique canonical document", record.id),
+                                },
+                            ));
                         }
                         let resolved =
                             resolve_artifact(&record.id, candidates)?.ok_or_else(|| {
@@ -3841,85 +4655,47 @@ impl LanceStore {
         Ok(())
     }
 
-    /// Vector search embeds the query with the same pinned model as the
-    /// published rows; callers cannot supply an unbound vector.
+    /// Query the current v5 profile only under its real maintenance grant.
+    /// The deadline covers readiness verification and the supervised worker.
     #[cfg(feature = "semantic-search")]
     pub async fn vector_search(
         &self,
-        permit: &dyn WorkspaceReadPermit,
+        authorized: &crate::constellation::authority::AuthorizedWorkspace,
         query: &str,
         limit: usize,
+        deadline: std::time::Instant,
     ) -> anyhow::Result<Vec<VectorSearchHit>> {
-        use lancedb::query::QueryBase;
-        permit.matches_workspace(&self.workspace)?;
-        if self.identity_generation_changed(permit)? {
-            anyhow::bail!("semantic index generation changed; reopen the store before searching");
+        use crate::constellation::authority::Operation;
+        authorized.authorize(Operation::CachedMaintenance)?;
+        let capability = authorized.maintenance_capability();
+        let root = capability.opened_root()?;
+        if !root.matches_request(&self.workspace)
+            || root.persistent_identity()? != authorized.workspace_identity()
+        {
+            anyhow::bail!("semantic search authority does not match the held workspace");
         }
-
-        let marker = migrate::read_identity_v5_marker(&self.workspace.join("lance"))?;
-        if self.identity_v5 != marker.is_some() {
-            anyhow::bail!("semantic search handle does not match identity-v5 readiness");
-        }
-        let table_name = marker
-            .as_ref()
-            .map_or("artifacts", |marker| marker.artifacts_table.as_str());
-        verify_manifests(&self.workspace.join("lance"), &[table_name]).await?;
-        let pinned = crate::constellation::lance_tables::open_existing_native_table(
-            &self
-                .workspace
-                .join("lance")
-                .join(format!("{table_name}.lance")),
-            table_name,
-        )
-        .await?;
-        let version = pinned.version().await?;
-        pinned.checkout(version).await?;
-        if migrate::read_identity_v5_marker(&self.workspace.join("lance"))? != marker {
-            anyhow::bail!("identity-v5 readiness changed while pinning semantic search");
-        }
-        let marker = marker.ok_or_else(|| {
-            anyhow::anyhow!("semantic freshness unavailable: no verified identity profile")
-        })?;
-        let profile = marker.embeddings.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("semantic freshness unavailable: no verified embedding profile")
-        })?;
-        let (source_digest, relation_version) = self
-            .verify_semantic_snapshot(&pinned, profile, &marker)
+        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
+            let readiness = Self::verify_identity_semantic_ready(authorized, deadline)
+                .await
+                .map_err(|error| anyhow::anyhow!("semantic freshness unavailable: {error:#}"))?;
+            let (capture, _) = migrate::capture_identity_v5_source_rooted(
+                root,
+                capability.workspace(),
+                &mut crate::constellation::capture::CaptureBudget::until(deadline),
+            )
             .await?;
-        let workspace = self.workspace.clone();
-        let profile_for_query = profile.clone();
-        let query = query.to_string();
-        let query_embedding = tokio::task::spawn_blocking(move || {
-            migrate::embed_identity_query(&workspace, &profile_for_query, &query)
+            Self::query_identity_semantic(
+                authorized,
+                &readiness,
+                &capture,
+                query,
+                limit.max(1),
+                deadline,
+            )
+            .await
         })
-        .await??;
-        let results = pinned
-            .vector_search(query_embedding.as_slice())
-            .map_err(|e| anyhow::anyhow!("Vector search failed: {e}"))?
-            .distance_type(lancedb::DistanceType::Cosine)
-            .limit(limit)
-            .execute()
-            .await?;
-
-        let batches: Vec<_> = futures::StreamExt::collect::<Vec<_>>(results).await;
-        let mut hits = Vec::new();
-        for batch_result in batches {
-            let batch = batch_result?;
-            for row in 0..batch.num_rows() {
-                let record = extract_record(&batch, row).ok_or_else(|| {
-                    anyhow::anyhow!("vector search returned an invalid artifact row")
-                })?;
-                verify_row_local_semantic_provenance(&batch, row, &record, profile)?;
-                let distance = get_f32(&batch, "_distance", row)
-                    .filter(|value| value.is_finite())
-                    .ok_or_else(|| anyhow::anyhow!("vector search returned an invalid distance"))?
-                    as f64;
-                hits.push(VectorSearchHit { record, distance });
-            }
-        }
-        self.verify_semantic_snapshot_unchanged(&marker, version, relation_version, &source_digest)
-            .await?;
-        Ok(hits)
+        .await
+        .map_err(|_| anyhow::anyhow!("vector search deadline exceeded"))?
     }
 
     // `update_embedding` and `update_body_hash` were DELETED, not demoted.
@@ -4051,9 +4827,7 @@ impl LanceStore {
         Ok(())
     }
 
-    /// Get all relations across all artifacts.
-    /// Returns Vec<(source_id, target_id, relation_type)>.
-    pub async fn get_all_relations(
+    async fn read_raw_relations(
         &self,
         permit: &dyn WorkspaceReadPermit,
     ) -> anyhow::Result<Vec<(String, String, String)>> {
@@ -4087,6 +4861,16 @@ impl LanceStore {
                 ));
             }
         }
+        Ok(results)
+    }
+
+    /// Get all relations across all artifacts.
+    /// Returns Vec<(source_id, target_id, relation_type)>.
+    pub async fn get_all_relations(
+        &self,
+        permit: &dyn WorkspaceReadPermit,
+    ) -> anyhow::Result<Vec<(String, String, String)>> {
+        let mut results = self.read_raw_relations(permit).await?;
         if !self.identity_v5 {
             let candidates = self.alias_candidates(permit).await?;
             for (source, target, _) in &mut results {
@@ -4106,6 +4890,83 @@ impl LanceStore {
             }
         }
         Ok(results)
+    }
+
+    /// Relations with a present source and a uniquely resolved local target.
+    ///
+    /// Forward references are resolved against the current rows. Ambiguous,
+    /// missing and qualified targets do not establish coverage. The ordinary
+    /// relation export remains unchanged for diagnostics.
+    pub async fn get_resolved_relations(
+        &self,
+        permit: &dyn WorkspaceReadPermit,
+    ) -> anyhow::Result<Vec<(String, String, String)>> {
+        Ok(self.relation_views_inner(permit, false).await?.1)
+    }
+
+    pub(crate) async fn relation_views(
+        &self,
+        permit: &dyn WorkspaceReadPermit,
+    ) -> anyhow::Result<(Vec<(String, String, String)>, Vec<(String, String, String)>)> {
+        self.relation_views_inner(permit, true).await
+    }
+
+    async fn relation_views_inner(
+        &self,
+        permit: &dyn WorkspaceReadPermit,
+        include_diagnostics: bool,
+    ) -> anyhow::Result<(Vec<(String, String, String)>, Vec<(String, String, String)>)> {
+        let relations = self.read_raw_relations(permit).await?;
+        let candidates = self.alias_candidates(permit).await?;
+        let index = crate::artifact::canonical_key::StructuralCandidateIndex::new(&candidates);
+        let keys: std::collections::HashSet<&str> = candidates
+            .iter()
+            .map(|c| c.canonical_key.as_str())
+            .collect();
+        let mut diagnostics = if include_diagnostics {
+            Vec::with_capacity(relations.len())
+        } else {
+            Vec::new()
+        };
+        let mut resolved = Vec::new();
+        for (source, target, relation) in relations {
+            let source_key = if self.identity_v5 {
+                keys.contains(source.as_str()).then_some(source.as_str())
+            } else {
+                index
+                    .resolve(&source)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.canonical_key.as_str())
+            };
+            let target_key = if target.contains('@') {
+                None
+            } else {
+                index
+                    .resolve(&target)
+                    .ok()
+                    .flatten()
+                    .map(|c| c.canonical_key.as_str())
+            };
+            if include_diagnostics {
+                if let (Some(source_key), Some(target_key)) = (source_key, target_key) {
+                    resolved.push((
+                        source_key.to_string(),
+                        target_key.to_string(),
+                        relation.clone(),
+                    ));
+                }
+                diagnostics.push((
+                    source_key.unwrap_or(&source).to_string(),
+                    target_key.unwrap_or(&target).to_string(),
+                    relation,
+                ));
+            } else if let (Some(source_key), Some(target_key)) = (source_key, target_key) {
+                resolved.push((source_key.to_string(), target_key.to_string(), relation));
+            }
+        }
+        resolved.sort();
+        Ok((diagnostics, resolved))
     }
 
     // ── Change Log ───────────────────────────────────────────────────
@@ -4692,6 +5553,25 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[cfg(feature = "semantic-search")]
+    #[test]
+    fn dropping_identity_worker_guard_closes_cached_profile_admission() {
+        let control = crate::embed::ModelWorkerControl::new();
+        {
+            let _guard = super::CancelIdentityWorkerOnDrop(control.clone());
+        }
+        let result = crate::embed::resolve_profile_controlled(
+            std::path::Path::new("/definitely/not/a/model/cache"),
+            crate::constellation::jobs::DEFAULT_MODEL_REPO,
+            "test-engine",
+            2400,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            &control,
+        );
+
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn table_generation_detects_directory_replacement() {
@@ -4821,6 +5701,565 @@ mod tests {
         let store = LanceStore::init_new(&ws, &guard).await.unwrap();
         (store, guard)
     }
+
+    #[cfg(all(unix, not(feature = "semantic-search")))]
+    #[tokio::test]
+    async fn no_grant_pending_source_recovery_converges_edit_delete_and_relation_removal() {
+        use crate::changelog::ChangeLogEntry;
+        use crate::constellation::{
+            capture::CaptureBudget, facade::MaintainCapability, source_root::OpenedSourceRoot,
+        };
+        use crate::db::auxiliary::AuxiliaryStore;
+        use std::time::{Duration, Instant};
+
+        let temp = TempDir::new().unwrap();
+        let (store, guard) = make_store(&temp).await;
+        let workspace = store.workspace.clone();
+        let mut config = crate::workspace::load_config(&workspace).unwrap();
+        config.embedding = Some(crate::config::types::EmbeddingConfig {
+            model: "forgeplan-test".into(),
+            ..Default::default()
+        });
+        std::fs::write(
+            workspace.join("config.yaml"),
+            serde_yaml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let _backend = install_semantic_backend_for_test(
+            &workspace,
+            Arc::new(|_| Ok(vec![0.5; schema::EMBEDDING_DIM as usize])),
+        )
+        .unwrap();
+        drop(store);
+        drop(guard);
+        std::fs::create_dir_all(workspace.join("notes")).unwrap();
+        let alpha = workspace.join("notes/NOTE-001-alpha.md");
+        let beta = workspace.join("notes/NOTE-002-beta.md");
+        let linked_alpha = "---\nid: NOTE-001\nslug: note-alpha\nkind: note\nstatus: draft\ntitle: Alpha\nlinks:\n  - target: note-beta\n    relation: informs\n---\n\nOriginal alpha.\n";
+        std::fs::write(&alpha, linked_alpha).unwrap();
+        std::fs::write(
+            &beta,
+            "---\nid: NOTE-002\nslug: note-beta\nkind: note\nstatus: draft\ntitle: Beta\n---\n\nOriginal beta.\n",
+        )
+        .unwrap();
+        let gamma = workspace.join("notes/NOTE-003-gamma.md");
+        std::fs::write(
+            &gamma,
+            "---\nid: NOTE-003\nslug: note-gamma\nkind: note\nstatus: draft\ntitle: Gamma\n---\n\nUntouched canonical text.\n",
+        )
+        .unwrap();
+
+        let mut budget = CaptureBudget::default();
+        let root = OpenedSourceRoot::open_registered(&workspace, &mut budget).unwrap();
+        let capability = MaintainCapability::from_opened_root(workspace.clone(), root).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        LanceStore::reconcile_identity_v5_source(&capability, None, deadline)
+            .await
+            .unwrap();
+        let initial_read = crate::workspace::lock::acquire_workspace_read_lock(&workspace)
+            .await
+            .unwrap();
+        let initial_index = LanceStore::open(&workspace).await.unwrap();
+        assert_eq!(
+            initial_index
+                .get_all_relations(&initial_read)
+                .await
+                .unwrap(),
+            vec![("note-alpha".into(), "note-beta".into(), "informs".into())],
+            "the fixture starts with the edge whose removal recovery must converge"
+        );
+        drop(initial_index);
+        drop(initial_read);
+        let ready_vector = vec![0.25; schema::EMBEDDING_DIM as usize];
+        let seed_lock = crate::workspace::lock::acquire_workspace_lock(&workspace)
+            .await
+            .unwrap();
+        let seed_store = LanceStore::open_for_write(&workspace, &seed_lock)
+            .await
+            .unwrap();
+        seed_store
+            .seed_semantic_vector_for_test(&seed_lock, "NOTE-003", &ready_vector)
+            .await
+            .unwrap();
+        let seeded = seed_store
+            .get_record(&seed_lock, "NOTE-003")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(seeded.embedding.as_deref(), Some(ready_vector.as_slice()));
+        drop(seed_store);
+        drop(seed_lock);
+
+        let lock = crate::workspace::lock::acquire_workspace_lock(&workspace)
+            .await
+            .unwrap();
+        let history = AuxiliaryStore::open_history_or_create(&workspace)
+            .await
+            .unwrap();
+        let receipt = ChangeLogEntry {
+            timestamp: "2026-11-21T00:00:00Z".into(),
+            artifact_id: "NOTE-001".into(),
+            canonical_key: Some("note-alpha".into()),
+            action: "create".into(),
+            field: None,
+            old_value: None,
+            new_value: None,
+            source: "fixture".into(),
+            commit_hash: None,
+        };
+        history.log_change(&receipt).await.unwrap();
+        drop(history);
+        drop(lock);
+        let marker_before = migrate::read_identity_v5_marker(&workspace.join("lance"))
+            .unwrap()
+            .unwrap();
+        let profile = migrate::test_identity_profile(&workspace).unwrap();
+        assert_eq!(
+            marker_before
+                .embeddings
+                .as_ref()
+                .map(|value| value.profile_digest.as_str()),
+            Some(profile.profile_digest.as_str())
+        );
+        assert_eq!(
+            marker_before
+                .semantic
+                .as_ref()
+                .and_then(|value| value.active_profile_digest.as_deref()),
+            Some(profile.profile_digest.as_str())
+        );
+
+        let staged_alpha = linked_alpha.replace("Original alpha.", "Staged edit.");
+        std::fs::write(&alpha, staged_alpha).unwrap();
+        let owner = acquire_rooted_v5_owner(&capability, deadline)
+            .await
+            .unwrap();
+        let rooted_lock = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+            .await
+            .unwrap();
+        let drain = crate::constellation::runtime::DrainControl::never();
+        let pending = migrate::prepare_legacy_semantic_rebuild_rooted(
+            &capability,
+            None,
+            &owner,
+            &rooted_lock,
+            migrate::RootedReconcileMode::Explicit,
+            deadline,
+            &drain,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            migrate::pending_legacy_semantic_rebuild_rooted(&rooted_lock.index_dir().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(pending.as_str()),
+            "the staged real-index transaction remains pending before recovery"
+        );
+        drop(rooted_lock);
+        drop(owner);
+
+        std::fs::write(
+            &alpha,
+            "---\nid: NOTE-001\nslug: note-alpha\nkind: note\nstatus: draft\ntitle: Alpha final\n---\n\nFinal edit.\n",
+        )
+        .unwrap();
+        std::fs::remove_file(&beta).unwrap();
+        let changes = LanceStore::reconcile_identity_v5_source(&capability, None, deadline)
+            .await
+            .unwrap();
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| (change.canonical_key.as_str(), change.action))
+                .collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([("note-alpha", "update"), ("note-beta", "delete")])
+        );
+        assert!(
+            migrate::pending_legacy_semantic_rebuild(&workspace)
+                .unwrap()
+                .is_none()
+        );
+
+        let read_lock = crate::workspace::lock::acquire_workspace_read_lock(&workspace)
+            .await
+            .unwrap();
+        let reconciled = LanceStore::open(&workspace).await.unwrap();
+        let records = reconciled.list_records(&read_lock, None).await.unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.canonical_key.as_str())
+                .collect::<Vec<_>>(),
+            ["note-alpha", "note-gamma"]
+        );
+        let gamma_record = reconciled
+            .get_record(&read_lock, "note-gamma")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(gamma_record.title, "Gamma");
+        assert_eq!(
+            gamma_record.embedding.as_deref(),
+            Some(ready_vector.as_slice()),
+            "no-grant text recovery must preserve the untouched ready vector"
+        );
+        let alpha_record = reconciled
+            .get_record(&read_lock, "note-alpha")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(alpha_record.title, "Alpha final");
+        assert_eq!(alpha_record.body.trim(), "Final edit.");
+        assert!(
+            alpha_record.embedding.is_none(),
+            "structural recovery must not invent vector readiness"
+        );
+        assert!(
+            reconciled
+                .get_all_relations(&read_lock)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            serde_json::to_value(
+                reconciled
+                    .get_change_log(&read_lock, None, None, 10)
+                    .await
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::to_value(vec![receipt]).unwrap(),
+            "recovery must preserve historical receipts"
+        );
+        let marker_after = migrate::read_identity_v5_marker(&workspace.join("lance"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(marker_after.embeddings, marker_before.embeddings);
+        assert_eq!(marker_after.semantic, marker_before.semantic);
+    }
+
+    #[cfg(all(unix, feature = "semantic-search"))]
+    #[tokio::test]
+    async fn legacy_semantic_inference_releases_workspace_lock_and_retries_changed_source() {
+        let tmp = TempDir::new().unwrap();
+        let (store, guard) = make_store(&tmp).await;
+        let workspace = store.workspace.clone();
+        let config = workspace.join("config.yaml");
+        let original_config = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            format!("{original_config}\nembedding:\n  model: forgeplan-test\n"),
+        )
+        .unwrap();
+        let artifact = sample_artifact("PRD-301");
+        store.create_artifact(&guard, &artifact).await.unwrap();
+        let path = workspace.join("prds/PRD-301.md");
+        std::fs::write(&path, format!(
+            "---\nid: PRD-301\nkind: prd\nstatus: draft\nauthor: test-author\ntitle: {}\n---\n\n{}\n",
+            artifact.title, artifact.body
+        )).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = std::sync::Mutex::new(resume_rx);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend_calls = calls.clone();
+        let _backend = install_semantic_backend_for_test(
+            &workspace,
+            Arc::new(move |_| {
+                if backend_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    started_tx.send(()).map_err(anyhow::Error::new)?;
+                    resume_rx
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("resume mutex poisoned"))?
+                        .recv_timeout(Duration::from_secs(15))
+                        .map_err(anyhow::Error::new)?;
+                }
+                Ok(vec![0.5; schema::EMBEDDING_DIM as usize])
+            }),
+        )
+        .unwrap();
+        drop(store);
+        drop(guard);
+        let grant = semantic_test_grant(&workspace).await.unwrap();
+        let drain = tokio::spawn(async move {
+            LanceStore::drain_identity_semantic_backlog(
+                &grant.authorized,
+                std::time::Instant::now() + Duration::from_secs(30),
+            )
+            .await
+        });
+        let started =
+            tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(15)))
+                .await
+                .unwrap();
+        let mutation = if started.is_ok() {
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::workspace::lock::acquire_workspace_lock(&workspace),
+            )
+            .await
+            {
+                Ok(Ok(guard)) => {
+                    let store = LanceStore::open_for_write(&workspace, &guard)
+                        .await
+                        .unwrap();
+                    let context =
+                        crate::projection::MutationContext::new(&workspace, &guard, Some(&store));
+                    let result = crate::projection::add_tags_with_projection(
+                        &context,
+                        "PRD-301",
+                        &["during-inference".into()],
+                    )
+                    .await;
+                    drop(store);
+                    drop(guard);
+                    result.is_ok()
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let _ = resume_tx.send(());
+        let drained = tokio::time::timeout(Duration::from_secs(30), drain).await;
+        assert!(started.is_ok(), "semantic worker did not start");
+        assert!(
+            mutation,
+            "canonical mutation was blocked by semantic inference"
+        );
+        assert!(
+            matches!(drained, Ok(Ok(Ok(())))),
+            "same invocation must finish after source change"
+        );
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    }
+
+    #[cfg(all(unix, feature = "semantic-search"))]
+    #[tokio::test]
+    async fn identity_profile_claim_does_not_replace_a_different_served_profile() {
+        let tmp = TempDir::new().unwrap();
+        let (store, guard) = make_store(&tmp).await;
+        let workspace = store.workspace.clone();
+        let config = workspace.join("config.yaml");
+        let original = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            format!("{original}\nembedding:\n  model: forgeplan-test\n  chunk_size: 42\n"),
+        )
+        .unwrap();
+        let _backend = install_semantic_backend_for_test(
+            &workspace,
+            Arc::new(|_| Ok(vec![0.5; schema::EMBEDDING_DIM as usize])),
+        )
+        .unwrap();
+        let first = migrate::test_identity_profile(&workspace).unwrap();
+        migrate::publish_identity_semantic_profile(&workspace, &first, &guard).unwrap();
+        migrate::publish_identity_semantic_profile(&workspace, &first, &guard).unwrap();
+        let before = migrate::read_identity_v5_marker(&workspace.join("lance"))
+            .unwrap()
+            .unwrap();
+        std::fs::write(
+            &config,
+            format!("{original}\nembedding:\n  model: forgeplan-test\n  chunk_size: 43\n"),
+        )
+        .unwrap();
+        let replacement = migrate::test_identity_profile(&workspace).unwrap();
+        assert_ne!(first.profile_digest, replacement.profile_digest);
+        assert!(
+            migrate::publish_identity_semantic_profile(&workspace, &replacement, &guard).is_err()
+        );
+        let after = migrate::read_identity_v5_marker(&workspace.join("lance"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(before, after, "failed adoption must preserve the marker");
+    }
+
+    #[cfg(all(unix, feature = "semantic-search"))]
+    #[tokio::test]
+    async fn legacy_semantic_drain_processes_more_than_one_bounded_batch() {
+        let tmp = TempDir::new().unwrap();
+        let (store, guard) = make_store(&tmp).await;
+        let workspace = store.workspace.clone();
+        let config = workspace.join("config.yaml");
+        let original = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &config,
+            format!("{original}\nembedding:\n  model: forgeplan-test\n"),
+        )
+        .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend_calls = calls.clone();
+        let _backend = install_semantic_backend_for_test(
+            &workspace,
+            Arc::new(move |_| {
+                backend_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(vec![0.5; schema::EMBEDDING_DIM as usize])
+            }),
+        )
+        .unwrap();
+        for number in 1..=65 {
+            let id = format!("PRD-{number:03}");
+            let artifact = sample_artifact(&id);
+            store.create_artifact(&guard, &artifact).await.unwrap();
+            std::fs::write(workspace.join("prds").join(format!("{id}.md")), format!(
+                "---\nid: {id}\nkind: prd\nstatus: draft\nauthor: test-author\ntitle: {}\n---\n\n{}\n",
+                artifact.title, artifact.body
+            )).unwrap();
+        }
+        drop(store);
+        drop(guard);
+        let grant = semantic_test_grant(&workspace).await.unwrap();
+        let profile_control = crate::constellation::runtime::DrainControl::never();
+        let profile = controlled_identity_profile(
+            grant.authorized.model_policy(),
+            &workspace,
+            std::time::Instant::now() + Duration::from_secs(30),
+            &profile_control,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            profile.profile_digest,
+            migrate::test_identity_profile(&workspace)
+                .unwrap()
+                .profile_digest
+        );
+        let cancelled = crate::constellation::runtime::DrainControl::never();
+        cancelled.request_stop();
+        assert!(
+            controlled_identity_profile(
+                grant.authorized.model_policy(),
+                &workspace,
+                std::time::Instant::now() + Duration::from_secs(30),
+                &cancelled,
+            )
+            .await
+            .is_err()
+        );
+        LanceStore::drain_identity_semantic_backlog(
+            &grant.authorized,
+            std::time::Instant::now() + Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 65);
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let readiness = LanceStore::verify_identity_semantic_ready(&grant.authorized, deadline)
+            .await
+            .unwrap();
+        let (captured, _) = migrate::capture_identity_v5_source_rooted(
+            readiness.root(),
+            &workspace,
+            &mut crate::constellation::capture::CaptureBudget::until(deadline),
+        )
+        .await
+        .unwrap();
+        assert!(readiness.matches_capture(&captured).unwrap());
+        let hits = LanceStore::query_identity_semantic(
+            &grant.authorized,
+            &readiness,
+            &captured,
+            "test query",
+            3,
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|hit| hit.similarity().is_finite()));
+        let source = workspace.join("prds/PRD-001.md");
+        let original_source = std::fs::read(&source).unwrap();
+        std::fs::write(
+            &source,
+            b"---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: changed\n---\nchanged\n",
+        )
+        .unwrap();
+        let (changed, _) = migrate::capture_identity_v5_source_rooted(
+            readiness.root(),
+            &workspace,
+            &mut crate::constellation::capture::CaptureBudget::until(deadline),
+        )
+        .await
+        .unwrap();
+        assert!(!readiness.matches_capture(&changed).unwrap());
+        assert!(
+            LanceStore::query_identity_semantic(
+                &grant.authorized,
+                &readiness,
+                &changed,
+                "test query",
+                3,
+                deadline
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            LanceStore::verify_identity_semantic_ready(&grant.authorized, deadline)
+                .await
+                .is_err()
+        );
+        std::fs::write(&source, original_source).unwrap();
+        let guard = crate::workspace::lock::acquire_workspace_read_lock(&workspace)
+            .await
+            .unwrap();
+        let store = LanceStore::open(&workspace).await.unwrap();
+        store.verify_semantic_read_ready(&guard).await.unwrap();
+    }
+    #[tokio::test]
+    async fn explicit_v5_text_reconciliation_runs_without_semantic_authority() {
+        let tmp = TempDir::new().unwrap();
+        let (store, guard) = make_store(&tmp).await;
+        let workspace = store.workspace.clone();
+        let source = workspace.join("prds/PRD-402-text-only.md");
+        std::fs::write(
+            &source,
+            "---\nid: PRD-402\nslug: prd-text-only\nkind: prd\nstatus: draft\ntitle: Text only\n---\n\nCanonical text.\n",
+        ).unwrap();
+        drop(store);
+        drop(guard);
+
+        let canonical = workspace.canonicalize().unwrap();
+        let mut budget = crate::constellation::capture::CaptureBudget::default();
+        let opened = crate::constellation::source_root::OpenedSourceRoot::open_registered(
+            &canonical,
+            &mut budget,
+        )
+        .unwrap();
+        let capability =
+            crate::constellation::facade::MaintainCapability::from_opened_root(canonical, opened)
+                .unwrap();
+        let changes = LanceStore::reconcile_identity_v5_source(
+            &capability,
+            None,
+            std::time::Instant::now() + Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.canonical_key == "prd-text-only")
+        );
+
+        let read_guard = crate::workspace::lock::acquire_workspace_read_lock(&workspace)
+            .await
+            .unwrap();
+        let reopened = LanceStore::open(&workspace).await.unwrap();
+        let record = reopened
+            .get_record(&read_guard, "prd-text-only")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.body, "Canonical text.\n");
+        assert!(
+            record.embedding.is_none(),
+            "text reconciliation must not invent semantic readiness"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn reconciliation_result_excludes_writer_after_owner_release() {
@@ -4840,9 +6279,14 @@ mod tests {
             .lock()
             .unwrap()
             .insert(workspace.clone(), hook.clone());
-        let reconcile_workspace = workspace.clone();
+        let fixture = semantic_test_grant(&workspace).await.unwrap();
         let reconcile = tokio::spawn(async move {
-            LanceStore::reconcile_identity_v5_source(&reconcile_workspace).await
+            LanceStore::reconcile_identity_v5_source(
+                fixture.authorized.maintenance_capability(),
+                Some(&fixture.authorized),
+                std::time::Instant::now() + Duration::from_secs(120),
+            )
+            .await
         });
         tokio::time::timeout(Duration::from_secs(10), hook.reached.notified())
             .await
@@ -4911,6 +6355,8 @@ mod tests {
     #[cfg(feature = "semantic-search")]
     #[tokio::test]
     async fn semantic_read_rejects_source_drift_and_pending_rows_without_repair() {
+        use crate::workspace::lock::acquire_workspace_lock;
+
         let tmp = TempDir::new().unwrap();
         let (store, guard) = make_store(&tmp).await;
         let config = store.workspace.join("config.yaml");
@@ -4938,10 +6384,36 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("PRD-301.md");
         let document = format!(
-            "---\nid: PRD-301\nkind: prd\nstatus: draft\nauthor: test-author\ntitle: {}\n---\n\n{}\n",
+            "---\nid: PRD-301\nkind: prd\nstatus: draft\nauthor: test-author\ntitle: {}\n---\n\n{}",
             artifact.title, artifact.body,
         );
         std::fs::write(&path, &document).unwrap();
+        let grant = semantic_test_grant(&store.workspace).await.unwrap();
+        // The real vector query takes its own workspace lock for readiness.
+        drop(guard);
+        let query_deadline = || std::time::Instant::now() + Duration::from_secs(30);
+        let foreign_tmp = TempDir::new().unwrap();
+        let foreign_workspace =
+            crate::workspace::init_workspace(foreign_tmp.path(), "foreign-query").unwrap();
+        let foreign_grant = semantic_test_grant(&foreign_workspace).await.unwrap();
+        let error = store
+            .vector_search(&foreign_grant.authorized, "test", 1, query_deadline())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("semantic search authority does not match the held workspace"),
+            "{error}"
+        );
+        let expired_deadline = std::time::Instant::now() - Duration::from_secs(1);
+        let error = store
+            .vector_search(&grant.authorized, "test", 1, expired_deadline)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("deadline exceeded"), "{error}");
+
+        let guard = acquire_workspace_lock(&store.workspace).await.unwrap();
         store
             .seed_semantic_vector_for_test(&guard, "PRD-301", &vector)
             .await
@@ -4952,8 +6424,18 @@ mod tests {
         let valid_config = std::fs::read_to_string(&config).unwrap();
         std::fs::write(&config, format!("{valid_config}  chunk_size: 123\n")).unwrap();
         assert!(store.verify_semantic_read_ready(&guard).await.is_err());
-        assert!(store.vector_search(&guard, "test", 1).await.is_err());
+        drop(guard);
+        let error = store
+            .vector_search(&grant.authorized, "test", 1, query_deadline())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("semantic readiness policy differs from the captured workspace"),
+            "{error}"
+        );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let guard = acquire_workspace_lock(&store.workspace).await.unwrap();
         std::fs::write(&config, &valid_config).unwrap();
 
         let row = store.get_record(&guard, "PRD-301").await.unwrap().unwrap();
@@ -4991,14 +6473,19 @@ mod tests {
             document.replace("Test body content.", "Changed body."),
         )
         .unwrap();
+        drop(guard);
         let error = store
-            .vector_search(&guard, "test", 1)
+            .vector_search(&grant.authorized, "test", 1, query_deadline())
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("freshness unavailable"), "{error}");
+        assert!(
+            error.contains("semantic readiness source has moved"),
+            "{error}"
+        );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(store.artifacts.version().await.unwrap(), version);
+        let guard = acquire_workspace_lock(&store.workspace).await.unwrap();
         std::fs::write(&path, &document).unwrap();
 
         let extra = dir.join("PRD-302.md");
@@ -5023,7 +6510,7 @@ mod tests {
         pending.canonical_key = "prd-second".to_string();
         store.create_artifact(&guard, &pending).await.unwrap();
         std::fs::write(&extra, format!(
-            "---\nid: PRD-302\nslug: prd-second\nkind: prd\nstatus: draft\nauthor: test-author\ntitle: {}\n---\n\n{}\n",
+            "---\nid: PRD-302\nslug: prd-second\nkind: prd\nstatus: draft\nauthor: test-author\ntitle: {}\n---\n\n{}",
             pending.title, pending.body,
         )).unwrap();
         let pending_version = store.artifacts.version().await.unwrap();
@@ -5048,16 +6535,23 @@ mod tests {
             .execute()
             .await
             .unwrap();
+        drop(guard);
         let error = store
-            .vector_search(&guard, "test", 1)
+            .vector_search(&grant.authorized, "test", 1, query_deadline())
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("freshness unavailable"), "{error}");
+        assert!(
+            error.contains(
+                "semantic row 'prd-second' does not match its pinned input and vector provenance"
+            ),
+            "{error}"
+        );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         let competing_vector: Vec<f32> = (0..schema::EMBEDDING_DIM)
             .map(|index| if index % 2 == 0 { 0.5 } else { -0.5 })
             .collect();
+        let guard = acquire_workspace_lock(&store.workspace).await.unwrap();
         store
             .seed_semantic_vector_for_test(&guard, "prd-second", &competing_vector)
             .await
@@ -5082,6 +6576,19 @@ mod tests {
             .await
             .unwrap();
         assert!(store.verify_semantic_read_ready(&guard).await.is_ok());
+
+        // Exercise the real query while the row matches the canonical body
+        // exactly. The legacy compatibility checks below accept other forms.
+        drop(guard);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let hits = store
+            .vector_search(&grant.authorized, "test", 1, query_deadline())
+            .await
+            .unwrap();
+        assert_eq!(hits[0].record.canonical_key, "PRD-301");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let guard = acquire_workspace_lock(&store.workspace).await.unwrap();
 
         // Body-only rows must accept CRLF delimiters without discarding body
         // whitespace or treating the delimiter separator as body content.
@@ -5111,10 +6618,6 @@ mod tests {
             .unwrap();
         std::fs::write(&path, parent_document.replace('\n', "\r\n")).unwrap();
         assert!(store.verify_semantic_read_ready(&guard).await.is_ok());
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let hits = store.vector_search(&guard, "test", 1).await.unwrap();
-        assert_eq!(hits[0].record.canonical_key, "PRD-301");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let relation =
             convert::relation_to_batch("PRD-301", "prd-second", "informs", "2026-01-01T00:00:00Z")
@@ -5158,7 +6661,11 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        let hits = store.vector_search(&guard, "test", 1).await.unwrap();
+        drop(guard);
+        let hits = store
+            .vector_search(&grant.authorized, "test", 1, query_deadline())
+            .await
+            .unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(
             hits.len(),
@@ -6350,6 +7857,303 @@ mod tests {
         let sources: Vec<&str> = all.iter().map(|(s, _, _)| s.as_str()).collect();
         assert!(sources.contains(&"PRD-001"));
         assert!(sources.contains(&"PRD-002"));
+    }
+
+    #[tokio::test]
+    async fn resolved_relations_recheck_v5_forward_targets_against_current_rows() {
+        let tmp = TempDir::new().unwrap();
+        let (store, guard) = make_store(&tmp).await;
+        let mut scenario = sample_artifact("SCEN-001");
+        scenario.kind = "scenario".into();
+        scenario.canonical_key = "scen-example".into();
+        store.create_artifact(&guard, &scenario).await.unwrap();
+        store
+            .add_relation(&guard, "scen-example", "UC-001", "demonstrates")
+            .await
+            .unwrap();
+        assert!(
+            store
+                .get_resolved_relations(&guard)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut slug = sample_artifact("UC-001");
+        slug.kind = "use_case".into();
+        slug.canonical_key = "uc-slug".into();
+        store.create_artifact(&guard, &slug).await.unwrap();
+        assert_eq!(
+            store.get_resolved_relations(&guard).await.unwrap(),
+            vec![(
+                "scen-example".into(),
+                "uc-slug".into(),
+                "demonstrates".into()
+            )]
+        );
+        assert_eq!(
+            store.get_all_relations(&guard).await.unwrap()[0].1,
+            "UC-001"
+        );
+        let anomalies = crate::anomalies::detect_anomalies(
+            &store,
+            &guard,
+            &store.workspace,
+            &crate::anomalies::AnomalyFilter::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !anomalies
+                .anomalies
+                .iter()
+                .any(|a| a.kind == crate::anomalies::AnomalyKind::UncoveredUseCase)
+        );
+        store
+            .add_relation(&guard, "uc-slug", "scen-example", "contradicts")
+            .await
+            .unwrap();
+        let reverse = store.get_resolved_relations(&guard).await.unwrap();
+        assert!(reverse.iter().any(|edge| edge
+            == &(
+                "uc-slug".into(),
+                "scen-example".into(),
+                "contradicts".into()
+            )));
+        let report = crate::brownfield::coverage_business_report(
+            &ArtifactRecord::default(),
+            &store.list_records(&guard, None).await.unwrap(),
+            &reverse,
+        );
+        assert_eq!(report.scenarios.coverage_rate, 1.0);
+        store
+            .relations
+            .delete("source_id = 'scen-example' AND target_id = 'UC-001'")
+            .await
+            .unwrap();
+        let reverse = store.get_resolved_relations(&guard).await.unwrap();
+        let report = crate::brownfield::coverage_business_report(
+            &ArtifactRecord::default(),
+            &store.list_records(&guard, None).await.unwrap(),
+            &reverse,
+        );
+        assert_eq!(report.scenarios.coverage_rate, 0.0);
+        store
+            .add_relation(&guard, "uc-slug", "scen-example", "covers")
+            .await
+            .unwrap();
+        let reverse = store.get_resolved_relations(&guard).await.unwrap();
+        let report = crate::brownfield::coverage_business_report(
+            &ArtifactRecord::default(),
+            &store.list_records(&guard, None).await.unwrap(),
+            &reverse,
+        );
+        assert_eq!(report.scenarios.coverage_rate, 1.0);
+        store
+            .delete_relation(&guard, "uc-slug", "scen-example", "covers")
+            .await
+            .unwrap();
+        let raw_edge = convert::relation_to_batch(
+            "scen-example",
+            "UC-001",
+            "demonstrates",
+            &Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+        store.relations.add(vec![raw_edge]).execute().await.unwrap();
+        let mut legacy = sample_artifact("UC-001");
+        legacy.kind = "use_case".into();
+        legacy.canonical_key = "UC-001".into();
+        // Simulate a separately ingested legacy-key claimant after the forward edge.
+        let batch = convert::artifact_to_batch(&legacy, &Utc::now().to_rfc3339()).unwrap();
+        let reader = Box::new(RecordBatchIterator::new(
+            vec![Ok(batch)],
+            schema::artifacts_schema(),
+        ));
+        let mut insert = store.artifacts.merge_insert(&["canonical_key"]);
+        insert
+            .when_matched_update_all(None)
+            .when_not_matched_insert_all();
+        insert.execute(reader).await.unwrap();
+        let resolved = store.get_resolved_relations(&guard).await.unwrap();
+        let report = crate::brownfield::coverage_business_report(
+            &ArtifactRecord::default(),
+            &store.list_records(&guard, None).await.unwrap(),
+            &resolved,
+        );
+        assert_eq!(report.scenarios.coverage_rate, 0.0);
+        assert!(
+            store
+                .get_all_relations(&guard)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(s, t, r)| s == "scen-example" && t == "UC-001" && r == "demonstrates")
+        );
+        let anomalies = crate::anomalies::detect_anomalies(
+            &store,
+            &guard,
+            &store.workspace,
+            &crate::anomalies::AnomalyFilter::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            anomalies
+                .anomalies
+                .iter()
+                .filter(|a| a.kind == crate::anomalies::AnomalyKind::UncoveredUseCase)
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn v4_offline_contested_target_preserves_other_edges_and_anomaly_health() {
+        let tmp = TempDir::new().unwrap();
+        let ws = crate::workspace::init_workspace(tmp.path(), "v4-report").unwrap();
+        for (dir, name, text) in [
+            (
+                "scenarios",
+                "scenario.md",
+                "---\nid: SCEN-001\nkind: scenario\nstatus: draft\ntitle: Example\nslug: scen-example\n---\n\nExample.\n",
+            ),
+            (
+                "use_cases",
+                "valid.md",
+                "---\nid: UC-002\nkind: use_case\nstatus: active\ntitle: Valid\nslug: uc-valid\n---\n\nValid.\n",
+            ),
+            (
+                "use_cases",
+                "first.md",
+                "---\nid: UC-001\nkind: use_case\nstatus: draft\ntitle: First\n---\n\nFirst.\n",
+            ),
+        ] {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+            std::fs::write(ws.join(dir).join(name), text).unwrap();
+        }
+        let db = lancedb::connect(ws.join("lance").to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let modern = schema::artifacts_schema();
+        let v4 = Arc::new(arrow_schema::Schema::new(
+            modern.fields().iter().take(15).cloned().collect::<Vec<_>>(),
+        ));
+        let mut rows = Vec::new();
+        for (id, kind) in [("SCEN-001", "scenario"), ("UC-002", "use_case")] {
+            let mut artifact = sample_artifact(id);
+            artifact.kind = kind.into();
+            if id == "UC-002" {
+                artifact.status = "active".into();
+            }
+            let batch = convert::artifact_to_batch(&artifact, "2020-01-01T00:00:00Z").unwrap();
+            rows.push(RecordBatch::try_new(v4.clone(), batch.columns()[..15].to_vec()).unwrap());
+        }
+        db.create_table("artifacts", rows).execute().await.unwrap();
+        let edges = vec![
+            convert::relation_to_batch(
+                "SCEN-001",
+                "UC-001",
+                "demonstrates",
+                "2020-01-01T00:00:00Z",
+            )
+            .unwrap(),
+            convert::relation_to_batch("SCEN-001", "UC-002", "covers", "2020-01-01T00:00:00Z")
+                .unwrap(),
+        ];
+        db.create_table("relations", edges).execute().await.unwrap();
+        db.create_table(
+            "evidence",
+            vec![RecordBatch::new_empty(schema::evidence_schema())],
+        )
+        .execute()
+        .await
+        .unwrap();
+        crate::phase::store::write_phase(
+            &ws,
+            &crate::phase::initial_state("uc-valid", Some("fixture".into())),
+        )
+        .await
+        .unwrap();
+        let guard = crate::workspace::lock::acquire_workspace_lock(&ws)
+            .await
+            .unwrap();
+        let store = LanceStore::open(&ws).await.unwrap();
+        let records = store.list_records(&guard, None).await.unwrap();
+        let (raw, _) = store.relation_views(&guard).await.unwrap();
+        let old_health = crate::health::health_report_with_phase(&store, &guard, &ws)
+            .await
+            .unwrap();
+        let loaded_health =
+            crate::health::health_with_phase_from_loaded(&guard, &ws, &records, &raw)
+                .await
+                .unwrap();
+        assert_eq!(
+            format!("{:?}", old_health.0.verdict),
+            format!("{:?}", loaded_health.0.verdict)
+        );
+        assert_eq!(old_health.1.len(), loaded_health.1.len());
+        assert_eq!(loaded_health.1.len(), 1);
+        std::fs::write(ws.join("use_cases/second.md"), "---\nid: UC-001\nkind: use_case\nstatus: draft\ntitle: Second\nslug: uc-second\n---\n\nSecond.\n").unwrap();
+        assert!(store.get_all_relations(&guard).await.is_err());
+        let (raw, resolved) = store.relation_views(&guard).await.unwrap();
+        assert!(
+            raw.iter()
+                .any(|(s, t, _)| s == "scen-example" && t == "UC-001")
+        );
+        assert_eq!(
+            resolved,
+            vec![("scen-example".into(), "uc-valid".into(), "covers".into())]
+        );
+        let report = crate::anomalies::detect_anomalies(
+            &store,
+            &guard,
+            &ws,
+            &crate::anomalies::AnomalyFilter::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            report
+                .anomalies
+                .iter()
+                .any(|a| a.kind == crate::anomalies::AnomalyKind::OrphanLink
+                    && a.affected.iter().any(|id| id == "UC-001"))
+        );
+        assert!(!report.anomalies.iter().any(|a| a.kind
+            == crate::anomalies::AnomalyKind::UncoveredUseCase
+            && a.affected.iter().any(|id| id == "uc-valid")));
+        assert!(
+            report
+                .anomalies
+                .iter()
+                .any(|a| a.kind == crate::anomalies::AnomalyKind::PhaseMismatch)
+        );
+        std::fs::write(ws.join("use_cases/valid-second.md"), "---\nid: UC-002\nkind: use_case\nstatus: draft\ntitle: Second valid\nslug: uc-valid-second\n---\n\nSecond.\n").unwrap();
+        let before = std::fs::read(ws.join("use_cases/valid-second.md")).unwrap();
+        let error = store.list_records(&guard, None).await.unwrap_err();
+        assert!(error.to_string().contains("reconcile-ids --plan-out"));
+        match error.downcast_ref::<crate::artifact::canonical_key::ResolveError>() {
+            Some(crate::artifact::canonical_key::ResolveError::Ambiguous { input, candidates }) => {
+                assert_eq!(input, "UC-002");
+                assert_eq!(candidates.len(), 2);
+            }
+            other => panic!("expected typed ambiguous census refusal, got {other:?}"),
+        }
+        assert!(
+            crate::anomalies::detect_anomalies(
+                &store,
+                &guard,
+                &ws,
+                &crate::anomalies::AnomalyFilter::default()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(ws.join("use_cases/valid-second.md")).unwrap(),
+            before
+        );
     }
 
     #[tokio::test]

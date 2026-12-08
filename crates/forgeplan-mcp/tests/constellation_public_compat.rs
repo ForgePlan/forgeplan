@@ -32,6 +32,17 @@ struct Corpus {
     paths: BTreeMap<String, PathBuf>,
 }
 
+fn opened_maintenance_capability(workspace: &Path, deadline: Instant) -> MaintainCapability {
+    let canonical = workspace.canonicalize().expect("canonical workspace");
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .expect("open fixture source root");
+    MaintainCapability::from_opened_root(canonical, root).expect("bind fixture source root")
+}
+
 fn artifact(id: &str, kind: &str, title: &str, body: &str) -> NewArtifact {
     NewArtifact {
         canonical_key: id.into(),
@@ -97,16 +108,11 @@ impl Corpus {
         );
         drop(guard);
         if migrated {
-            let capability = MaintainCapability::for_strict_maintenance(
-                ws.canonicalize().expect("canonical workspace"),
-            );
-            maintain_index(
-                &capability,
-                CaptureLimits::default(),
-                Instant::now() + Duration::from_secs(120),
-            )
-            .await
-            .expect("publish the actual Constellation generation");
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let capability = opened_maintenance_capability(&ws, deadline);
+            maintain_index(&capability, CaptureLimits::default(), deadline)
+                .await
+                .expect("publish the actual Constellation generation");
         }
         Self {
             _tempdir: tempdir,

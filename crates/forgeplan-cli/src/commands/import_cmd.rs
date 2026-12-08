@@ -247,24 +247,26 @@ pub async fn run(path: &str, force: bool) -> anyhow::Result<()> {
     drop(plan);
     drop(store);
     drop(lock);
-    let drain = if attempted && !migrated {
+    let followup: anyhow::Result<()> = if attempted && migrated {
+        common::note_constellation_owns_index();
+        common::reconcile_after_file_mutation(&ws)
+            .await
+            .map(|_| ())
+            .map_err(Into::into)
+    } else if attempted {
         common::drain_legacy_semantic_after_mutation(&ws).await
     } else {
         Ok(())
     };
-    if attempted && migrated {
-        common::note_constellation_owns_index();
-        common::reconcile_after_file_mutation(&ws).await;
-    }
-    let relations_imported = match (batch, drain) {
+    let relations_imported = match (batch, followup) {
         (Ok(count), Ok(())) => count,
         (Err(error), Ok(())) if attempted => {
             return Err(error.context("import failed; canonical files may be partially committed"));
         }
         (Err(error), Ok(())) => return Err(error),
-        (Ok(_), Err(error)) => return Err(error),
-        (Err(error), Err(drain_error)) => return Err(error.context(format!(
-            "canonical files may be partially committed; semantic backlog pending: {drain_error:#}"
+        (Ok(_), Err(error)) => return Err(error.context("imported canonical files were committed")),
+        (Err(error), Err(followup_error)) => return Err(error.context(format!(
+            "canonical files may be partially committed; reconciliation also failed: {followup_error:#}"
         ))),
     };
 

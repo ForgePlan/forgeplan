@@ -2070,6 +2070,161 @@ fn reff_finds_incoming_evidence() {
 // ─── v0.11 E2E Tests: Activation Gate + Derived Status + Context ──
 
 #[test]
+fn activation_distinguishes_contract_braces_from_scaffolds() {
+    let tmp = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        forgeplan()
+            .args(args)
+            .current_dir(tmp.path())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("XDG_CACHE_HOME", home.path())
+            .output()
+            .unwrap()
+    };
+    let success = |args: &[&str]| {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    let get = |id: &str| -> serde_json::Value {
+        serde_json::from_slice(&success(&["get", id, "--json"]).stdout).unwrap()
+    };
+    let validate_stub = |id: &str, expected: bool| {
+        let output = success(&["validate", id, "--json", "--ci"]);
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let result = &json["results"][0];
+        assert_eq!(result["passed"], true);
+        assert_eq!(result["errors"], 0);
+        let finding = result["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["rule_id"] == "no-stub-content");
+        assert_eq!(finding.is_some(), expected, "{json}");
+        if let Some(finding) = finding {
+            assert_eq!(finding["severity"], "Should");
+        }
+    };
+    let activate = |id: &str, expected: bool| {
+        let before = get(id);
+        assert_eq!(before["id"], id);
+        assert_eq!(before["status"], "draft");
+        assert!(
+            before["canonical_key"]
+                .as_str()
+                .is_some_and(|key| !key.is_empty())
+        );
+        assert!(before["body"].as_str().unwrap().trim().len() >= 100);
+        assert!(
+            before["links"]["inbound"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|link| { link["source"] == "EVID-001" && link["relation"] == "informs" }),
+            "missing incoming evidence: {before}"
+        );
+        validate_stub(id, !expected);
+        let out = run(&["activate", id]);
+        assert_eq!(
+            out.status.success(),
+            expected,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !expected {
+            assert_eq!(out.status.code(), Some(1));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("Body appears to be unfilled template"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("Body too short"), "{stderr}");
+            assert!(!stderr.contains("No evidence linked"), "{stderr}");
+        }
+        let after = get(id);
+        assert_eq!(after["id"], before["id"]);
+        assert_eq!(after["canonical_key"], before["canonical_key"]);
+        assert_eq!(after["status"], if expected { "active" } else { "draft" });
+        assert_eq!(after["body"], before["body"]);
+    };
+    success(&["init", "-y"]);
+    success(&["new", "spec", "Event envelope contract"]);
+    success(&["new", "evidence", "Lifecycle fixture evidence"]);
+    let evidence = "## Verdict\n\nverdict: supports\ncongruence_level: 3\nevidence_type: measurement\n\n## Summary\n\nSynthetic evidence supports the isolated lifecycle fixture and makes no claim about a deployed event service.\n";
+    success(&["update", "EVID-001", "--body", evidence]);
+    success(&["link", "EVID-001", "SPEC-001", "--relation", "informs"]);
+    activate("SPEC-001", false);
+
+    let mut events = String::from(
+        "## Summary\n\nThe service emits versioned events for every lifecycle transition, and consumers validate required payload fields before processing the event.\n\n## API Contracts\n\n| Signature | Type | Emission condition |\n| --- | --- | --- |\n",
+    );
+    for (event, field) in [
+        ("run_terminal", "exit_code"),
+        ("patch_generated", "diff_ref"),
+        ("snapshot_created", "ref"),
+        ("job_queued", "job_id"),
+        ("job_started", "started_at"),
+        ("job_cancelled", "reason"),
+        ("log_flushed", "byte_count"),
+        ("result_published", "result_url"),
+    ] {
+        events.push_str(&format!(
+            "| `{event}{{{field}}}` | string | Emitted after the corresponding transition. |\n"
+        ));
+    }
+    events.push_str("\n## Related Artifacts\n\nThe linked evidence records the fixture used to validate this contract.\n");
+    success(&["update", "SPEC-001", "--body", &events]);
+    activate("SPEC-001", true);
+    assert!(
+        get("SPEC-001")["body"]
+            .as_str()
+            .unwrap()
+            .contains("run_terminal{exit_code}")
+    );
+
+    success(&["new", "spec", "HTTP path contract"]);
+    success(&["link", "EVID-001", "SPEC-002", "--relation", "informs"]);
+    let mut routes = String::from(
+        "## Summary\n\nThis contract specifies resource operations and describes the stable HTTP interface used by clients for job management.\n\n## API Contracts\n\n",
+    );
+    for method in [
+        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE",
+    ] {
+        routes.push_str(&format!(
+            "`{method} /v1/jobs/{{job_id}}` retrieves or modifies the selected resource.\n"
+        ));
+    }
+    routes.push_str("\n## Related Artifacts\n\nThe linked evidence describes the fixture for these operations.\n");
+    success(&["update", "SPEC-002", "--body", &routes]);
+    activate("SPEC-002", true);
+    assert!(
+        get("SPEC-002")["body"]
+            .as_str()
+            .unwrap()
+            .contains("/v1/jobs/{job_id}")
+    );
+
+    success(&["new", "spec", "Unfinished custom contract"]);
+    success(&["link", "EVID-001", "SPEC-003", "--relation", "informs"]);
+    let stub = "## Summary\n\nThis draft specifies the consumer interface and the fields that must be defined before the contract can be used by clients.\n\n## API Contracts\n\n```typescript\ninterface {EntityName}\ntype {ResponseType}\nlet a: {PayloadType};\nlet b: {ModelType};\n```\n{METHOD} /v1/{resource}\nowner {owner}\nrevision `{revision}`\n\n## Related Artifacts\n\nThe linked evidence records the fixture for this incomplete contract.\n";
+    success(&["update", "SPEC-003", "--body", stub]);
+    activate("SPEC-003", false);
+}
+
+#[test]
 fn activation_gate_rejects_invalid() {
     let tmp = TempDir::new().unwrap();
     forgeplan()

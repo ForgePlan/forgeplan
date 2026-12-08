@@ -60,12 +60,22 @@ pub async fn run(constellation: bool) -> anyhow::Result<()> {
     // A default legacy watch keeps its per-file projection and registers no
     // maintenance runtime.
     let host = if constellation {
-        // This foreground watch explicitly maintains the selected workspace.
-        // The host receives that capability rather than minting one itself.
-        let capability =
-            forgeplan_core::constellation::facade::MaintainCapability::for_strict_maintenance(
-                ws.canonicalize()?,
-            );
+        // The explicit flag admits the one-time legacy handoff; an already
+        // migrated workspace and ordinary background hosts use normal authority.
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let capability = if constellation && !migrated {
+            let canonical = ws.canonicalize()?;
+            let root =
+                forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+                    &canonical,
+                    &mut forgeplan_core::constellation::capture::CaptureBudget::until(deadline),
+                )?;
+            forgeplan_core::constellation::facade::MaintainCapability::from_opened_root_for_legacy_handoff(
+                canonical, root,
+            )?
+        } else {
+            common::open_maintenance_capability(&ws, deadline)?
+        };
         Some(
             forgeplan_core::constellation::runtime::MaintenanceHost::start(
                 capability,

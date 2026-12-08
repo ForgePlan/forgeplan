@@ -504,7 +504,13 @@ async fn run_file_first(
     // per storage commit and would deadlock on a held guard (30 s timeout).
     drop(lock);
     if link_changed || auto_activated {
-        common::reconcile_after_file_mutation(&ws).await;
+        common::reconcile_after_file_mutation(&ws)
+            .await
+            .map_err(|error| {
+                anyhow::Error::new(error).context(format!(
+                    "link mutation for {source_id} and {target_id} committed"
+                ))
+            })?;
     }
 
     let hints_vec = vec![hints::reconcile_parents_hint()];
@@ -729,7 +735,12 @@ async fn run_unlink_file_first(
     common::note_constellation_owns_index();
     // Lock released before reconcile — see run_file_first.
     drop(lock);
-    common::reconcile_after_file_mutation(&ws).await;
+    common::reconcile_after_file_mutation(&ws)
+        .await
+        .map_err(|error| {
+            anyhow::Error::new(error)
+                .context(format!("unlink of {source_id} and {target_id} committed"))
+        })?;
 
     let hints_vec = vec![hints::reconcile_parents_hint()];
     print!("{}", hints::render_next_action_line(&hints_vec));

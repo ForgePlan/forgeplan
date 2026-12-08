@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:forgeplan:cli-envelope:2:proposal",
+  "title": "Abstract ForgePlan CLI JSON v2 framing: not a standalone validator",
+  "description": "Always rejects at the root: validate using the exact branch-specific v1/v2 schema in the leaf catalog. The definitions below describe framing components only.",
+  "not": {},
+  "$defs": {
+    "meta":{"type":"object","required":["v"],"properties":{"v":{"const":2}},"additionalProperties":false},
+    "error":{"type":"object","required":["code","message","details"],"properties":{"code":{"type":"string","minLength":1},"message":{"type":"string"},"details":{"type":"object","description":"All existing structured fields, nested without loss; may include input, candidates, held_by, agent_id, expires_at, hints, _next_action, _alternative_action, loader details, committed state and write reports."}},"additionalProperties":false}
+  },
+  "$comment":"Design proposal, not approved or runtime-verified. This abstract file must never independently validate responses: each selected branch's leaf schema enforces required payload and error-detail fields. V1 payloads are preserved except pack pagination/cursors measured for v2."
+}

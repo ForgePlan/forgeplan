@@ -26,7 +26,7 @@ pub async fn run(
     // `_lock` is bound (not `_`) on purpose: the guard must stay ALIVE for the
     // whole of run() — dropping it early would silently un-serialize the
     // persist below. Its leading underscore says "held, never read".
-    let (ws, _lock, store) = common::open_store_locked_tolerating_constellation().await?;
+    let (ws, _lock) = common::open_workspace_locked().await?;
 
     let kind_filter = match kind.as_deref() {
         Some(s) => Some(parse_kind(s)?),
@@ -55,21 +55,9 @@ pub async fn run(
         since: since_filter,
         kind: kind_filter,
     };
-    // The detection is the same computation over records + relations on both
-    // layouts — so a migrated workspace reports the same anomalies instead of
-    // refusing — and it returns the journal it would have written without
-    // writing it.
-    let scan = match &store {
-        Some(store) => {
-            anomalies::detect_anomalies_with_journal(store, &_lock, &ws, &filter).await?
-        }
-        None => {
-            let read =
-                forgeplan_core::constellation::facade::open_workspace_read_with_permit(&ws, &_lock)
-                    .await?;
-            anomalies::detect_anomalies_captured_with_journal(&read, &ws, &filter).await?
-        }
-    };
+    // Use the same rooted canonical census on either index layout.
+    let common::ReadSource::Captured(read) = common::read_source_for(&ws, &_lock).await?;
+    let scan = anomalies::detect_anomalies_captured_with_journal(&read, &ws, &filter).await?;
     // Exactly one persist, under the guard acquired above. A failure degrades
     // `--since` to per-scan timestamps — the same best-effort contract the
     // implicit write had — and must not fail the report.
@@ -97,7 +85,7 @@ pub async fn run(
                 serde_json::Value::String(next_action),
             );
         }
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

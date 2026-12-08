@@ -24,6 +24,17 @@ const SOURCE_ID: &str = "NOTE-001";
 const TARGET_ID: &str = "NOTE-002";
 const OBSERVER_ID: &str = "NOTE-003";
 
+fn opened_maintenance_capability(workspace: &Path, deadline: Instant) -> MaintainCapability {
+    let canonical = workspace.canonicalize().expect("canonical workspace");
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .expect("open fixture source root");
+    MaintainCapability::from_opened_root(canonical, root).expect("bind fixture source root")
+}
+
 type Edges = Vec<(String, String)>;
 
 #[derive(Debug)]
@@ -124,16 +135,11 @@ async fn workspace(token: &str) -> (TempDir, PathBuf) {
         ws.join("notes/NOTE-003-observer.md"),
         "---\nid: NOTE-003\nkind: note\nstatus: active\ntitle: Observer\ndepth: tactical\nlinks:\n  - target: NOTE-001\n    relation: informs\n---\n\n## Summary\n\nIndependent observer body.\n",
     ).expect("seed incoming relation");
-    let capability = MaintainCapability::for_strict_maintenance(
-        ws.canonicalize().expect("canonical workspace directory"),
-    );
-    maintain_index(
-        &capability,
-        CaptureLimits::default(),
-        Instant::now() + Duration::from_secs(120),
-    )
-    .await
-    .expect("publish migrated fixture without inference");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let capability = opened_maintenance_capability(&ws, deadline);
+    maintain_index(&capability, CaptureLimits::default(), deadline)
+        .await
+        .expect("publish migrated fixture without inference");
     assert!(forgeplan_core::constellation::facade::workspace_is_migrated(&ws));
     assert_no_legacy_tables(&ws);
     (root, ws)

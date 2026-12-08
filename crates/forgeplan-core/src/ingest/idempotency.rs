@@ -764,10 +764,16 @@ mod tests {
             let project = tempfile::TempDir::new().expect("project");
             let ws = init_workspace(project.path(), "ingest-candidates").expect("workspace");
             let lock = acquire_workspace_lock(&ws).await.expect("seed lock");
-            let store = LanceStore::init_new(&ws, &lock)
-                .await
-                .expect("legacy fixture");
-            let ctx = MutationContext::new(&ws, &lock, Some(&store));
+            let store = if migrated {
+                None
+            } else {
+                Some(
+                    LanceStore::init_new(&ws, &lock)
+                        .await
+                        .expect("legacy fixture"),
+                )
+            };
+            let ctx = MutationContext::new(&ws, &lock, store.as_ref());
             let mut unmarked_path = None;
             for (id, body) in [
                 ("NOTE-001", "Unrelated unmarked title collision."),
@@ -802,10 +808,18 @@ mod tests {
             drop(lock);
             if migrated {
                 let budget = Duration::from_secs(120);
+                let canonical_ws = ws.canonicalize().expect("canonical");
+                let mut capture_budget =
+                    crate::constellation::capture::CaptureBudget::until(Instant::now() + budget);
+                let opened = crate::constellation::source_root::OpenedSourceRoot::open_registered(
+                    &canonical_ws,
+                    &mut capture_budget,
+                )
+                .expect("open fixture source root");
+                let capability = MaintainCapability::from_opened_root(canonical_ws, opened)
+                    .expect("bind maintenance to fixture root");
                 maintain_index(
-                    &MaintainCapability::for_strict_maintenance(
-                        ws.canonicalize().expect("canonical"),
-                    ),
+                    &capability,
                     CaptureLimits {
                         budget,
                         ..CaptureLimits::default()

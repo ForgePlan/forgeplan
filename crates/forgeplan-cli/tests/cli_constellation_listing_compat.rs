@@ -2,7 +2,7 @@
 //! These tests exercise the real CLI and project the same Markdown into both
 //! layouts. Read commands must not recreate retired tables or publish an index.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use assert_cmd::Command;
@@ -78,12 +78,17 @@ const ARTIFACTS: &[(&str, &str)] = &[
 ];
 
 fn run(root: &Path, args: &[&str]) -> Output {
+    let parent = root.parent().unwrap();
+    let home = parent.join("home");
     Command::cargo_bin("forgeplan")
         .unwrap()
         .args(args)
         .current_dir(root)
-        .env("HOME", root.join(".test-home"))
-        .env("XDG_CONFIG_HOME", root.join(".test-home/.config"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", &home)
+        .env("FORGEPLAN_MODEL_CACHE", parent.join("models"))
         .env("HF_HUB_OFFLINE", "1")
         .env("NO_COLOR", "1")
         .env("CLICOLOR", "0")
@@ -153,22 +158,24 @@ fn seed_legacy_source_bodies(root: &Path, sources: &[(&str, &str)]) {
     });
 }
 
-fn workspace(migrated: bool, seeded: bool) -> TempDir {
-    let tmp = TempDir::new().unwrap();
-    std::fs::create_dir_all(tmp.path().join(".test-home/.config")).unwrap();
-    run_ok(tmp.path(), &["init", "-y"]);
+fn workspace(parent: &Path, migrated: bool, seeded: bool) -> PathBuf {
+    let root = parent.join("project");
+    for path in [&root, &parent.join("home/.config"), &parent.join("models")] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    run_ok(&root, &["init", "-y"]);
     if seeded {
         for (relative, content) in ARTIFACTS {
-            let path = tmp.path().join(".forgeplan").join(relative);
+            let path = root.join(".forgeplan").join(relative);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, content).unwrap();
         }
     }
     if migrated {
-        run_ok(tmp.path(), &["index"]);
-        assert!(tmp.path().join(".forgeplan/lance/CURRENT.json").is_file());
+        run_ok(&root, &["index"]);
+        assert!(root.join(".forgeplan/lance/CURRENT.json").is_file());
     } else if seeded {
-        let out = run_ok(tmp.path(), &["reindex"]);
+        let out = run_ok(&root, &["reindex"]);
         for bytes in [&out.stdout, &out.stderr] {
             assert!(
                 !String::from_utf8_lossy(bytes).contains("create failed"),
@@ -176,9 +183,9 @@ fn workspace(migrated: bool, seeded: bool) -> TempDir {
                 String::from_utf8_lossy(bytes)
             );
         }
-        seed_legacy_source_bodies(tmp.path(), ARTIFACTS);
+        seed_legacy_source_bodies(&root, ARTIFACTS);
     }
-    tmp
+    root
 }
 
 fn lance_inventory(root: &Path) -> Vec<String> {
@@ -191,16 +198,19 @@ fn lance_inventory(root: &Path) -> Vec<String> {
 }
 
 struct Pair {
-    legacy: TempDir,
-    migrated: TempDir,
+    _temp: TempDir,
+    legacy: PathBuf,
+    migrated: PathBuf,
     seeded: bool,
 }
 
 impl Pair {
     fn new(seeded: bool) -> Self {
-        let legacy = workspace(false, seeded);
-        let migrated = workspace(true, seeded);
+        let temp = TempDir::new().unwrap();
+        let legacy = workspace(&temp.path().join("legacy"), false, seeded);
+        let migrated = workspace(&temp.path().join("migrated"), true, seeded);
         Self {
+            _temp: temp,
             legacy,
             migrated,
             seeded,
@@ -210,8 +220,8 @@ impl Pair {
     /// CURRENT.json — that is the new read contract, not a write violation.
     /// What must still hold: no legacy tables, and source bytes untouched.
     fn ok(&self, args: &[&str]) -> (Output, Output) {
-        let legacy = run_ok(self.legacy.path(), args);
-        let migrated = run_ok(self.migrated.path(), args);
+        let legacy = run_ok(&self.legacy, args);
+        let migrated = run_ok(&self.migrated, args);
         self.assert_sources_and_layout();
         (legacy, migrated)
     }
@@ -219,10 +229,9 @@ impl Pair {
     fn error(&self, args: &[&str]) -> Output {
         // Pointer captured per-call: a prior `ok()` may have legitimately
         // republished a dirty workspace, so `self.current` can be stale.
-        let before =
-            std::fs::read(self.migrated.path().join(".forgeplan/lance/CURRENT.json")).unwrap();
-        let legacy = run(self.legacy.path(), args);
-        let migrated = run(self.migrated.path(), args);
+        let before = std::fs::read(self.migrated.join(".forgeplan/lance/CURRENT.json")).unwrap();
+        let legacy = run(&self.legacy, args);
+        let migrated = run(&self.migrated, args);
         assert!(!legacy.status.success(), "legacy accepted {args:?}");
         assert!(!migrated.status.success(), "migrated accepted {args:?}");
         assert_eq!(legacy.status.code(), migrated.status.code());
@@ -235,7 +244,7 @@ impl Pair {
     /// A successful `ok()` on a dirty workspace may legitimately republish.
     fn assert_read_only(&self, before: &[u8]) {
         assert_eq!(
-            std::fs::read(self.migrated.path().join(".forgeplan/lance/CURRENT.json")).unwrap(),
+            std::fs::read(self.migrated.join(".forgeplan/lance/CURRENT.json")).unwrap(),
             before,
             "failed readers must not publish a new generation"
         );
@@ -248,21 +257,19 @@ impl Pair {
         assert!(
             !self
                 .migrated
-                .path()
                 .join(".forgeplan/lance/artifacts.lance")
                 .exists()
         );
         assert!(
             !self
                 .migrated
-                .path()
                 .join(".forgeplan/lance/relations.lance")
                 .exists()
         );
         if self.seeded {
             for (relative, content) in ARTIFACTS {
                 assert_eq!(
-                    std::fs::read_to_string(self.migrated.path().join(".forgeplan").join(relative))
+                    std::fs::read_to_string(self.migrated.join(".forgeplan").join(relative))
                         .unwrap(),
                     *content,
                     "reader changed {relative}"
@@ -498,13 +505,13 @@ fn empty_workspaces_keep_empty_shapes_and_missing_reference_statuses() {
 fn fresh_unindexed_source_is_visible_without_mutating_migrated_source() {
     let pair = Pair::new(false);
     let (relative, content) = ARTIFACTS[3];
-    for root in [pair.legacy.path(), pair.migrated.path()] {
+    for root in [&pair.legacy, &pair.migrated] {
         let path = root.join(".forgeplan").join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     }
-    run_ok(pair.legacy.path(), &["reindex"]);
-    seed_legacy_source_bodies(pair.legacy.path(), &[(relative, content)]);
+    run_ok(&pair.legacy, &["reindex"]);
+    seed_legacy_source_bodies(&pair.legacy, &[(relative, content)]);
     let (legacy, migrated) = pair.ok(&["list", "--json"]);
     for out in [&legacy, &migrated] {
         assert_eq!(
@@ -521,17 +528,18 @@ fn fresh_unindexed_source_is_visible_without_mutating_migrated_source() {
         assert_eq!(json_output(out)["stale"], json!([]));
     }
     assert_eq!(
-        std::fs::read_to_string(pair.migrated.path().join(".forgeplan").join(relative)).unwrap(),
+        std::fs::read_to_string(pair.migrated.join(".forgeplan").join(relative)).unwrap(),
         content
     );
 }
 
 #[test]
 fn corrupt_captured_generation_fails_instead_of_emitting_empty_success() {
-    let migrated = workspace(true, true);
-    let current = migrated.path().join(".forgeplan/lance/CURRENT.json");
+    let temp = TempDir::new().unwrap();
+    let migrated = &workspace(temp.path(), true, true);
+    let current = migrated.join(".forgeplan/lance/CURRENT.json");
     std::fs::write(&current, b"{ not json").unwrap();
-    let baseline = lance_inventory(migrated.path());
+    let baseline = lance_inventory(migrated);
     for args in [
         vec!["list", "--json"],
         vec!["list"],
@@ -543,7 +551,7 @@ fn corrupt_captured_generation_fails_instead_of_emitting_empty_success() {
         vec!["calibrate"],
         vec!["calibrate", "RFC-003"],
     ] {
-        let out = run(migrated.path(), &args);
+        let out = run(migrated, &args);
         assert!(
             !out.status.success(),
             "accepted corrupt capture for {args:?}"
@@ -560,6 +568,6 @@ fn corrupt_captured_generation_fails_instead_of_emitting_empty_success() {
         );
         assert!(error.contains("CURRENT.json"), "{args:?}: {error}");
         assert_eq!(std::fs::read(&current).unwrap(), b"{ not json");
-        assert_eq!(lance_inventory(migrated.path()), baseline);
+        assert_eq!(lance_inventory(migrated), baseline);
     }
 }

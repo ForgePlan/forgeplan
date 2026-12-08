@@ -1,10 +1,7 @@
 //! Phase 5 Wave 4 — end-to-end integration tests for `forgeplan playbook`.
 //!
-//! Unlike `cli_playbook.rs` (Wave 3 unit-style tests with inline YAML),
-//! this suite drives the full pipeline against a real on-disk fixture
-//! [`brownfield-code-mini.yaml`] that exercises three of the five
-//! `delegate_to` variants (plugin / skill / forgeplan_core) plus a
-//! `requires:` DAG and per-step `fallback_hint`.
+//! This suite drives the full pipeline against a real on-disk fixture
+//! [`brownfield-code-mini.yaml`] with a chain of skill requests.
 //!
 //! Test setup pattern (per w3a):
 //!   1. `TempDir` workspace
@@ -46,6 +43,7 @@ use tempfile::TempDir;
 fn forgeplan() -> Command {
     let mut cmd = Command::cargo_bin("forgeplan").expect("test fixture: cargo_bin forgeplan");
     cmd.env("FORGEPLAN_DISABLE_PLUGIN_DISCOVERY", "1");
+    cmd.env_remove("FORGEPLAN_JSON");
     cmd
 }
 
@@ -216,34 +214,35 @@ fn e2e_playbook_run_yes_writes_journal() {
     let tmp = init_workspace();
     install_fixture_playbook(&tmp);
 
-    // Real run with --yes (uses MockDispatcher::AlwaysOk per Wave 3 stub).
+    // A machine client receives a request, not a fabricated skill result.
     let out = forgeplan()
         .args(["playbook", "run", "brownfield-code-mini", "--yes", "--json"])
         .current_dir(tmp.path())
         .output()
         .expect("test fixture: run playbook with --yes");
-    assert!(
-        out.status.success(),
-        "run failed: stderr={}\nstdout={}",
-        String::from_utf8_lossy(&out.stderr),
-        String::from_utf8_lossy(&out.stdout),
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
     );
-
-    // Phase 6 Wave 4: SkillDispatcher emits trace line `[skill-invoke] /...`
-    // to stdout BEFORE the JSON payload. Strip leading non-JSON to parse.
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let json_start = stdout
-        .find('{')
-        .expect("test fixture: run output must contain JSON object");
     let v: Value =
-        serde_json::from_str(&stdout[json_start..]).expect("test fixture: run output is JSON");
-    assert_eq!(v["report"]["success"], 3, "all 3 steps must succeed: {v}");
+        serde_json::from_slice(&out.stdout).expect("run output must be one JSON document");
+    assert_eq!(v["report"]["success"], 0);
     assert_eq!(v["report"]["failed"], 0);
-    assert_eq!(v["report"]["skipped"], 0);
-    // Clean run -> terminal next action (per Wave 3 hint contract).
-    assert!(v["_next_action"].is_null(), "clean run must terminate: {v}");
+    assert_eq!(v["report"]["handoffs"], 1);
+    assert_eq!(v["report"]["skipped"], 2);
+    assert_eq!(v["report"]["per_step"][0]["step_id"], "mine-history");
+    assert_eq!(v["report"]["per_step"][0]["status"], "handoff");
+    assert_eq!(
+        v["report"]["per_step"][0]["skill_request"]["name"],
+        "forge-history-miner"
+    );
+    assert_eq!(v["report"]["per_step"][1]["status"], "skipped");
+    assert_eq!(v["report"]["per_step"][2]["status"], "skipped");
+    assert!(v["_next_action"].is_string());
 
-    // Journal must exist + contain RunStart, 3xStepStart+StepEnd, RunEnd.
+    // Skipped steps close with a journal event but never start.
     let journal_path = tmp
         .path()
         .join(".forgeplan")
@@ -255,37 +254,32 @@ fn e2e_playbook_run_yes_writes_journal() {
     );
 
     let body = std::fs::read_to_string(&journal_path).expect("test fixture: read journal");
-    let lines: Vec<&str> = body.lines().filter(|l| !l.is_empty()).collect();
-    // 1 RunStart + 3 StepStart + 3 StepEnd + 1 RunEnd = 8 entries.
+    let entries: Vec<Value> = body
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).expect("journal event"))
+        .collect();
+    let events: Vec<_> = entries
+        .iter()
+        .map(|event| {
+            (
+                event["kind"].as_str().unwrap(),
+                event["step_id"].as_str(),
+                event["payload"]["status"].as_str(),
+            )
+        })
+        .collect();
     assert_eq!(
-        lines.len(),
-        8,
-        "expected 8 journal entries (1 RunStart + 3 StepStart + 3 StepEnd + 1 RunEnd), got: {lines:#?}"
+        events,
+        [
+            ("run_start", None, None),
+            ("step_start", Some("mine-history"), None),
+            ("step_end", Some("mine-history"), Some("handoff")),
+            ("step_end", Some("extract-c4"), Some("skipped")),
+            ("step_end", Some("validate-graph"), Some("skipped")),
+            ("run_end", None, None),
+        ]
     );
-
-    // Parse and tally entry kinds.
-    let mut run_start = 0usize;
-    let mut step_start = 0usize;
-    let mut step_end = 0usize;
-    let mut run_end = 0usize;
-    for line in &lines {
-        let entry: Value = serde_json::from_str(line)
-            .unwrap_or_else(|e| panic!("test fixture: journal line is JSON ({e}): {line}"));
-        // `JournalEntryKind` derives `serde(rename_all = "snake_case")`,
-        // so the on-disk kind is `run_start` / `step_start` / `step_end`
-        // / `run_end` (not the PascalCase Rust variant).
-        match entry["kind"].as_str().unwrap_or("") {
-            "run_start" => run_start += 1,
-            "step_start" => step_start += 1,
-            "step_end" => step_end += 1,
-            "run_end" => run_end += 1,
-            other => panic!("unexpected journal kind: {other} in line: {line}"),
-        }
-    }
-    assert_eq!(run_start, 1, "exactly one RunStart");
-    assert_eq!(step_start, 3, "one StepStart per fixture step");
-    assert_eq!(step_end, 3, "one StepEnd per fixture step");
-    assert_eq!(run_end, 1, "exactly one RunEnd");
 }
 
 // =====================================================================

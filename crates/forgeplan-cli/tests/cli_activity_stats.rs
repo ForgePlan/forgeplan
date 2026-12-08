@@ -7,7 +7,13 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 fn forgeplan() -> Command {
-    Command::cargo_bin("forgeplan").unwrap()
+    static HOME: std::sync::LazyLock<TempDir> =
+        std::sync::LazyLock::new(|| TempDir::new().unwrap());
+    let mut command = Command::cargo_bin("forgeplan").unwrap();
+    command
+        .env("HOME", HOME.path())
+        .env_remove("FORGEPLAN_WORKSPACE");
+    command
 }
 
 fn init_workspace(tmp: &TempDir) -> PathBuf {
@@ -102,4 +108,30 @@ fn activity_stats_json_has_aggregates() {
     assert_eq!(stats[0]["tool"], "forgeplan_health");
     assert_eq!(stats[0]["count"], 3);
     assert_eq!(stats[0]["err_count"], 1);
+}
+
+#[test]
+fn activity_stats_global_selectors_need_no_project_and_conflict() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    for selector in [vec!["--server"], vec!["--constellation", "../named"]] {
+        let mut command = forgeplan();
+        command
+            .args(["activity-stats", "--json"])
+            .args(&selector)
+            .env("HOME", home.path())
+            .env_remove("FORGEPLAN_WORKSPACE")
+            .current_dir(cwd.path());
+        let output = command.assert().success().get_output().stdout.clone();
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert!(value["stats"].is_array());
+    }
+    forgeplan()
+        .args(["activity-stats", "--server", "--constellation", "named"])
+        .env("HOME", home.path())
+        .env_remove("FORGEPLAN_WORKSPACE")
+        .current_dir(cwd.path())
+        .assert()
+        .failure();
+    assert!(!cwd.path().join(".forgeplan").exists());
 }

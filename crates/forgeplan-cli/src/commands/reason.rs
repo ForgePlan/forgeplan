@@ -11,6 +11,102 @@ use forgeplan_core::projection::error::sanitize_error_chain;
 
 use crate::commands::common::{self, ReadSource};
 
+enum SaveFailure<'a> {
+    Creation,
+    Link {
+        id: &'a str,
+        key: &'a str,
+    },
+    Drain {
+        id: &'a str,
+        key: &'a str,
+    },
+    Reconcile {
+        id: &'a str,
+        key: &'a str,
+        state: &'static str,
+        generation: Option<&'a str>,
+    },
+}
+
+fn save_failure_details(failure: &SaveFailure<'_>) -> serde_json::Map<String, serde_json::Value> {
+    let value = match failure {
+        SaveFailure::Creation => serde_json::json!({
+            "stage": "creation", "note_state": "unknown", "note_id": null, "note_key": null,
+            "link_state": "not_started", "drain_state": "not_started",
+        }),
+        SaveFailure::Link { id, key } => serde_json::json!({
+            "stage": "link", "note_state": "committed", "note_id": id, "note_key": key,
+            "link_state": "unknown", "drain_state": "not_started",
+        }),
+        SaveFailure::Drain { id, key } => serde_json::json!({
+            "stage": "drain", "note_state": "committed", "note_id": id, "note_key": key,
+            "link_state": "committed", "drain_state": "failed",
+        }),
+        SaveFailure::Reconcile {
+            id,
+            key,
+            state,
+            generation,
+        } => serde_json::json!({
+            "stage": "reconcile", "note_state": "committed", "note_id": id, "note_key": key,
+            "link_state": "committed", "reconcile_state": state, "generation_id": generation,
+        }),
+    };
+    let serde_json::Value::Object(details) = value else {
+        unreachable!()
+    };
+    details
+}
+
+fn report_save_failure(json: bool, failure: SaveFailure<'_>) -> anyhow::Result<()> {
+    let message = match &failure {
+        SaveFailure::Creation => "reason save failed during note creation".to_string(),
+        SaveFailure::Link { id, key } => format!(
+            "reason note {} ({}) committed; link outcome is unknown",
+            sanitize_for_hint(id),
+            sanitize_for_hint(key)
+        ),
+        SaveFailure::Drain { id, key } => format!(
+            "reason note {} ({}) and link committed; semantic drain failed",
+            sanitize_for_hint(id),
+            sanitize_for_hint(key)
+        ),
+        SaveFailure::Reconcile { id, key, .. } => format!(
+            "reason note {} ({}) and link committed; index reconciliation was not confirmed",
+            sanitize_for_hint(id),
+            sanitize_for_hint(key)
+        ),
+    };
+    if json
+        && crate::json_envelope::selected_version() == Some(crate::json_envelope::JsonVersion::V2)
+    {
+        let details = save_failure_details(&failure);
+        let stage = match &failure {
+            SaveFailure::Creation => "creation",
+            SaveFailure::Link { .. } => "link",
+            SaveFailure::Drain { .. } => "drain",
+            SaveFailure::Reconcile { .. } => "reconcile",
+        };
+        let legacy = serde_json::json!({"ok": false, "error": message});
+        crate::json_envelope::emit_failure(&legacy, "save_failed", &message, &details)?;
+        eprintln!("Error: reason save failed at {stage}");
+        std::process::exit(1);
+    }
+    Err(anyhow::anyhow!("{message}"))
+}
+
+fn report_llm_failure(json: bool, code: &str, message: &str) -> anyhow::Result<()> {
+    if json
+        && crate::json_envelope::selected_version() == Some(crate::json_envelope::JsonVersion::V2)
+    {
+        let legacy = serde_json::json!({"ok": false, "error": message});
+        crate::json_envelope::emit_failure(&legacy, code, message, &serde_json::Map::new())?;
+        std::process::exit(1);
+    }
+    Err(anyhow::anyhow!("{message}"))
+}
+
 /// Default architecture hint when no custom file exists.
 const DEFAULT_ARCHITECTURE_HINT: &str = "\
 Forgeplan is a Rust CLI + MCP server. \
@@ -33,54 +129,28 @@ async fn fpf_context_for(
 /// Resolve the artifact and all graph-derived prompt metadata from one read source.
 async fn artifact_context_for(
     source: &ReadSource,
-    permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
     workspace: &std::path::Path,
     input: &str,
     architecture_hint: String,
 ) -> anyhow::Result<(ArtifactRecord, ArtifactContext)> {
     let (id, _) = common::resolve_required_identity(source, workspace, input).await?;
-    let (record, raw_relations) =
-        match source {
-            ReadSource::Legacy(store) => {
-                let record = store.get_record(permit, &id).await?.ok_or_else(|| {
-                    anyhow::anyhow!("Artifact '{id}' not found\nFix: forgeplan list")
-                })?;
-                let relations = store.get_relations(permit, &record.canonical_key).await?;
-                (record, relations)
-            }
-            ReadSource::Captured(read) => {
-                let record = read.get_record_by_key(&id).cloned().ok_or_else(|| {
-                    anyhow::anyhow!("Artifact '{id}' not found\nFix: forgeplan list")
-                })?;
-                let relations = read.get_relations_by_key(&record.canonical_key);
-                (record, relations)
-            }
-        };
+    let ReadSource::Captured(read) = source;
+    let record = read
+        .get_record_by_key(&id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Artifact '{id}' not found\nFix: forgeplan list"))?;
+    let raw_relations = read.get_relations_by_key(&record.canonical_key);
 
     let mut relations = Vec::with_capacity(raw_relations.len());
     for (target_id, rel_type) in raw_relations {
-        let title = match source {
-            ReadSource::Legacy(_) if target_id.contains('@') => String::new(),
-            ReadSource::Legacy(store) => store
-                .get_record(permit, &target_id)
-                .await?
-                .map(|record| record.title)
-                .unwrap_or_default(),
-            ReadSource::Captured(read) => read
-                .get_record(&target_id)
-                .map(|record| record.title.clone())
-                .unwrap_or_default(),
-        };
+        let title = read
+            .get_record(&target_id)
+            .map(|record| record.title.clone())
+            .unwrap_or_default();
         relations.push((target_id, rel_type, title));
     }
-    let bounded_context = match source {
-        ReadSource::Legacy(store) => {
-            contexts::detect_for_artifact(store, permit, &record.canonical_key).await?
-        }
-        ReadSource::Captured(read) => {
-            contexts::detect_for_artifact_captured(read, &record.canonical_key).await?
-        }
-    };
+    let bounded_context =
+        contexts::detect_for_artifact_captured(read, &record.canonical_key).await?;
     let context = ArtifactContext {
         status: record.status.clone(),
         depth: record.depth.clone(),
@@ -117,19 +187,13 @@ pub async fn run(id: &str, json: bool, save: bool, fpf: bool) -> anyhow::Result<
     // open lock-free: the read source is a fresh capture, and the write
     // block below re-acquires the workspace lock through the tolerant
     // helper like every other mutator.
-    let (ws, read_source, _read_guard) = common::open_read_source().await?;
+    let (ws, read_source, _read_guard) = common::open_read_source(&[id]).await?;
 
     // Resolve slug/display identity, relation titles and bounded context from
     // the same source. A refusal must take precedence over provider setup so
     // callers can distinguish absence from ambiguity and a key collision.
-    let (record, artifact_context) = artifact_context_for(
-        &read_source,
-        &_read_guard,
-        &ws,
-        id,
-        load_architecture_hint(),
-    )
-    .await?;
+    let (record, artifact_context) =
+        artifact_context_for(&read_source, &ws, id, load_architecture_hint()).await?;
 
     // PRD-071 hint contract + PRD-077 FR-008: when LLM is unavailable, emit a
     // structured `Fix:` line so the agent has a deterministic next step.
@@ -147,7 +211,7 @@ pub async fn run(id: &str, json: bool, save: bool, fpf: bool) -> anyhow::Result<
         Ok(c) => c,
         Err(e) => {
             eprintln!("Error: {}", sanitize_error_chain(&e));
-            anyhow::bail!("LLM not configured");
+            return report_llm_failure(json, "llm_not_configured", "LLM not configured");
         }
     };
 
@@ -155,10 +219,15 @@ pub async fn run(id: &str, json: bool, save: bool, fpf: bool) -> anyhow::Result<
     let fpf_context = if fpf {
         match fpf_context_for(&ws, &record.title, &record.body).await {
             Ok(ctx) => {
-                if ctx.is_some() {
-                    println!("  FPF context injected into ADI prompt");
+                let message = if ctx.is_some() {
+                    "  FPF context injected into ADI prompt"
                 } else {
-                    println!("  No FPF sections found (run `forgeplan fpf ingest` first)");
+                    "  No FPF sections found (run `forgeplan fpf ingest` first)"
+                };
+                if json {
+                    eprintln!("{message}");
+                } else {
+                    println!("{message}");
                 }
                 ctx
             }
@@ -184,12 +253,14 @@ pub async fn run(id: &str, json: bool, save: bool, fpf: bool) -> anyhow::Result<
     // that survive into agent context. CWE-117 (log injection) +
     // CWE-150 (prompt injection). Same pattern PROB-060 HIGH-3 closed for
     // hint emission — extend to the human-facing progress line too.
-    println!(
-        "  Analyzing {} with ADI cycle ({}/{})...\n",
-        sanitize_for_hint(&record.id),
-        sanitize_for_hint(&llm_config.provider),
-        sanitize_for_hint(&llm_config.model),
-    );
+    if !json {
+        println!(
+            "  Analyzing {} with ADI cycle ({}/{})...\n",
+            sanitize_for_hint(&record.id),
+            sanitize_for_hint(&llm_config.provider),
+            sanitize_for_hint(&llm_config.model),
+        );
+    }
 
     // PRD-071 contract: LLM call failures (rate limit, auth, network) get a
     // `Fix:` marker so the agent has a deterministic next step.
@@ -272,7 +343,7 @@ pub async fn run(id: &str, json: bool, save: bool, fpf: bool) -> anyhow::Result<
                      `forgeplan setup-skill` for guided fix)"
                 );
             }
-            anyhow::bail!("LLM call failed");
+            return report_llm_failure(json, "llm_call_failed", "LLM call failed");
         }
     };
 
@@ -306,31 +377,7 @@ pub async fn run(id: &str, json: bool, save: bool, fpf: bool) -> anyhow::Result<
         );
     }
 
-    if json {
-        // Structured JSON output — use parsed AdiOutput when available
-        if adi_output.raw_markdown.is_none() {
-            let structured = serde_json::json!({
-                "artifact_id": record.id,
-                "artifact_kind": record.kind,
-                "adi_output": adi_output,
-                "depth": record.depth,
-                "r_eff_score": record.r_eff_score,
-                "_next_action": hints::primary_action(&hints_vec),
-            });
-            println!("{}", serde_json::to_string_pretty(&structured)?);
-        } else {
-            // Fallback: raw analysis string
-            let structured = serde_json::json!({
-                "artifact_id": record.id,
-                "artifact_kind": record.kind,
-                "adi_analysis": analysis,
-                "depth": record.depth,
-                "r_eff_score": record.r_eff_score,
-                "_next_action": hints::primary_action(&hints_vec),
-            });
-            println!("{}", serde_json::to_string_pretty(&structured)?);
-        }
-    } else {
+    if !json {
         println!("{}", analysis);
     }
 
@@ -426,7 +473,7 @@ pub async fn run(id: &str, json: bool, save: bool, fpf: bool) -> anyhow::Result<
             };
 
         common::ensure_ordinary_mutation_allowed(&ws)?;
-        let created = forgeplan_core::artifact::id_alloc::create_artifact_with_minted_key(
+        let created = match forgeplan_core::artifact::id_alloc::create_artifact_with_minted_key(
             &ws,
             &lock,
             store.as_ref(),
@@ -436,54 +483,99 @@ pub async fn run(id: &str, json: bool, save: bool, fpf: bool) -> anyhow::Result<
             &build,
         )
         .await
-        .map_err(|e| {
-            if store.is_some() {
-                e.context("save failed; canonical files may be partially committed, semantic backlog may be pending")
-            } else {
-                e
-            }
-        })?;
+        {
+            Ok(created) => created,
+            Err(_) => return report_save_failure(json, SaveFailure::Creation),
+        };
         let note_id = created.id;
         let note_key = created.canonical_key;
 
         // The link is written in both layouts through the same helper; a
         // `None` sink writes it into the note file's `links:` block.
         let ctx = projection::MutationContext::new(&ws, &lock, store.as_ref());
-        projection::add_link_with_projection(&ctx, &note_key, &record.canonical_key, "informs")
+        if projection::add_link_with_projection(&ctx, &note_key, &record.canonical_key, "informs")
             .await
-            .map_err(|e| {
-                let error = anyhow::Error::new(e);
-                if store.is_some() {
-                    error.context("save failed; canonical committed, semantic backlog pending")
-                } else {
-                    error
-                }
-            })?;
+            .is_err()
+        {
+            return report_save_failure(
+                json,
+                SaveFailure::Link {
+                    id: &note_id,
+                    key: &note_key,
+                },
+            );
+        }
 
         if store.is_none() {
             common::note_constellation_owns_index();
             drop(lock);
-            common::reconcile_after_file_mutation(&ws).await;
+            if let Err(error) = common::reconcile_after_file_mutation(&ws).await {
+                let (state, generation) = match &error {
+                    common::PostCommitReconcileError::Busy(_) => ("busy", None),
+                    common::PostCommitReconcileError::DiagnosticBlocked { generation_id } => {
+                        ("diagnostic_blocked", Some(generation_id.as_str()))
+                    }
+                    common::PostCommitReconcileError::Failed(_) => ("failed", None),
+                };
+                return report_save_failure(
+                    json,
+                    SaveFailure::Reconcile {
+                        id: &note_id,
+                        key: &note_key,
+                        state,
+                        generation,
+                    },
+                );
+            }
         } else {
             drop(store);
             drop(lock);
-            common::drain_legacy_semantic_after_mutation(&ws).await?;
+            if common::drain_legacy_semantic_after_mutation(&ws)
+                .await
+                .is_err()
+            {
+                return report_save_failure(
+                    json,
+                    SaveFailure::Drain {
+                        id: &note_id,
+                        key: &note_key,
+                    },
+                );
+            }
         }
 
         // SEC-C3 defence-in-depth: `record.id` is the canonical id resolved
         // from the workspace but originally sourced from on-disk frontmatter —
         // sanitize before agent-visible stdout. `note_id` is
         // system-generated but uniform-treatment keeps the contract simple.
-        println!(
-            "  Saved as {} -> linked to {}",
-            sanitize_for_hint(&note_id),
-            sanitize_for_hint(&record.id)
-        );
-        println!("  Key: {}", sanitize_for_hint(&note_key));
+        if !json {
+            println!(
+                "  Saved as {} -> linked to {}",
+                sanitize_for_hint(&note_id),
+                sanitize_for_hint(&record.id)
+            );
+            println!("  Key: {}", sanitize_for_hint(&note_key));
+        }
     }
 
-    // PRD-071 contract: terminal Next: line in CLI text mode (json already handled).
-    if !json {
+    if json {
+        let structured = if adi_output.raw_markdown.is_none() {
+            serde_json::json!({
+                "artifact_id": record.id, "artifact_kind": record.kind,
+                "adi_output": adi_output, "depth": record.depth,
+                "r_eff_score": record.r_eff_score,
+                "_next_action": hints::primary_action(&hints_vec),
+            })
+        } else {
+            serde_json::json!({
+                "artifact_id": record.id, "artifact_kind": record.kind,
+                "adi_analysis": analysis, "depth": record.depth,
+                "r_eff_score": record.r_eff_score,
+                "_next_action": hints::primary_action(&hints_vec),
+            })
+        };
+        crate::json_envelope::emit_result(&structured)?;
+    } else {
         print!("{}", hints::render_next_action_line(&hints_vec));
     }
 
@@ -505,9 +597,45 @@ pub async fn run(id: &str, json: bool, save: bool, fpf: bool) -> anyhow::Result<
 // ─────────────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {
-    use super::{ReadSource, artifact_context_for, common, fpf_context_for, reason};
-    use forgeplan_core::artifact::sanitize::sanitize_for_hint;
-    use forgeplan_core::projection::error::sanitize_error_chain;
+    use super::{
+        ReadSource, artifact_context_for, common, fpf_context_for, reason, sanitize_error_chain,
+        sanitize_for_hint,
+    };
+    use forgeplan_core::fpf::contexts;
+    use forgeplan_core::llm::reason::ArtifactContext;
+
+    #[test]
+    fn save_failure_stages_preserve_only_confirmed_mutation_state() {
+        use super::{SaveFailure, save_failure_details};
+        let create = save_failure_details(&SaveFailure::Creation);
+        assert_eq!(create["note_state"], "unknown");
+        assert!(create["note_id"].is_null());
+        assert_eq!(create["link_state"], "not_started");
+        let link = save_failure_details(&SaveFailure::Link {
+            id: "NOTE-001",
+            key: "note-analysis",
+        });
+        assert_eq!(link["note_state"], "committed");
+        assert_eq!(link["note_key"], "note-analysis");
+        assert_eq!(link["link_state"], "unknown");
+        assert_eq!(link["drain_state"], "not_started");
+        let drain = save_failure_details(&SaveFailure::Drain {
+            id: "NOTE-001",
+            key: "note-analysis",
+        });
+        assert_eq!(drain["link_state"], "committed");
+        assert_eq!(drain["drain_state"], "failed");
+        let reconcile = save_failure_details(&SaveFailure::Reconcile {
+            id: "NOTE-001",
+            key: "note-analysis",
+            state: "diagnostic_blocked",
+            generation: Some("gen-123"),
+        });
+        assert_eq!(reconcile["stage"], "reconcile");
+        assert_eq!(reconcile["link_state"], "committed");
+        assert_eq!(reconcile["reconcile_state"], "diagnostic_blocked");
+        assert_eq!(reconcile["generation_id"], "gen-123");
+    }
 
     fn empty_context_workspace() -> (tempfile::TempDir, std::path::PathBuf) {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -591,7 +719,6 @@ mod tests {
 
         let (record, context) = artifact_context_for(
             &source,
-            &permit,
             &ws,
             "prd-trust-context",
             "Architecture input".to_string(),
@@ -618,20 +745,11 @@ mod tests {
         assert!(metadata.contains("**Cluster**: Context-1 (RFC)"));
         assert!(metadata.contains("**Cohesion**: 100%"));
 
-        let fresh = ReadSource::Captured(
-            forgeplan_core::constellation::facade::open_workspace_read_with_permit(&ws, &permit)
+        let fresh = common::read_source_for(&ws, &permit).await.unwrap();
+        let (_, context) =
+            artifact_context_for(&fresh, &ws, "PRD-017", "Architecture input".to_string())
                 .await
-                .unwrap(),
-        );
-        let (_, context) = artifact_context_for(
-            &fresh,
-            &permit,
-            &ws,
-            "PRD-017",
-            "Architecture input".to_string(),
-        )
-        .await
-        .unwrap();
+                .unwrap();
         assert_eq!(context.status, "active");
         assert_eq!(context.depth, "standard");
         assert_eq!(
@@ -697,12 +815,12 @@ mod tests {
                 .unwrap();
         }
         drop(lock);
-        let permit = forgeplan_core::workspace::lock::acquire_workspace_read_lock(&ws)
-            .await
-            .unwrap();
-        for source in [ReadSource::Legacy(store), ReadSource::Captured(read)] {
+        for source in [
+            ReadSource::Captured(common::workspace_read(&ws).await.unwrap()),
+            ReadSource::Captured(read),
+        ] {
             let (alpha, alpha_context) =
-                artifact_context_for(&source, &permit, &ws, "prd-trust-context", String::new())
+                artifact_context_for(&source, &ws, "prd-trust-context", String::new())
                     .await
                     .unwrap();
             assert_eq!(alpha.canonical_key, "prd-trust-context");
@@ -711,13 +829,13 @@ mod tests {
             assert_eq!(alpha_context.relations[0].2, "Captured architecture");
             assert_eq!(alpha_context.bounded_context.as_ref().unwrap().1, 2);
             let (beta, beta_context) =
-                artifact_context_for(&source, &permit, &ws, "prd-beta", String::new())
+                artifact_context_for(&source, &ws, "prd-beta", String::new())
                     .await
                     .unwrap();
             assert_eq!(beta.canonical_key, "prd-beta");
             assert!(beta_context.relations.is_empty());
             assert_ne!(alpha_context.bounded_context, beta_context.bounded_context);
-            let error = artifact_context_for(&source, &permit, &ws, "PRD-017", String::new())
+            let error = artifact_context_for(&source, &ws, "PRD-017", String::new())
                 .await
                 .unwrap_err();
             assert_eq!(common::resolution_exit_code(&error), Some(5));
@@ -770,22 +888,46 @@ mod tests {
         let permit = forgeplan_core::workspace::lock::acquire_workspace_read_lock(&ws)
             .await
             .unwrap();
-        let legacy = ReadSource::Legacy(store);
-        let captured = ReadSource::Captured(read);
-        for id in ["PRD-017", "prd-17", "prd-trust-context"] {
-            let (legacy_record, legacy_context) =
-                artifact_context_for(&legacy, &permit, &ws, id, "Architecture input".to_string())
-                    .await
-                    .unwrap();
-            let (captured_record, captured_context) = artifact_context_for(
-                &captured,
+        let legacy_record = store
+            .get_record(&permit, "prd-trust-context")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut legacy_relations = Vec::new();
+        for (target, relation) in store
+            .get_relations(&permit, &legacy_record.canonical_key)
+            .await
+            .unwrap()
+        {
+            let title = store
+                .get_record(&permit, &target)
+                .await
+                .unwrap()
+                .map(|record| record.title)
+                .unwrap_or_default();
+            legacy_relations.push((target, relation, title));
+        }
+        let legacy_context = ArtifactContext {
+            status: legacy_record.status.clone(),
+            depth: legacy_record.depth.clone(),
+            r_eff_score: legacy_record.r_eff_score,
+            relations: legacy_relations,
+            architecture_hint: Some("Architecture input".to_string()),
+            bounded_context: contexts::detect_for_artifact(
+                &store,
                 &permit,
-                &ws,
-                id,
-                "Architecture input".to_string(),
+                &legacy_record.canonical_key,
             )
             .await
-            .unwrap();
+            .unwrap(),
+        };
+        let captured = ReadSource::Captured(read);
+        for id in ["PRD-017", "prd-17", "prd-trust-context"] {
+            // Compare the rooted context to the real legacy rows and graph.
+            let (captured_record, captured_context) =
+                artifact_context_for(&captured, &ws, id, "Architecture input".to_string())
+                    .await
+                    .unwrap();
             assert_eq!(legacy_record.id, "PRD-017");
             assert_eq!(legacy_record.id, captured_record.id);
             assert_eq!(legacy_record.body, captured_record.body);
@@ -800,12 +942,10 @@ mod tests {
                 reason::build_metadata_section(&captured_context),
             );
         }
-        for source in [&legacy, &captured] {
-            let error = artifact_context_for(source, &permit, &ws, "PRD-404", String::new())
-                .await
-                .unwrap_err();
-            assert_eq!(common::resolution_exit_code(&error), Some(3));
-        }
+        let error = artifact_context_for(&captured, &ws, "PRD-404", String::new())
+            .await
+            .unwrap_err();
+        assert_eq!(common::resolution_exit_code(&error), Some(3));
     }
 
     #[tokio::test]

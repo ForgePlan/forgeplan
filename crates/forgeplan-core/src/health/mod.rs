@@ -676,6 +676,19 @@ pub async fn health_report_with_phase(
         .await
 }
 
+pub(crate) async fn health_with_phase_from_loaded(
+    permit: &dyn crate::workspace::lock::WorkspaceReadPermit,
+    workspace: &Path,
+    records: &[ArtifactRecord],
+    relations: &[(String, String, String)],
+) -> anyhow::Result<(HealthReport, Vec<PhaseMismatch>)> {
+    permit.matches_workspace(workspace)?;
+    let evidence = evidence_records_from_records(records);
+    let stale_count = stale_count_from_records(records);
+    health_report_with_phase_from_records(records, &evidence, relations, stale_count, workspace)
+        .await
+}
+
 /// PROB-051 L-H3 + P-H1 + P-H2, phase-aware, over one captured/pinned read
 /// view.
 ///

@@ -195,9 +195,70 @@ pub const SECRETS_TEMPLATE: &str = "\
 # export ANTHROPIC_API_KEY=\"<your-key-here>\"
 ";
 
+/// Resolve existing ancestors, preserving the identity of paths not yet created.
+pub(crate) fn normalized_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut missing = Vec::new();
+    let mut ancestor = absolute.as_path();
+    while !ancestor.exists() {
+        let name = ancestor
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("cannot resolve {}", path.display()))?;
+        missing.push(name.to_os_string());
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("cannot resolve {}", path.display()))?;
+    }
+    let mut result = fs::canonicalize(ancestor)?;
+    for part in missing.iter().rev() {
+        result.push(part);
+    }
+    Ok(result)
+}
+
+pub(crate) fn ensure_project_workspace_dir_in(
+    workspace: &Path,
+    global: &Path,
+) -> anyhow::Result<()> {
+    if normalized_path(workspace)?.starts_with(normalized_path(global)?) {
+        anyhow::bail!(
+            "global ForgePlan directory is not a project workspace: {}",
+            workspace.display()
+        );
+    }
+    Ok(())
+}
+
+/// Reject the user's global ForgePlan directory as a project workspace.
+pub fn ensure_project_workspace_dir(workspace: &Path) -> anyhow::Result<()> {
+    let registry = crate::constellation::registry::default_registry_path()?;
+    let global = registry
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("registry has no parent directory"))?;
+    ensure_project_workspace_dir_in(workspace, global)
+}
+
+fn init_workspace_in(root: &Path, project_name: &str, global: &Path) -> anyhow::Result<PathBuf> {
+    let fp_dir = root.join(FORGEPLAN_DIR);
+    ensure_project_workspace_dir_in(&fp_dir, global)?;
+    initialize_workspace(root, project_name)
+}
+
 /// Initialize a `.forgeplan/` workspace in the given directory.
 /// Returns the path to `.forgeplan/`.
 pub fn init_workspace(root: &Path, project_name: &str) -> anyhow::Result<PathBuf> {
+    let registry = crate::constellation::registry::default_registry_path()?;
+    let global = registry
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("registry has no parent directory"))?;
+    init_workspace_in(root, project_name, global)
+}
+
+fn initialize_workspace(root: &Path, project_name: &str) -> anyhow::Result<PathBuf> {
     let fp_dir = root.join(FORGEPLAN_DIR);
     if fp_dir.exists() {
         return Err(ForgeplanError::WorkspaceExists(fp_dir.display().to_string()).into());
@@ -245,11 +306,23 @@ pub fn init_workspace(root: &Path, project_name: &str) -> anyhow::Result<PathBuf
 
 /// Find `.forgeplan/` by walking up from the given directory.
 pub fn find_workspace(start: &Path) -> Option<PathBuf> {
+    let registry = crate::constellation::registry::default_registry_path().ok()?;
+    find_workspace_in(start, registry.parent()?)
+}
+
+fn find_workspace_in(start: &Path, global: &Path) -> Option<PathBuf> {
     let mut current = start.to_path_buf();
     loop {
+        if ensure_project_workspace_dir_in(&current, global).is_err() {
+            return None;
+        }
         let candidate = current.join(FORGEPLAN_DIR);
         if candidate.is_dir() {
-            return Some(candidate);
+            return if ensure_project_workspace_dir_in(&candidate, global).is_ok() {
+                Some(candidate)
+            } else {
+                None
+            };
         }
         if !current.pop() {
             return None;
@@ -344,8 +417,13 @@ pub fn detect_multi_worktree(cwd: &Path) -> bool {
 /// Load config from a workspace directory (the `.forgeplan/` path itself).
 pub fn load_config(workspace: &Path) -> anyhow::Result<Config> {
     let config_path = workspace.join("config.yaml");
-    let content = fs::read_to_string(&config_path)?;
-    let config: Config = serde_yaml::from_str(&content)?;
+    let content = fs::read(&config_path)?;
+    decode_config(&content)
+}
+
+/// Decode and validate the exact bytes read from a workspace config.
+pub(crate) fn decode_config(content: &[u8]) -> anyhow::Result<Config> {
+    let config: Config = serde_yaml::from_slice(content)?;
     // Validate FPF config if present (catches NaN/Infinity/negative from YAML)
     if let Some(ref fpf) = config.fpf {
         fpf.validate()
@@ -363,6 +441,73 @@ mod detect_tests {
     use super::*;
     use std::process::Command;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn global_subtree_init_and_discovery_refuse_without_writes() {
+        use std::os::unix::fs::symlink;
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        let global = home.join(".forgeplan");
+        fs::create_dir_all(global.join("nested")).unwrap();
+        fs::write(global.join("config.yaml"), b"global config").unwrap();
+        fs::write(global.join("registry"), b"global registry").unwrap();
+        let alias = temp.path().join("alias");
+        symlink(&global, &alias).unwrap();
+        assert!(ensure_project_workspace_dir_in(&alias, &global).is_err());
+        assert!(init_workspace_in(&home, "bad", &global).is_err());
+        assert!(init_workspace_in(&alias.join("nested"), "bad", &global).is_err());
+        assert!(!global.join("nested/.forgeplan").exists());
+        assert_eq!(
+            fs::read(global.join("config.yaml")).unwrap(),
+            b"global config"
+        );
+        assert_eq!(
+            fs::read(global.join("registry")).unwrap(),
+            b"global registry"
+        );
+        assert!(find_workspace_in(&home, &global).is_none());
+        let project = temp.path().join("project");
+        fs::create_dir_all(project.join("nested")).unwrap();
+        let ws = init_workspace_in(&project, "project", &global).unwrap();
+        assert_eq!(
+            find_workspace_in(&project.join("nested"), &global),
+            Some(ws.clone())
+        );
+        let bad = project.join("nested/.forgeplan");
+        fs::create_dir(&bad).unwrap();
+        fs::write(bad.join("config.yaml"), b": malformed: [").unwrap();
+        assert_eq!(
+            find_workspace_in(&project.join("nested"), &global),
+            Some(bad.clone())
+        );
+        assert!(load_config(&bad).is_err());
+        let alias_inside_project = project.join("global-alias");
+        symlink(global.join("nested"), &alias_inside_project).unwrap();
+        assert!(find_workspace_in(&alias_inside_project, &global).is_none());
+        assert_eq!(
+            fs::read(global.join("config.yaml")).unwrap(),
+            b"global config"
+        );
+        assert_eq!(
+            fs::read(global.join("registry")).unwrap(),
+            b"global registry"
+        );
+        assert!(!global.join("nested/.forgeplan").exists());
+        assert!(load_config(&ws).is_ok());
+    }
+
+    #[test]
+    fn public_guard_rejects_default_global_and_accepts_project() {
+        let temp = TempDir::new().unwrap();
+        let registry = crate::constellation::registry::default_registry_path().unwrap();
+        let global = registry.parent().unwrap();
+        assert!(ensure_project_workspace_dir(global).is_err());
+        let project = temp.path().join("project/.forgeplan");
+        fs::create_dir_all(&project).unwrap();
+        assert!(ensure_project_workspace_dir(&project).is_ok());
+        assert!(!project.join("config.yaml").exists());
+    }
 
     fn init_git_repo(dir: &Path) {
         Command::new("git")

@@ -31,11 +31,15 @@ Preserve real requirements, dependency links, validation findings and useful nex
 SPEC-001 describes the intended behavior and NOTE-001 records the delivery context.\n";
 
 fn command(root: &Path) -> Command {
-    let home = root.join(".test-home");
+    let parent = root.parent().unwrap();
+    let home = parent.join("home");
     let mut cmd = Command::cargo_bin("forgeplan").unwrap();
     cmd.current_dir(root)
         .env("HOME", &home)
-        .env("FORGEPLAN_MODEL_CACHE", home.join("models"))
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", &home)
+        .env("FORGEPLAN_MODEL_CACHE", parent.join("models"))
         .env("HF_HUB_OFFLINE", "1")
         .env("NO_COLOR", "1")
         .env("CLICOLOR", "0")
@@ -184,13 +188,15 @@ fn artifact_path(root: &Path, artifact: &NewArtifact) -> PathBuf {
     ))
 }
 
-fn seed_legacy() -> TempDir {
-    let tmp = TempDir::new().unwrap();
-    std::fs::create_dir(tmp.path().join(".test-home")).unwrap();
-    run_ok(tmp.path(), &["init", "-y"]);
+fn seed_legacy(parent: &Path) -> PathBuf {
+    let root = parent.join("project");
+    for path in [&root, &parent.join("home"), &parent.join("models")] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    run_ok(&root, &["init", "-y"]);
     let records = artifacts();
     for record in &records {
-        let path = artifact_path(tmp.path(), record);
+        let path = artifact_path(&root, record);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, &record.body).unwrap();
     }
@@ -198,7 +204,7 @@ fn seed_legacy() -> TempDir {
     // Seed the real projection through its public mutation boundary. Passing
     // the full Markdown preserves slugs; `reindex`'s prose-only caller would
     // otherwise make the legacy fixture lose its reference-form metadata.
-    let ws = tmp.path().join(".forgeplan");
+    let ws = root.join(".forgeplan");
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let lock = forgeplan_core::workspace::lock::acquire_workspace_lock(&ws)
             .await
@@ -248,7 +254,7 @@ fn seed_legacy() -> TempDir {
             .llm
             .is_none()
     );
-    tmp
+    root
 }
 
 fn tables(root: &Path) -> Vec<String> {
@@ -307,18 +313,21 @@ impl ReadSnapshot {
 }
 
 struct Pair {
-    legacy: TempDir,
-    migrated: TempDir,
+    _temp: TempDir,
+    legacy: PathBuf,
+    migrated: PathBuf,
     snapshot: ReadSnapshot,
 }
 
 impl Pair {
     fn new() -> Self {
-        let legacy = seed_legacy();
-        let migrated = seed_legacy();
-        run_ok(migrated.path(), &["index"]);
-        let snapshot = ReadSnapshot::take(migrated.path());
+        let temp = TempDir::new().unwrap();
+        let legacy = seed_legacy(&temp.path().join("legacy"));
+        let migrated = seed_legacy(&temp.path().join("migrated"));
+        run_ok(&migrated, &["index"]);
+        let snapshot = ReadSnapshot::take(&migrated);
         Self {
+            _temp: temp,
             legacy,
             migrated,
             snapshot,
@@ -326,11 +335,11 @@ impl Pair {
     }
 
     fn roots(&self) -> [&Path; 2] {
-        [self.legacy.path(), self.migrated.path()]
+        [&self.legacy, &self.migrated]
     }
 
     fn assert_read_only(&self) {
-        self.snapshot.assert_unchanged(self.migrated.path());
+        self.snapshot.assert_unchanged(&self.migrated);
     }
 }
 
@@ -502,7 +511,7 @@ fn calibration_arithmetic_and_grade_selection_hold_on_both_layouts() {
 #[test]
 fn fgr_workspace_and_single_artifact_preserve_scores_outgoing_links_and_text() {
     let pair = Pair::new();
-    let migrated = run_json(pair.migrated.path(), &["fgr", "--json"]);
+    let migrated = run_json(&pair.migrated, &["fgr", "--json"]);
     assert_eq!(migrated["results"].as_array().unwrap().len(), 7);
     let prd = result_for(&migrated, "PRD-001");
     assert_eq!(prd["title"], "Analysis plan");
@@ -619,7 +628,7 @@ fn analysis_errors_and_empty_estimates_remain_correct_on_both_layouts() {
 #[test]
 fn a_broken_capture_fails_every_analysis_command_instead_of_reporting_empty_success() {
     let pair = Pair::new();
-    let root = pair.migrated.path();
+    let root = pair.migrated.as_path();
     std::fs::write(root.join(".forgeplan/lance/CURRENT.json"), "{ not json").unwrap();
     let broken = ReadSnapshot::take(root);
     for args in [
@@ -654,7 +663,7 @@ fn a_broken_capture_fails_every_analysis_command_instead_of_reporting_empty_succ
 #[test]
 fn captured_composites_observe_offline_edits() {
     let pair = Pair::new();
-    let root = pair.migrated.path();
+    let root = pair.migrated.as_path();
     let source = artifact_path(root, &artifacts()[0]);
     let original = std::fs::read_to_string(&source).unwrap();
     let edited = original
@@ -702,4 +711,133 @@ fn captured_composites_observe_offline_edits() {
             path.display()
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn orphans_json_uses_display_ids_for_captured_canonical_edges() {
+    let pair = Pair::new();
+    let root = pair.migrated.as_path();
+    let ws = root.join(".forgeplan");
+    for (dir, name, text) in [
+        (
+            "use_cases",
+            "legacy.md",
+            "---\nid: UC-001\nkind: use_case\ntitle: Legacy\n---\n\nLegacy.\n",
+        ),
+        (
+            "use_cases",
+            "slug.md",
+            "---\nid: UC-001\nkind: use_case\ntitle: Slug\nslug: uc-slug\n---\n\nSlug.\n",
+        ),
+        (
+            "invariants",
+            "invariant.md",
+            "---\nid: INV-001\nkind: invariant\ntitle: Total\nslug: inv-total\n---\n\nTotal.\n",
+        ),
+        (
+            "scenarios",
+            "scenario.md",
+            "---\nid: SCEN-001\nkind: scenario\ntitle: Example\nslug: scen-example\nlinks:\n  - target: UC-001\n    relation: demonstrates\n  - target: inv-total\n    relation: contradicts\n---\n\nExample.\n",
+        ),
+    ] {
+        std::fs::create_dir_all(ws.join(dir)).unwrap();
+        std::fs::write(ws.join(dir).join(name), text).unwrap();
+    }
+    let report = run_json(root, &["orphans", "--json"]);
+    assert_eq!(
+        report["uncovered_use_cases"],
+        serde_json::json!(["UC-001", "UC-001"])
+    );
+    assert_eq!(
+        report["unverified_invariants"],
+        serde_json::json!(["INV-001"])
+    );
+    std::fs::write(ws.join("scenarios/scenario.md"), "---\nid: SCEN-001\nkind: scenario\ntitle: Example\nslug: scen-example\nlinks:\n  - target: uc-slug\n    relation: demonstrates\n  - target: inv-total\n    relation: covers\n---\n\nExample.\n").unwrap();
+    let report = run_json(root, &["orphans", "--json"]);
+    assert_eq!(report["uncovered_use_cases"], serde_json::json!(["UC-001"]));
+    assert_eq!(report["unverified_invariants"], serde_json::json!([]));
+}
+
+#[test]
+fn legacy_v5_orphans_resolve_forward_edge_when_slug_appears() {
+    let temp = TempDir::new().unwrap();
+    let root = &seed_legacy(temp.path());
+    let ws = root.join(".forgeplan");
+    let scenario = artifact(
+        "SCEN-001",
+        "scenario",
+        "draft",
+        "Example",
+        None,
+        "links:\n  - target: UC-001\n    relation: demonstrates\n",
+        "Example.",
+    );
+    let use_case = artifact(
+        "UC-001",
+        "use_case",
+        "draft",
+        "Checkout",
+        None,
+        "",
+        "Checkout.",
+    );
+    let path = artifact_path(root, &scenario);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, &scenario.body).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // Keep the forward declaration in Markdown; syncing it below only
+    // projects that declaration into the legacy index.
+    runtime.block_on(async {
+        let lock = forgeplan_core::workspace::lock::acquire_workspace_lock(&ws)
+            .await
+            .unwrap();
+        let store = LanceStore::open(&ws).await.unwrap();
+        let ctx = MutationContext::new(&ws, &lock, Some(&store));
+        projection::sync_artifact_from_file(&ctx, &scenario)
+            .await
+            .unwrap();
+        projection::sync_relation_from_file(
+            &ctx,
+            &scenario.canonical_key,
+            "UC-001",
+            "demonstrates",
+        )
+        .await
+        .unwrap();
+    });
+    let before = tables(root);
+    let forward = run_json(root, &["get", &scenario.canonical_key, "--json"]);
+    assert_eq!(
+        forward["links"]["outbound"],
+        serde_json::json!([{"target": "UC-001", "target_key": "UC-001", "relation": "demonstrates"}])
+    );
+    assert_eq!(tables(root), before);
+    let path = artifact_path(root, &use_case);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, &use_case.body).unwrap();
+    runtime.block_on(async {
+        let lock = forgeplan_core::workspace::lock::acquire_workspace_lock(&ws)
+            .await
+            .unwrap();
+        let store = LanceStore::open(&ws).await.unwrap();
+        let ctx = MutationContext::new(&ws, &lock, Some(&store));
+        projection::sync_artifact_from_file(&ctx, &use_case)
+            .await
+            .unwrap();
+    });
+    let before = tables(root);
+    let resolved = run_json(root, &["get", &scenario.canonical_key, "--json"]);
+    assert_eq!(
+        resolved["links"]["outbound"],
+        serde_json::json!([{
+            "target": "UC-001",
+            "target_key": use_case.canonical_key,
+            "relation": "demonstrates"
+        }])
+    );
+    let report = run_json(root, &["orphans", "--json"]);
+    assert_eq!(report["uncovered_use_cases"], serde_json::json!([]));
+    assert_eq!(tables(root), before);
+    assert!(!ws.join("lance/CURRENT.json").exists());
 }

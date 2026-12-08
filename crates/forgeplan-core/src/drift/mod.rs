@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::constellation::workspace_read::WorkspaceRead;
-use crate::db::store::{ArtifactRecord, LanceStore};
+use crate::db::store::ArtifactRecord;
 use crate::validation::checks::extract_affected_files;
 
 /// A drift finding for one artifact.
@@ -25,36 +25,20 @@ pub struct DriftedFile {
     pub last_modified: String,
 }
 
-/// Check drift for all active ADR/RFC artifacts.
-pub async fn check_drift(
-    store: &LanceStore,
-    permit: &dyn crate::workspace::lock::WorkspaceReadPermit,
-    workspace_root: &Path,
-) -> anyhow::Result<Vec<DriftReport>> {
-    let records = store.list_records(permit, None).await?;
-
-    Ok(check_drift_from_records(&records, workspace_root))
-}
-
 /// Check drift over one captured/pinned read view.
-///
-/// Same [`check_drift_from_records`] computation over the artifacts this
-/// capture holds, with the same `git log` probes against the same repository
-/// root — a migrated workspace must report the same drifted files, and it
-/// does so without opening a legacy table.
+/// Read records and frontmatter from the same captured census on either layout.
 pub async fn check_drift_captured(
     read: &WorkspaceRead,
     project_root: &Path,
 ) -> anyhow::Result<Vec<DriftReport>> {
-    Ok(check_drift_from_records(read.records(), project_root))
+    check_drift_from_records(read.records(), project_root, read)
 }
 
-/// The drift computation, over already-loaded records.
-///
-/// Every git probe here is per affected file pattern, against the caller's
-/// repository root; nothing in it depends on which layout the records came
-/// from, which is why both entry points share it.
-fn check_drift_from_records(records: &[ArtifactRecord], workspace_root: &Path) -> Vec<DriftReport> {
+fn check_drift_from_records(
+    records: &[ArtifactRecord],
+    workspace_root: &Path,
+    read: &WorkspaceRead,
+) -> anyhow::Result<Vec<DriftReport>> {
     let mut reports = Vec::new();
 
     for record in records {
@@ -66,8 +50,22 @@ fn check_drift_from_records(records: &[ArtifactRecord], workspace_root: &Path) -
             continue;
         }
 
-        // Extract affected_files from body
-        let affected = extract_affected_files(&record.body);
+        // Dispatch treats nonempty frontmatter as authoritative and falls back
+        // to the supported body sections when it is absent or empty.
+        let fm = read
+            .captured_frontmatter(&record.canonical_key)
+            .ok_or_else(|| {
+                anyhow::anyhow!("captured frontmatter missing for {}", record.canonical_key)
+            })?;
+        let mut affected = fm
+            .get("affected_files")
+            .map(crate::dispatch::parse_affected_files_from_fm)
+            .unwrap_or_default();
+        if affected.is_empty() {
+            affected = extract_affected_files(&record.body);
+        }
+        let mut seen = std::collections::HashSet::new();
+        affected.retain(|path| seen.insert(path.clone()));
         if affected.is_empty() {
             continue;
         }
@@ -90,7 +88,7 @@ fn check_drift_from_records(records: &[ArtifactRecord], workspace_root: &Path) -
         });
     }
 
-    reports
+    Ok(reports)
 }
 
 /// Check if files matching a pattern were modified after a given date.
@@ -251,72 +249,6 @@ mod tests {
         .expect("the fixture workspace captures completely")
     }
 
-    async fn legacy_store_for(read: &WorkspaceRead) -> LanceStore {
-        let (store, guard) = {
-            let ws = read
-                .workspace()
-                .parent()
-                .unwrap()
-                .join("legacy-projection-fixture");
-            let guard = crate::workspace::lock::acquire_workspace_lock(&ws)
-                .await
-                .unwrap();
-            let store = LanceStore::init_new(&ws, &guard).await.unwrap();
-            for name in crate::workspace::ARTIFACT_DIRS
-                .iter()
-                .copied()
-                .chain(["state", "config.yaml"])
-            {
-                let src = read.workspace().join(name);
-                if !src.exists() {
-                    continue;
-                }
-                for entry in walkdir::WalkDir::new(&src).follow_links(false) {
-                    let entry = entry.unwrap();
-                    let dest = ws.join(entry.path().strip_prefix(read.workspace()).unwrap());
-                    if entry.file_type().is_dir() {
-                        std::fs::create_dir_all(&dest).unwrap();
-                    } else {
-                        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-                        std::fs::copy(entry.path(), dest).unwrap();
-                    }
-                }
-            }
-            (store, guard)
-        };
-        // From `read.records()` (scores recomputed by `from_parts`), not
-        // from `record_from_parsed` whose output is 0.0 for every record.
-        for record in read.records() {
-            store
-                .create_artifact(
-                    &guard,
-                    &crate::db::store::NewArtifact {
-                        canonical_key: record.id.clone(),
-                        id: record.id.clone(),
-                        kind: record.kind.clone(),
-                        status: record.status.clone(),
-                        title: record.title.clone(),
-                        body: record.body.clone(),
-                        depth: record.depth.clone(),
-                        author: record.author.clone(),
-                        parent_epic: record.parent_epic.clone(),
-                        valid_until: record.valid_until.clone(),
-                        tags: record.tags.clone(),
-                    },
-                )
-                .await
-                .unwrap();
-            store.replace_record(&guard, record).await.unwrap();
-        }
-        for (source, target, relation) in read.get_all_relations() {
-            store
-                .add_relation(&guard, &source, &target, &relation)
-                .await
-                .unwrap();
-        }
-        store
-    }
-
     #[tokio::test]
     async fn captured_drift_reports_only_active_decisions_with_affected_files() {
         let (_tmp, repo, ws) = drift_repo();
@@ -384,39 +316,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn captured_drift_agrees_with_the_legacy_projection() {
+    async fn frontmatter_drift_uses_captured_metadata_and_body_fallback() {
         let (_tmp, repo, ws) = drift_repo();
-        let read = open_read(&ws).await;
-        let (store, guard) = {
-            let store = legacy_store_for(&read).await;
-            let guard = crate::workspace::lock::acquire_workspace_read_lock(store.workspace_path())
-                .await
-                .unwrap();
-            (store, guard)
-        };
-
-        let legacy = check_drift(&store, &guard, &repo).await.unwrap();
-        let captured = check_drift_captured(&read, &repo).await.unwrap();
-
-        assert_eq!(legacy.len(), captured.len());
-        for (l, c) in legacy.iter().zip(&captured) {
-            assert_eq!(
-                (&l.artifact_id, &l.artifact_title, &l.created_at),
-                (&c.artifact_id, &c.artifact_title, &c.created_at)
+        let adr_path = ws.join("adrs/ADR-001-decision-ADR-001.md");
+        let adr = std::fs::read_to_string(&adr_path).unwrap()
+            .replace("- src/engine.rs", "- src/ignored.rs")
+            .replacen(
+                "created_at: 2020-01-01T00:00:00Z\n",
+                "created_at: 2020-01-01T00:00:00Z\naffected_files:\n  - src/engine.rs\n  - src/engine.rs\n",
+                1,
             );
-            assert_eq!(l.affected_files, c.affected_files);
-            assert_eq!(l.is_stale, c.is_stale);
-            let l_files: Vec<(&str, &str)> = l
-                .changed_files
-                .iter()
-                .map(|f| (f.path.as_str(), f.last_modified.as_str()))
-                .collect();
-            let c_files: Vec<(&str, &str)> = c
-                .changed_files
-                .iter()
-                .map(|f| (f.path.as_str(), f.last_modified.as_str()))
-                .collect();
-            assert_eq!(l_files, c_files, "id={}", l.artifact_id);
+        std::fs::write(&adr_path, adr).unwrap();
+        let yaml_only = ws.join("rfcs/RFC-002-yaml-only.md");
+        std::fs::write(&yaml_only, "---\nid: RFC-002\ntitle: YAML only\nkind: rfc\nstatus: active\ndepth: standard\ncreated_at: 2020-01-01T00:00:00Z\naffected_files: [src/engine.rs]\n---\n\n## Context\n\nNo affected files section.\n").unwrap();
+        let captured = open_read(&ws).await;
+        let basis = crate::constellation::facade::open_rooted_canonical_read(
+            &ws,
+            crate::constellation::capture::CaptureLimits {
+                budget: std::time::Duration::from_secs(60),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let rooted = WorkspaceRead::from_rooted_basis(std::sync::Arc::new(basis)).unwrap();
+        std::fs::write(&adr_path, "changed after capture").unwrap();
+
+        for read in [&captured, &rooted] {
+            let reports = check_drift_captured(read, &repo).await.unwrap();
+            let adr = reports.iter().find(|r| r.artifact_id == "ADR-001").unwrap();
+            assert_eq!(adr.affected_files, ["src/engine.rs"]);
+            assert_eq!(adr.changed_files.len(), 1);
+            assert_eq!(adr.changed_files[0].path, "src/engine.rs");
+            assert!(adr.is_stale);
+            let yaml = reports.iter().find(|r| r.artifact_id == "RFC-002").unwrap();
+            assert_eq!(yaml.affected_files, ["src/engine.rs"]);
+            assert!(yaml.is_stale);
+            assert_eq!(yaml.changed_files.len(), 1);
+            let rfc = reports.iter().find(|r| r.artifact_id == "RFC-001").unwrap();
+            assert_eq!(rfc.affected_files, ["src/engine.rs"]);
+            assert!(!rfc.is_stale);
+            assert!(rfc.changed_files.is_empty());
         }
     }
 }

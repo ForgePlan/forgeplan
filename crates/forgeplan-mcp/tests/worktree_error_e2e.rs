@@ -37,20 +37,33 @@ use tempfile::TempDir;
 
 /// Boot a cold `ForgeplanServer` (workspace_path = None) from `root` and
 /// pair it with an in-process JSON-RPC client via `tokio::io::duplex`.
-/// Returns `(client, _server_task, _tempdir)` — the tempdir keeps all
-/// filesystem state alive for the duration of the test.
+/// Returns `(client, _server_task, _root, _audit_dir)` — the root keeps the
+/// fixture's filesystem state and the private audit tempdir keeps the
+/// server's activity authority alive for the duration of the test.
 async fn cold_server_from(
     root: PathBuf,
 ) -> (
     rmcp::service::RunningService<rmcp::RoleClient, ()>,
     tokio::task::JoinHandle<()>,
     PathBuf,
+    TempDir,
 ) {
     // Cold server: explicitly do NOT set workspace_path or store.
     // ForgeplanServer::new walks up from `root` looking for `.forgeplan/`
     // but we intentionally do NOT init a workspace — we want the cold-start
     // path to hit the worktree detection gate.
-    let server = ForgeplanServer::new(root.clone()).await;
+    //
+    // Trusted per-fixture audit authority: without it the observer appends
+    // this fixture's activity entries (including the AC-3 preselection
+    // refusal, which lands in the Server bucket) with the ambient default
+    // home — the real user's `~/.forgeplan`. The tempdir is returned so the
+    // caller holds it for the fixture's whole life.
+    let audit_dir = TempDir::new().expect("private audit home");
+    let audit_home =
+        forgeplan_core::activity::LogHome::for_home(audit_dir.path()).expect("private audit home");
+    let server = ForgeplanServer::new(root.clone())
+        .await
+        .with_audit_home(audit_home);
 
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let server_task = tokio::spawn(async move {
@@ -59,7 +72,7 @@ async fn cold_server_from(
         }
     });
     let client = ().serve(client_io).await.expect("client initialize handshake");
-    (client, server_task, root)
+    (client, server_task, root, audit_dir)
 }
 
 fn init_git_repo(dir: &std::path::Path) -> bool {
@@ -120,7 +133,7 @@ async fn ac3_multi_worktree_no_workspace_returns_32602() {
 
     // ── Boot cold server from the linked worktree dir ────────────────────
     let linked_path = linked_tmp.path().to_path_buf();
-    let (client, _srv, _root) = cold_server_from(linked_path).await;
+    let (client, _srv, _root, _audit_dir) = cold_server_from(linked_path).await;
 
     // ── Call forgeplan_new without workspace param ────────────────────────
     // We expect this to return McpError::invalid_params (-32602).
@@ -243,7 +256,7 @@ async fn ac3b_explicit_workspace_param_bypasses_gate() {
 
     // ── Boot cold server from the linked worktree dir ────────────────────
     let linked_path = linked_tmp.path().to_path_buf();
-    let (client, _srv, _root) = cold_server_from(linked_path).await;
+    let (client, _srv, _root, _audit_dir) = cold_server_from(linked_path).await;
 
     // ── Call forgeplan_new WITH explicit workspace pointing to main repo ──
     let mut args: Map<String, Value> = Map::new();

@@ -3,14 +3,16 @@
 //! The identity-repair journal remains the reader/writer barrier throughout
 //! staging and publication. This module never obtains an ordinary store permit.
 
-#[cfg(not(windows))]
+#[cfg(all(test, not(windows)))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::artifact::identity_repair::{self, JournalStatus, ValidatedLegacyRepair};
+#[cfg(test)]
+use crate::artifact::identity_repair::ValidatedLegacyRepair;
+use crate::artifact::identity_repair::{self, JournalStatus};
 use crate::db::{legacy_repair_rows, migrate};
 
 const NAMES: [&str; 3] = [
@@ -116,6 +118,7 @@ fn random_component(prefix: &str) -> Result<String> {
     Ok(format!("{prefix}{}", identity_repair::sha256_hex(&bytes)))
 }
 
+#[cfg(test)]
 fn plan_directory(workspace: &Path, journal_id: &str) -> PathBuf {
     // Journal IDs are data, never filesystem components.
     workspace.join("lance").join(format!(
@@ -124,6 +127,7 @@ fn plan_directory(workspace: &Path, journal_id: &str) -> PathBuf {
     ))
 }
 
+#[cfg(test)]
 fn revision_directory(
     workspace: &Path,
     journal_id: &str,
@@ -138,6 +142,7 @@ fn revision_directory(
     ))
 }
 
+#[cfg(test)]
 fn select_plan_directory(
     workspace: &Path,
     journal_id: &str,
@@ -176,7 +181,7 @@ fn current_plan_directory(workspace: &Path, journal_id: &str) -> Result<PathBuf>
         journal.status,
     )
 }
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 fn ensure_repair_directory(path: &Path) -> Result<()> {
     let parent = path.parent().context("repair directory has no parent")?;
     let (_, barrier, diagnostic) =
@@ -187,7 +192,7 @@ fn ensure_repair_directory(path: &Path) -> Result<()> {
     real_directory(path)
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 fn publish_repair_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let (_, barrier, diagnostic) =
         crate::constellation::durability::windows_ntfs_primitive_barrier(dir);
@@ -197,6 +202,7 @@ fn publish_repair_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn repair_operation_time(dir: &Path, proof: &ValidatedLegacyRepair<'_>) -> Result<String> {
     proof.revalidate(proof.workspace())?;
     let lance = proof.workspace().join("lance");
@@ -253,6 +259,64 @@ fn repair_operation_time(dir: &Path, proof: &ValidatedLegacyRepair<'_>) -> Resul
     Ok(header.operation_time)
 }
 
+fn repair_operation_time_rooted(
+    index: &crate::constellation::source_root::WriteDir,
+    dir: &crate::constellation::source_root::WriteDir,
+    proof: &identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+) -> Result<String> {
+    use std::ffi::OsStr;
+    use std::io::Write;
+    proof.revalidate()?;
+    let gate = crate::constellation::source_root::deadline_gate(proof.deadline());
+    if dir
+        .open_publication_read(OsStr::new("header.json"), false, &gate)?
+        .is_absent()
+    {
+        let header = RepairHeader {
+            version: 1,
+            workspace: proof.workspace().to_path_buf(),
+            journal_id: proof.journal_id().to_owned(),
+            journal_digest: proof.journal_digest().to_owned(),
+            inventory_digest: proof.source_digest().to_owned(),
+            operation_time: chrono::Utc::now().to_rfc3339(),
+        };
+        let temporary = random_component("header-tmp-")?;
+        let name = OsStr::new(&temporary);
+        let mut file = dir.create_file_new(name)?;
+        let published = (|| -> Result<()> {
+            file.write_all(&serde_json::to_vec(&header)?)?;
+            file.sync_all()?;
+            proof.revalidate()?;
+            dir.rename_to(name, dir, OsStr::new("header.json"), false)?;
+            dir.sync()?;
+            index.sync()?;
+            Ok(())
+        })();
+        if published.is_err() {
+            let _ = dir.remove_file(name);
+        }
+        published?;
+    }
+    let mut file = dir
+        .open_publication_read(OsStr::new("header.json"), false, &gate)?
+        .into_file()
+        .ok_or_else(|| anyhow::anyhow!("repair header disappeared"))?;
+    let bytes = crate::constellation::source_root::read_gated(&mut file, &gate)?;
+    let header: RepairHeader = serde_json::from_slice(&bytes)?;
+    if header.version != 1
+        || header.workspace != proof.workspace()
+        || header.journal_id != proof.journal_id()
+        || header.journal_digest != proof.journal_digest()
+        || header.inventory_digest != proof.source_digest()
+        || chrono::DateTime::parse_from_rfc3339(&header.operation_time).is_err()
+    {
+        bail!("repair staging header is damaged or belongs to another journal");
+    }
+    proof.revalidate()?;
+    Ok(header.operation_time)
+}
+
+#[cfg(test)]
 fn real_directory(path: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
     #[cfg(windows)]
@@ -275,6 +339,7 @@ fn real_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn read_regular(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
@@ -317,6 +382,7 @@ fn read_regular(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn marker_bytes(workspace: &Path) -> Result<Option<Vec<u8>>> {
     let path = workspace
         .join("lance")
@@ -328,13 +394,32 @@ fn marker_bytes(workspace: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+#[cfg(test)]
 fn validate_plan(plan: &RepairIndexPlan, proof: &ValidatedLegacyRepair<'_>) -> Result<()> {
     proof.revalidate(proof.workspace())?;
+    validate_plan_binding(
+        plan,
+        proof.workspace(),
+        proof.journal_id(),
+        proof.journal_digest(),
+        proof.source_digest(),
+        marker_bytes(proof.workspace())?.as_deref(),
+    )
+}
+
+fn validate_plan_binding(
+    plan: &RepairIndexPlan,
+    workspace: &Path,
+    journal_id: &str,
+    journal_digest: &str,
+    inventory_digest: &str,
+    actual_marker: Option<&[u8]>,
+) -> Result<()> {
     if plan.version != 1
-        || plan.workspace.as_path() != proof.workspace()
-        || plan.journal_id != proof.journal_id()
-        || plan.journal_digest != proof.journal_digest()
-        || plan.inventory_digest != proof.source_digest()
+        || plan.workspace.as_path() != workspace
+        || plan.journal_id != journal_id
+        || plan.journal_digest != journal_digest
+        || plan.inventory_digest != inventory_digest
         || plan.tables.len() != NAMES.len()
         || !plan
             .stage_name
@@ -376,15 +461,82 @@ fn validate_plan(plan: &RepairIndexPlan, proof: &ValidatedLegacyRepair<'_>) -> R
         bail!("repaired index has inconsistent semantic protocol and profile");
     }
     let expected = serde_json::to_vec_pretty(&plan.new_marker)?;
-    let actual = marker_bytes(proof.workspace())?;
-    if actual.as_deref() != plan.old_marker.as_deref()
-        && actual.as_deref() != Some(expected.as_slice())
-    {
+    if actual_marker != plan.old_marker.as_deref() && actual_marker != Some(expected.as_slice()) {
         bail!("identity marker changed during repair index publication");
     }
     Ok(())
 }
 
+fn rooted_marker_bytes(
+    index: &crate::constellation::source_root::WriteDir,
+    deadline: std::time::Instant,
+) -> Result<Option<Vec<u8>>> {
+    let gate = crate::constellation::source_root::deadline_gate(deadline);
+    let Some(mut file) = index
+        .open_publication_read(
+            std::ffi::OsStr::new(migrate::IDENTITY_V5_MARKER_FILE),
+            false,
+            &gate,
+        )?
+        .into_file()
+    else {
+        return Ok(None);
+    };
+    let bytes = crate::constellation::source_root::read_gated(&mut file, &gate)?;
+    Ok(Some(bytes))
+}
+
+fn rooted_plan_name(
+    index: &crate::constellation::source_root::WriteDir,
+    proof: &identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+    status: JournalStatus,
+) -> Result<String> {
+    let journal = identity_repair::sha256_hex(proof.journal_id().as_bytes());
+    let legacy = format!("legacy-repair-{journal}");
+    if status == JournalStatus::CanonicalCommittedIndexPending
+        && index.open_dir(std::ffi::OsStr::new(&legacy))?.is_some()
+    {
+        return Ok(legacy);
+    }
+    let revision = identity_repair::sha256_hex(
+        format!("{}:{}", proof.journal_digest(), proof.source_digest()).as_bytes(),
+    );
+    Ok(format!("{legacy}-{revision}"))
+}
+
+fn load_plan_rooted(
+    index: &crate::constellation::source_root::WriteDir,
+    dir: &crate::constellation::source_root::WriteDir,
+    proof: &identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+) -> Result<RepairIndexPlan> {
+    proof.revalidate()?;
+    let gate = crate::constellation::source_root::deadline_gate(proof.deadline());
+    let mut file = dir
+        .open_publication_read(std::ffi::OsStr::new("plan.json"), false, &gate)?
+        .into_file()
+        .ok_or_else(|| anyhow::anyhow!("repair index plan is missing"))?;
+    let bytes = crate::constellation::source_root::read_gated(&mut file, &gate)?;
+    let plan: RepairIndexPlan = serde_json::from_slice(&bytes)?;
+    validate_plan_binding(
+        &plan,
+        proof.workspace(),
+        proof.journal_id(),
+        proof.journal_digest(),
+        proof.source_digest(),
+        rooted_marker_bytes(index, proof.deadline())?.as_deref(),
+    )?;
+    if dir.open_dir(std::ffi::OsStr::new("backup"))?.is_none()
+        || dir
+            .open_dir(std::ffi::OsStr::new(&plan.stage_name))?
+            .is_none()
+    {
+        bail!("repair plan stage or backup is missing");
+    }
+    proof.revalidate()?;
+    Ok(plan)
+}
+
+#[cfg(test)]
 fn load_plan(dir: &Path, proof: &ValidatedLegacyRepair<'_>) -> Result<RepairIndexPlan> {
     real_directory(dir)?;
     real_directory(&dir.join("backup"))?;
@@ -394,6 +546,7 @@ fn load_plan(dir: &Path, proof: &ValidatedLegacyRepair<'_>) -> Result<RepairInde
     Ok(plan)
 }
 
+#[cfg(test)]
 fn validate_unchanged_plan(
     dir: &Path,
     proof: &ValidatedLegacyRepair<'_>,
@@ -406,6 +559,7 @@ fn validate_unchanged_plan(
     Ok(())
 }
 
+#[cfg(test)]
 async fn connection(root: &Path) -> Result<lancedb::connection::Connection> {
     Ok(
         lancedb::connect(root.to_str().context("non-UTF-8 Lance path")?)
@@ -414,6 +568,32 @@ async fn connection(root: &Path) -> Result<lancedb::connection::Connection> {
     )
 }
 
+async fn pre_v5_connection_rooted(
+    proof: &identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+) -> Result<lancedb::connection::Connection> {
+    let stage = std::sync::Arc::new(crate::constellation::read_backend::ReadStage::new(
+        proof.deadline(),
+    ));
+    let backend = std::sync::Arc::new(
+        crate::constellation::read_backend::ConfinedReadBackend::from_legacy_repair_pre_v5(
+            proof, guard, stage,
+        )?,
+    );
+    let url = reqwest::Url::from_directory_path(proof.workspace().join("lance"))
+        .map_err(|_| anyhow::anyhow!("invalid pre-v5 index URL"))?;
+    let suffix = url
+        .as_str()
+        .strip_prefix("file://")
+        .ok_or_else(|| anyhow::anyhow!("invalid pre-v5 index URL"))?;
+    let uri = format!("file-object-store://{suffix}");
+    Ok(lancedb::connect(&uri)
+        .session(backend.session())
+        .execute()
+        .await?)
+}
+
+#[cfg(test)]
 async fn old_rows(
     workspace: &Path,
     plan: Option<&RepairIndexPlan>,
@@ -461,9 +641,179 @@ async fn old_rows(
     Ok(rows)
 }
 
+async fn old_rows_rooted(
+    owner: &crate::constellation::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    proof: &identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+    plan_name: &str,
+    dir: &crate::constellation::source_root::WriteDir,
+    plan: Option<&RepairIndexPlan>,
+    marker: Option<&migrate::IdentityV5Marker>,
+) -> Result<[Vec<arrow_array::RecordBatch>; 3]> {
+    use std::ffi::OsStr;
+    proof.revalidate()?;
+    guard.validate_legacy_repair_plan(owner, plan_name, proof.source_digest())?;
+    let index = guard.index_dir()?;
+    let read_index = index.as_read_dir()?;
+    let backup = dir.open_dir(OsStr::new("backup"))?;
+    let pre_v5 = if marker.is_none() {
+        Some(pre_v5_connection_rooted(proof, guard).await?)
+    } else {
+        None
+    };
+    let mut rows: [Vec<arrow_array::RecordBatch>; 3] = Default::default();
+    for (i, out) in rows.iter_mut().enumerate() {
+        if let Some(db) = &pre_v5 {
+            let name = ["artifacts", "relations", "evidence"][i];
+            let tree = read_index
+                .open_dir(OsStr::new(&format!("{name}.lance")))?
+                .ok_or_else(|| anyhow::anyhow!("original legacy {name} table is missing"))?;
+            if let Some(plan) = plan
+                && migrate::semantic_rebuild_tree_digest_rooted(&tree, proof.deadline())?
+                    != plan.original_table_digests[i]
+            {
+                bail!("original {name} table changed during repair");
+            }
+            *out = migrate::table_rows(db, name).await?;
+            continue;
+        }
+        let filename = format!("{}.lance", NAMES[i]);
+        let saved = match &backup {
+            Some(backup) => backup.as_read_dir()?.open_dir(OsStr::new(&filename))?,
+            None => None,
+        };
+        let from_backup = saved.is_some();
+        let tree = match saved {
+            Some(tree) => tree,
+            None => read_index
+                .open_dir(OsStr::new(&filename))?
+                .ok_or_else(|| anyhow::anyhow!("original {} table is missing", NAMES[i]))?,
+        };
+        if let Some(plan) = plan {
+            let actual = migrate::semantic_rebuild_tree_digest_rooted(&tree, proof.deadline())?;
+            if Some(actual.as_str()) != plan.tables[i].before_digest.as_deref() {
+                bail!("original {} table no longer matches repair plan", NAMES[i]);
+            }
+        }
+        if from_backup {
+            let backup = backup
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("repair backup disappeared"))?;
+            let writer = owner
+                .open_legacy_repair_tree_writer(
+                    guard,
+                    backup,
+                    plan_name,
+                    "backup",
+                    proof.source_digest(),
+                )
+                .await?;
+            *out = migrate::table_rows(writer.connection(guard)?, NAMES[i]).await?;
+        } else {
+            let writer = owner.open_legacy_writer(guard).await?;
+            *out = migrate::table_rows(writer.connection(guard)?, NAMES[i]).await?;
+        }
+        let current = if from_backup {
+            backup
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("repair backup disappeared"))?
+                .as_read_dir()?
+                .open_dir(OsStr::new(&filename))?
+        } else {
+            read_index.open_dir(OsStr::new(&filename))?
+        }
+        .ok_or_else(|| anyhow::anyhow!("original table disappeared during repair"))?;
+        if current.identity()? != tree.identity()? {
+            bail!("original table was replaced during repair");
+        }
+        proof.revalidate()?;
+    }
+    Ok(rows)
+}
+
+/// Exact proof of the repair's published marker and fixed table trees.
+pub(crate) struct RootedVerifiedLegacyIndex {
+    journal_id: String,
+    journal_digest: String,
+    inventory_digest: String,
+    marker: Vec<u8>,
+    table_digests: [String; 3],
+}
+
+impl RootedVerifiedLegacyIndex {
+    pub(crate) fn revalidate(
+        &self,
+        proof: &identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    ) -> Result<()> {
+        proof.revalidate()?;
+        guard.validate_repair(proof.root(), proof.journal_id(), proof.journal_digest())?;
+        if self.journal_id != proof.journal_id()
+            || self.journal_digest != proof.journal_digest()
+            || self.inventory_digest != proof.source_digest()
+        {
+            bail!("verified legacy index belongs to another repair");
+        }
+        let index = guard.index_dir()?;
+        if rooted_marker_bytes(&index, proof.deadline())?.as_deref() != Some(self.marker.as_slice())
+        {
+            bail!("verified legacy marker changed");
+        }
+        let read = index.as_read_dir()?;
+        for (name, expected) in NAMES.iter().zip(&self.table_digests) {
+            let filename = format!("{name}.lance");
+            let tree = read
+                .open_dir(std::ffi::OsStr::new(&filename))?
+                .ok_or_else(|| anyhow::anyhow!("verified legacy table is missing"))?;
+            if migrate::semantic_rebuild_tree_digest_rooted(&tree, proof.deadline())? != *expected {
+                bail!("verified legacy table {name} changed");
+            }
+        }
+        proof.revalidate()
+    }
+}
+
+async fn verify_published_index_rooted(
+    owner: &crate::constellation::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    proof: &identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+    plan: &RepairIndexPlan,
+    rows: &[Vec<arrow_array::RecordBatch>; 3],
+) -> Result<RootedVerifiedLegacyIndex> {
+    proof.revalidate()?;
+    guard.validate_for(owner)?;
+    let marker = serde_json::to_vec_pretty(&plan.new_marker)?;
+    let index = guard.index_dir()?;
+    validate_plan_binding(
+        plan,
+        proof.workspace(),
+        proof.journal_id(),
+        proof.journal_digest(),
+        proof.source_digest(),
+        rooted_marker_bytes(&index, proof.deadline())?.as_deref(),
+    )?;
+    if rooted_marker_bytes(&index, proof.deadline())?.as_deref() != Some(marker.as_slice()) {
+        bail!("published legacy marker differs from the repair plan");
+    }
+    let writer = owner.open_legacy_writer(guard).await?;
+    migrate::verify_prepared_identity_v5_rows(writer.connection(guard)?, rows).await?;
+    let table_digests: [String; 3] =
+        std::array::from_fn(|index| plan.tables[index].after_digest.clone());
+    let verified = RootedVerifiedLegacyIndex {
+        journal_id: proof.journal_id().to_owned(),
+        journal_digest: proof.journal_digest().to_owned(),
+        inventory_digest: proof.source_digest().to_owned(),
+        marker,
+        table_digests,
+    };
+    verified.revalidate(proof, guard)?;
+    Ok(verified)
+}
+
 /// A capability created only after exact row and fixed-table verification.
 /// Its fields are private so a caller cannot assert publication by constructing it.
-pub(crate) struct VerifiedLegacyIndex {
+#[cfg(test)]
+struct VerifiedLegacyIndex {
     workspace: PathBuf,
     journal_id: String,
     journal_digest: String,
@@ -472,8 +822,9 @@ pub(crate) struct VerifiedLegacyIndex {
     table_digests: [String; 3],
 }
 
+#[cfg(test)]
 impl VerifiedLegacyIndex {
-    pub(crate) fn matches_repair(&self, proof: &ValidatedLegacyRepair<'_>) -> bool {
+    fn matches_repair(&self, proof: &ValidatedLegacyRepair<'_>) -> bool {
         if self.workspace.as_path() != proof.workspace()
             || self.journal_id != proof.journal_id()
             || self.journal_digest != proof.journal_digest()
@@ -497,6 +848,7 @@ impl VerifiedLegacyIndex {
     }
 }
 
+#[cfg(test)]
 async fn stage_plan(
     workspace: &Path,
     dir: &Path,
@@ -661,6 +1013,379 @@ async fn stage_plan(
     Ok((plan, Some(prepared)))
 }
 
+async fn stage_plan_rooted(
+    owner: &crate::constellation::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    proof: &identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+    authorized: Option<&crate::constellation::authority::AuthorizedWorkspace>,
+    plan_name: &str,
+    dir: &crate::constellation::source_root::WriteDir,
+    source_and_time: (&migrate::IdentityV5Source, &str),
+) -> Result<(
+    RepairIndexPlan,
+    Option<legacy_repair_rows::PreparedRepairRows>,
+)> {
+    use std::ffi::OsStr;
+    use std::io::Write;
+    let (source, operation_time) = source_and_time;
+    proof.revalidate()?;
+    guard.validate_legacy_repair_plan(owner, plan_name, proof.source_digest())?;
+    let index = guard.index_dir()?;
+    let gate = crate::constellation::source_root::deadline_gate(proof.deadline());
+    if !dir
+        .open_publication_read(OsStr::new("plan.json"), false, &gate)?
+        .is_absent()
+    {
+        return Ok((load_plan_rooted(&index, dir, proof)?, None));
+    }
+    let backup = match dir.open_dir(OsStr::new("backup"))? {
+        Some(backup) => {
+            if backup.entries()?.next().transpose()?.is_some() {
+                bail!("unpublished repair stage has a nonempty backup");
+            }
+            backup
+        }
+        None => {
+            let backup = dir.create_dir(OsStr::new("backup"))?;
+            dir.sync()?;
+            backup
+        }
+    };
+    let original_marker = rooted_marker_bytes(&index, proof.deadline())?;
+    let marker = migrate::read_identity_v5_marker_rooted_gated(
+        &index,
+        &crate::constellation::source_root::deadline_gate(proof.deadline()),
+    )?;
+    let original_names = if marker.is_some() {
+        NAMES
+    } else {
+        ["artifacts", "relations", "evidence"]
+    };
+    let read_index = index.as_read_dir()?;
+    let mut originals = Vec::with_capacity(3);
+    for name in original_names {
+        let tree = read_index
+            .open_dir(OsStr::new(&format!("{name}.lance")))?
+            .ok_or_else(|| anyhow::anyhow!("original {name} table is missing"))?;
+        originals.push(migrate::semantic_rebuild_tree_digest_rooted(
+            &tree,
+            proof.deadline(),
+        )?);
+    }
+    let old = old_rows_rooted(owner, guard, proof, plan_name, dir, None, marker.as_ref()).await?;
+    let mut prepared =
+        legacy_repair_rows::prepare_rooted(proof, &old, marker.as_ref(), source, operation_time)
+            .await?;
+    migrate::prepare_semantic_rows_for_repair_rooted(
+        proof,
+        authorized,
+        prepared.had_legacy_vectors,
+        &mut prepared.rows,
+        &mut prepared.marker,
+    )
+    .await?;
+    proof.revalidate()?;
+    if rooted_marker_bytes(&index, proof.deadline())? != original_marker {
+        bail!("identity marker changed during repair preparation");
+    }
+    let stage_name = random_component("stage-")?;
+    let stage = dir.create_dir(OsStr::new(&stage_name))?;
+    dir.sync()?;
+    let writer = owner
+        .open_legacy_repair_tree_writer(
+            guard,
+            &stage,
+            plan_name,
+            &stage_name,
+            proof.source_digest(),
+        )
+        .await?;
+    migrate::write_prepared_identity_v5_rows_rooted(writer.connection(guard)?, &prepared.rows)
+        .await?;
+    migrate::verify_prepared_identity_v5_rows(writer.connection(guard)?, &prepared.rows).await?;
+    writer.sync(guard)?;
+    drop(writer);
+    proof.revalidate()?;
+    for (i, name) in original_names.iter().enumerate() {
+        let tree = read_index
+            .open_dir(OsStr::new(&format!("{name}.lance")))?
+            .ok_or_else(|| anyhow::anyhow!("original {name} table disappeared"))?;
+        if migrate::semantic_rebuild_tree_digest_rooted(&tree, proof.deadline())? != originals[i] {
+            bail!("original {name} table changed during repair staging");
+        }
+    }
+    let read_stage = stage.as_read_dir()?;
+    let mut tables = Vec::with_capacity(3);
+    for name in NAMES {
+        let filename = format!("{name}.lance");
+        let before = read_index
+            .open_dir(OsStr::new(&filename))?
+            .map(|tree| migrate::semantic_rebuild_tree_digest_rooted(&tree, proof.deadline()))
+            .transpose()?;
+        if marker.is_some() && before.is_none() {
+            bail!("published identity index is missing table '{name}'");
+        }
+        let tree = read_stage
+            .open_dir(OsStr::new(&filename))?
+            .ok_or_else(|| anyhow::anyhow!("staged table missing"))?;
+        tables.push(TablePlan {
+            name: name.to_owned(),
+            before_digest: before,
+            after_digest: migrate::semantic_rebuild_tree_digest_rooted(&tree, proof.deadline())?,
+        });
+    }
+    let mut plan = RepairIndexPlan {
+        version: 1,
+        workspace: proof.workspace().to_path_buf(),
+        journal_id: proof.journal_id().to_owned(),
+        journal_digest: proof.journal_digest().to_owned(),
+        inventory_digest: proof.source_digest().to_owned(),
+        source_digest: source.source_digest.clone(),
+        operation_time: operation_time.to_owned(),
+        stage_name,
+        old_marker: original_marker,
+        original_table_digests: originals
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid original table count"))?,
+        new_marker: prepared.marker.clone(),
+        tables,
+        digest: String::new(),
+    };
+    plan.digest = plan_digest(&plan)?;
+    validate_plan_binding(
+        &plan,
+        proof.workspace(),
+        proof.journal_id(),
+        proof.journal_digest(),
+        proof.source_digest(),
+        rooted_marker_bytes(&index, proof.deadline())?.as_deref(),
+    )?;
+    let temporary = random_component("plan-tmp-")?;
+    let mut file = dir.create_file_new(OsStr::new(&temporary))?;
+    let publish = (|| -> Result<()> {
+        file.write_all(&serde_json::to_vec(&plan)?)?;
+        file.sync_all()?;
+        backup.sync()?;
+        dir.sync()?;
+        proof.revalidate()?;
+        if rooted_marker_bytes(&index, proof.deadline())?.as_deref() != plan.old_marker.as_deref() {
+            bail!("identity marker changed before repair plan publication");
+        }
+        dir.rename_to(OsStr::new(&temporary), dir, OsStr::new("plan.json"), false)?;
+        dir.sync()?;
+        index.sync()?;
+        Ok(())
+    })();
+    if publish.is_err() {
+        let _ = dir.remove_file(OsStr::new(&temporary));
+    }
+    publish?;
+    Ok((plan, Some(prepared)))
+}
+
+async fn reconcile_locked_rooted(
+    owner: &crate::constellation::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    proof: &identity_repair::RootedValidatedLegacyRepair<'_, '_>,
+    authorized: Option<&crate::constellation::authority::AuthorizedWorkspace>,
+    status: JournalStatus,
+) -> Result<RootedVerifiedLegacyIndex> {
+    use std::ffi::OsStr;
+    proof.revalidate()?;
+    let index = guard.index_dir()?;
+    let plan_name = rooted_plan_name(&index, proof, status)?;
+    guard.validate_legacy_repair_plan(owner, &plan_name, proof.source_digest())?;
+    let dir = match index.open_dir(OsStr::new(&plan_name))? {
+        Some(dir) => dir,
+        None => {
+            let dir = index.create_dir(OsStr::new(&plan_name))?;
+            index.sync()?;
+            dir
+        }
+    };
+    let operation_time = repair_operation_time_rooted(&index, &dir, proof)?;
+    let census = identity_repair::census_workspace_rooted(proof.root(), proof.deadline())?;
+    if status == JournalStatus::RolledBackIndexPending
+        && !identity_repair::collision_groups(&census).is_empty()
+    {
+        let diagnostic = crate::artifact::legacy_diagnostic::write_legacy_diagnostic_rooted(proof)?;
+        identity_repair::finish_legacy_diagnostic_rooted(proof, &diagnostic, guard)?;
+        bail!(
+            "rollback restored conflicting canonical keys; diagnostic recorded and legacy index remains blocked"
+        );
+    }
+    // Admission before staging: an incomplete or over-budget source set
+    // refuses here, so no plan, stage or swap can be built from a partial
+    // census. The header and plan directory above are the transaction's own
+    // idempotent scaffolding, created in the same order the shipped chain
+    // created them.
+    let (capture, _) = migrate::capture_identity_v5_source_rooted(
+        proof.root(),
+        proof.workspace(),
+        &mut crate::constellation::capture::CaptureBudget::until(proof.deadline()),
+    )
+    .await?;
+    let source = migrate::identity_v5_source_from_capture_at(&capture, &operation_time)?;
+    let (plan, initially_prepared) = stage_plan_rooted(
+        owner,
+        guard,
+        proof,
+        authorized,
+        &plan_name,
+        &dir,
+        (&source, &operation_time),
+    )
+    .await?;
+    failpoint(proof.workspace(), "after_stage")?;
+    if plan.operation_time != operation_time || plan.source_digest != source.source_digest {
+        bail!("repair source or operation timestamp changed since staging");
+    }
+    let prepared = if let Some(prepared) = initially_prepared {
+        prepared
+    } else {
+        let old_marker: Option<migrate::IdentityV5Marker> = plan
+            .old_marker
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()?;
+        let old = old_rows_rooted(
+            owner,
+            guard,
+            proof,
+            &plan_name,
+            &dir,
+            Some(&plan),
+            old_marker.as_ref(),
+        )
+        .await?;
+        legacy_repair_rows::prepare_rooted(
+            proof,
+            &old,
+            old_marker.as_ref(),
+            &source,
+            &plan.operation_time,
+        )
+        .await?
+    };
+    if prepared.marker.version != plan.new_marker.version
+        || prepared.marker.artifacts_table != plan.new_marker.artifacts_table
+        || prepared.marker.relations_table != plan.new_marker.relations_table
+        || prepared.marker.evidence_table != plan.new_marker.evidence_table
+        || prepared.marker.source_digest != plan.new_marker.source_digest
+        || prepared.marker.completed != plan.new_marker.completed
+        || prepared.marker.document_count != source.documents.len()
+    {
+        bail!("reconstructed structural marker differs from durable plan");
+    }
+    let stage = dir
+        .open_dir(OsStr::new(&plan.stage_name))?
+        .ok_or_else(|| anyhow::anyhow!("repair stage disappeared"))?;
+    let backup = dir
+        .open_dir(OsStr::new("backup"))?
+        .ok_or_else(|| anyhow::anyhow!("repair backup disappeared"))?;
+    let mut replacements: [Vec<arrow_array::RecordBatch>; 3] = Default::default();
+    for (i, name) in NAMES.iter().enumerate() {
+        let filename = format!("{name}.lance");
+        let staged = stage.as_read_dir()?.open_dir(OsStr::new(&filename))?;
+        let tree = match &staged {
+            Some(tree) => tree.try_clone()?,
+            None => index
+                .as_read_dir()?
+                .open_dir(OsStr::new(&filename))?
+                .ok_or_else(|| anyhow::anyhow!("repair replacement is missing"))?,
+        };
+        if migrate::semantic_rebuild_tree_digest_rooted(&tree, proof.deadline())?
+            != plan.tables[i].after_digest
+        {
+            bail!("replacement {name} table changed since the durable plan");
+        }
+        if staged.is_some() {
+            let writer = owner
+                .open_legacy_repair_tree_writer(
+                    guard,
+                    &stage,
+                    &plan_name,
+                    &plan.stage_name,
+                    proof.source_digest(),
+                )
+                .await?;
+            replacements[i] = migrate::table_rows(writer.connection(guard)?, name).await?;
+        } else {
+            let writer = owner.open_legacy_writer(guard).await?;
+            replacements[i] = migrate::table_rows(writer.connection(guard)?, name).await?;
+        }
+        proof.revalidate()?;
+    }
+    migrate::verify_semantic_rows_for_repair_rooted(
+        proof,
+        authorized,
+        prepared.had_legacy_vectors,
+        &prepared.rows,
+        &replacements,
+        &plan.new_marker,
+    )
+    .await?;
+    let entries: Vec<_> = plan
+        .tables
+        .iter()
+        .map(|table| migrate::FixedTableSwapEntry {
+            name: table.name.clone(),
+            before_digest: table.before_digest.clone(),
+            after_digest: table.after_digest.clone(),
+        })
+        .collect();
+    let revalidate = || -> Result<()> {
+        guard.validate_legacy_repair_plan(owner, &plan_name, proof.source_digest())?;
+        proof.revalidate()?;
+        let current_dir = index
+            .open_dir(OsStr::new(&plan_name))?
+            .ok_or_else(|| anyhow::anyhow!("repair plan disappeared"))?;
+        if current_dir.identity()? != dir.identity()?
+            || current_dir
+                .open_dir(OsStr::new(&plan.stage_name))?
+                .ok_or_else(|| anyhow::anyhow!("repair stage disappeared"))?
+                .identity()?
+                != stage.identity()?
+            || current_dir
+                .open_dir(OsStr::new("backup"))?
+                .ok_or_else(|| anyhow::anyhow!("repair backup disappeared"))?
+                .identity()?
+                != backup.identity()?
+            || load_plan_rooted(&index, &current_dir, proof)?.digest != plan.digest
+        {
+            bail!("repair plan or directory changed during publication");
+        }
+        Ok(())
+    };
+    migrate::swap_fixed_tables_rooted(
+        &index,
+        &stage,
+        &backup,
+        &entries,
+        proof.deadline(),
+        revalidate,
+    )?;
+    failpoint(proof.workspace(), "after_swap")?;
+    let writer = owner.open_legacy_writer(guard).await?;
+    migrate::verify_prepared_identity_v5_rows(writer.connection(guard)?, &replacements).await?;
+    drop(writer);
+    proof.revalidate()?;
+    if load_plan_rooted(&index, &dir, proof)?.digest != plan.digest {
+        bail!("repair plan changed before marker publication");
+    }
+    let marker = serde_json::to_vec_pretty(&plan.new_marker)?;
+    if rooted_marker_bytes(&index, proof.deadline())?.as_deref() != Some(marker.as_slice()) {
+        migrate::publish_identity_v5_marker_rooted(
+            guard,
+            &plan.new_marker,
+            &crate::constellation::source_root::deadline_gate(proof.deadline()),
+        )?;
+    }
+    failpoint(proof.workspace(), "after_marker")?;
+    verify_published_index_rooted(owner, guard, proof, &plan, &replacements).await
+}
+
+#[cfg(test)]
 async fn reconcile_locked(
     workspace: &Path,
     proof: &ValidatedLegacyRepair<'_>,
@@ -812,31 +1537,313 @@ async fn reconcile_locked(
     Ok(verified)
 }
 
-pub async fn reconcile_legacy_repair(workspace: &Path, journal_id: &str) -> Result<()> {
-    #[cfg(windows)]
-    bail!("legacy identity repair on Windows requires durable swap replay acknowledgement");
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    bail!("legacy identity repair index publication requires an atomic no-replace rename");
-    let predecessor = identity_repair::legacy_repair_predecessor_hint(workspace, journal_id)?;
-    let guard = if let Some(previous) = predecessor {
-        crate::workspace::lock::acquire_linked_repair_workspace_lock(
-            workspace, &previous, journal_id,
-        )
-        .await?
-    } else {
-        crate::workspace::lock::acquire_legacy_repair_workspace_lock(workspace, journal_id).await?
+/// Resolve a grant only if this exact repair needs semantic work.
+pub async fn semantic_authority_for_legacy_repair(
+    capability: &crate::constellation::facade::MaintainCapability,
+    journal_id: &str,
+    user_config_parent: Option<&Path>,
+    deadline: std::time::Instant,
+) -> Result<Option<crate::constellation::authority::AuthorizedWorkspace>> {
+    use crate::constellation::{
+        authority::{Operation, load_grant},
+        capture::{
+            CaptureBudget, CaptureLimits, CaptureRequest, capture_canonical_census_at_with_budget,
+        },
     };
-    let proof = identity_repair::validate_legacy_repair(workspace, &guard, journal_id)?;
-    let status = identity_repair::pending_recovery_status(workspace, journal_id, &guard)?;
-    let verified = reconcile_locked(workspace, &proof, status).await?;
-    identity_repair::finish_legacy_repair(proof, workspace, verified)?;
-    drop(guard);
-    Ok(())
+    let root = capability.opened_root()?;
+    let workspace = capability.workspace();
+    let budget = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .ok_or_else(|| anyhow::anyhow!("legacy repair deadline exceeded"))?;
+    let owner =
+        crate::constellation::publisher::RootedIndexPublisher::acquire(root, workspace, budget)?;
+    let admission =
+        crate::workspace::lock::begin_rooted_repair_index_admission(&owner, journal_id, deadline)
+            .await?;
+    let guard =
+        crate::workspace::lock::acquire_rooted_repair_workspace_lock(&admission, deadline).await?;
+    let status = crate::workspace::lock::rooted_repair_status(&admission, &guard)?;
+    let proof = identity_repair::validate_legacy_repair_rooted(root, &guard, journal_id, deadline)?;
+    let census = identity_repair::census_workspace_rooted(root, deadline)?;
+    if status == JournalStatus::RolledBackIndexPending
+        && !identity_repair::collision_groups(&census).is_empty()
+    {
+        return Ok(None);
+    }
+    let capture = capture_canonical_census_at_with_budget(
+        &CaptureRequest::new(workspace),
+        CaptureLimits::default(),
+        &mut CaptureBudget::until(deadline),
+        root,
+    )
+    .await?;
+    let config = crate::workspace::init::decode_config(
+        capture
+            .config_bytes()
+            .context("workspace config is missing")?,
+    )?;
+    let marker = migrate::read_identity_v5_marker_rooted_gated(
+        &guard.index_dir()?,
+        &crate::constellation::source_root::deadline_gate(deadline),
+    )?;
+    if config.embedding.is_none()
+        && marker
+            .as_ref()
+            .and_then(|value| value.embeddings.as_ref())
+            .is_none()
+    {
+        proof.revalidate()?;
+        return Ok(None);
+    }
+    let parent =
+        user_config_parent.context("semantic repair requires a user configuration directory")?;
+    let authority = load_grant(
+        &parent.join(crate::constellation::runtime::SEMANTIC_STATE_PARENT),
+        capability.clone(),
+        &capture,
+        Operation::CachedMaintenance,
+    )?;
+    proof.revalidate()?;
+    Ok(Some(authority))
+}
+
+pub async fn reconcile_legacy_repair(
+    capability: &crate::constellation::facade::MaintainCapability,
+    journal_id: &str,
+    authorized: Option<&crate::constellation::authority::AuthorizedWorkspace>,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    let root = capability.opened_root()?;
+    let workspace = capability.workspace();
+    let budget = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .ok_or_else(|| anyhow::anyhow!("legacy repair deadline exceeded"))?;
+    let owner =
+        crate::constellation::publisher::RootedIndexPublisher::acquire(root, workspace, budget)?;
+    let admission =
+        crate::workspace::lock::begin_rooted_repair_index_admission(&owner, journal_id, deadline)
+            .await?;
+    let guard =
+        crate::workspace::lock::acquire_rooted_repair_workspace_lock(&admission, deadline).await?;
+    let status = crate::workspace::lock::rooted_repair_status(&admission, &guard)?;
+    let proof = identity_repair::validate_legacy_repair_rooted(root, &guard, journal_id, deadline)?;
+    let verified = reconcile_locked_rooted(&owner, &guard, &proof, authorized, status).await?;
+    identity_repair::finish_legacy_repair_rooted(&proof, &verified, &guard)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rooted_marker_bytes_recovers_the_documented_two_name_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir_all(workspace.join("lance")).unwrap();
+        let root = crate::constellation::source_root::OpenedSourceRoot::open_registered(
+            &workspace,
+            &mut crate::constellation::capture::CaptureBudget::default(),
+        )
+        .unwrap();
+        let index = root
+            .write_dir()
+            .unwrap()
+            .open_dir(std::ffi::OsStr::new("lance"))
+            .unwrap()
+            .unwrap();
+        let payload = b"marker payload";
+        let path = workspace
+            .join("lance")
+            .join(migrate::IDENTITY_V5_MARKER_FILE);
+        std::fs::write(&path, payload).unwrap();
+        let sibling = workspace.join("lance").join(format!(
+            "{}.{}.tmp",
+            migrate::IDENTITY_V5_MARKER_FILE,
+            "ab".repeat(16)
+        ));
+        std::fs::hard_link(&path, &sibling).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Valid shipped named remnant recovery: both names keep their bytes.
+        let recovered = rooted_marker_bytes(&index, deadline).unwrap();
+        assert_eq!(recovered.as_deref(), Some(payload.as_slice()));
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert_eq!(std::fs::read(&sibling).unwrap(), payload);
+        // Refused state: a foreign second link is not admitted and no input
+        // is changed.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&sibling).unwrap();
+        std::fs::write(&path, payload).unwrap();
+        std::fs::hard_link(&path, workspace.join("lance/foreign")).unwrap();
+        assert!(rooted_marker_bytes(&index, deadline).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert_eq!(
+            std::fs::read(workspace.join("lance/foreign")).unwrap(),
+            payload
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rooted_repair_resumes_real_old_writer_publication_remnants() {
+        use std::os::unix::fs::MetadataExt;
+
+        for replace_marker in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = migrate::populated_identity_v4_workspace_for_test(root.path())
+                .await
+                .unwrap()
+                .canonicalize()
+                .unwrap();
+            std::fs::write(workspace.join("config.yaml"), "{}\n").unwrap();
+            let lance = workspace.join("lance");
+            if replace_marker {
+                let lock = crate::workspace::lock::acquire_workspace_lock(&workspace)
+                    .await
+                    .unwrap();
+                migrate::run_identity_v5_migration(&workspace, &lock)
+                    .await
+                    .unwrap();
+            }
+            let original_names = if replace_marker {
+                NAMES
+            } else {
+                ["artifacts", "relations", "evidence"]
+            };
+            let table_digests = |root: &Path| {
+                original_names.map(|name| {
+                    migrate::semantic_rebuild_tree_digest(&root.join(format!("{name}.lance")))
+                        .unwrap()
+                })
+            };
+            let originals = table_digests(&lance);
+            for (name, title) in [("PRD-002-a.md", "New A"), ("PRD-002-b.md", "New B")] {
+                std::fs::write(
+                    workspace.join("prds").join(name),
+                    format!("---\nid: PRD-002\nkind: prd\nstatus: draft\ntitle: {title}\n---\n\n{title} body.\n"),
+                )
+                .unwrap();
+            }
+            let census = identity_repair::census_workspace(&workspace).unwrap();
+            let repair = identity_repair::build_repair_plan(&workspace, &census, &[]).unwrap();
+            let applied = identity_repair::apply_repair_plan(&workspace, &repair).unwrap();
+            let id = &applied.transaction_id;
+            let status = JournalStatus::CanonicalCommittedIndexPending;
+            let point = if replace_marker {
+                "after_stage"
+            } else {
+                "after_marker"
+            };
+            {
+                let lock =
+                    crate::workspace::lock::acquire_legacy_repair_workspace_lock(&workspace, id)
+                        .await
+                        .unwrap();
+                let proof = identity_repair::validate_legacy_repair(&workspace, &lock, id).unwrap();
+                fail_repair_once(&workspace, point);
+                let error = reconcile_locked(&workspace, &proof, status)
+                    .await
+                    .err()
+                    .unwrap();
+                assert!(error.to_string().contains(point), "{error:#}");
+            }
+
+            // Reconstruct the link-before-unlink cuts on files emitted by
+            // the parked writer, without synthesizing a header, plan or marker.
+            let dir = current_plan_directory(&workspace, id).unwrap();
+            let plan: RepairIndexPlan =
+                serde_json::from_slice(&std::fs::read(dir.join("plan.json")).unwrap()).unwrap();
+            let remnants = [("header.json", "header-tmp-"), ("plan.json", "plan-tmp-")].map(
+                |(name, prefix)| {
+                    let file = dir.join(name);
+                    let link = dir.join(random_component(prefix).unwrap());
+                    std::fs::hard_link(&file, &link).unwrap();
+                    let bytes = std::fs::read(&file).unwrap();
+                    let inode = std::fs::metadata(&file).unwrap().ino();
+                    (file, link, bytes, inode)
+                },
+            );
+            let marker = migrate::identity_v5_marker_path(&lance);
+            let marker_bytes = std::fs::read(&marker).unwrap();
+            let marker_inode = std::fs::metadata(&marker).unwrap().ino();
+            let marker_link = lance.join(format!(
+                "{}.{}.tmp",
+                migrate::IDENTITY_V5_MARKER_FILE,
+                "ab".repeat(16)
+            ));
+            let backup = dir.join("backup");
+            if replace_marker {
+                let foreign = lance.join("foreign-marker-link");
+                std::fs::hard_link(&marker, &foreign).unwrap();
+                let stage = dir.join(&plan.stage_name);
+                let staged = migrate::semantic_rebuild_tree_digest(&stage).unwrap();
+                let backed_up = migrate::semantic_rebuild_tree_digest(&backup).unwrap();
+                assert!(
+                    crate::db::store::test_reconcile_legacy_repair(&workspace, id)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    migrate::semantic_rebuild_tree_digest(&stage).unwrap(),
+                    staged
+                );
+                assert_eq!(
+                    migrate::semantic_rebuild_tree_digest(&backup).unwrap(),
+                    backed_up
+                );
+                assert_eq!(table_digests(&lance), originals);
+                assert_eq!(std::fs::read(&marker).unwrap(), marker_bytes);
+                assert_eq!(std::fs::metadata(&marker).unwrap().ino(), marker_inode);
+                assert_eq!(std::fs::metadata(&foreign).unwrap().ino(), marker_inode);
+                std::fs::rename(&foreign, &marker_link).unwrap();
+
+                fail_repair_once(&workspace, "after_marker");
+                let error = crate::db::store::test_reconcile_legacy_repair(&workspace, id)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("after_marker"), "{error:#}");
+            } else {
+                std::fs::hard_link(&marker, &marker_link).unwrap();
+            }
+            assert_eq!(
+                identity_repair::inspect_repair_journal(&workspace, id)
+                    .unwrap()
+                    .status,
+                status
+            );
+
+            crate::db::store::test_reconcile_legacy_repair(&workspace, id)
+                .await
+                .unwrap();
+            assert_eq!(
+                identity_repair::inspect_repair_journal(&workspace, id)
+                    .unwrap()
+                    .status,
+                JournalStatus::CanonicalCommitted
+            );
+            for (file, link, bytes, inode) in remnants {
+                assert_eq!(std::fs::read(&file).unwrap(), bytes);
+                assert_eq!(std::fs::read(&link).unwrap(), bytes);
+                assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+                let metadata = std::fs::metadata(&link).unwrap();
+                assert_eq!(metadata.ino(), inode);
+                assert_eq!(metadata.nlink(), 2);
+            }
+            assert_eq!(std::fs::read(&marker_link).unwrap(), marker_bytes);
+            let metadata = std::fs::metadata(&marker_link).unwrap();
+            assert_eq!(metadata.ino(), marker_inode);
+            assert_eq!(metadata.nlink(), if replace_marker { 1 } else { 2 });
+            assert_eq!(
+                std::fs::read(&marker).unwrap(),
+                serde_json::to_vec_pretty(&plan.new_marker).unwrap()
+            );
+            assert_eq!(
+                table_digests(if replace_marker { &backup } else { &lance }),
+                originals
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_repair_manifest_reader_rejects_directories() {
@@ -853,7 +1860,7 @@ mod tests {
         let workspace = tmp.path().join(".forgeplan");
         std::fs::create_dir(&workspace).unwrap();
         assert!(
-            reconcile_legacy_repair(&workspace, "missing")
+            crate::db::store::test_reconcile_legacy_repair(&workspace, "missing")
                 .await
                 .is_err()
         );
@@ -889,10 +1896,14 @@ mod tests {
         let evidence = workspace.join("lance/evidence.lance");
         let parked = workspace.join("lance/evidence.parked");
         std::fs::rename(&evidence, &parked).unwrap();
-        assert!(reconcile_legacy_repair(&workspace, id).await.is_err());
+        assert!(
+            crate::db::store::test_reconcile_legacy_repair(&workspace, id)
+                .await
+                .is_err()
+        );
         std::fs::rename(&parked, &evidence).unwrap();
         assert!(
-            reconcile_legacy_repair(&workspace, "wrong-transaction")
+            crate::db::store::test_reconcile_legacy_repair(&workspace, "wrong-transaction")
                 .await
                 .is_err()
         );
@@ -907,7 +1918,11 @@ mod tests {
                 .is_err()
         );
         fail_repair_once(&workspace, "after_stage");
-        assert!(reconcile_legacy_repair(&workspace, id).await.is_err());
+        assert!(
+            crate::db::store::test_reconcile_legacy_repair(&workspace, id)
+                .await
+                .is_err()
+        );
         let forward = current_plan_directory(&workspace, id).unwrap();
         let saved_plan = std::fs::read(forward.join("plan.json")).unwrap();
         let stage = repair_stage_path_for_test(&workspace, id).unwrap();
@@ -915,7 +1930,9 @@ mod tests {
         identity_repair::rollback_repair(&workspace, id).unwrap();
         let rollback = current_plan_directory(&workspace, id).unwrap();
         assert_ne!(forward, rollback);
-        let error = reconcile_legacy_repair(&workspace, id).await.unwrap_err();
+        let error = crate::db::store::test_reconcile_legacy_repair(&workspace, id)
+            .await
+            .unwrap_err();
         assert!(format!("{error:#}").contains("diagnostic recorded"));
         let journal = identity_repair::inspect_repair_journal(&workspace, id).unwrap();
         assert_eq!(journal.status, JournalStatus::RolledBackIndexBlocked);
@@ -988,7 +2005,7 @@ mod tests {
             .map(|source| (source.relative_path.clone(), source.new_key.clone()))
             .collect();
         let first = identity_repair::apply_repair_plan(&workspace, &first_plan).unwrap();
-        reconcile_legacy_repair(&workspace, &first.transaction_id)
+        crate::db::store::test_reconcile_legacy_repair(&workspace, &first.transaction_id)
             .await
             .unwrap();
 
@@ -996,9 +2013,10 @@ mod tests {
         for ((path, _, _, _), expected) in sources.iter().zip(&original_bytes) {
             assert_eq!(std::fs::read(workspace.join(path)).unwrap(), *expected);
         }
-        let blocked = reconcile_legacy_repair(&workspace, &first.transaction_id)
-            .await
-            .unwrap_err();
+        let blocked =
+            crate::db::store::test_reconcile_legacy_repair(&workspace, &first.transaction_id)
+                .await
+                .unwrap_err();
         assert!(format!("{blocked:#}").contains("diagnostic recorded"));
         assert_eq!(
             identity_repair::inspect_repair_journal(&workspace, &first.transaction_id)
@@ -1021,7 +2039,7 @@ mod tests {
         .await
         .unwrap();
 
-        reconcile_legacy_repair(&workspace, &successor.transaction_id)
+        crate::db::store::test_reconcile_legacy_repair(&workspace, &successor.transaction_id)
             .await
             .unwrap();
         assert_eq!(

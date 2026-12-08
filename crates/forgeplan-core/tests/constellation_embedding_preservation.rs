@@ -26,15 +26,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use arrow_array::{Array, StringArray};
-use forgeplan_core::constellation::capture::CaptureLimits;
+use forgeplan_core::constellation::capture::{CaptureLimits, CaptureRequest, capture_source};
 use forgeplan_core::constellation::facade::{
     EmbeddingBatchOutcome, MaintainCapability, PinnedFilter, adopt_embedding_profile,
     complete_embedding_batch, fail_embedding_batch, get_pinned_artifact, list_pinned_documents,
     maintain_index, prepare_embedding_batch, resume_admission, search_pinned_semantic,
 };
-use forgeplan_core::constellation::jobs::{
-    DEFAULT_BODY_PREFIX_CHARS, DEFAULT_MAX_TOKENS, DEFAULT_MODEL_REPO, EmbeddingProfile,
-};
+use forgeplan_core::constellation::jobs::EmbeddingProfile;
 use forgeplan_core::constellation::manifest::{
     BootstrapState, ProtocolMarker, STORAGE_SCHEME_FILE_OBJECT_STORE,
 };
@@ -52,44 +50,59 @@ const NO_FILTER: PinnedFilter = PinnedFilter {
     status: None,
 };
 
-/// A profile whose dimensions match the table, so admission accepts it.
-///
-/// The two profiles differ in `body_prefix_chars`, which changes `profile_id`
-/// and therefore the whole binding identity — that is what makes a migration
-/// between them observable here, and it is exactly what a real model swap
-/// does.
-fn profile(prefix_chars: usize, revision: &str) -> EmbeddingProfile {
+/// An admission-only space bound to the same full configuration as CURRENT.
+/// The metadata comes from capture; no weights are resolved or used.
+async fn profile_a(capability: &MaintainCapability) -> EmbeddingProfile {
+    let captured = capture_source(
+        &CaptureRequest::new(capability.workspace()),
+        CaptureLimits::default(),
+    )
+    .await
+    .expect("capture the fixture workspace");
+    let current = forgeplan_core::constellation::storage::read_current(capability.index_root())
+        .unwrap()
+        .expect("the fixture workspace has a published generation");
+    assert!(captured.is_complete(), "{:?}", captured.diagnostics);
+    assert_eq!(captured.source_set_digest, current.source_set_digest);
+    assert_eq!(captured.config_digest, current.config_digest);
+
     EmbeddingProfile {
-        model_repo: DEFAULT_MODEL_REPO.to_string(),
-        weights_revision: revision.to_string(),
-        weights_checksums: vec!["weights-sha".to_string()],
-        tokenizer_checksum: "tok-sha".to_string(),
-        tokenizer_config_checksum: "tokcfg-sha".to_string(),
+        model_repo: "admission-only-test-space".to_string(),
+        weights_revision: "rev-a".to_string(),
+        weights_checksums: Vec::new(),
+        tokenizer_checksum: captured.layout.tokenizer_checksum.clone(),
+        tokenizer_config_checksum: captured.layout.tokenizer_config_checksum.clone(),
         dimensions: forgeplan_core::db::schema::EMBEDDING_DIM as u32,
-        engine_version: "tract-onnx-0.23".to_string(),
+        engine_version: "queue-proof-no-encode".to_string(),
         pooling: "cls".to_string(),
         normalization: "l2".to_string(),
         query_prefix: String::new(),
         document_prefix: String::new(),
-        body_prefix_chars: prefix_chars,
-        max_tokens: DEFAULT_MAX_TOKENS,
+        body_prefix_chars: captured.body_prefix_chars,
+        max_tokens: captured.layout.max_tokens,
         padding: "none".to_string(),
         truncation: "longest_first".to_string(),
-        // Part of `profile_id`, so two profiles differing only in layout are
-        // two embedding spaces. A fixed value is enough here: the property
-        // under test is the artifact-prefix budget, not the layout.
-        section_layout_fingerprint: "layout-fixture".to_string(),
+        section_layout_fingerprint: captured.layout.fingerprint(),
     }
 }
 
-/// Profile A: the corpus-wide default prefix, revision `rev-a`.
-fn profile_a() -> EmbeddingProfile {
-    profile(DEFAULT_BODY_PREFIX_CHARS, "rev-a")
+/// A synthetic model revision changes the space, not the captured inputs.
+fn profile_b(profile_a: &EmbeddingProfile) -> EmbeddingProfile {
+    EmbeddingProfile {
+        weights_revision: "rev-b".to_string(),
+        ..profile_a.clone()
+    }
 }
 
-/// Profile B: a different verified snapshot, so a different `profile_id`.
-fn profile_b() -> EmbeddingProfile {
-    profile(DEFAULT_BODY_PREFIX_CHARS, "rev-b")
+fn assert_captured_profile_mismatch(err: &ConstellationError) {
+    assert!(
+        matches!(
+            err,
+            ConstellationError::ProfileIncompatible { detail }
+                if detail.contains("differs from the captured full configuration")
+        ),
+        "expected the captured-configuration fence, got {err}"
+    );
 }
 
 /// One admission → constant compute → completion cycle, with no model.
@@ -125,42 +138,40 @@ async fn embed_once(
     complete_embedding_batch(capability, &prepared, &results, deadline()).await
 }
 
-/// `true` when this machine can actually produce sections — i.e. a tokenizer
-/// layout resolves against the local model cache. The tests that assert
-/// `"{key}#s{ordinal}"` keys in the admitted set exist *because* sections
-/// exist; with no usable layout a capture legitimately publishes none, and
-/// those assertions would be checking an empty table for meaning.
-///
-/// Same gate as `embedding_reference::embedder_or_skip` (PROB-102): a quiet
-/// early return reads as PASS, so a CI job that *does* warm a model cache can
-/// set `FORGEPLAN_REQUIRE_MODEL_IN_TESTS=1` and turn the skip into a loud
-/// failure. Local runs without the model keep the quiet skip — nobody should
-/// need the 2.1 GB snapshot to run the rest of this file.
-fn sections_available() -> bool {
-    use forgeplan_core::constellation::jobs::DEFAULT_MODEL_REPO;
-    matches!(
-        forgeplan_core::embed::tokenizer::resolve_layout(DEFAULT_MODEL_REPO),
-        forgeplan_core::embed::tokenizer::LayoutResolution::Available(_)
-    )
+#[cfg(all(feature = "test-helpers", debug_assertions))]
+fn fixture_snapshot(cache: &TempDir) -> std::path::PathBuf {
+    let repo = cache.path().join("models--BAAI--bge-m3");
+    let snapshot = repo.join("snapshots/fixture");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::create_dir_all(repo.join("refs")).unwrap();
+    std::fs::write(repo.join("refs/main"), "fixture").unwrap();
+    forgeplan_core::embed::tokenizer::testing::write_snapshot(&snapshot, 512).unwrap();
+    snapshot
 }
 
-fn sections_or_skip(test_name: &str) -> bool {
-    if sections_available() {
-        return true;
+/// Keep all captures and writes inside one task-local tokenizer scope. Without
+/// test helpers, the same scenarios still exercise the artifact-prefix rows.
+async fn with_section_metadata<F: Future>(future: F) -> F::Output {
+    #[cfg(all(feature = "test-helpers", debug_assertions))]
+    {
+        let cache = TempDir::new().unwrap();
+        fixture_snapshot(&cache);
+        forgeplan_core::embed::tokenizer::with_test_layout_cache(cache.path().to_path_buf(), future)
+            .await
     }
-    if std::env::var("FORGEPLAN_REQUIRE_MODEL_IN_TESTS").as_deref() == Ok("1") {
-        panic!(
-            "{test_name}: FORGEPLAN_REQUIRE_MODEL_IN_TESTS=1 and no section layout \
-             resolved — a CI job that requires the model must fail loudly, not \
-             pass with zero assertions run."
-        );
-    }
-    eprintln!(
-        "\n!! {test_name} DID NOT RUN — NOTHING WAS VERIFIED.\n\
-         !! No section layout resolved (no cached tokenizer). Section-dependent\n\
-         !! assertions are skipped, not confirmed.\n"
+    #[cfg(not(all(feature = "test-helpers", debug_assertions)))]
+    future.await
+}
+
+/// These short fixture bodies each produce one section when metadata is usable.
+fn expected_inputs(profile: &EmbeddingProfile, key: &str) -> impl Iterator<Item = String> {
+    let sections = profile.max_tokens > 0;
+    #[cfg(all(feature = "test-helpers", debug_assertions))]
+    assert!(
+        sections,
+        "the scoped tokenizer fixture must produce sections"
     );
-    false
+    std::iter::once(key.to_owned()).chain(sections.then(|| format!("{key}#s0")))
 }
 
 /// Three artifacts, one of them slug-keyed so a later edit can change the
@@ -175,6 +186,11 @@ fn linked_workspace() -> TempDir {
     for dir in ARTIFACT_DIRS {
         std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
     }
+    std::fs::write(
+        tmp.path().join("config.yaml"),
+        "embedding:\n  chunk_size: 128\n",
+    )
+    .unwrap();
     std::fs::write(
         tmp.path().join("prds").join("prd-alpha.md"),
         "---\nid: PRD-001\nslug: prd-alpha\nkind: prd\nstatus: draft\ntitle: Alpha\nlinks:\n  - target: ADR-002\n    relation: refines\n---\n\nAlpha body.\n",
@@ -194,7 +210,14 @@ fn linked_workspace() -> TempDir {
 }
 
 fn capability_for(tmp: &TempDir) -> MaintainCapability {
-    MaintainCapability::for_strict_maintenance(tmp.path().canonicalize().unwrap())
+    let workspace = tmp.path().canonicalize().unwrap();
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &workspace,
+        &mut budget,
+    )
+    .unwrap();
+    MaintainCapability::from_opened_root(workspace, root).unwrap()
 }
 
 /// The marker a pinned reader needs, built the way `facade::marker_for`
@@ -373,10 +396,11 @@ async fn pinned_section_rows(index_root: &Path) -> Vec<(String, String)> {
 /// descriptor's claimed space and the pinned heads must survive too.
 #[tokio::test]
 async fn a_reconcile_with_one_edit_preserves_embeddings_on_unchanged_rows() {
+    with_section_metadata(check_reconcile_preserves_unchanged_embeddings()).await;
+}
+
+async fn check_reconcile_preserves_unchanged_embeddings() {
     resume_admission();
-    if !sections_or_skip("a_reconcile_with_one_edit_preserves_embeddings_on_unchanged_rows") {
-        return;
-    }
     let tmp = linked_workspace();
     let capability = capability_for(&tmp);
     let index_root = capability.index_root().to_path_buf();
@@ -387,7 +411,7 @@ async fn a_reconcile_with_one_edit_preserves_embeddings_on_unchanged_rows() {
 
     // Publish the semantic state through the same admission → completion path a
     // real queue uses — no shortcut that writes columns by another route.
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let profile_a_id = profile_a.profile_id();
     let drained = embed_once(&capability, &profile_a, 0.25).await.unwrap();
     assert!(
@@ -493,7 +517,7 @@ async fn a_reconcile_with_one_edit_preserves_embeddings_on_unchanged_rows() {
     assert!(second.stale.is_empty(), "no row moved: {second:?}");
     assert_eq!(
         second.published,
-        vec!["ADR-002".to_string(), "ADR-002#s0".to_string()],
+        expected_inputs(&profile_a, "ADR-002").collect::<Vec<_>>(),
         "only the edited document and its section were still outstanding"
     );
     let converged = pinned_artifact_rows(&index_root).await;
@@ -522,7 +546,7 @@ async fn a_completion_under_a_new_profile_republishes_rows_bound_to_an_old_one()
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let profile_a_id = profile_a.profile_id();
     let first = embed_once(&capability, &profile_a, 0.25).await.unwrap();
     assert!(!first.published.is_empty(), "{first:?}");
@@ -531,7 +555,7 @@ async fn a_completion_under_a_new_profile_republishes_rows_bound_to_an_old_one()
     // The model changed: same input digests, a different embedding space.
     // Every profile-a row is eligible work, and every completion must land —
     // a stale completion here is the C07 non-convergence.
-    let profile_b = profile_b();
+    let profile_b = profile_b(&profile_a);
     let profile_b_id = profile_b.profile_id();
     // The operator moves the index onto B before draining it. Admission
     // admits only in the space `CURRENT` serves, so this is what makes the
@@ -720,7 +744,7 @@ async fn a_metadata_only_edit_preserves_the_vector_and_the_claimed_space() {
     maintain_index(&capability, CaptureLimits::default(), deadline())
         .await
         .unwrap();
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let profile_a_id = profile_a.profile_id();
     let drained = embed_once(&capability, &profile_a, 0.25).await.unwrap();
     assert!(!drained.published.is_empty(), "{drained:?}");
@@ -832,10 +856,11 @@ async fn a_metadata_only_edit_preserves_the_vector_and_the_claimed_space() {
 /// two fired here.
 #[tokio::test]
 async fn a_document_replaced_at_the_same_path_does_not_inherit_the_old_vector() {
+    with_section_metadata(check_replacement_does_not_inherit_vector()).await;
+}
+
+async fn check_replacement_does_not_inherit_vector() {
     resume_admission();
-    if !sections_or_skip("a_document_replaced_at_the_same_path_does_not_inherit_the_old_vector") {
-        return;
-    }
     let tmp = linked_workspace();
     let capability = capability_for(&tmp);
     let index_root = capability.index_root().to_path_buf();
@@ -843,7 +868,7 @@ async fn a_document_replaced_at_the_same_path_does_not_inherit_the_old_vector() 
     maintain_index(&capability, CaptureLimits::default(), deadline())
         .await
         .unwrap();
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let first = embed_once(&capability, &profile_a, 0.25).await.unwrap();
     assert!(!first.published.is_empty(), "{first:?}");
     let before = pinned_artifact_rows(&index_root).await;
@@ -896,7 +921,7 @@ async fn a_document_replaced_at_the_same_path_does_not_inherit_the_old_vector() 
         .collect();
     assert_eq!(
         admitted,
-        std::collections::BTreeSet::from(["ADR-002".to_string(), "ADR-002#s0".to_string()]),
+        expected_inputs(&profile_a, "ADR-002").collect::<std::collections::BTreeSet<_>>(),
         "only the recreated document's row and its section are outstanding work"
     );
 
@@ -963,7 +988,7 @@ async fn a_byte_identical_recreate_does_not_inherit_the_deleted_documents_vector
     maintain_index(&capability, CaptureLimits::default(), deadline())
         .await
         .unwrap();
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let first = embed_once(&capability, &profile_a, 0.25).await.unwrap();
     assert!(!first.published.is_empty(), "{first:?}");
 
@@ -1072,17 +1097,18 @@ async fn a_byte_identical_recreate_does_not_inherit_the_deleted_documents_vector
 /// admission issues it a job and completion publishes onto it.
 #[tokio::test]
 async fn a_byte_identical_recreate_is_issued_as_its_own_work() {
+    with_section_metadata(check_recreate_is_issued_as_its_own_work()).await;
+}
+
+async fn check_recreate_is_issued_as_its_own_work() {
     resume_admission();
-    if !sections_or_skip("a_byte_identical_recreate_is_issued_as_its_own_work") {
-        return;
-    }
     let tmp = linked_workspace();
     let capability = capability_for(&tmp);
     let index_root = capability.index_root().to_path_buf();
     maintain_index(&capability, CaptureLimits::default(), deadline())
         .await
         .unwrap();
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     embed_once(&capability, &profile_a, 0.25).await.unwrap();
 
     let adr = tmp.path().join("adrs").join("ADR-002-storage.md");
@@ -1108,7 +1134,7 @@ async fn a_byte_identical_recreate_is_issued_as_its_own_work() {
         .collect();
     assert_eq!(
         admitted,
-        std::collections::BTreeSet::from(["ADR-002".to_string(), "ADR-002#s0".to_string()]),
+        expected_inputs(&profile_a, "ADR-002").collect::<std::collections::BTreeSet<_>>(),
         "the recreated document's row and its section are the outstanding work"
     );
 
@@ -1166,7 +1192,7 @@ async fn admission_releases_the_owner_before_the_compute_runs() {
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let prepared = prepare_embedding_batch(&capability, &profile_a, deadline())
         .await
         .unwrap();
@@ -1216,7 +1242,7 @@ async fn a_completion_whose_source_moved_is_stale_and_writes_nothing() {
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let prepared = prepare_embedding_batch(&capability, &profile_a, deadline())
         .await
         .unwrap();
@@ -1280,7 +1306,7 @@ async fn a_document_recreated_during_the_compute_is_not_revived_by_the_old_job()
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let prepared = prepare_embedding_batch(&capability, &profile_a, deadline())
         .await
         .unwrap();
@@ -1331,7 +1357,7 @@ async fn an_unknown_result_key_is_refused_before_any_write() {
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let prepared = prepare_embedding_batch(&capability, &profile_a, deadline())
         .await
         .unwrap();
@@ -1385,7 +1411,7 @@ async fn a_duplicate_result_key_is_refused_rather_than_deduplicated() {
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let prepared = prepare_embedding_batch(&capability, &profile_a, deadline())
         .await
         .unwrap();
@@ -1421,7 +1447,7 @@ async fn a_result_whose_job_drifted_from_the_admitted_one_is_refused() {
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let prepared = prepare_embedding_batch(&capability, &profile_a, deadline())
         .await
         .unwrap();
@@ -1459,9 +1485,9 @@ async fn a_late_result_from_a_superseded_admission_cannot_move_the_row_back() {
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let profile_a_id = profile_a.profile_id();
-    let profile_b = profile_b();
+    let profile_b = profile_b(&profile_a);
     let profile_b_id = profile_b.profile_id();
 
     // Admission A, and a result for it that is deliberately **not** completed
@@ -1600,7 +1626,7 @@ async fn admission_bounds_pending_writes_and_later_batches_finish_the_corpus() {
         )
         .collect();
     assert!(expected_keys.len() > batch_limit);
-    let profile = profile_a();
+    let profile = profile_a(&capability).await;
     let mut prepared = prepare_embedding_batch(&capability, &profile, deadline())
         .await
         .unwrap();
@@ -1678,7 +1704,7 @@ async fn an_identical_pending_job_survives_a_reconcile_unchanged() {
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let first = prepare_embedding_batch(&capability, &profile_a, deadline())
         .await
         .unwrap();
@@ -1751,7 +1777,7 @@ async fn a_failed_attempt_is_recorded_with_a_retry_delay_and_an_advanced_attempt
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let prepared = prepare_embedding_batch(&capability, &profile_a, deadline())
         .await
         .unwrap();
@@ -1838,12 +1864,15 @@ async fn a_failed_attempt_is_recorded_with_a_retry_delay_and_an_advanced_attempt
 /// admission may hand out its due siblings but must leave the failed child
 /// delayed. Completing the artifact-prefix child then leaves the group alive
 /// with the section failure and its exact backoff.
+#[cfg(all(feature = "test-helpers", debug_assertions))]
 #[tokio::test]
 async fn one_child_failure_and_completion_preserve_sibling_jobs() {
+    with_section_metadata(check_sibling_jobs_survive_one_child_failure()).await;
+}
+
+#[cfg(all(feature = "test-helpers", debug_assertions))]
+async fn check_sibling_jobs_survive_one_child_failure() {
     resume_admission();
-    if !sections_or_skip("one_child_failure_and_completion_preserve_sibling_jobs") {
-        return;
-    }
     let tmp = linked_workspace();
     let capability = capability_for(&tmp);
     let index_root = capability.index_root().to_path_buf();
@@ -1851,7 +1880,7 @@ async fn one_child_failure_and_completion_preserve_sibling_jobs() {
         .await
         .unwrap();
 
-    let profile = profile_a();
+    let profile = profile_a(&capability).await;
     let prepared = prepare_embedding_batch(&capability, &profile, deadline())
         .await
         .unwrap();
@@ -1973,7 +2002,7 @@ async fn a_completion_still_lands_after_a_recorded_failure_on_a_different_key() 
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let first = prepare_embedding_batch(&capability, &profile_a, deadline())
         .await
         .unwrap();
@@ -2035,10 +2064,11 @@ async fn a_completion_still_lands_after_a_recorded_failure_on_a_different_key() 
 /// A pending job for a deleted document is retired, not carried forever.
 #[tokio::test]
 async fn a_pending_job_for_a_deleted_document_is_retired() {
+    with_section_metadata(check_deleted_document_jobs_are_retired()).await;
+}
+
+async fn check_deleted_document_jobs_are_retired() {
     resume_admission();
-    if !sections_or_skip("a_pending_job_for_a_deleted_document_is_retired") {
-        return;
-    }
     let tmp = linked_workspace();
     let capability = capability_for(&tmp);
     let index_root = capability.index_root().to_path_buf();
@@ -2046,19 +2076,17 @@ async fn a_pending_job_for_a_deleted_document_is_retired() {
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     prepare_embedding_batch(&capability, &profile_a, deadline())
         .await
         .unwrap();
     let before = pending_jobs(&index_root).await;
-    assert!(
-        before.contains_key("ADR-002"),
-        "the artifact and its section must both be pending: {before:?}"
-    );
-    assert!(
-        before.keys().any(|key| key.starts_with("ADR-002#s")),
-        "the section row of ADR-002 must be pending too: {before:?}"
-    );
+    for key in expected_inputs(&profile_a, "ADR-002") {
+        assert!(
+            before.contains_key(&key),
+            "{key} must be pending: {before:?}"
+        );
+    }
 
     // The document and its sections are deleted, then reconciled away.
     std::fs::remove_file(tmp.path().join("adrs").join("ADR-002-storage.md")).unwrap();
@@ -2090,16 +2118,10 @@ async fn a_pending_job_for_a_deleted_document_is_retired() {
 #[cfg(all(feature = "test-helpers", debug_assertions))]
 #[tokio::test]
 async fn restored_section_does_not_revive_a_retired_admission() {
-    use forgeplan_core::embed::tokenizer::{testing, with_test_layout_cache};
+    use forgeplan_core::embed::tokenizer::with_test_layout_cache;
 
     let cache = TempDir::new().unwrap();
-    let repo = cache.path().join("models--BAAI--bge-m3");
-    let snapshot = repo.join("snapshots/fixture");
-    std::fs::create_dir_all(&snapshot).unwrap();
-    std::fs::create_dir_all(repo.join("refs")).unwrap();
-    std::fs::write(repo.join("refs/main"), "fixture").unwrap();
-    testing::write_snapshot(&snapshot, 512).unwrap();
-    let tokenizer_path = snapshot.join("tokenizer.json");
+    let tokenizer_path = fixture_snapshot(&cache).join("tokenizer.json");
     let tokenizer_bytes = std::fs::read(&tokenizer_path).unwrap();
 
     with_test_layout_cache(cache.path().to_path_buf(), async {
@@ -2110,7 +2132,7 @@ async fn restored_section_does_not_revive_a_retired_admission() {
         maintain_index(&capability, CaptureLimits::default(), deadline())
             .await
             .unwrap();
-        let profile = profile_a();
+        let profile = profile_a(&capability).await;
         let first = prepare_embedding_batch(&capability, &profile, deadline())
             .await
             .unwrap();
@@ -2134,6 +2156,23 @@ async fn restored_section_does_not_revive_a_retired_admission() {
         let after_removal = pending_jobs(&root).await;
         assert!(!after_removal.contains_key(&old_section.canonical_key));
         assert_eq!(after_removal.get("prd-alpha"), Some(&old_prefix));
+        let pointer_after_removal = std::fs::read(root.join("CURRENT.json")).unwrap();
+        let removed = profile_a(&capability).await;
+        assert_eq!(removed.body_prefix_chars, profile.body_prefix_chars);
+        assert_ne!(
+            removed.section_layout_fingerprint, profile.section_layout_fingerprint,
+            "removing metadata must change the layout captured by the index"
+        );
+        let err = prepare_embedding_batch(&capability, &profile, deadline())
+            .await
+            .expect_err("the old layout must not admit work after metadata removal");
+        assert_captured_profile_mismatch(&err);
+        assert_eq!(pending_jobs(&root).await, after_removal);
+        assert_eq!(
+            std::fs::read(root.join("CURRENT.json")).unwrap(),
+            pointer_after_removal,
+            "an incompatible layout must not publish another generation"
+        );
 
         std::fs::write(&tokenizer_path, &tokenizer_bytes).unwrap();
         maintain_index(&capability, CaptureLimits::default(), deadline())
@@ -2186,10 +2225,11 @@ async fn restored_section_does_not_revive_a_retired_admission() {
 /// their vectors, and the newer admission's job must survive untouched.
 #[tokio::test]
 async fn a_mixed_batch_completes_the_live_keys_and_reports_the_superseded_one() {
+    with_section_metadata(check_mixed_batch_preserves_newer_jobs()).await;
+}
+
+async fn check_mixed_batch_preserves_newer_jobs() {
     resume_admission();
-    if !sections_or_skip("a_mixed_batch_completes_the_live_keys_and_reports_the_superseded_one") {
-        return;
-    }
     let tmp = linked_workspace();
     let capability = capability_for(&tmp);
     let index_root = capability.index_root().to_path_buf();
@@ -2197,7 +2237,7 @@ async fn a_mixed_batch_completes_the_live_keys_and_reports_the_superseded_one() 
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let first = prepare_embedding_batch(&capability, &profile_a, deadline())
         .await
         .unwrap();
@@ -2229,7 +2269,7 @@ async fn a_mixed_batch_completes_the_live_keys_and_reports_the_superseded_one() 
     let (recovered, gaps) = forgeplan_core::constellation::runtime::recover_pending(
         &durable,
         &changed,
-        DEFAULT_BODY_PREFIX_CHARS,
+        changed.body_prefix_chars,
     );
     assert!(gaps.iter().any(|(key, _)| key == "SPEC-009"));
     assert!(
@@ -2254,29 +2294,31 @@ async fn a_mixed_batch_completes_the_live_keys_and_reports_the_superseded_one() 
     let second = prepare_embedding_batch(&capability, &profile_a, deadline())
         .await
         .unwrap();
-    let superseded_key = first
-        .inputs
-        .iter()
-        .find(|input| input.job.canonical_key.starts_with("SPEC-009#s"))
-        .expect("the first batch embeds SPEC-009's sections")
-        .job
-        .canonical_key
-        .clone();
-    assert!(
-        second
-            .job_for(&superseded_key)
-            .is_some_and(|job| !first.accepts(&superseded_key, job)),
-        "the edited key must have been re-admitted under a new job"
-    );
+    let superseded_keys: Vec<_> = expected_inputs(&profile_a, "SPEC-009").collect();
+    for key in &superseded_keys {
+        assert!(
+            first.job_for(key).is_some(),
+            "{key} must have been admitted"
+        );
+        assert!(
+            second
+                .job_for(key)
+                .is_some_and(|job| !first.accepts(key, job)),
+            "{key} must have been re-admitted under a new job"
+        );
+    }
 
     // Complete the *first* batch in full.
     let outcome = complete_embedding_batch(&capability, &first, &first_results, deadline())
         .await
         .expect("a superseded result must not abort the batch");
-    assert!(
-        outcome.stale.contains(&superseded_key),
-        "the key whose bytes moved is stale: {outcome:?}"
-    );
+    for key in &superseded_keys {
+        assert!(outcome.stale.contains(key), "{key} moved: {outcome:?}");
+        assert!(
+            !outcome.published.contains(key),
+            "{key} was stale: {outcome:?}"
+        );
+    }
     assert!(
         outcome.published.contains(&live_key),
         "the keys the index still has pending must land: {outcome:?}"
@@ -2285,22 +2327,68 @@ async fn a_mixed_batch_completes_the_live_keys_and_reports_the_superseded_one() 
         !outcome
             .published
             .iter()
-            .any(|key| key.starts_with("SPEC-009#s")),
+            .any(|key| key == "SPEC-009" || key.starts_with("SPEC-009#s")),
         "no vector computed from the pre-edit bytes may land: {outcome:?}"
     );
 
     // The newer admission's job for the superseded key was **not** retired by
     // the older batch's completion: a completion may only retire its own jobs.
     let jobs = pending_jobs(&index_root).await;
-    assert!(
-        jobs.contains_key(&superseded_key),
-        "the newer admission's outstanding work must survive an older completion"
-    );
+    for key in &superseded_keys {
+        assert_eq!(
+            jobs.get(key),
+            second.job_for(key),
+            "the newer admission for {key} must survive an older completion"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Admission may not move the index out of the space it serves
 // ---------------------------------------------------------------------------
+
+/// Capture must reject an old prefix even before a served space can do so.
+#[tokio::test]
+async fn admission_refuses_a_prefix_from_the_previous_configuration() {
+    resume_admission();
+    let tmp = linked_workspace();
+    let capability = capability_for(&tmp);
+    maintain_index(&capability, CaptureLimits::default(), deadline())
+        .await
+        .unwrap();
+    let prior = profile_a(&capability).await;
+
+    std::fs::write(
+        tmp.path().join("config.yaml"),
+        "embedding:\n  chunk_size: 256\n",
+    )
+    .unwrap();
+    let (published, _) = maintain_index(&capability, CaptureLimits::default(), deadline())
+        .await
+        .unwrap();
+    assert!(published.descriptor.profile_id.is_none());
+    let current = profile_a(&capability).await;
+    assert_eq!(prior.body_prefix_chars, 128);
+    assert_eq!(current.body_prefix_chars, 256);
+    assert_eq!(
+        current.section_layout_fingerprint,
+        prior.section_layout_fingerprint
+    );
+
+    let pointer = capability.index_root().join("CURRENT.json");
+    let before = std::fs::read(&pointer).unwrap();
+    let err = prepare_embedding_batch(&capability, &prior, deadline())
+        .await
+        .expect_err("the old prefix must not be used for admission");
+    assert_captured_profile_mismatch(&err);
+    assert_eq!(std::fs::read(pointer).unwrap(), before);
+    assert!(pending_jobs(capability.index_root()).await.is_empty());
+
+    let admitted = prepare_embedding_batch(&capability, &current, deadline())
+        .await
+        .expect("the profile matching the published prefix must admit work");
+    assert!(admitted.job_for("ADR-002").is_some());
+}
 
 /// A caller holding a superseded profile cannot start a backward migration.
 ///
@@ -2319,9 +2407,9 @@ async fn admission_refuses_a_profile_the_index_no_longer_serves() {
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let profile_a_id = profile_a.profile_id();
-    let profile_b = profile_b();
+    let profile_b = profile_b(&profile_a);
     let profile_b_id = profile_b.profile_id();
 
     // The index is on profile-a and every row is ready in that space.
@@ -2387,7 +2475,7 @@ async fn adopting_the_space_already_served_moves_nothing() {
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let first = embed_once(&capability, &profile_a, 0.25).await.unwrap();
     assert!(!first.published.is_empty(), "{first:?}");
 
@@ -2432,9 +2520,10 @@ async fn a_late_completion_after_an_adoption_cannot_move_the_pointer_back() {
         .await
         .unwrap();
 
-    let profile_a = profile_a();
+    let profile_a = profile_a(&capability).await;
     let profile_a_id = profile_a.profile_id();
-    let profile_b_id = profile_b().profile_id();
+    let profile_b = profile_b(&profile_a);
+    let profile_b_id = profile_b.profile_id();
 
     // A's admission is in flight: its jobs are durable, its rows are pending.
     // The operator migrates to B and then, as the process ends, never drains B.
@@ -2446,7 +2535,7 @@ async fn a_late_completion_after_an_adoption_cannot_move_the_pointer_back() {
         "A's admission must have work in flight"
     );
     assert!(
-        adopt_embedding_profile(&capability, &profile_b(), deadline())
+        adopt_embedding_profile(&capability, &profile_b, deadline())
             .await
             .unwrap(),
         "the operator's explicit migration must move CURRENT"
@@ -2523,8 +2612,9 @@ async fn a_late_failure_after_an_adoption_writes_nothing() {
         .await
         .unwrap();
 
-    let profile_a = profile_a();
-    let profile_b_id = profile_b().profile_id();
+    let profile_a = profile_a(&capability).await;
+    let profile_b = profile_b(&profile_a);
+    let profile_b_id = profile_b.profile_id();
     let admitted_a = prepare_embedding_batch(&capability, &profile_a, deadline())
         .await
         .unwrap();
@@ -2535,7 +2625,7 @@ async fn a_late_failure_after_an_adoption_writes_nothing() {
     let before_failure = pending_jobs(&index_root).await;
 
     assert!(
-        adopt_embedding_profile(&capability, &profile_b(), deadline())
+        adopt_embedding_profile(&capability, &profile_b, deadline())
             .await
             .unwrap(),
         "the operator's explicit migration must move CURRENT"
@@ -2584,15 +2674,9 @@ async fn a_late_failure_after_an_adoption_writes_nothing() {
     );
 }
 
-/// An incomplete capture must never retire a pending job.
-///
-/// Retirement drops work the index can no longer describe. Under a **complete**
-/// capture that is right. Under an incomplete one it is a data-loss bug: the
-/// artifact is absent from the capture because it is momentarily unreadable,
-/// while its row is still `pending` with its profile set — so the job is
-/// destroyed, and the next admission mints the key a fresh job at
-/// `attempt: 0` with no `retry_after`. A key that had earned a backoff over
-/// several attempts is retried immediately on the very model that failed.
+/// An incomplete capture must refuse admission without retiring pending work.
+/// A transient parse failure is not a confirmed delete, and must not reset
+/// the durable token, attempt count, or retry deadline.
 #[tokio::test]
 async fn a_pending_job_survives_an_incomplete_capture() {
     resume_admission();
@@ -2606,7 +2690,8 @@ async fn a_pending_job_survives_an_incomplete_capture() {
     // One attempt is spent and recorded: the row is `failed`, the durable job
     // carries `attempt: 1` and a `retry_after`. That history is the thing a
     // partial capture must not be able to destroy.
-    let prepared = prepare_embedding_batch(&capability, &profile_a(), deadline())
+    let profile = profile_a(&capability).await;
+    let prepared = prepare_embedding_batch(&capability, &profile, deadline())
         .await
         .unwrap();
     let target = prepared
@@ -2639,6 +2724,11 @@ async fn a_pending_job_survives_an_incomplete_capture() {
         .clone();
     assert_eq!(job_before.attempt, 1, "{job_before:?}");
     assert!(job_before.retry_after.is_some(), "{job_before:?}");
+    let (descriptor, _) = pinned_descriptor_and_manifest(&index_root).await;
+    let pointer_path = index_root.join("CURRENT.json");
+    let manifest_path = index_root.join(&descriptor.manifest_path);
+    let pointer_before = std::fs::read(&pointer_path).unwrap();
+    let manifest_before = std::fs::read(&manifest_path).unwrap();
 
     // The next capture cannot read this artifact: unparseable frontmatter
     // makes it `unusable`, so it is absent from `entries` while the row stays
@@ -2649,27 +2739,25 @@ async fn a_pending_job_survives_an_incomplete_capture() {
     )
     .unwrap();
 
-    // Admission runs over the incomplete capture. It must not retire the job,
-    // and must not mint a replacement either.
-    prepare_embedding_batch(&capability, &profile_a(), deadline())
+    // The pinned artifact has no counterpart in the incomplete capture.
+    let err = prepare_embedding_batch(&capability, &profile, deadline())
         .await
-        .unwrap();
+        .expect_err("admission must refuse an incomplete capture");
+    assert!(
+        matches!(
+            &err,
+            ConstellationError::IndexGenerationUnavailable { detail }
+                if detail.contains("unexpected_row: `ADR-002`")
+        ),
+        "expected refusal of the captured artifact mismatch, got {err}"
+    );
+    assert_eq!(std::fs::read(pointer_path).unwrap(), pointer_before);
+    assert_eq!(std::fs::read(manifest_path).unwrap(), manifest_before);
 
     let jobs_after = pending_jobs(&index_root).await;
-    let job_after = jobs_after
-        .get(&target)
-        .unwrap_or_else(|| {
-            panic!(
-                "an incomplete capture retired `{target}`: {jobs_after:?}. Partial coverage is \
-                 a diagnostic, never a confirmed delete."
-            )
-        })
-        .clone();
-    // Byte-identical, not merely present: a replacement job would be minted at
-    // `attempt: 0` with no `retry_after`, which is the backoff this test
-    // exists to protect.
+    assert_eq!(jobs_after.get(&target), Some(&job_before));
     assert_eq!(
-        job_after, job_before,
-        "an incomplete capture must carry the pending job forward untouched"
+        jobs_after, spent,
+        "refusal must keep every durable job intact"
     );
 }

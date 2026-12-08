@@ -82,7 +82,7 @@ async fn seed_topology_with_shared_alias(
     ] {
         let key = mint_fixture_key(kind, title);
         let body = format!(
-            "---\nid: {id}\nkind: {kind}\ntitle: {title}\nslug: {key}\n---\n\n{title} body."
+            "---\nid: {id}\nkind: {kind}\nstatus: {status}\ntitle: {title}\nslug: {key}\n---\n\n{title} body."
         );
         store
             .create_artifact_for_test(

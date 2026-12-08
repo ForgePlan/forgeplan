@@ -119,6 +119,8 @@ pub struct MutationContext<'a> {
     /// index to write. Helpers still perform the real canonical Markdown
     /// mutation; only the derived-sync step is skipped.
     pub legacy_sink: Option<&'a LanceStore>,
+    /// Config was fully decoded from a root-bound capture at construction.
+    config_admitted: bool,
 }
 
 impl<'a> MutationContext<'a> {
@@ -141,11 +143,24 @@ impl<'a> MutationContext<'a> {
         guard: &'a WorkspaceLock,
         legacy_sink: Option<&'a LanceStore>,
     ) -> Self {
+        let config_admitted =
+            crate::constellation::facade::ensure_workspace_config_valid(workspace).is_ok();
         Self {
             workspace,
             guard,
             legacy_sink,
+            config_admitted,
         }
+    }
+
+    /// Reject projection writes when the canonical full config could not be
+    /// admitted from the physical workspace root.
+    pub fn ensure_config_admitted(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.config_admitted,
+            "projection mutation refused: full workspace config is invalid or unavailable"
+        );
+        Ok(())
     }
 
     /// The legacy derived index sink, or `None` on a constellation-managed

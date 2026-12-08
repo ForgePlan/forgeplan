@@ -135,16 +135,36 @@ pub async fn resolve_in_workspace(
 /// but it names the same documents, and the canonical key is the same key in
 /// both.
 pub fn capture_candidates(read: &WorkspaceRead) -> Vec<ArtifactCandidate> {
-    read.captured()
-        .artifacts
-        .iter()
-        .map(|artifact| ArtifactCandidate {
-            canonical_key: artifact.canonical_key.clone(),
-            display_id: artifact.display_id.clone(),
-            title: artifact.title.clone(),
-            relative_path: PathBuf::from(&artifact.relative_path),
-        })
-        .collect()
+    if let Some(basis) = read.rooted_basis() {
+        basis
+            .census()
+            .artifacts()
+            .iter()
+            .chain(basis.census().conflict_artifacts())
+            .map(|artifact| ArtifactCandidate {
+                canonical_key: artifact.canonical_key.clone(),
+                display_id: artifact.display_id.clone(),
+                title: artifact.title.clone(),
+                relative_path: PathBuf::from(&artifact.relative_path),
+            })
+            .collect()
+    } else {
+        read.captured()
+            .into_iter()
+            .flat_map(|captured| {
+                captured
+                    .artifacts
+                    .iter()
+                    .chain(&captured.conflict_artifacts)
+            })
+            .map(|artifact| ArtifactCandidate {
+                canonical_key: artifact.canonical_key.clone(),
+                display_id: artifact.display_id.clone(),
+                title: artifact.title.clone(),
+                relative_path: PathBuf::from(&artifact.relative_path),
+            })
+            .collect()
+    }
 }
 
 /// The document set of an indexed workspace: the index's own rows.

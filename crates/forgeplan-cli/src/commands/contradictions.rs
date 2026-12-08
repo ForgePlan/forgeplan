@@ -7,16 +7,10 @@ use forgeplan_core::artifact::sanitize::sanitize_for_hint;
 use crate::commands::common;
 
 pub async fn run(json: bool) -> anyhow::Result<()> {
-    let (_ws, source, _read_guard) = common::open_read_source().await?;
+    let (_ws, source, _read_guard) = common::open_read_source(&[]).await?;
 
-    let legacy_records;
-    let records: &[forgeplan_core::db::store::ArtifactRecord] = match &source {
-        common::ReadSource::Legacy(store) => {
-            legacy_records = store.list_records(&_read_guard, None).await?;
-            legacy_records.as_slice()
-        }
-        common::ReadSource::Captured(read) => read.records(),
-    };
+    let common::ReadSource::Captured(read) = &source;
+    let records = read.records();
 
     let report = forgeplan_core::brownfield::contradictions_v1_heuristic(records);
 
@@ -40,7 +34,7 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
                 "_next_action".to_string(),
                 serde_json::Value::String(next_action),
             );
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

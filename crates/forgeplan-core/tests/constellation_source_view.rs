@@ -734,9 +734,9 @@ async fn a_duplicate_identity_excludes_both_files_and_never_picks_a_winner() {
     );
     write(
         tmp.path(),
-        "rfcs",
+        "prds",
         "PRD-001-second.md",
-        &artifact("PRD-001", "Auth", "draft", "", "From the rfcs directory.\n"),
+        &artifact("PRD-001", "Auth", "draft", "", "From the second file.\n"),
     );
 
     let view = capture(tmp.path()).await;

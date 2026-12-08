@@ -334,11 +334,11 @@ pub fn coverage_business_report(
             "glossary" => glossary_count += 1,
             "use_case" => {
                 use_case_count += 1;
-                use_case_ids.insert(r.id.clone());
+                use_case_ids.insert(r.canonical_key.clone());
             }
             "invariant" => invariant_count += 1,
             "scenario" => {
-                scenario_ids.insert(r.id.clone());
+                scenario_ids.insert(r.canonical_key.clone());
             }
             "hypothesis" => {
                 hypothesis_count += 1;
@@ -673,11 +673,11 @@ fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
 /// by an unrelated SCEN) are out of scope for v1.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OrphansReport {
-    /// UC- with no SCEN pointing at them (either relation direction).
+    /// Display IDs of use cases with no SCEN pointing at them (either direction).
     pub uncovered_use_cases: Vec<String>,
-    /// INV- with no SCEN linking to it at all (v1 simplification — the
-    /// fuller check that the SCEN's `## Probes Boundary?` is non-empty
-    /// requires body reads and is deferred).
+    /// Display IDs of invariants with no SCEN linking to them at all.
+    /// The fuller check that the SCEN's `## Probes Boundary?` is non-empty
+    /// requires body reads and is deferred.
     pub unverified_invariants: Vec<String>,
     /// GLOS- whose canonical term doesn't appear (case-insensitive) in
     /// any UC- or INV- body. Heuristic: substring match.
@@ -696,6 +696,27 @@ pub fn orphans_report(
     records: &[ArtifactRecord],
     relations: &[(String, String, String)],
 ) -> OrphansReport {
+    let mut report = orphans_report_by_key(records, relations);
+    let display_by_key: HashMap<&str, &str> = records
+        .iter()
+        .map(|r| (r.canonical_key.as_str(), r.id.as_str()))
+        .collect();
+    for key in report
+        .uncovered_use_cases
+        .iter_mut()
+        .chain(&mut report.unverified_invariants)
+    {
+        if let Some(display) = display_by_key.get(key.as_str()) {
+            *key = (*display).to_string();
+        }
+    }
+    report
+}
+
+fn orphans_report_by_key(
+    records: &[ArtifactRecord],
+    relations: &[(String, String, String)],
+) -> OrphansReport {
     // Pre-index by kind for O(1) per-kind iteration.
     let mut by_kind: HashMap<&str, Vec<&ArtifactRecord>> = HashMap::new();
     for r in records {
@@ -704,11 +725,7 @@ pub fn orphans_report(
 
     let scenarios: HashSet<&str> = by_kind
         .get("scenario")
-        .map(|v| v.iter().map(|r| r.id.as_str()).collect())
-        .unwrap_or_default();
-    let invariants: HashSet<&str> = by_kind
-        .get("invariant")
-        .map(|v| v.iter().map(|r| r.id.as_str()).collect())
+        .map(|v| v.iter().map(|r| r.canonical_key.as_str()).collect())
         .unwrap_or_default();
 
     // For each UC, do any SCEN ids appear in either side of a relation?
@@ -716,8 +733,8 @@ pub fn orphans_report(
         .get("use_case")
         .map(|ucs| {
             ucs.iter()
-                .filter(|uc| !uc_has_scenario(&uc.id, &scenarios, relations))
-                .map(|uc| uc.id.clone())
+                .filter(|uc| !uc_has_scenario(&uc.canonical_key, &scenarios, relations))
+                .map(|uc| uc.canonical_key.clone())
                 .collect()
         })
         .unwrap_or_default();
@@ -727,14 +744,11 @@ pub fn orphans_report(
         .get("invariant")
         .map(|invs| {
             invs.iter()
-                .filter(|inv| !inv_has_scenario(&inv.id, &scenarios, relations))
-                .map(|inv| inv.id.clone())
+                .filter(|inv| !inv_has_scenario(&inv.canonical_key, &scenarios, relations))
+                .map(|inv| inv.canonical_key.clone())
                 .collect()
         })
         .unwrap_or_default();
-    // Suppress unused-variable warning on `invariants` if we add a richer
-    // check later — currently the membership set is implicit via `by_kind`.
-    let _ = invariants;
 
     // GLOS orphans: term not mentioned (case-insensitive) in any UC/INV body.
     let mut consumer_bodies: String = String::new();
@@ -995,27 +1009,37 @@ pub fn orphans_as_anomalies(
 ) -> Vec<crate::anomalies::Anomaly> {
     use crate::anomalies::{Anomaly, AnomalyKind, Severity, SuggestedResolution, Tier};
 
-    let report = orphans_report(records, relations);
+    let report = orphans_report_by_key(records, relations);
     let mut out: Vec<Anomaly> = Vec::new();
 
     // Audit-r7 F3: lookup title from records for `title` evidence field
     // per AnomalyKind doc contract.
-    let title_for = |id: &str| -> Option<String> {
-        records.iter().find(|r| r.id == id).map(|r| r.title.clone())
+    let record_for_key = |key: &str| records.iter().find(|r| r.canonical_key == key);
+    let anomaly_suffix = |record: &ArtifactRecord| {
+        if records
+            .iter()
+            .filter(|r| r.id.eq_ignore_ascii_case(&record.id))
+            .count()
+            == 1
+        {
+            record.id.to_lowercase()
+        } else {
+            format!("key-{}", record.canonical_key)
+        }
     };
 
     for uc_id in &report.uncovered_use_cases {
-        let title = title_for(uc_id).unwrap_or_default();
+        let record = record_for_key(uc_id).expect("orphan key comes from records");
         out.push(Anomaly {
-            id: format!("anom-uc-uncovered-{}", uc_id.to_lowercase()),
+            id: format!("anom-uc-uncovered-{}", anomaly_suffix(record)),
             kind: AnomalyKind::UncoveredUseCase,
             severity: Severity::Medium,
             // Link target needs operator choice (which SCEN demonstrates this UC) — ADI.
             tier: Tier::Adi,
             affected: vec![uc_id.clone()],
             observed_at: observed_at.to_string(),
-            description: format!("UseCase {} has no demonstrating scenario link", uc_id),
-            evidence: serde_json::json!({ "title": title, "id": uc_id }),
+            description: format!("UseCase {} has no demonstrating scenario link", record.id),
+            evidence: serde_json::json!({ "title": record.title, "id": record.id }),
             suggested_resolution: Some(SuggestedResolution {
                 tier: Tier::Adi,
                 action: Some("forgeplan_link".to_string()),
@@ -1025,16 +1049,16 @@ pub fn orphans_as_anomalies(
         });
     }
     for inv_id in &report.unverified_invariants {
-        let title = title_for(inv_id).unwrap_or_default();
+        let record = record_for_key(inv_id).expect("orphan key comes from records");
         out.push(Anomaly {
-            id: format!("anom-inv-unverified-{}", inv_id.to_lowercase()),
+            id: format!("anom-inv-unverified-{}", anomaly_suffix(record)),
             kind: AnomalyKind::UnverifiedInvariant,
             severity: Severity::Medium,
             tier: Tier::Adi,
             affected: vec![inv_id.clone()],
             observed_at: observed_at.to_string(),
-            description: format!("Invariant {} has no demonstrating scenario link", inv_id),
-            evidence: serde_json::json!({ "title": title, "id": inv_id }),
+            description: format!("Invariant {} has no demonstrating scenario link", record.id),
+            evidence: serde_json::json!({ "title": record.title, "id": record.id }),
             suggested_resolution: Some(SuggestedResolution {
                 tier: Tier::Adi,
                 action: Some("forgeplan_link".to_string()),
@@ -1274,6 +1298,121 @@ mod tests {
         assert!((report.use_cases.rate - 1.0).abs() < 1e-9);
         assert!((report.invariants.rate - 1.0).abs() < 1e-9);
         assert!((report.scenarios.coverage_rate - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn canonical_scenario_edges_contribute_to_business_coverage() {
+        let dm = dm_record(
+            "DM-001",
+            "- GLOS-001 — term\n- UC-001 — capability\n- INV-001 — rule\n- SCEN-001 — example",
+        );
+        let mut records = vec![
+            simple_record("GLOS-001", "glossary", "Term", ""),
+            simple_record("UC-001", "use_case", "Capability", ""),
+            simple_record("INV-001", "invariant", "Rule", ""),
+            simple_record("SCEN-001", "scenario", "Example", ""),
+        ];
+        let control = records.clone();
+        for (record, key) in
+            records
+                .iter_mut()
+                .zip(["glos-term", "uc-checkout", "inv-total", "scen-checkout"])
+        {
+            record.canonical_key = key.to_string();
+        }
+        let relations = vec![
+            (
+                "scen-checkout".into(),
+                "uc-checkout".into(),
+                "demonstrates".into(),
+            ),
+            ("scen-checkout".into(), "inv-total".into(), "covers".into()),
+        ];
+        let control_relations = vec![
+            ("SCEN-001".into(), "UC-001".into(), "demonstrates".into()),
+            ("SCEN-001".into(), "INV-001".into(), "covers".into()),
+        ];
+        let report = coverage_business_report(&dm, &records, &relations);
+        let control_report = coverage_business_report(&dm, &control, &control_relations);
+        assert_eq!(report.scenarios.coverage_rate, 1.0);
+        assert_eq!(report.scenarios.per_use_case_avg, 1.0);
+        assert!((report.extract_score - 0.85).abs() < 1e-9);
+        assert!((report.extract_score - control_report.extract_score).abs() < 1e-9);
+        let orphans = orphans_report(&records, &relations);
+        assert!(orphans.uncovered_use_cases.is_empty());
+        assert!(orphans.unverified_invariants.is_empty());
+        let anomalies = orphans_as_anomalies(&records, &relations, "2026-11-20T00:00:00Z");
+        assert!(!anomalies.iter().any(|anomaly| matches!(
+            anomaly.kind,
+            crate::anomalies::AnomalyKind::UncoveredUseCase
+                | crate::anomalies::AnomalyKind::UnverifiedInvariant
+        )));
+
+        let without_edges = coverage_business_report(&dm, &records, &[]);
+        assert_eq!(without_edges.scenarios.coverage_rate, 0.0);
+        assert_eq!(without_edges.scenarios.per_use_case_avg, 0.0);
+        assert!((report.extract_score - without_edges.extract_score - 0.20).abs() < 1e-9);
+        let orphans = orphans_report(&records, &[]);
+        assert_eq!(orphans.uncovered_use_cases, vec!["UC-001"]);
+        assert_eq!(orphans.unverified_invariants, vec!["INV-001"]);
+    }
+
+    #[test]
+    fn duplicate_aliases_do_not_transfer_scenario_coverage() {
+        let dm = dm_record("DM-001", "- UC-001 — capability\n- INV-001 — rule");
+        let mut records = vec![
+            simple_record("UC-001", "use_case", "First", ""),
+            simple_record("UC-001", "use_case", "Second", ""),
+            simple_record("INV-001", "invariant", "First", ""),
+            simple_record("INV-001", "invariant", "Second", ""),
+            simple_record("SCEN-001", "scenario", "First", ""),
+            simple_record("SCEN-001", "scenario", "Second", ""),
+        ];
+        for (record, key) in records.iter_mut().zip([
+            "uc-first",
+            "uc-second",
+            "inv-first",
+            "inv-second",
+            "scen-first",
+            "scen-second",
+        ]) {
+            record.canonical_key = key.to_string();
+        }
+        let relations = vec![
+            (
+                "scen-first".into(),
+                "uc-first".into(),
+                "demonstrates".into(),
+            ),
+            ("scen-first".into(), "inv-first".into(), "covers".into()),
+            (
+                "scen-first".into(),
+                "uc-second".into(),
+                "contradicts".into(),
+            ),
+            ("SCEN-001".into(), "uc-second".into(), "demonstrates".into()),
+        ];
+        let report = coverage_business_report(&dm, &records, &relations);
+        assert_eq!(report.scenarios.coverage_rate, 0.5);
+        assert_eq!(report.scenarios.per_use_case_avg, 0.5);
+        let orphans = orphans_report(&records, &relations);
+        assert_eq!(orphans.uncovered_use_cases, vec!["UC-001"]);
+        assert_eq!(orphans.unverified_invariants, vec!["INV-001"]);
+        let anomalies = orphans_as_anomalies(&records, &relations, "2026-11-20T00:00:00Z");
+        let uncovered = anomalies
+            .iter()
+            .find(|a| a.kind == crate::anomalies::AnomalyKind::UncoveredUseCase)
+            .unwrap();
+        assert_eq!(uncovered.affected, vec!["uc-second"]);
+        assert_eq!(uncovered.evidence["title"], "Second");
+
+        let no_uc_edge = &relations[1..];
+        let without_uc_edge = coverage_business_report(&dm, &records, no_uc_edge);
+        assert_eq!(without_uc_edge.scenarios.coverage_rate, 0.0);
+        assert!((report.extract_score - without_uc_edge.extract_score - 0.10).abs() < 1e-9);
+        let orphans = orphans_report(&records, no_uc_edge);
+        assert_eq!(orphans.uncovered_use_cases, vec!["UC-001", "UC-001"]);
+        assert_eq!(orphans.unverified_invariants, vec!["INV-001"]);
     }
 
     #[test]

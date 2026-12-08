@@ -5,14 +5,9 @@ use forgeplan_core::hints::{self, Hint};
 use crate::commands::common;
 
 pub async fn run(json: bool) -> anyhow::Result<()> {
-    let (_ws, source, _read_guard) = common::open_read_source().await?;
-    // Same blind-spot / orphan computation on both layouts — the captured
-    // variant is the same shared computation over one capture, so a migrated
-    // workspace answers instead of refusing on the retired store.
-    let report = match &source {
-        common::ReadSource::Legacy(store) => health::health_report(store, &_read_guard).await?,
-        common::ReadSource::Captured(read) => health::health_report_captured(read).await?,
-    };
+    let (_ws, source, _read_guard) = common::open_read_source(&[]).await?;
+    let common::ReadSource::Captured(read) = &source;
+    let report = health::health_report_captured(read).await?;
 
     if json {
         // Mirrors the `forgeplan_blindspots` MCP wire shape.
@@ -40,7 +35,7 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
             "total_orphans": orphan_count,
             "_next_action": next_action,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 

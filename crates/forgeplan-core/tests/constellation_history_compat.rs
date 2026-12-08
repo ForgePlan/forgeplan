@@ -370,9 +370,53 @@ async fn identity_source_reconcile_tracks_keys_and_preserves_historical_receipts
     )
     .unwrap();
 
-    let changes = LanceStore::reconcile_identity_v5_source(&workspace)
-        .await
+    #[cfg(unix)]
+    let user_parent = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
         .unwrap();
+    #[cfg(not(unix))]
+    let user_parent = tempfile::tempdir().unwrap();
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &workspace,
+        &mut budget,
+    )
+    .unwrap();
+    let capture = forgeplan_core::constellation::capture::capture_canonical_census_at_with_budget(
+        &forgeplan_core::constellation::capture::CaptureRequest::new(&workspace),
+        forgeplan_core::constellation::capture::CaptureLimits::default(),
+        &mut budget,
+        &root,
+    )
+    .await
+    .unwrap();
+    let capability = forgeplan_core::constellation::facade::MaintainCapability::from_opened_root(
+        workspace.clone(),
+        root,
+    )
+    .unwrap();
+    forgeplan_core::constellation::authority::grant_semantic_setup(
+        user_parent.path(),
+        &capability,
+        &capture,
+    )
+    .unwrap();
+    let authorized = forgeplan_core::constellation::authority::load_grant(
+        user_parent.path(),
+        capability,
+        &capture,
+        forgeplan_core::constellation::authority::Operation::CachedMaintenance,
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let changes = LanceStore::reconcile_identity_v5_source(
+        authorized.maintenance_capability(),
+        Some(&authorized),
+        deadline,
+    )
+    .await
+    .unwrap();
     let actual = changes
         .iter()
         .map(|change| (change.canonical_key.clone(), change.action.to_owned()))
@@ -386,10 +430,14 @@ async fn identity_source_reconcile_tracks_keys_and_preserves_historical_receipts
         ])
     );
     assert!(
-        LanceStore::reconcile_identity_v5_source(&workspace)
-            .await
-            .unwrap()
-            .is_empty()
+        LanceStore::reconcile_identity_v5_source(
+            authorized.maintenance_capability(),
+            Some(&authorized),
+            deadline,
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
 
     let read_lock = forgeplan_core::workspace::lock::acquire_workspace_read_lock(&workspace)
@@ -432,9 +480,13 @@ async fn identity_source_reconcile_tracks_keys_and_preserves_historical_receipts
     )
     .unwrap();
     assert!(
-        LanceStore::reconcile_identity_v5_source(&workspace)
-            .await
-            .is_err()
+        LanceStore::reconcile_identity_v5_source(
+            authorized.maintenance_capability(),
+            Some(&authorized),
+            deadline,
+        )
+        .await
+        .is_err()
     );
     std::fs::remove_file(workspace.join("notes/broken.md")).unwrap();
     std::fs::write(
@@ -443,9 +495,13 @@ async fn identity_source_reconcile_tracks_keys_and_preserves_historical_receipts
     )
     .unwrap();
     assert!(
-        LanceStore::reconcile_identity_v5_source(&workspace)
-            .await
-            .is_err()
+        LanceStore::reconcile_identity_v5_source(
+            authorized.maintenance_capability(),
+            Some(&authorized),
+            deadline,
+        )
+        .await
+        .is_err()
     );
     std::fs::remove_file(workspace.join("notes/NOTE-001-duplicate.md")).unwrap();
 

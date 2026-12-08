@@ -19,10 +19,10 @@
 //!    workspace still project into `artifacts.lance` — proven by `get`, which
 //!    reads the store there. Without this the cutover could "pass" by
 //!    breaking both layouts.
-//! 4. **Honest reconcile reporting.** A migrated write releases the workspace
-//!    lock before it touches the index and says whether the derived index now
-//!    carries the change. A `false` must mean it really was published, not
-//!    that the signal was skipped.
+//! 4. **Canonical commit and derived publication are separate.** Without a
+//!    semantic maintenance grant, a write leaves the published generation
+//!    intact. An ordinary managed read then publishes the change before
+//!    returning the new generation.
 
 #[path = "common/historical_lance.rs"]
 mod historical_lance;
@@ -190,11 +190,11 @@ fn migrate_in_place(ws: &Path, home: &Path) {
 /// `tag` on a migrated workspace edits the canonical frontmatter and does NOT
 /// resurrect `artifacts.lance`.
 ///
-/// This is the representative write: the tag set is the artifact's own
-/// frontmatter, so the migration path is a pure frontmatter edit with no
-/// derived cache to keep coherent.
-#[test]
-fn tag_on_a_migrated_workspace_edits_markdown_and_creates_no_legacy_table() {
+/// An ordinary read returns the canonical tags and publishes them to Lance.
+#[tokio::test]
+async fn tag_on_a_migrated_workspace_edits_markdown_and_creates_no_legacy_table() {
+    use forgeplan_core::constellation::{lance_tables::open_table_at_version, storage};
+
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -208,6 +208,9 @@ fn tag_on_a_migrated_workspace_edits_markdown_and_creates_no_legacy_table() {
     .assert()
     .success();
     migrate_in_place(&ws, &home);
+    let index = ws.join(".forgeplan/lance");
+    let current = index.join("CURRENT.json");
+    let before = std::fs::read(&current).unwrap();
 
     home_env(
         forgeplan().args(["tag", "PRD-001", "security", "audit"]),
@@ -231,17 +234,53 @@ fn tag_on_a_migrated_workspace_edits_markdown_and_creates_no_legacy_table() {
         "tag resurrected a legacy table beside CURRENT.json"
     );
 
-    // 4. The reconcile outcome is reported, not implied.
-    //
-    // Asserted on stderr: reconcile diagnostics are status output, and the
-    // JSON-emitting commands need stdout to stay a single document they can
-    // parse. Requiring the line on stdout would force it back onto the machine
-    // channel and break every `--json` caller.
-    home_env(forgeplan().args(["tag", "PRD-001", "second-tag"]), &home)
+    assert_eq!(
+        std::fs::read(&current).unwrap(),
+        before,
+        "tag without a grant must not publish the derived index"
+    );
+    let fetched = home_env(forgeplan().args(["get", "PRD-001", "--json"]), &home)
         .current_dir(&ws)
         .assert()
-        .success()
-        .stderr(predicate::str::contains("index_pending: false"));
+        .success();
+    let fetched: serde_json::Value = serde_json::from_slice(&fetched.get_output().stdout).unwrap();
+    let prior: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    let published = storage::read_current(&index).unwrap().unwrap();
+    assert_ne!(
+        published.generation_id,
+        prior["generation_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        fetched["generation_id"].as_str(),
+        Some(published.generation_id.as_str())
+    );
+    assert_eq!(fetched["persisted"], true);
+    let tags: std::collections::BTreeSet<_> = fetched["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tag| tag.as_str().unwrap())
+        .collect();
+    assert_eq!(tags, ["audit", "security"].into());
+
+    let manifest = storage::read_manifest(&index, &published).unwrap();
+    let version = published.effective_artifacts_version(&manifest).unwrap();
+    let marker = storage::read_marker(&index).unwrap();
+    let table = open_table_at_version(&index, marker.marker().unwrap(), "artifacts", version)
+        .await
+        .unwrap();
+    assert_eq!(
+        table
+            .count_rows_where(concat!(
+                "id = 'PRD-001' AND array_length(tags) = 2 ",
+                "AND array_has(tags, 'audit') AND array_has(tags, 'security')",
+            ))
+            .await
+            .unwrap(),
+        1,
+        "the exact published version must contain both canonical tags"
+    );
+    assert!(legacy_tables(&ws).is_empty());
 }
 
 /// `untag` removes the tag from the canonical frontmatter.
@@ -617,6 +656,21 @@ fn delete_then_restore_round_trips_on_a_legacy_workspace() {
     .current_dir(&ws)
     .assert()
     .success();
+
+    // An unwritable receipt namespace must not leave an intent based on
+    // this version. Edit the still-live doc before retrying below.
+    let path = canonical_document(&ws, "PRD-001").expect("canonical PRD projection");
+    let before = std::fs::read(&path).unwrap();
+    let trash = ws.join(".forgeplan/trash");
+    std::fs::write(&trash, b"fixture occupancy").unwrap();
+    home_env(forgeplan().args(["delete", "PRD-001", "--yes"]), &home)
+        .current_dir(&ws)
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(std::fs::read(&trash).unwrap(), b"fixture occupancy");
+    std::fs::remove_file(trash).unwrap();
+
     home_env(
         forgeplan().args([
             "update",
@@ -659,6 +713,21 @@ fn delete_then_restore_round_trips_on_a_legacy_workspace() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Legacy restore subject"));
+
+    home_env(forgeplan().args(["delete", "PRD-001", "--yes"]), &home)
+        .current_dir(&ws)
+        .assert()
+        .success();
+    assert!(canonical_document(&ws, "PRD-001").is_none());
+    home_env(forgeplan().args(["undo-last"]), &home)
+        .current_dir(&ws)
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read(canonical_document(&ws, "PRD-001").unwrap()).unwrap(),
+        canonical_before,
+        "undo after a second delete must restore the original canonical bytes"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2084,11 +2153,22 @@ fn coverage_and_backfill_on_a_migrated_workspace_use_canonical_markdown() {
     );
 }
 
+fn private_home(root: &Path) -> TempDir {
+    let home = TempDir::new_in(root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    home
+}
+
 #[test]
 fn migrated_get_and_search_serve_offline_edits_via_lazy_republish() {
     let tmp = TempDir::new().unwrap();
-    let home = tmp.path().join("home");
-    let ws = legacy_workspace(tmp.path(), &home);
+    let user_home = private_home(tmp.path());
+    let home = user_home.path();
+    let ws = legacy_workspace(tmp.path(), home);
     let artifact = ws.join(".forgeplan/notes/NOTE-901-fresh-read.md");
     let contents = |marker: &str| {
         format!(
@@ -2096,12 +2176,12 @@ fn migrated_get_and_search_serve_offline_edits_via_lazy_republish() {
         )
     };
     std::fs::write(&artifact, contents("oldofflinemarker")).unwrap();
-    migrate_in_place(&ws, &home);
+    migrate_in_place(&ws, home);
     let current = ws.join(".forgeplan/lance/CURRENT.json");
     let published = std::fs::read(&current).unwrap();
     std::fs::write(&artifact, contents("newofflinemarker")).unwrap();
 
-    let got = home_env(forgeplan().args(["get", "NOTE-901", "--json"]), &home)
+    let got = home_env(forgeplan().args(["get", "NOTE-901", "--json"]), home)
         .current_dir(&ws)
         .assert()
         .success()
@@ -2119,7 +2199,7 @@ fn migrated_get_and_search_serve_offline_edits_via_lazy_republish() {
     for (query, expected) in [("newofflinemarker", true), ("oldofflinemarker", false)] {
         let searched = home_env(
             forgeplan().args(["search", query, "--keyword", "--json"]),
-            &home,
+            home,
         )
         .current_dir(&ws)
         .assert()
@@ -2146,15 +2226,16 @@ fn migrated_get_and_search_serve_offline_edits_via_lazy_republish() {
 #[test]
 fn migrated_smart_search_keeps_token_ranking_and_composite_filters() {
     let tmp = TempDir::new().unwrap();
-    let home = tmp.path().join("home");
-    let ws = legacy_workspace(tmp.path(), &home);
+    let user_home = private_home(tmp.path());
+    let home = user_home.path();
+    let ws = legacy_workspace(tmp.path(), home);
     for (id, depth) in [("PRD-901", "standard"), ("PRD-902", "deep")] {
         std::fs::write(ws.join(format!(".forgeplan/prds/{id}-lens.md")),
             format!("---\nid: {id}\nkind: prd\nstatus: draft\ntitle: Lens request\ndepth: {depth}\ncreated_at: '2026-10-19T00:00:00Z'\n---\n\nnebula bright stars and telescope optics\n")).unwrap();
     }
     std::fs::write(ws.join(".forgeplan/evidence/EVID-901-observation.md"),
         "---\nid: EVID-901\nkind: evidence\nstatus: active\ntitle: Observation\ndepth: standard\nlinks:\n  - target: PRD-901\n    relation: informs\n---\n\nverdict: supports\ncongruence_level: 3\nevidence_type: measurement\n").unwrap();
-    migrate_in_place(&ws, &home);
+    migrate_in_place(&ws, home);
     for (flags, expected) in [
         (
             vec![
@@ -2179,7 +2260,7 @@ fn migrated_smart_search_keeps_token_ranking_and_composite_filters() {
             "--json",
         ];
         args.extend(flags);
-        let output = home_env(forgeplan().args(args), &home)
+        let output = home_env(forgeplan().args(args), home)
             .current_dir(&ws)
             .assert()
             .success()

@@ -461,41 +461,246 @@ fn legacy_claims_resolve_shared_alias_before_touching_claim_files() {
     assert!(String::from_utf8_lossy(&released.stdout).contains("PRD-001"));
 }
 
+struct SemanticMutationWorkspace {
+    _temp: TempDir,
+    root: PathBuf,
+    home: PathBuf,
+}
+
+impl SemanticMutationWorkspace {
+    fn new() -> Self {
+        let temp = TempDir::new().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("checkout");
+        let home = base.join("home");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::create_dir(home.join("models")).unwrap();
+        let workspace = Self {
+            _temp: temp,
+            root,
+            home,
+        };
+        workspace.command(&["init", "-y"]).assert().success();
+        workspace
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = forgeplan();
+        command
+            .args(args)
+            .current_dir(&self.root)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_DATA_HOME", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("FORGEPLAN_MODEL_CACHE", self.home.join("models"))
+            .env("HF_HUB_OFFLINE", "1")
+            // hf-hub's from_cache builder does not honor HF_HUB_OFFLINE.
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env_remove("FORGEPLAN_EMBEDDING_MODEL")
+            .env_remove("FORGEPLAN_WORKSPACE")
+            .env_remove("FORGEPLAN_JSON")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE");
+        command
+    }
+
+    fn workspace_path(&self) -> PathBuf {
+        self.root.join(".forgeplan")
+    }
+
+    fn configure_model(&self, model: &str) {
+        let ws = self.workspace_path();
+        let mut config = forgeplan_core::workspace::load_config(&ws).unwrap();
+        config.embedding = Some(forgeplan_core::config::types::EmbeddingConfig {
+            model: model.into(),
+            chunk_size: 2000,
+        });
+        std::fs::write(
+            ws.join("config.yaml"),
+            serde_yaml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn grant_model(&self) {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(
+                forgeplan_core::constellation::runtime::setup_semantic_authority(
+                    &self.workspace_path(),
+                    &self.home,
+                    std::time::Instant::now() + std::time::Duration::from_secs(120),
+                ),
+            )
+            .unwrap();
+    }
+
+    fn assert_no_grant(&self) {
+        assert!(!self.home.join(".forgeplan-semantic").exists());
+    }
+}
+
+const CREATE_TITLE: &str = "Unavailable semantic model";
+
+fn assert_single_created_prd(ws: &Path) -> (PathBuf, String) {
+    let files: Vec<_> = std::fs::read_dir(ws.join("prds"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .collect();
+    let [path] = files.as_slice() else {
+        panic!("expected exactly one canonical PRD, got {files:?}");
+    };
+    let content = std::fs::read_to_string(path).unwrap();
+    let (fm, _) = forgeplan_core::artifact::frontmatter::parse_frontmatter(&content).unwrap();
+    assert_eq!(fm["id"].as_str(), Some("PRD-001"));
+    assert_eq!(fm["kind"].as_str(), Some("prd"));
+    assert_eq!(fm["title"].as_str(), Some(CREATE_TITLE));
+    let key = fm["slug"].as_str().unwrap();
+    let entropy = key
+        .strip_prefix("prd-unavailable-semantic-model-k")
+        .unwrap();
+    assert_eq!(entropy.len(), 32);
+    assert!(
+        entropy
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    );
+    assert_eq!(path.file_stem().unwrap().to_str(), Some(key));
+    (path.clone(), key.to_owned())
+}
+
+#[cfg(unix)]
+fn assert_unavailable_semantic_cause(stderr: &str) {
+    #[cfg(feature = "semantic-search")]
+    let cause = "model_unavailable: authorized model obtain failed:";
+    #[cfg(not(feature = "semantic-search"))]
+    let cause =
+        "model_unavailable: configured semantic embedding backend is unavailable in this build";
+    assert!(stderr.contains(cause), "{stderr}");
+}
+
 #[test]
-fn legacy_create_reports_committed_when_semantic_model_is_unavailable() {
-    let tmp = TempDir::new().unwrap();
-    forgeplan()
-        .args(["init", "-y"])
-        .current_dir(tmp.path())
+fn legacy_create_succeeds_without_semantic_grant() {
+    let fixture = SemanticMutationWorkspace::new();
+    fixture.configure_model("not-a-real-model");
+    let result = fixture
+        .command(&["new", "prd", CREATE_TITLE])
         .assert()
         .success();
-    let ws = tmp.path().join(".forgeplan");
-    let mut config = forgeplan_core::workspace::load_config(&ws).unwrap();
-    config.embedding = Some(forgeplan_core::config::types::EmbeddingConfig {
-        model: "not-a-real-model".into(),
-        chunk_size: 2000,
-    });
-    std::fs::write(
-        ws.join("config.yaml"),
-        serde_yaml::to_string(&config).unwrap(),
-    )
-    .unwrap();
-    let result = forgeplan()
-        .args(["new", "prd", "Unavailable semantic model"])
-        .env_remove("FORGEPLAN_EMBEDDING_MODEL")
-        .current_dir(tmp.path())
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
+    let (path, key) = assert_single_created_prd(&fixture.workspace_path());
+    let stdout = String::from_utf8_lossy(&result.get_output().stdout);
+    assert!(stdout.contains(&format!("Created: {}", path.display())));
+    assert!(stdout.contains("ID:      PRD-001"));
+    assert!(stdout.contains(&format!("Key:     {key}")));
+    fixture.assert_no_grant();
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_create_reports_committed_when_semantic_model_is_unavailable() {
+    let fixture = SemanticMutationWorkspace::new();
+    fixture.configure_model("bge-m3");
+    fixture.grant_model();
+    let result = fixture
+        .command(&["new", "prd", CREATE_TITLE])
+        .assert()
+        .code(1);
+    let (path, key) = assert_single_created_prd(&fixture.workspace_path());
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
     assert!(
-        String::from_utf8_lossy(&result.stderr)
-            .contains("canonical committed, semantic backlog pending")
+        stderr.contains(&format!(
+            "Error: creation of PRD-001 ({key}) committed at {}:",
+            path.display()
+        )),
+        "{stderr}"
     );
-    assert!(!String::from_utf8_lossy(&result.stdout).contains("Created:"));
-    assert!(std::fs::read_dir(ws.join("prds")).unwrap().any(|entry| {
-        let path = entry.unwrap().path();
-        std::fs::read_to_string(path)
-            .map(|body| body.contains("Unavailable semantic model"))
-            .unwrap_or(false)
-    }));
+    assert_unavailable_semantic_cause(&stderr);
+    assert!(!String::from_utf8_lossy(&result.get_output().stdout).contains("Created:"));
+}
+
+fn prepare_managed_update() -> SemanticMutationWorkspace {
+    let fixture = SemanticMutationWorkspace::new();
+    workspace_with_two_prds(&fixture.root);
+    fixture.configure_model("bge-m3");
+    fixture.command(&["index"]).assert().success();
+    fixture
+}
+
+fn run_and_assert_canonical_update(
+    fixture: &SemanticMutationWorkspace,
+    expected_exit: i32,
+) -> assert_cmd::assert::Assert {
+    use forgeplan_core::constellation::storage::read_current;
+
+    let ws = fixture.workspace_path();
+    let alpha = ws.join("prds/PRD-001-alpha.md");
+    let beta = ws.join("prds/PRD-001-beta.md");
+    let beta_before = std::fs::read(&beta).unwrap();
+    let index = ws.join("lance");
+    let published_before = read_current(&index).unwrap().unwrap();
+    let title = "Alpha edited";
+    let edited_body = "Committed canonical update.";
+    let result = fixture
+        .command(&[
+            "update",
+            "prd-alpha",
+            "--title",
+            title,
+            "--body",
+            edited_body,
+        ])
+        .assert()
+        .code(expected_exit);
+
+    let content = std::fs::read_to_string(alpha).unwrap();
+    let (fm, body) = forgeplan_core::artifact::frontmatter::parse_frontmatter(&content).unwrap();
+    assert_eq!(fm["id"].as_str(), Some("PRD-001"));
+    assert_eq!(fm["slug"].as_str(), Some("prd-alpha"));
+    assert_eq!(fm["title"].as_str(), Some(title));
+    assert_eq!(fm["status"].as_str(), Some("draft"));
+    assert_eq!(body.trim(), edited_body);
+    assert_eq!(std::fs::read(beta).unwrap(), beta_before);
+    assert_eq!(read_current(&index).unwrap(), Some(published_before));
+    for legacy in ["artifacts.lance", "relations.lance", "evidence.lance"] {
+        assert!(!index.join(legacy).exists(), "recreated {legacy}");
+    }
+    result
+}
+
+#[test]
+fn managed_update_succeeds_without_semantic_grant() {
+    let fixture = prepare_managed_update();
+    let result = run_and_assert_canonical_update(&fixture, 0);
+    let stdout = String::from_utf8_lossy(&result.get_output().stdout);
+    assert!(stdout.contains("Updated: PRD-001"));
+    assert!(stdout.contains("forgeplan validate prd-alpha"));
+    fixture.assert_no_grant();
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_update_reports_committed_when_semantic_model_is_unavailable() {
+    let fixture = prepare_managed_update();
+    fixture.grant_model();
+    let result = run_and_assert_canonical_update(&fixture, 1);
+    let stderr = String::from_utf8_lossy(&result.get_output().stderr);
+    assert!(
+        stderr.contains("Error: canonical update committed:"),
+        "{stderr}"
+    );
+    assert_unavailable_semantic_cause(&stderr);
+    let stdout = String::from_utf8_lossy(&result.get_output().stdout);
+    assert!(!stdout.contains("forgeplan validate prd-alpha"));
 }

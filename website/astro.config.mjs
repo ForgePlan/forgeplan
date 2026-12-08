@@ -143,29 +143,29 @@ export default defineConfig({
       {
         label: 'Guides',
         translations: { ru: 'Руководства' },
-        autogenerate: { directory: 'docs/guides' },
+        items: [{ autogenerate: { directory: 'docs/guides' } }],
       },
       {
         label: 'Marketplace',
         translations: { ru: 'Маркетплейс' },
-        autogenerate: { directory: 'docs/marketplace' },
+        items: [{ autogenerate: { directory: 'docs/marketplace' } }],
       },
       {
         label: 'Reference',
         translations: { ru: 'Справочник' },
-        autogenerate: { directory: 'docs/reference' },
+        items: [{ autogenerate: { directory: 'docs/reference' } }],
       },
       {
         label: 'CLI Reference',
         translations: { ru: 'Справочник CLI' },
         collapsed: true,
-        autogenerate: { directory: 'docs/cli' },
+        items: [{ autogenerate: { directory: 'docs/cli' } }],
       },
       {
         label: 'MCP Reference',
         translations: { ru: 'Справочник MCP' },
         collapsed: true,
-        autogenerate: { directory: 'docs/mcp' },
+        items: [{ autogenerate: { directory: 'docs/mcp' } }],
       },
       {
         label: 'Changelog',

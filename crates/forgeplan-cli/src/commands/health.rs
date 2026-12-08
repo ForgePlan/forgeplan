@@ -65,30 +65,11 @@ pub async fn run(
     fail_on: Option<String>,
     strict: bool,
 ) -> anyhow::Result<()> {
-    let (ws, source, _read_guard) = common::open_read_source().await?;
+    let (ws, source, _read_guard) = common::open_read_source(&[]).await?;
 
     let config = workspace::load_config(&ws)?;
-    // PROB-051 L-H3 closure: route through `health_report_with_phase` so
-    // CLI returns the SAME verdict as MCP `forgeplan_health` for the same
-    // workspace (folds phase mismatches into the verdict aggregator). Pre-
-    // PROB-051 CLI used `health_report` (no phase folding) → operator could
-    // see different verdict via CLI vs MCP. Phase tracking is opt-in per
-    // workspace config; when disabled `phase_mismatches` is empty and the
-    // verdict equals the legacy `health_report` value.
-    //
-    // On a constellation-managed workspace there is no store to fold over:
-    // the captured variant computes the identical report from one capture, so
-    // a migrated workspace reports the same verdict instead of refusing. A
-    // capture failure is an ERROR here — it never degrades to an empty
-    // "everything is fine" report.
-    let (report, phase_mismatches) = match &source {
-        common::ReadSource::Legacy(store) => {
-            health::health_report_with_phase(store, &_read_guard, &ws).await?
-        }
-        common::ReadSource::Captured(read) => {
-            health::health_report_with_phase_captured(read, &ws).await?
-        }
-    };
+    let common::ReadSource::Captured(read) = &source;
+    let (report, phase_mismatches) = health::health_report_with_phase_captured(read, &ws).await?;
 
     // PRD-071 contract: derive a single deterministic Next: action from the
     // report. Priority order — blind spots > stubs > orphans > stale > at risk
@@ -159,7 +140,7 @@ pub async fn run(
                 map.insert("exit_code".to_string(), serde_json::json!(strict_exit));
             }
         }
-        println!("{}", serde_json::to_string_pretty(&json_data)?);
+        crate::json_envelope::emit_result(&json_data)?;
         if strict && strict_exit != 0 {
             std::process::exit(strict_exit);
         }

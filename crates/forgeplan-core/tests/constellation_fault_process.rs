@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -19,10 +19,21 @@ use forgeplan_core::constellation::storage::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
+
+fn opened_maintenance_capability(workspace: &Path, deadline: Instant) -> MaintainCapability {
+    let canonical = workspace.canonicalize().expect("canonical workspace");
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .expect("open child source root");
+    MaintainCapability::from_opened_root(canonical, root).expect("bind child source root")
+}
 
 const BOUND: Duration = Duration::from_secs(90);
 static NEXT_BARRIER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -188,6 +199,10 @@ async fn child_output(mut command: Command) -> Value {
         .await
         .expect("child deadline")
         .expect("child output");
+    proof_result(output)
+}
+
+fn proof_result(output: Output) -> Value {
     assert!(
         output.status.success(),
         "child exit {:?}\n{}\n{}",
@@ -509,11 +524,42 @@ impl Barrier {
             .env("FORGEPLAN_TEST_BARRIER_ACK_MS", "90000");
     }
 
-    async fn reached(&self, child: &Child) -> TcpStream {
-        let (stream, address) = timeout(BOUND, self.listener.accept())
-            .await
-            .expect("mandatory stage not reached")
-            .expect("barrier connection");
+    async fn reached(&self, child: &mut Child) -> TcpStream {
+        let pid = child.id().expect("live barrier child PID");
+        // Child::wait closes its stdin. The native helper needs the parent to
+        // keep that pipe open until its entry frame has actually been checked.
+        let stdin = child.stdin.take();
+        let (stream, address) = tokio::select! {
+            biased;
+            status = child.wait() => {
+                let status = status.expect("reap child that exited before its barrier");
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                timeout(Duration::from_secs(5), async {
+                    tokio::try_join!(
+                        child.stdout.as_mut().expect("stdout pipe").read_to_end(&mut stdout),
+                        child.stderr.as_mut().expect("stderr pipe").read_to_end(&mut stderr),
+                    )
+                })
+                .await
+                .expect("exited child's log deadline")
+                .expect("exited child's logs");
+                panic!(
+                    "child {pid} exited {status} before mandatory stage {}\nstdout:\n{}\nstderr:\n{}",
+                    self.stage,
+                    String::from_utf8_lossy(&stdout),
+                    String::from_utf8_lossy(&stderr),
+                );
+            }
+            connection = timeout(BOUND, self.listener.accept()) => {
+                connection
+                    .unwrap_or_else(|_| {
+                        panic!("child {pid}: mandatory stage {} not reached", self.stage)
+                    })
+                    .expect("barrier connection")
+            }
+        };
+        child.stdin = stdin;
         assert!(address.ip().is_loopback());
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
@@ -524,7 +570,7 @@ impl Barrier {
         let event: Value = serde_json::from_str(&line).expect("barrier JSON");
         assert_eq!(event["token"], self.token);
         assert_eq!(event["stage"], self.stage);
-        assert_eq!(event["pid"].as_u64(), child.id().map(u64::from));
+        assert_eq!(event["pid"].as_u64(), Some(u64::from(pid)));
         println!("PROOF_STAGE {event}");
         reader.into_inner()
     }
@@ -564,17 +610,17 @@ async fn process_child() {
     };
     let workspace = PathBuf::from(std::env::var_os(CHILD_WORKSPACE).expect("workspace env"));
     let result = match mode.as_str() {
-        "publish" => {
-            let capability = MaintainCapability::for_strict_maintenance(
-                workspace.canonicalize().expect("canonical workspace"),
-            );
-            match maintain_index(
-                &capability,
-                CaptureLimits::default(),
-                Instant::now() + BOUND,
-            )
-            .await
-            {
+        "publish" | "publish-contender" => {
+            // Contention must expire at the real owner lock, while the parent
+            // still has time to reap the blocked owner before its ACK deadline.
+            let budget = if mode == "publish-contender" {
+                Duration::from_secs(5)
+            } else {
+                BOUND
+            };
+            let deadline = Instant::now() + budget;
+            let capability = opened_maintenance_capability(&workspace, deadline);
+            match maintain_index(&capability, CaptureLimits::default(), deadline).await {
                 Ok(_) => json!({"result":"published"}),
                 Err(error) => {
                     json!({"result":"error", "code":error.code().as_str(), "detail":error.to_string()})
@@ -594,13 +640,12 @@ async fn process_child() {
                     .await
                     .expect("admission capture");
             let profile = admission_profile(&captured);
-            let capability = MaintainCapability::for_strict_maintenance(
-                workspace.canonicalize().expect("canonical workspace"),
-            );
+            let deadline = Instant::now() + BOUND;
+            let capability = opened_maintenance_capability(&workspace, deadline);
             let batch = forgeplan_core::constellation::facade::prepare_embedding_batch(
                 &capability,
                 &profile,
-                Instant::now() + BOUND,
+                deadline,
             )
             .await
             .expect("durable admission");
@@ -694,9 +739,8 @@ async fn process_child() {
             use forgeplan_core::constellation::facade::{
                 complete_embedding_batch, prepare_embedding_batch,
             };
-            let capability = MaintainCapability::for_strict_maintenance(
-                workspace.canonicalize().expect("canonical workspace"),
-            );
+            let deadline = Instant::now() + BOUND;
+            let capability = opened_maintenance_capability(&workspace, deadline);
             let captured =
                 capture_source(&CaptureRequest::new(&workspace), CaptureLimits::default())
                     .await
@@ -818,9 +862,8 @@ async fn process_child() {
                 PinnedFilter, complete_embedding_batch, open_workspace_read,
                 prepare_embedding_batch, search_semantic_in_view,
             };
-            let capability = MaintainCapability::for_strict_maintenance(
-                workspace.canonicalize().expect("canonical workspace"),
-            );
+            let deadline = Instant::now() + BOUND;
+            let capability = opened_maintenance_capability(&workspace, deadline);
             let captured =
                 capture_source(&CaptureRequest::new(&workspace), CaptureLimits::default())
                     .await
@@ -914,7 +957,7 @@ async fn process_child() {
             query[0] = 1.0;
             let outcome = search_semantic_in_view(
                 &workspace.join("lance"),
-                read.view(),
+                read.view().expect("legacy capture has its view"),
                 &query,
                 &profile.profile_id(),
                 1,
@@ -958,7 +1001,7 @@ async fn process_child() {
                 .expect("fresh complete source capture");
             let empty = search_semantic_in_view(
                 &workspace.join("lance"),
-                all_stale.view(),
+                all_stale.view().expect("legacy capture has its view"),
                 &query,
                 &profile.profile_id(),
                 1,
@@ -981,16 +1024,11 @@ async fn process_child() {
             use forgeplan_core::constellation::runtime::{
                 FULL_SCAN_PERIOD_MS, MaintenanceSupervisor,
             };
-            let capability = MaintainCapability::for_strict_maintenance(
-                workspace.canonicalize().expect("canonical workspace"),
-            );
+            let deadline = Instant::now() + BOUND;
+            let capability = opened_maintenance_capability(&workspace, deadline);
             let supervisor = MaintenanceSupervisor::register(&workspace);
             let initial = supervisor
-                .capture_pass(
-                    &capability,
-                    CaptureLimits::default(),
-                    Instant::now() + BOUND,
-                )
+                .capture_pass(&capability, CaptureLimits::default(), deadline)
                 .await
                 .expect("initial control scan");
             assert!(initial.ran);
@@ -1105,6 +1143,7 @@ async fn sigkill_at_each_publication_stage_reopens_one_pinned_triple() {
         let (workspace, cache) = fixture(temp.path());
         publish(&workspace, &cache).await;
         let old = child_output(child_command(&workspace, &cache, "inspect")).await;
+        assert_eq!(old["result"], "persisted", "baseline at {stage}: {old}");
         assert_coherent(&old, &["old"]);
         std::fs::write(workspace.join("prds/PRD-901-policy.md"), source("new"))
             .expect("real three-table mutation");
@@ -1112,7 +1151,7 @@ async fn sigkill_at_each_publication_stage_reopens_one_pinned_triple() {
         let mut command = child_command(&workspace, &cache, "publish");
         barrier.configure(&mut command);
         let mut child = command.spawn().expect("publisher child");
-        let _blocked = barrier.reached(&child).await;
+        let _blocked = barrier.reached(&mut child).await;
         child.start_kill().expect("SIGKILL publisher");
         let status = timeout(BOUND, child.wait())
             .await
@@ -1132,6 +1171,10 @@ async fn sigkill_at_each_publication_stage_reopens_one_pinned_triple() {
         // This is a new authorized owner, not repair by the read observer.
         publish(&workspace, &cache).await;
         let recovered = child_output(child_command(&workspace, &cache, "inspect")).await;
+        assert_eq!(
+            recovered["result"], "persisted",
+            "recovered pinned triple at {stage}: {recovered}"
+        );
         assert_coherent(&recovered, &["new"]);
         println!(
             "PROOF_OBSERVATION {}",
@@ -1150,37 +1193,49 @@ async fn owner_death_allows_real_takeover_without_double_publisher() {
     let mut first_command = child_command(&workspace, &cache, "publish");
     first_barrier.configure(&mut first_command);
     let mut first = first_command.spawn().expect("first owner");
-    let _held = first_barrier.reached(&first).await;
-    let contended = child_output(child_command(&workspace, &cache, "publish")).await;
+    let _held = first_barrier.reached(&mut first).await;
+    let contended = child_output(child_command(&workspace, &cache, "publish-contender")).await;
     assert_eq!(
         contended["code"], "index_busy",
         "second publisher must not steal live owner: {contended}"
     );
+    assert_eq!(
+        contended["detail"], "index_busy: rooted index owner is held by another process",
+        "index_busy must come from the physical owner lock, not admission: {contended}"
+    );
     first.start_kill().expect("kill real owner");
-    timeout(BOUND, first.wait())
+    let killed = timeout(BOUND, first.wait())
         .await
         .expect("owner death deadline")
         .expect("reap first owner");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(killed.signal(), Some(9), "first owner exit: {killed}");
+    }
+    #[cfg(not(unix))]
+    assert!(!killed.success(), "first owner exit: {killed}");
     let takeover_barrier = Barrier::new("owner_acquired").await;
     let mut takeover_command = child_command(&workspace, &cache, "publish");
     takeover_barrier.configure(&mut takeover_command);
-    let takeover = takeover_command.spawn().expect("takeover child");
-    let stream = takeover_barrier.reached(&takeover).await;
+    let mut takeover = takeover_command.spawn().expect("takeover child");
+    let stream = takeover_barrier.reached(&mut takeover).await;
     takeover_barrier.release(stream).await;
     let output = timeout(BOUND, takeover.wait_with_output())
         .await
         .expect("takeover completes")
         .expect("takeover output");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let takeover_result = proof_result(output);
+    assert_eq!(takeover_result["result"], "published", "{takeover_result}");
     let observation = child_output(child_command(&workspace, &cache, "inspect")).await;
+    assert_eq!(
+        observation["result"], "persisted",
+        "takeover must leave a pinned triple: {observation}"
+    );
     assert_coherent(&observation, &["new"]);
     println!(
         "PROOF_OBSERVATION {}",
-        json!({"case":"owner_takeover","contended":contended,"recovered":observation})
+        json!({"case":"owner_takeover","contended":contended,"killed_status":killed.to_string(),"recovered":observation})
     );
 }
 
@@ -1213,8 +1268,8 @@ async fn workspace_lock_holder_can_release_while_publisher_waits() {
     let barrier = Barrier::new("owner_acquired").await;
     let mut command = child_command(&workspace, &cache, "publish");
     barrier.configure(&mut command);
-    let publisher = command.spawn().expect("publisher");
-    let entered = barrier.reached(&publisher).await;
+    let mut publisher = command.spawn().expect("publisher");
+    let entered = barrier.reached(&mut publisher).await;
     barrier.release(entered).await;
     locker
         .stdin
@@ -1254,7 +1309,7 @@ async fn durable_pending_survives_sigkill_and_reconstructs_actual_inputs() {
     let mut command = child_command(&workspace, &cache, "admit");
     barrier.configure(&mut command);
     let mut child = command.spawn().expect("admission child");
-    let _acknowledged = barrier.reached(&child).await;
+    let _acknowledged = barrier.reached(&mut child).await;
     child.start_kill().expect("kill after durable admission");
     let status = timeout(BOUND, child.wait())
         .await
@@ -1350,7 +1405,7 @@ async fn native_callgate_entry_helper_exits_on_eof_without_claiming_native_retur
     command.stdin(Stdio::piped());
     barrier.configure(&mut command);
     let mut child = command.spawn().expect("real native-query child");
-    let _blocked = barrier.reached(&child).await;
+    let _blocked = barrier.reached(&mut child).await;
     let started = Instant::now();
     drop(child.stdin.take().expect("parent-held stdin"));
     let output = timeout(Duration::from_secs(5), child.wait_with_output())

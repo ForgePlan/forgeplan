@@ -14,6 +14,7 @@
 //! to re-read fresh bytes under a dead handle.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,11 +35,42 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
 
+// The request-local dispatch audit state for ONE call: the federation the
+// handler actually selected (bound registry identity plus name — set only
+// from a validated handle lookup/removal or a successful open) and the
+// semantic-refusal mark `fail()` raises for its typed refusals. An empty
+// federation means no selection was made and the entry lands in the Server
+// bucket — raw argument keys are never consulted for attribution.
+#[derive(Clone, Default)]
+struct AuditDispatch {
+    federation: Option<(PathBuf, String)>,
+    semantic_refusal: bool,
+}
+
+tokio::task_local! {
+    static AUDIT_DISPATCH: std::cell::RefCell<AuditDispatch>;
+}
+
+/// Record the federation a handler selected for this call's audit entry.
+/// Only the arm that performed the validated handle lookup (or the
+/// removal in `close`) calls this; wrong-kind, unknown-handle and
+/// pre-dispatch refusals leave the cell empty.
+fn note_selected_federation(registry: &Path, name: &str) {
+    let _ = AUDIT_DISPATCH.try_with(|state| {
+        state.borrow_mut().federation = Some((registry.to_path_buf(), name.to_string()));
+    });
+}
+
 /// A scope the client opened: the frozen source list of one constellation.
 #[derive(Clone)]
 struct ScopeHandle {
     name: String,
+    /// The bound (normalized) registry identity captured at the successful
+    /// open. Inherited by snapshots and used by `close`, so a registry
+    /// that later resolves differently cannot move the audit entry.
+    registry: PathBuf,
     specs: Vec<federation::SourceSpec>,
+    registered: federation::RegisteredSources,
     /// The byte identity each source answered at when the scope was opened.
     /// `None` means the source could not be read at open; that failure is
     /// reported by the first read rather than by `open`.
@@ -64,51 +96,28 @@ impl ScopeHandle {
                 .iter()
                 .position(|candidate| candidate.path == spec.path && candidate.role == spec.role)
             else {
-                return Err(format!(
-                    "source {} is not bound to this scope",
-                    spec.path.display()
-                ));
+                return Err("source is not bound to this scope".into());
             };
             let version = &self.versions[index];
             let source_id = &self.source_ids[index];
-            let served = sources.iter().find(|source| {
-                source_id.as_deref() == Some(source.source_id.as_str())
-                    || (source_id.is_none()
-                        && spec
-                            .path
-                            .canonicalize()
-                            .ok()
-                            .is_some_and(|path| path.to_string_lossy() == source.path))
-            });
+            let served = sources
+                .iter()
+                .find(|source| source_id.as_deref() == Some(source.source_id.as_str()));
             match (version, served) {
                 (Some(recorded), Some(source))
                     if source.source_set_digest.as_deref() == Some(recorded.as_str()) => {}
                 (Some(_), _) => {
-                    return Err(format!(
-                        "source {} changed or could not be verified against this scope; reopen the scope or take a snapshot",
-                        spec.path.display()
-                    ));
+                    return Err("source changed or could not be verified; reopen the scope or take a snapshot".into());
                 }
                 (None, Some(_)) => {
-                    return Err(format!(
-                        "source {} was not readable when this scope opened; reopen the scope before reading its current bytes",
-                        spec.path.display()
-                    ));
+                    return Err("source was not readable when this scope opened; reopen it".into());
                 }
                 (None, None)
-                    if failures.iter().any(|failure| {
-                        failure.path == spec.path.display().to_string()
-                            || spec
-                                .path
-                                .canonicalize()
-                                .ok()
-                                .is_some_and(|path| path.to_string_lossy() == failure.path)
-                    }) => {}
+                    if failures
+                        .iter()
+                        .any(|failure| failure.path == spec.path.display().to_string()) => {}
                 (None, None) => {
-                    return Err(format!(
-                        "source {} has no read witness for this scope; reopen the scope",
-                        spec.path.display()
-                    ));
+                    return Err("source has no read witness for this scope; reopen it".into());
                 }
             }
         }
@@ -118,6 +127,7 @@ impl ScopeHandle {
         &self,
         specs: &[federation::SourceSpec],
         error: &ConstellationError,
+        budget: &mut forgeplan_core::constellation::capture::CaptureBudget,
     ) -> Result<(), String> {
         if let ConstellationError::ResolveRead {
             sources, failures, ..
@@ -125,35 +135,39 @@ impl ScopeHandle {
         {
             return self.verify_read(specs, sources, failures);
         }
-        if !matches!(error, ConstellationError::SourceUnavailable { .. }) {
-            return Ok(());
-        }
+        let current = self.registered.version_tokens(budget).await;
         for spec in specs {
             let Some(index) = self
                 .specs
                 .iter()
                 .position(|opened| opened.path == spec.path && opened.role == spec.role)
             else {
-                return Err(format!(
-                    "source {} is not part of this scope; reopen the scope",
-                    spec.path.display()
-                ));
+                return Err("source is not part of this scope; reopen it".into());
             };
-            let current = federation::live_source_version(spec).await.ok();
-            if current != self.versions[index] {
-                return Err(format!(
-                    "source {} changed or could not be verified against this scope; reopen the scope or take a snapshot",
-                    spec.path.display()
-                ));
+            if current[index].0 != self.versions[index] {
+                return Err(
+                    "source changed or could not be verified; reopen the scope or take a snapshot"
+                        .into(),
+                );
             }
         }
         Ok(())
     }
 }
 
+/// A snapshot handle: the pinned revision plus the federation identity it
+/// was captured under, inherited from the scope it was taken from.
+#[derive(Clone)]
+struct SnapshotHandle {
+    snapshot: ConstellationSnapshot,
+    registry: PathBuf,
+    name: String,
+}
+
+#[derive(Clone)]
 enum Handle {
     Scope(ScopeHandle),
-    Snapshot(Box<ConstellationSnapshot>),
+    Snapshot(Box<SnapshotHandle>),
 }
 
 /// The read-profile server. All state it keeps is the handle table —
@@ -161,6 +175,7 @@ enum Handle {
 pub struct ConstellationReadServer {
     handles: Arc<Mutex<HashMap<String, Handle>>>,
     next_handle: Arc<AtomicU64>,
+    audit_home: Option<forgeplan_core::activity::LogHome>,
     tool_router: ToolRouter<Self>,
     #[cfg(test)]
     before_live_query: Arc<Mutex<Option<ReadPause>>>,
@@ -278,7 +293,8 @@ fn ok_json(v: serde_json::Value) -> Result<CallToolResult, McpError> {
 }
 
 fn pack_result(pack: &context_pack::ContextPack) -> Result<CallToolResult, String> {
-    let text = serde_json::to_string(pack).map_err(|e| e.to_string())?;
+    let text =
+        serde_json::to_string(&context_pack::public_pack(pack)).map_err(|e| e.to_string())?;
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
@@ -295,6 +311,13 @@ fn pack_measure(pack: &context_pack::ContextPack, modern: bool) -> Result<usize,
 }
 
 fn fail(reason: &str, detail: impl std::fmt::Display) -> Result<CallToolResult, McpError> {
+    // Audit-only signal: this typed refusal is a tool-level failure for
+    // the observer even though the public wire shape stays a
+    // transport-success envelope with `is_error` unset — external readers
+    // parse the `{error, detail}` body, and that shape is preserved. The
+    // observer marks TOOL_ERR from this request-local state, never by
+    // parsing the response body.
+    let _ = AUDIT_DISPATCH.try_with(|state| state.borrow_mut().semantic_refusal = true);
     Ok(CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string_pretty(&json!({"error": reason, "detail": detail.to_string()}))
             .unwrap(),
@@ -346,12 +369,12 @@ fn fail_read_with_input(
             })
             .collect();
         return Ok(CallToolResult::error(vec![ContentBlock::text(
-            json!({"error": e.code().as_str(), "input": requested_input.or(input), "candidates": candidates, "detail": error.to_string()}).to_string(),
+            json!({"error": e.code().as_str(), "input": requested_input.or(input), "candidates": candidates, "detail": e.code().as_str()}).to_string(),
         )]));
     }
     // Every error already carries its SPEC-008 code; collapsing the typed
     // ones into "io" hides the only fact a caller can act on.
-    fail(e.code().as_str(), &e)
+    fail(e.code().as_str(), e.code().as_str())
 }
 
 impl Default for ConstellationReadServer {
@@ -365,10 +388,23 @@ impl ConstellationReadServer {
         Self {
             handles: Arc::new(Mutex::new(HashMap::new())),
             next_handle: Arc::new(AtomicU64::new(1)),
+            audit_home: match forgeplan_core::activity::LogHome::for_current_user() {
+                Ok(home) => Some(home),
+                Err(error) => {
+                    tracing::warn!("activity logging unavailable: {error}");
+                    None
+                }
+            },
             tool_router: Self::tool_router(),
             #[cfg(test)]
             before_live_query: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Set the trusted host's activity authority before serving requests.
+    pub fn with_audit_home(mut self, home: forgeplan_core::activity::LogHome) -> Self {
+        self.audit_home = Some(home);
+        self
     }
 
     fn issue(&self, prefix: &str) -> String {
@@ -391,6 +427,8 @@ impl ConstellationReadServer {
         scope: &ScopeHandle,
         specs: &[federation::SourceSpec],
     ) -> Result<(), String> {
+        let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+        let current = scope.registered.version_tokens(&mut budget).await;
         for spec in specs {
             let Some(index) = scope
                 .specs
@@ -399,8 +437,7 @@ impl ConstellationReadServer {
             else {
                 return Err("source is not in opened scope".to_string());
             };
-            let current = federation::live_source_version(spec).await.ok();
-            if current != scope.versions[index] {
+            if current[index].0 != scope.versions[index] {
                 return Err(format!("{} changed before the query", spec.path.display()));
             }
         }
@@ -425,11 +462,18 @@ impl ConstellationReadServer {
     ) -> Result<CallToolResult, McpError> {
         let path = match registry::default_registry_path() {
             Ok(p) => p,
-            Err(e) => return fail("io", e),
+            Err(e) => return fail_read(e),
+        };
+        // The bucket identity is bound ONCE, here, from the registry this
+        // open actually resolved — later reads and `close` inherit it from
+        // the handle instead of re-resolving the default registry.
+        let identity = match forgeplan_core::activity::FederationIdentity::new(&path) {
+            Ok(identity) => identity,
+            Err(error) => return fail("io", error.to_string()),
         };
         let registry = match registry::load(&path) {
             Ok(r) => r,
-            Err(e) => return fail("io", e),
+            Err(_) => return fail("io", "registry unavailable"),
         };
         let name = match p.constellation.clone().or_else(|| registry.current.clone()) {
             Some(n) => n,
@@ -442,24 +486,19 @@ impl ConstellationReadServer {
             Some(specs) => specs,
             None => return fail("no_scope", format!("no constellation named {name:?}")),
         };
-        // SPEC-013 lazy sync: reconcile each federated source BEFORE the
-        // scope pins its version token — `live_source_version` below reads
-        // the published manifest's source-set digest, so a file-first `.md`
-        // edit must land in the index first or the scope pins a stale
-        // witness. Failure degrades silently (the read-profile server holds
-        // no workspace lock and never errors a scope open on upkeep).
-        for spec in &specs {
-            crate::server::reconcile_source_for_read(spec).await;
-        }
+        let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+        let registered = match registry::bind_named_sources(&registry, &name, &mut budget) {
+            Some(sources) => sources,
+            None => return fail("no_scope", format!("no constellation named {name:?}")),
+        };
+        let tokens = registered.version_tokens(&mut budget).await;
         let handle = self.issue("scope");
         let mut versions = Vec::with_capacity(specs.len());
         let mut source_ids = Vec::with_capacity(specs.len());
         let mut sources: Vec<serde_json::Value> = Vec::with_capacity(specs.len());
-        for spec in &specs {
-            let version = federation::live_source_version(spec).await.ok();
-            let source_id = federation::spec_source_id(spec);
+        for (spec, (version, source_id)) in specs.iter().zip(tokens) {
             sources.push(json!({
-                "path": spec.path.display().to_string(),
+                "path": ".",
                 "source_id": source_id,
                 "role": spec.role.as_str(),
                 "version": version,
@@ -471,11 +510,14 @@ impl ConstellationReadServer {
             handle.clone(),
             Handle::Scope(ScopeHandle {
                 name: name.clone(),
+                registry: identity.as_path().to_path_buf(),
                 specs,
+                registered,
                 versions,
                 source_ids,
             }),
         );
+        note_selected_federation(identity.as_path(), &name);
         ok_json(json!({
             "scope_handle": handle,
             "constellation": name,
@@ -491,16 +533,18 @@ impl ConstellationReadServer {
         &self,
         Parameters(p): Parameters<HandleParams>,
     ) -> Result<CallToolResult, McpError> {
-        let handles = self.handles.lock().await;
-        match handles.get(&p.handle) {
+        let handle = self.handles.lock().await.get(&p.handle).cloned();
+        match handle.as_ref() {
             Some(Handle::Scope(scope)) => {
+                note_selected_federation(&scope.registry, &scope.name);
                 let sources: Vec<serde_json::Value> = scope
                     .specs
                     .iter()
-                    .map(|s| {
+                    .enumerate()
+                    .map(|(i, s)| {
                         json!({
-                            "path": s.path.display().to_string(),
-                            "source_id": federation::spec_source_id(s),
+                            "path": ".",
+                            "source_id": scope.source_ids[i],
                             "role": s.role.as_str(),
                         })
                     })
@@ -527,21 +571,26 @@ impl ConstellationReadServer {
         &self,
         Parameters(p): Parameters<HandleParams>,
     ) -> Result<CallToolResult, McpError> {
-        let snapshot = {
-            let handles = self.handles.lock().await;
-            match handles.get(&p.handle) {
-                Some(Handle::Scope(scope)) => {
-                    snapshot::capture_snapshot(&scope.specs, Some(&scope.name))
-                }
-                Some(Handle::Snapshot(_)) => {
-                    return fail("wrong_handle_kind", "snapshot of a snapshot is not a thing");
-                }
-                None => return fail("unknown_handle", &p.handle),
+        let opened = self.handles.lock().await.get(&p.handle).cloned();
+        let (federation_registry, federation_name, captured) = match opened.as_ref() {
+            Some(Handle::Scope(scope)) => {
+                note_selected_federation(&scope.registry, &scope.name);
+                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                let captured = snapshot::capture_registered_snapshot(
+                    &scope.registered,
+                    Some(&scope.name),
+                    &mut budget,
+                );
+                (scope.registry.clone(), scope.name.clone(), captured)
             }
+            Some(Handle::Snapshot(_)) => {
+                return fail("wrong_handle_kind", "snapshot of a snapshot is not a thing");
+            }
+            None => return fail("unknown_handle", &p.handle),
         };
-        let snapshot = match snapshot {
+        let snapshot = match captured {
             Ok(s) => s,
-            Err(e) => return fail("io", e),
+            Err(e) => return fail_read(e),
         };
         let handle = self.issue("snap");
         let pinned: Vec<serde_json::Value> = snapshot
@@ -549,7 +598,7 @@ impl ConstellationReadServer {
             .iter()
             .map(|e| {
                 json!({
-                    "checkout_root": e.checkout_root,
+                    "checkout_root": ".",
                     "git_oid": e.git_oid,
                     "files": e.files,
                 })
@@ -558,12 +607,16 @@ impl ConstellationReadServer {
         let skipped: Vec<serde_json::Value> = snapshot
             .skipped
             .iter()
-            .map(|s| json!({"path": s.path, "reason": s.reason}))
+            .map(|_s| json!({"path": ".", "reason": "source unavailable"}))
             .collect();
-        self.handles
-            .lock()
-            .await
-            .insert(handle.clone(), Handle::Snapshot(Box::new(snapshot)));
+        self.handles.lock().await.insert(
+            handle.clone(),
+            Handle::Snapshot(Box::new(SnapshotHandle {
+                snapshot,
+                registry: federation_registry,
+                name: federation_name,
+            })),
+        );
         ok_json(json!({
             "snapshot_handle": handle,
             "pinned": pinned,
@@ -580,20 +633,34 @@ impl ConstellationReadServer {
         Parameters(p): Parameters<SearchParams>,
     ) -> Result<CallToolResult, McpError> {
         let limit = p.limit.unwrap_or(10);
-        let handles = self.handles.lock().await;
+        let handle = {
+            let handles = self.handles.lock().await;
+            p.snapshot_handle
+                .as_ref()
+                .or(p.scope_handle.as_ref())
+                .and_then(|key| handles.get(key))
+                .cloned()
+        };
         if let Some(snap_handle) = &p.snapshot_handle {
-            return match handles.get(snap_handle) {
+            return match handle.as_ref() {
                 Some(Handle::Snapshot(snap)) => {
-                    match snapshot::snapshot_search(snap, &p.query, limit) {
+                    note_selected_federation(&snap.registry, &snap.name);
+                    match snapshot::snapshot_search(
+                        &snap.snapshot,
+                        &p.query,
+                        limit,
+                        mode_of(p.strict),
+                    ) {
                         Ok(outcome) => ok_json(json!({
                             "snapshot_handle": snap_handle,
                             "hits": hit_json(&outcome.hits),
-                            "sources": outcome.sources,
-                            "failures": outcome.failures,
+                            "sources": outcome.sources.iter().map(federation::public_source).collect::<Vec<_>>(),
+                            "diagnostics": outcome.diagnostics,
+                            "failures": outcome.failures.iter().map(federation::public_failure).collect::<Vec<_>>(),
                             "partial": outcome.partial,
                             "truncated": outcome.truncated,
                         })),
-                        Err(e) => fail("io", e),
+                        Err(e) => fail_read(e),
                     }
                 }
                 Some(Handle::Scope(_)) => {
@@ -602,16 +669,24 @@ impl ConstellationReadServer {
                 None => fail("snapshot_expired", snap_handle),
             };
         }
-        match p.scope_handle.as_deref().and_then(|h| handles.get(h)) {
+        match handle.as_ref() {
             Some(Handle::Scope(scope)) => {
+                note_selected_federation(&scope.registry, &scope.name);
                 #[cfg(test)]
                 if let Err(detail) = self.precheck_scope_for_test(scope, &scope.specs).await {
                     return fail("snapshot_expired", detail);
                 }
                 #[cfg(test)]
                 self.pause_before_live_query().await;
-                match federation::federated_search(&scope.specs, &p.query, limit, mode_of(p.strict))
-                    .await
+                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                match federation::search_registered(
+                    &scope.registered,
+                    &p.query,
+                    limit,
+                    mode_of(p.strict),
+                    &mut budget,
+                )
+                .await
                 {
                     Ok(outcome) => {
                         if let Err(error) =
@@ -622,13 +697,17 @@ impl ConstellationReadServer {
                         ok_json(json!({
                             "scope_handle": p.scope_handle,
                             "hits": hit_json(&outcome.hits),
-                            "sources": outcome.sources,
-                            "failures": outcome.failures,
+                            "sources": outcome.sources.iter().map(federation::public_source).collect::<Vec<_>>(),
+                            "diagnostics": outcome.diagnostics,
+                            "failures": outcome.failures.iter().map(federation::public_failure).collect::<Vec<_>>(),
                             "partial": outcome.partial,
                             "truncated": outcome.truncated,
                         }))
                     }
-                    Err(e) => match scope.verify_failed_read(&scope.specs, &e).await {
+                    Err(e) => match scope
+                        .verify_failed_read(&scope.specs, &e, &mut budget)
+                        .await
+                    {
                         Err(detail) => fail("snapshot_expired", detail),
                         Ok(()) => fail_read(e),
                     },
@@ -652,12 +731,20 @@ impl ConstellationReadServer {
         &self,
         Parameters(p): Parameters<GetParams>,
     ) -> Result<CallToolResult, McpError> {
-        let handles = self.handles.lock().await;
+        let handle = {
+            let handles = self.handles.lock().await;
+            p.snapshot_handle
+                .as_ref()
+                .or(p.scope_handle.as_ref())
+                .and_then(|key| handles.get(key))
+                .cloned()
+        };
         if let Some(snap_handle) = &p.snapshot_handle {
-            return match handles.get(snap_handle) {
+            return match handle.as_ref() {
                 Some(Handle::Snapshot(snap)) => {
+                    note_selected_federation(&snap.registry, &snap.name);
                     let (bare, qualifier) = federation::parse_qualified_ref(&p.id);
-                    match snapshot::snapshot_get(snap, bare, qualifier) {
+                    match snapshot::snapshot_get(&snap.snapshot, bare, qualifier) {
                         Ok(found) => match found.len() {
                             0 => ok_json(json!({"result": "not_found", "id": p.id})),
                             1 => {
@@ -665,7 +752,7 @@ impl ConstellationReadServer {
                                 ok_json(json!({
                                     "result": "found",
                                     "id": p.id,
-                                    "source": source,
+                                    "source": federation::public_source(source),
                                     "relative_path": rel,
                                     "body": String::from_utf8_lossy(bytes),
                                 }))
@@ -673,7 +760,7 @@ impl ConstellationReadServer {
                             _ => {
                                 let claimers: Vec<serde_json::Value> = found
                                     .iter()
-                                    .map(|(s, rel, _)| json!({"source": s, "relative_path": rel}))
+                                    .map(|(s, rel, _)| json!({"source": federation::public_source(s), "relative_path": rel}))
                                     .collect();
                                 ok_json(
                                     json!({"result": "ambiguous", "id": p.id, "claimers": claimers}),
@@ -694,13 +781,24 @@ impl ConstellationReadServer {
             let (k, q) = federation::parse_qualified_ref(&p.id);
             (k.to_string(), q.map(str::to_string))
         };
-        match p.scope_handle.as_deref().and_then(|h| handles.get(h)) {
+        match handle.as_ref() {
             Some(Handle::Scope(scope)) => {
+                note_selected_federation(&scope.registry, &scope.name);
                 let mut specs = scope.specs.clone();
+                let mut registered = scope.registered.clone();
                 if let Some(q) = &qualifier {
-                    specs = federation::specs_matching(&specs, q)
-                        .into_iter()
-                        .cloned()
+                    registered = registered.matching(q);
+                    specs = scope
+                        .specs
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, spec)| {
+                            spec.path.display().to_string().contains(q)
+                                || scope.source_ids[*i]
+                                    .as_deref()
+                                    .is_some_and(|id| id.starts_with(q))
+                        })
+                        .map(|(_, spec)| spec.clone())
                         .collect();
                     if specs.is_empty() {
                         return fail(
@@ -715,7 +813,10 @@ impl ConstellationReadServer {
                 }
                 #[cfg(test)]
                 self.pause_before_live_query().await;
-                match federation::federated_get(&specs, &bare, mode_of(p.strict)).await {
+                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                match federation::get_registered(&registered, &bare, mode_of(p.strict), &mut budget)
+                    .await
+                {
                     Ok(read) => {
                         if let Err(error) =
                             scope.verify_read(&specs, &read.read.sources, &read.read.failures)
@@ -733,12 +834,13 @@ impl ConstellationReadServer {
                                 "status": a.status,
                                 "semantic_state": a.semantic_state,
                                 "body": a.body,
-                                "source": a.source,
+                                "relative_path": a.relative_path,
+                                "source": federation::public_source(&a.source),
                             }),
                             federation::FederatedGetResult::Ambiguous { sources } => json!({
                                 "result": "ambiguous",
                                 "id": bare,
-                                "claimers": sources,
+                                "claimers": sources.iter().map(federation::public_source).collect::<Vec<_>>(),
                             }),
                             federation::FederatedGetResult::NotFound => json!({
                                 "result": "not_found",
@@ -751,12 +853,24 @@ impl ConstellationReadServer {
                                 );
                             }
                         };
-                        response["sources"] = json!(read.read.sources);
-                        response["failures"] = json!(read.read.failures);
+                        response["sources"] = json!(
+                            read.read
+                                .sources
+                                .iter()
+                                .map(federation::public_source)
+                                .collect::<Vec<_>>()
+                        );
+                        response["failures"] = json!(
+                            read.read
+                                .failures
+                                .iter()
+                                .map(federation::public_failure)
+                                .collect::<Vec<_>>()
+                        );
                         response["partial"] = json!(read.read.partial);
                         ok_json(response)
                     }
-                    Err(e) => match scope.verify_failed_read(&specs, &e).await {
+                    Err(e) => match scope.verify_failed_read(&specs, &e, &mut budget).await {
                         Err(detail) => fail("snapshot_expired", detail),
                         Ok(()) => fail_read_with_input(e, Some(&p.id)),
                     },
@@ -814,11 +928,19 @@ impl ConstellationReadServer {
                 .unwrap_or_default(),
             mermaid: p.mermaid.unwrap_or(false),
         };
-        let handles = self.handles.lock().await;
+        let handle = {
+            let handles = self.handles.lock().await;
+            p.snapshot_handle
+                .as_ref()
+                .or(p.scope_handle.as_ref())
+                .and_then(|key| handles.get(key))
+                .cloned()
+        };
         if let Some(snap_handle) = &p.snapshot_handle {
-            return match handles.get(snap_handle) {
+            return match handle.as_ref() {
                 Some(Handle::Snapshot(snap)) => {
-                    match context_pack::pack_snapshot(snap, &p.task, &options, &measure) {
+                    note_selected_federation(&snap.registry, &snap.name);
+                    match context_pack::pack_snapshot(&snap.snapshot, &p.task, &options, &measure) {
                         Ok(pack) => {
                             pack_result(&pack).map_err(|e| McpError::internal_error(e, None))
                         }
@@ -831,14 +953,17 @@ impl ConstellationReadServer {
                 None => fail("snapshot_expired", snap_handle),
             };
         }
-        match p.scope_handle.as_deref().and_then(|h| handles.get(h)) {
+        match handle.as_ref() {
             Some(Handle::Scope(scope)) => {
-                match context_pack::pack_live(
-                    &scope.specs,
+                note_selected_federation(&scope.registry, &scope.name);
+                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                match context_pack::pack_registered(
+                    &scope.registered,
                     &p.task,
                     &options,
                     mode_of(p.strict),
                     &measure,
+                    &mut budget,
                 )
                 .await
                 {
@@ -850,7 +975,10 @@ impl ConstellationReadServer {
                         }
                         pack_result(&pack).map_err(|e| McpError::internal_error(e, None))
                     }
-                    Err(e) => match scope.verify_failed_read(&scope.specs, &e).await {
+                    Err(e) => match scope
+                        .verify_failed_read(&scope.specs, &e, &mut budget)
+                        .await
+                    {
                         Err(detail) => fail("snapshot_expired", detail),
                         Ok(()) => fail_read(e),
                     },
@@ -878,13 +1006,21 @@ impl ConstellationReadServer {
             max_depth: p.depth.unwrap_or(4),
             max_nodes: p.max_nodes.unwrap_or(256),
         };
-        let handles = self.handles.lock().await;
+        let handle = {
+            let handles = self.handles.lock().await;
+            p.snapshot_handle
+                .as_ref()
+                .or(p.scope_handle.as_ref())
+                .and_then(|key| handles.get(key))
+                .cloned()
+        };
         if let Some(snap_handle) = &p.snapshot_handle {
-            return match handles.get(snap_handle) {
+            return match handle.as_ref() {
                 Some(Handle::Snapshot(snap)) => {
-                    match impact::impact_snapshot(snap, &p.id, bounds) {
+                    note_selected_federation(&snap.registry, &snap.name);
+                    match impact::impact_snapshot(&snap.snapshot, &p.id, bounds) {
                         Ok(report) => ok_json(
-                            serde_json::to_value(&report)
+                            serde_json::to_value(impact::public_impact(&report))
                                 .unwrap_or_else(|_| json!({"error":"serialize"})),
                         ),
                         Err(e) => fail_read_with_input(e, Some(&p.id)),
@@ -896,15 +1032,25 @@ impl ConstellationReadServer {
                 None => fail("snapshot_expired", snap_handle),
             };
         }
-        match p.scope_handle.as_deref().and_then(|h| handles.get(h)) {
+        match handle.as_ref() {
             Some(Handle::Scope(scope)) => {
+                note_selected_federation(&scope.registry, &scope.name);
                 #[cfg(test)]
                 if let Err(detail) = self.precheck_scope_for_test(scope, &scope.specs).await {
                     return fail("snapshot_expired", detail);
                 }
                 #[cfg(test)]
                 self.pause_before_live_query().await;
-                match impact::impact_live(&scope.specs, &p.id, bounds, mode_of(p.strict)).await {
+                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                match impact::impact_registered(
+                    &scope.registered,
+                    &p.id,
+                    bounds,
+                    mode_of(p.strict),
+                    &mut budget,
+                )
+                .await
+                {
                     Ok(report) => {
                         if let Err(error) =
                             scope.verify_read(&scope.specs, &report.sources, &report.failures)
@@ -912,11 +1058,14 @@ impl ConstellationReadServer {
                             return fail("snapshot_expired", &error);
                         }
                         ok_json(
-                            serde_json::to_value(&report)
+                            serde_json::to_value(impact::public_impact(&report))
                                 .unwrap_or_else(|_| json!({"error":"serialize"})),
                         )
                     }
-                    Err(e) => match scope.verify_failed_read(&scope.specs, &e).await {
+                    Err(e) => match scope
+                        .verify_failed_read(&scope.specs, &e, &mut budget)
+                        .await
+                    {
                         Err(detail) => fail("snapshot_expired", detail),
                         Ok(()) => fail_read_with_input(e, Some(&p.id)),
                     },
@@ -943,31 +1092,50 @@ impl ConstellationReadServer {
         let bounds = GraphBounds {
             limit: p.limit.unwrap_or(500),
         };
-        let handles = self.handles.lock().await;
+        let handle = {
+            let handles = self.handles.lock().await;
+            p.snapshot_handle
+                .as_ref()
+                .or(p.scope_handle.as_ref())
+                .and_then(|key| handles.get(key))
+                .cloned()
+        };
         if let Some(snap_handle) = &p.snapshot_handle {
-            return match handles.get(snap_handle) {
-                Some(Handle::Snapshot(snap)) => match graph::graph_snapshot(snap, bounds) {
-                    Ok(outcome) => ok_json(
-                        serde_json::to_value(&outcome)
-                            .unwrap_or_else(|_| json!({"error":"serialize"})),
-                    ),
-                    Err(e) => fail("io", e),
-                },
+            return match handle.as_ref() {
+                Some(Handle::Snapshot(snap)) => {
+                    note_selected_federation(&snap.registry, &snap.name);
+                    match graph::graph_snapshot(&snap.snapshot, bounds) {
+                        Ok(outcome) => ok_json(
+                            serde_json::to_value(graph::public_graph(&outcome))
+                                .unwrap_or_else(|_| json!({"error":"serialize"})),
+                        ),
+                        Err(e) => fail_read(e),
+                    }
+                }
                 Some(Handle::Scope(_)) => {
                     fail("wrong_handle_kind", "scope handle is not a snapshot")
                 }
                 None => fail("snapshot_expired", snap_handle),
             };
         }
-        match p.scope_handle.as_deref().and_then(|h| handles.get(h)) {
+        match handle.as_ref() {
             Some(Handle::Scope(scope)) => {
+                note_selected_federation(&scope.registry, &scope.name);
                 #[cfg(test)]
                 if let Err(detail) = self.precheck_scope_for_test(scope, &scope.specs).await {
                     return fail("snapshot_expired", detail);
                 }
                 #[cfg(test)]
                 self.pause_before_live_query().await;
-                match graph::graph_live(&scope.specs, bounds, mode_of(p.strict)).await {
+                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                match graph::graph_registered(
+                    &scope.registered,
+                    bounds,
+                    mode_of(p.strict),
+                    &mut budget,
+                )
+                .await
+                {
                     Ok(outcome) => {
                         if let Err(error) =
                             scope.verify_read(&scope.specs, &outcome.sources, &outcome.failures)
@@ -975,11 +1143,14 @@ impl ConstellationReadServer {
                             return fail("snapshot_expired", &error);
                         }
                         ok_json(
-                            serde_json::to_value(&outcome)
+                            serde_json::to_value(graph::public_graph(&outcome))
                                 .unwrap_or_else(|_| json!({"error":"serialize"})),
                         )
                     }
-                    Err(e) => match scope.verify_failed_read(&scope.specs, &e).await {
+                    Err(e) => match scope
+                        .verify_failed_read(&scope.specs, &e, &mut budget)
+                        .await
+                    {
                         Err(detail) => fail("snapshot_expired", detail),
                         Ok(()) => fail_read(e),
                     },
@@ -1009,10 +1180,18 @@ impl ConstellationReadServer {
     ) -> Result<CallToolResult, McpError> {
         let mut handles = self.handles.lock().await;
         match handles.remove(&p.handle) {
-            Some(Handle::Scope(_)) => ok_json(json!({"closed": p.handle, "kind": "scope"})),
-            Some(Handle::Snapshot(_)) => ok_json(
-                json!({"closed": p.handle, "kind": "snapshot", "note": "reads now answer snapshot_expired"}),
-            ),
+            Some(Handle::Scope(scope)) => {
+                // Capture from the handle this call actually removed —
+                // before the table no longer remembers it.
+                note_selected_federation(&scope.registry, &scope.name);
+                ok_json(json!({"closed": p.handle, "kind": "scope"}))
+            }
+            Some(Handle::Snapshot(snapshot)) => {
+                note_selected_federation(&snapshot.registry, &snapshot.name);
+                ok_json(
+                    json!({"closed": p.handle, "kind": "snapshot", "note": "reads now answer snapshot_expired"}),
+                )
+            }
             None => fail("unknown_handle", &p.handle),
         }
     }
@@ -1023,12 +1202,14 @@ fn hit_json(hits: &[federation::FederatedHit]) -> Vec<serde_json::Value> {
         .map(|h| {
             json!({
                 "canonical_key": h.canonical_key,
+                "relative_path": h.relative_path,
+                "conflicting": h.conflicting,
                 "display_id": h.display_id,
                 "title": h.title,
                 "kind": h.kind,
                 "status": h.status,
                 "semantic_state": h.semantic_state,
-                "source": h.source,
+                "source": federation::public_source(&h.source),
             })
         })
         .collect()
@@ -1076,8 +1257,68 @@ impl rmcp::ServerHandler for ConstellationReadServer {
         params: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        use forgeplan_core::activity::{self, LogScope};
+        let started = std::time::Instant::now();
+        let tool = params.name.to_string();
+        let args = params
+            .arguments
+            .as_ref()
+            .map(|v| serde_json::Value::Object(v.clone()))
+            .unwrap_or(serde_json::Value::Null);
+        let client = context.peer.peer_info().map(|info| activity::ClientInfo {
+            name: info.client_info.name.clone(),
+            version: if info.client_info.version.is_empty() {
+                None
+            } else {
+                Some(info.client_info.version.clone())
+            },
+        });
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, params, context);
-        self.tool_router.call(tcc).await
+        // Attribution comes ONLY from what the handler actually selected —
+        // a validated handle lookup/removal or a successful open — held in
+        // this call's request-local cell. Raw argument keys are never
+        // guessed, so an unknown tool, an ignored field, a wrong handle
+        // kind or a close that wins a race cannot land in a federation the
+        // handler did not select; those refusals stay in the Server bucket.
+        let (result, dispatch) = AUDIT_DISPATCH
+            .scope(std::cell::RefCell::new(AuditDispatch::default()), async {
+                let result = self.tool_router.call(tcc).await;
+                let dispatch = AUDIT_DISPATCH.with(|state| state.borrow().clone());
+                (result, dispatch)
+            })
+            .await;
+        let status = match &result {
+            // True rmcp errors stay protocol failures and a real
+            // `is_error` stays a tool error; `fail()`'s typed refusals —
+            // transport-success envelopes — are marked TOOL_ERR from the
+            // dispatch state the handler raised them in, never by parsing
+            // the response body.
+            Err(_) => activity::status::RPC_ERR,
+            Ok(rmcp::model::CallToolResponse::Complete(r)) if r.is_error.unwrap_or(false) => {
+                activity::status::TOOL_ERR
+            }
+            Ok(_) if dispatch.semantic_refusal => activity::status::TOOL_ERR,
+            Ok(_) => activity::status::OK,
+        };
+        let scope = match dispatch.federation.as_ref() {
+            Some((registry, name)) => LogScope::Constellation { registry, name },
+            None => LogScope::Server,
+        };
+        let entry = activity::make_entry(
+            tool,
+            &args,
+            started.elapsed().as_millis() as u64,
+            status,
+            std::path::Path::new(""),
+            client,
+            false,
+        );
+        if let Some(home) = &self.audit_home {
+            activity::append_best_effort(home, scope, &entry).await;
+        } else {
+            tracing::warn!("activity record not written: activity home unavailable");
+        }
+        result
     }
 }
 
@@ -1133,18 +1374,14 @@ mod identity_error_tests {
         let value: serde_json::Value = serde_json::from_str(&text.text).unwrap();
         assert_eq!(value["error"], "incomplete_capture");
         assert_eq!(value["input"], "PRD-001");
-        assert!(
-            value["detail"]
-                .as_str()
-                .unwrap()
-                .contains("could not be parsed")
-        );
+        assert_eq!(value["detail"], "incomplete_capture");
     }
 }
 
 #[cfg(test)]
 mod live_scope_interleaving_tests {
     use super::*;
+    use forgeplan_core::activity::{self, ActivityEntry, FederationIdentity, LogScope};
     use rmcp::ServiceExt;
     use rmcp::model::{CallToolRequestParams, CallToolResult};
     use serde_json::Value;
@@ -1157,10 +1394,15 @@ mod live_scope_interleaving_tests {
         client: rmcp::service::RunningService<rmcp::RoleClient, ()>,
         _server_task: tokio::task::JoinHandle<()>,
         gate: Arc<Mutex<Option<ReadPause>>>,
+        audit_home: forgeplan_core::activity::LogHome,
+        _audit_dir: TempDir,
     }
 
     impl Fixture {
         async fn new(server: ConstellationReadServer) -> Arc<Self> {
+            let audit_dir = TempDir::new().unwrap();
+            let audit_home = forgeplan_core::activity::LogHome::for_home(audit_dir.path()).unwrap();
+            let server = server.with_audit_home(audit_home.clone());
             let gate = Arc::clone(&server.before_live_query);
             let (server_io, client_io) = tokio::io::duplex(64 * 1024);
             let server_task = tokio::spawn(async move {
@@ -1173,6 +1415,8 @@ mod live_scope_interleaving_tests {
                 client,
                 _server_task: server_task,
                 gate,
+                audit_home,
+                _audit_dir: audit_dir,
             })
         }
 
@@ -1207,17 +1451,46 @@ mod live_scope_interleaving_tests {
         fixture: Arc<Fixture>,
     }
 
+    // `constellation_open` always resolves the registry through the user
+    // home, even when the constellation name is supplied explicitly.
+    fn run_in_private_registry_home(test: &str) -> bool {
+        const CHILD: &str = "FORGEPLAN_CONSTELLATION_READ_TEST_CHILD";
+        if std::env::var(CHILD).ok().as_deref() == Some(test) {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            assert_eq!(
+                registry::default_registry_path().unwrap(),
+                registry::registry_path(&home),
+                "the child must use its private registry"
+            );
+            return false;
+        }
+
+        let sandbox = TempDir::new().unwrap();
+        let home = sandbox.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let exact = format!("constellation_read::live_scope_interleaving_tests::{test}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &exact])
+            .env(CHILD, test)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_DATA_HOME", &home)
+            .env_remove("FORGEPLAN_WORKSPACE")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{test} failed in its private home: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
     async fn workspace(published: bool) -> TestWorkspace {
         let temp = TempDir::new().unwrap();
-        let home = temp.path().join("home");
         let root = temp.path().join("workspace");
-        std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&root).unwrap();
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-            std::env::set_var("XDG_DATA_HOME", &home);
-        }
         let fp = forgeplan_core::workspace::init_workspace(&root, "interleaving-test")
             .unwrap()
             .canonicalize()
@@ -1226,7 +1499,7 @@ mod live_scope_interleaving_tests {
         let mut reg = registry::ConstellationRegistry::default();
         registry::create(&mut reg, "crew").unwrap();
         registry::add_source(&mut reg, "crew", &fp, registry::SourceRole::Required).unwrap();
-        registry::save(&registry::registry_path(&home), &reg).unwrap();
+        registry::save(&registry::default_registry_path().unwrap(), &reg).unwrap();
         if published {
             publish(&fp).await;
         }
@@ -1249,10 +1522,18 @@ mod live_scope_interleaving_tests {
     }
 
     async fn publish(fp: &std::path::Path) {
+        let workspace = fp.canonicalize().unwrap();
+        let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+        let opened = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+            &workspace,
+            &mut budget,
+        )
+        .unwrap();
         let capability =
-            forgeplan_core::constellation::facade::MaintainCapability::for_strict_maintenance(
-                fp.to_path_buf(),
-            );
+            forgeplan_core::constellation::facade::MaintainCapability::from_opened_root(
+                workspace, opened,
+            )
+            .unwrap();
         forgeplan_core::constellation::facade::maintain_index(
             &capability,
             forgeplan_core::constellation::capture::CaptureLimits::default(),
@@ -1304,8 +1585,44 @@ mod live_scope_interleaving_tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(env_home)]
+    async fn closing_a_scope_is_not_blocked_by_an_inflight_read() {
+        if run_in_private_registry_home("closing_a_scope_is_not_blocked_by_an_inflight_read") {
+            return;
+        }
+        let workspace = workspace(false).await;
+        let scope = open(&workspace.fixture).await;
+        let (reached, resume) = workspace.fixture.arm().await;
+        let fixture = Arc::clone(&workspace.fixture);
+        let request_scope = scope.clone();
+        let request = tokio::spawn(async move {
+            fixture
+                .call(
+                    "constellation_search",
+                    json!({
+                        "query": "auth", "scope_handle": request_scope
+                    }),
+                )
+                .await
+        });
+        reached.await.expect("read reached the interleaving gate");
+        let closed = tokio::time::timeout(
+            Duration::from_secs(2),
+            workspace
+                .fixture
+                .call("constellation_close", json!({"handle": scope})),
+        )
+        .await;
+        let _ = resume.send(());
+        let _ = request.await;
+        let closed = closed.expect("close was blocked by the in-flight read");
+        assert_eq!(response_json(&closed)["kind"], "scope");
+    }
+
+    #[tokio::test]
     async fn post_precheck_markdown_change_expires_every_live_reader() {
+        if run_in_private_registry_home("post_precheck_markdown_change_expires_every_live_reader") {
+            return;
+        }
         for name in [
             "constellation_search",
             "constellation_get",
@@ -1331,8 +1648,10 @@ mod live_scope_interleaving_tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(env_home)]
     async fn post_precheck_delete_and_new_ambiguity_expire_get() {
+        if run_in_private_registry_home("post_precheck_delete_and_new_ambiguity_expire_get") {
+            return;
+        }
         let deleted = workspace(false).await;
         let scope = open(&deleted.fixture).await;
         let artifact = deleted.fp.join("adrs/ADR-001-auth.md");
@@ -1367,8 +1686,10 @@ mod live_scope_interleaving_tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(env_home)]
     async fn post_precheck_new_published_generation_expires_get() {
+        if run_in_private_registry_home("post_precheck_new_published_generation_expires_get") {
+            return;
+        }
         let workspace = workspace(true).await;
         let scope = open(&workspace.fixture).await;
         let fp = workspace.fp.clone();
@@ -1387,5 +1708,355 @@ mod live_scope_interleaving_tests {
         let response = response_json(&request.await.unwrap());
         assert_eq!(response["error"], "snapshot_expired", "{response}");
         assert_ne!(response["body"], "Published B body.");
+    }
+
+    fn read_entries(path: &std::path::Path) -> Vec<ActivityEntry> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("activity journal unreadable: {error}"),
+        }
+    }
+
+    fn federation_entries(
+        fixture: &Fixture,
+        identity: &FederationIdentity,
+        name: &str,
+    ) -> Vec<ActivityEntry> {
+        let path = activity::log_file_for(
+            &fixture.audit_home,
+            LogScope::Constellation {
+                registry: identity.as_path(),
+                name,
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        read_entries(&path)
+    }
+
+    fn server_entries(fixture: &Fixture) -> Vec<ActivityEntry> {
+        let path =
+            activity::log_file_for(&fixture.audit_home, LogScope::Server, chrono::Utc::now())
+                .unwrap();
+        read_entries(&path)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unselected_handle_calls_are_audited_to_the_server_bucket() {
+        if run_in_private_registry_home("unselected_handle_calls_are_audited_to_the_server_bucket")
+        {
+            return;
+        }
+        let ws = workspace(false).await;
+        let fixture = &ws.fixture;
+        let identity =
+            FederationIdentity::new(&registry::default_registry_path().unwrap()).unwrap();
+
+        // The calls that actually select the federation.
+        let scope = open(fixture).await;
+        let snap = fixture
+            .call("constellation_snapshot", json!({"handle": scope}))
+            .await;
+        assert_ne!(snap.is_error, Some(true));
+        let snap = response_json(&snap)["snapshot_handle"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Ignored field: `open` never selects by `handle`, and this call
+        // fails before any selection is made. The typed `{error, detail}`
+        // body and the preserved transport flag are the public shape.
+        let response = fixture
+            .call(
+                "constellation_open",
+                json!({"constellation": "no-such", "handle": scope}),
+            )
+            .await;
+        assert_eq!(
+            response.is_error,
+            Some(false),
+            "transport-success envelope preserved"
+        );
+        assert_eq!(
+            response_json(&response),
+            json!({"error": "no_scope", "detail": "no constellation named \"no-such\""})
+        );
+
+        // Fake handle key: nothing in the table answers to it.
+        let response = fixture
+            .call("constellation_sources", json!({"handle": "scope-999"}))
+            .await;
+        assert_eq!(
+            response.is_error,
+            Some(false),
+            "transport-success envelope preserved"
+        );
+        assert_eq!(
+            response_json(&response),
+            json!({"error": "unknown_handle", "detail": "scope-999"})
+        );
+
+        // Wrong kind: a snapshot handle where a scope is required.
+        let response = fixture
+            .call("constellation_sources", json!({"handle": snap}))
+            .await;
+        assert_eq!(
+            response.is_error,
+            Some(false),
+            "transport-success envelope preserved"
+        );
+        assert_eq!(response_json(&response)["error"], "wrong_handle_kind");
+
+        // A bound semantic refusal: the scope WAS selected (the lookup
+        // validated) and then the qualifier matched nothing — attributed
+        // to the federation and marked TOOL_ERR; wire shape unchanged.
+        let response = fixture
+            .call(
+                "constellation_get",
+                json!({"id": "ADR-001@no-such-source", "scope_handle": scope}),
+            )
+            .await;
+        assert_eq!(
+            response.is_error,
+            Some(false),
+            "transport-success envelope preserved"
+        );
+        assert_eq!(response_json(&response)["error"], "no_source");
+
+        let crew = federation_entries(fixture, &identity, "crew");
+        assert_eq!(
+            crew.len(),
+            3,
+            "open, snapshot and the bound refusal select the federation: {crew:?}"
+        );
+        let mut crew_tools: Vec<&str> = crew.iter().map(|entry| entry.tool.as_str()).collect();
+        crew_tools.sort_unstable();
+        assert_eq!(
+            crew_tools,
+            vec![
+                "constellation_get",
+                "constellation_open",
+                "constellation_snapshot"
+            ]
+        );
+        assert!(crew.iter().all(|entry| entry.args.is_none()));
+        let refusal = crew
+            .iter()
+            .find(|entry| entry.tool == "constellation_get")
+            .expect("bound refusal entry");
+        assert_eq!(refusal.status, activity::status::TOOL_ERR);
+        assert!(
+            crew.iter()
+                .filter(|entry| entry.tool != "constellation_get")
+                .all(|entry| entry.status == activity::status::OK)
+        );
+
+        let server = server_entries(fixture);
+        assert_eq!(
+            server.len(),
+            3,
+            "refusals never select a federation: {server:?}"
+        );
+        assert!(
+            server
+                .iter()
+                .all(|entry| entry.status == activity::status::TOOL_ERR && entry.args.is_none()),
+            "typed refusals are audited as tool errors: {server:?}"
+        );
+        let mut server_tools: Vec<&str> = server.iter().map(|entry| entry.tool.as_str()).collect();
+        server_tools.sort_unstable();
+        assert_eq!(
+            server_tools,
+            vec![
+                "constellation_open",
+                "constellation_sources",
+                "constellation_sources"
+            ]
+        );
+    }
+
+    /// Unix-scoped: rebind the directory behind the child's `$HOME`
+    /// using a symlink, without mutating its process environment.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bound_registry_identity_survives_registry_rename_and_home_rebind() {
+        if run_in_private_registry_home(
+            "bound_registry_identity_survives_registry_rename_and_home_rebind",
+        ) {
+            return;
+        }
+        let ws = workspace(false).await;
+        let fixture = &ws.fixture;
+        let registry_path = registry::default_registry_path().unwrap();
+        let identity = FederationIdentity::new(&registry_path).unwrap();
+        let scope = open(fixture).await;
+
+        // Rename the registry away and rebind the ambient home: an audit
+        // path that re-resolved the default registry now would attribute
+        // these calls to a different bucket.
+        std::fs::rename(&registry_path, registry_path.with_extension("yaml.bak")).unwrap();
+        let home = registry_path.parent().unwrap().parent().unwrap();
+        let other_home = home.with_file_name("rebound-home");
+        std::fs::create_dir(&other_home).unwrap();
+        std::fs::rename(home, home.with_file_name("original-home")).unwrap();
+        std::os::unix::fs::symlink(&other_home, home).unwrap();
+        let rebound_identity =
+            FederationIdentity::new(&registry::default_registry_path().unwrap()).unwrap();
+        assert_ne!(identity, rebound_identity);
+
+        let snap = fixture
+            .call("constellation_snapshot", json!({"handle": scope}))
+            .await;
+        assert_ne!(snap.is_error, Some(true));
+        let snap = response_json(&snap)["snapshot_handle"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let response = fixture
+            .call("constellation_close", json!({"handle": snap}))
+            .await;
+        assert_ne!(response.is_error, Some(true));
+        let response = fixture
+            .call("constellation_close", json!({"handle": scope}))
+            .await;
+        assert_ne!(response.is_error, Some(true));
+
+        let crew = federation_entries(fixture, &identity, "crew");
+        assert_eq!(
+            crew.len(),
+            4,
+            "open, snapshot and both closes stay on the bound identity: {crew:?}"
+        );
+        assert!(
+            crew.iter()
+                .all(|entry| entry.status == activity::status::OK && entry.args.is_none())
+        );
+        assert!(
+            server_entries(fixture).is_empty(),
+            "nothing fell back to the Server bucket"
+        );
+    }
+
+    /// Unix-scoped: the child isolates via `HOME`/`USERPROFILE`, which
+    /// `dirs::home_dir` honours only on Unix — on Windows it resolves the
+    /// OS Known Folder Profile and the child would touch the real host
+    /// registry. No genuine profile-based isolation exists to offer there.
+    #[cfg(unix)]
+    #[test]
+    fn dispatcher_audits_bound_handle_lineage_and_unknown_handle() {
+        if run_in_private_registry_home("dispatcher_audits_bound_handle_lineage_and_unknown_handle")
+        {
+            return;
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use forgeplan_core::activity::{self, LogScope};
+                let root = TempDir::new().unwrap();
+                let ws = forgeplan_core::workspace::init_workspace(root.path(), "audit").unwrap();
+                fn image(
+                    path: &std::path::Path,
+                    out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+                ) {
+                    for entry in std::fs::read_dir(path).unwrap() {
+                        let entry = entry.unwrap();
+                        if entry.file_type().unwrap().is_dir() {
+                            image(&entry.path(), out);
+                        } else {
+                            out.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+                        }
+                    }
+                }
+                let mut before = std::collections::BTreeMap::new();
+                image(&ws, &mut before);
+                let registry_path = registry::default_registry_path().unwrap();
+                let mut reg = registry::ConstellationRegistry::default();
+                registry::create(&mut reg, "first").unwrap();
+                registry::add_source(&mut reg, "first", &ws, registry::SourceRole::Required)
+                    .unwrap();
+                registry::create(&mut reg, "second").unwrap();
+                registry::use_constellation(&mut reg, "first").unwrap();
+                registry::save(&registry_path, &reg).unwrap();
+                let fixture = Fixture::new(ConstellationReadServer::new()).await;
+                let scope = open(&fixture).await;
+                registry::use_constellation(&mut reg, "second").unwrap();
+                registry::save(&registry_path, &reg).unwrap();
+                let snap = fixture
+                    .call("constellation_snapshot", json!({"handle": scope}))
+                    .await;
+                assert_ne!(snap.is_error, Some(true));
+                let snap = response_json(&snap)["snapshot_handle"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                let response = fixture
+                    .call("constellation_close", json!({"handle": snap}))
+                    .await;
+                assert_ne!(response.is_error, Some(true));
+                let response = fixture
+                    .call("constellation_close", json!({"handle": scope}))
+                    .await;
+                assert_ne!(response.is_error, Some(true));
+                let response = fixture
+                    .call("constellation_close", json!({"handle": "missing"}))
+                    .await;
+                // The typed refusal keeps its transport-success envelope; the
+                // audit marks the entry TOOL_ERR from the dispatch state.
+                assert_eq!(response.is_error, Some(false));
+                let identity = activity::FederationIdentity::new(&registry_path).unwrap();
+                let first_path = activity::log_file_for(
+                    &fixture.audit_home,
+                    LogScope::Constellation {
+                        registry: identity.as_path(),
+                        name: "first",
+                    },
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+                let first: Vec<activity::ActivityEntry> = std::fs::read_to_string(first_path)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(first.len(), 4);
+                assert!(
+                    first
+                        .iter()
+                        .all(|entry| entry.status == activity::status::OK && entry.args.is_none())
+                );
+                let second_path = activity::log_file_for(
+                    &fixture.audit_home,
+                    LogScope::Constellation {
+                        registry: identity.as_path(),
+                        name: "second",
+                    },
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+                assert!(!second_path.exists());
+                let server_path = activity::log_file_for(
+                    &fixture.audit_home,
+                    LogScope::Server,
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+                let server: Vec<activity::ActivityEntry> = std::fs::read_to_string(server_path)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(server.len(), 1);
+                assert_eq!(server[0].status, activity::status::TOOL_ERR);
+                let mut after = std::collections::BTreeMap::new();
+                image(&ws, &mut after);
+                assert_eq!(before, after);
+            });
     }
 }

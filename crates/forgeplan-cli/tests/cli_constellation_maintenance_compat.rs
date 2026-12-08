@@ -55,6 +55,13 @@ impl Workspace {
 
     fn migrated() -> Self {
         let workspace = Self::legacy();
+        let legacy_datasets = ["artifacts", "relations"];
+        for name in legacy_datasets {
+            assert!(
+                workspace.lance().join(format!("{name}.lance")).exists(),
+                "legacy {name} fixture dataset is missing before handoff"
+            );
+        }
         workspace.run_ok(&["index"]);
         assert!(matches!(
             storage::read_marker(&workspace.lance()).unwrap(),
@@ -65,6 +72,15 @@ impl Workspace {
             assert!(
                 !workspace.lance().join(name).exists(),
                 "{name} was not retired"
+            );
+        }
+        for name in legacy_datasets {
+            assert!(
+                workspace
+                    .lance()
+                    .join(format!("{name}.legacy-backup.lance"))
+                    .exists(),
+                "legacy {name} dataset was not preserved as a bootstrap backup"
             );
         }
         workspace
@@ -298,6 +314,8 @@ async fn default_watch_keeps_legacy_sync_and_observes_a_file_change() {
 #[tokio::test]
 async fn default_watch_maintains_migrated_startup_and_file_changes_without_a_flag() {
     let workspace = Workspace::migrated();
+    // Automatic structural maintenance must not need user semantic consent.
+    assert!(!workspace.home.join(".forgeplan-semantic").exists());
     let before_tables = workspace.table_names();
     let (before, before_generation, _) = workspace.pinned().await;
     workspace.write_body("maintenance_startup_change_sentinel");

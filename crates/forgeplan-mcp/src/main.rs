@@ -18,6 +18,13 @@ use tracing_subscriber::EnvFilter;
 /// where each request resolves its own workspace.
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(feature = "semantic-search")]
+    if forgeplan_core::embed::run_internal_model_worker_if_requested()
+        .map_err(|_| anyhow::anyhow!("internal model worker failed"))?
+    {
+        return Ok(());
+    }
+
     // MCP protocol uses stdout — all logs must go to stderr
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())

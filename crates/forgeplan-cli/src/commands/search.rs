@@ -1,5 +1,32 @@
 use forgeplan_core::artifact::sanitize::sanitize_for_hint;
+#[derive(Debug)]
+pub enum SemanticUnavailable {
+    FeatureDisabled,
+    NoEligibleRows {
+        eligible_rows: usize,
+        expected_rows: usize,
+    },
+}
+
+impl std::fmt::Display for SemanticUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FeatureDisabled => formatter.write_str(
+                "Semantic search requires a binary built with the `semantic-search` feature.\n\
+                 Fix: cargo install --git https://github.com/ForgePlan/forgeplan --features semantic-search",
+            ),
+            Self::NoEligibleRows { eligible_rows, expected_rows } => write!(
+                formatter,
+                "no eligible semantic vectors ({eligible_rows} of {expected_rows} expected rows)",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SemanticUnavailable {}
 use forgeplan_core::constellation::workspace_read::WorkspaceRead;
+#[cfg(feature = "semantic-search")]
+use forgeplan_core::db::store::ArtifactRecord;
 use forgeplan_core::hints::{self, Hint};
 
 use crate::commands::common;
@@ -14,6 +41,109 @@ pub enum SearchMode {
     Keyword,
     /// Forced semantic-only (vector similarity)
     Semantic,
+}
+
+#[cfg(feature = "semantic-search")]
+struct SettledSearch {
+    authorization: forgeplan_core::constellation::authority::AuthorizedWorkspace,
+    proof: forgeplan_core::constellation::runtime::SemanticSettle,
+    deadline: std::time::Instant,
+}
+
+#[cfg(feature = "semantic-search")]
+async fn open_settled_search(
+    deadline: std::time::Instant,
+) -> anyhow::Result<
+    Option<(
+        WorkspaceRead,
+        forgeplan_core::workspace::lock::WorkspaceReadAdmission,
+        SettledSearch,
+    )>,
+> {
+    use forgeplan_core::constellation::{
+        authority::Operation,
+        capture,
+        facade::MaintainCapability,
+        read_selection,
+        runtime::{self, MaintenanceSupervisor},
+        source_root::OpenedSourceRoot,
+    };
+    use forgeplan_core::workspace::lock::WorkspaceReadAdmission;
+    use std::sync::Arc;
+    let workspace = common::find_workspace_path()?.canonicalize()?;
+    let mut budget = capture::CaptureBudget::until(deadline);
+    let opened_root = OpenedSourceRoot::open_registered(&workspace, &mut budget)?;
+    let initial_capability = MaintainCapability::from_opened_root(&workspace, opened_root)?;
+    let home = runtime::semantic_user_home()?;
+    let Some(authorization) = runtime::load_optional_semantic_authority_for(
+        initial_capability,
+        &home,
+        Operation::CachedMaintenance,
+        deadline,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let capability = authorization.maintenance_capability();
+    let root = capability.opened_root()?;
+    let mut target_capture = capture::capture_canonical_census_at_with_budget(
+        &capture::CaptureRequest::new(capability.workspace()),
+        capture::CaptureLimits::default(),
+        &mut budget,
+        root,
+    )
+    .await?;
+    let proof = loop {
+        if !target_capture.is_complete()
+            || forgeplan_core::constellation::authority::ModelPolicy::from_capture(&target_capture)?
+                != *authorization.model_policy()
+        {
+            anyhow::bail!("semantic readiness target does not match the authorized capture");
+        }
+        let capture_paused_at = std::time::Instant::now();
+        let proof =
+            if let Some(supervisor) = MaintenanceSupervisor::registered(capability.workspace()) {
+                let target =
+                    runtime::semantic_readiness_target(&authorization, &target_capture, deadline)
+                        .await?;
+                match supervisor.request_ready(authorization.clone(), target, deadline) {
+                    Ok(ticket) => ticket.wait().await?,
+                    Err(forgeplan_core::constellation::ConstellationError::IndexBusy {
+                        ..
+                    }) => runtime::settle_semantics(&authorization, deadline).await?,
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                runtime::settle_semantics(&authorization, deadline).await?
+            };
+        budget.resume_after_non_capture(capture_paused_at, deadline);
+        target_capture = capture::capture_canonical_census_at_with_budget(
+            &capture::CaptureRequest::new(capability.workspace()),
+            capture::CaptureLimits::default(),
+            &mut budget,
+            root,
+        )
+        .await?;
+        if !target_capture.is_complete() {
+            anyhow::bail!("canonical corpus is incomplete");
+        }
+        if proof.matches_capture(&authorization, &target_capture)? {
+            break proof;
+        }
+    };
+    let capture = Arc::new(target_capture);
+    let basis = Arc::new(read_selection::select_source_basis_at(root, capture, &mut budget).await?);
+    let read = WorkspaceRead::from_rooted_basis(basis.clone())?;
+    Ok(Some((
+        read,
+        WorkspaceReadAdmission::Rooted(basis),
+        SettledSearch {
+            authorization,
+            proof,
+            deadline,
+        },
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -44,39 +174,47 @@ pub async fn run(
         None
     };
 
-    let ws = common::find_workspace_path()?;
-    // SPEC-013 lazy sync: publish file-first edits before the read lock.
-    common::reconcile_workspace_for_read(&ws).await;
-    let permit = forgeplan_core::workspace::lock::acquire_workspace_read_lock(&ws).await?;
-    let read = if common::index_migrated(&ws) {
-        Some(
-            forgeplan_core::constellation::facade::open_workspace_read_with_permit(&ws, &permit)
-                .await?,
-        )
+    #[cfg(feature = "semantic-search")]
+    let (read, permit, settled) = if mode != SearchMode::Keyword {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        match open_settled_search(deadline).await? {
+            Some((read, permit, settled)) => (read, permit, Some(settled)),
+            None if mode == SearchMode::Semantic => {
+                anyhow::bail!("semantic authorization required; run `forgeplan setup --semantic`")
+            }
+            None => {
+                let (_, common::ReadSource::Captured(read), permit) =
+                    common::open_read_source(&[]).await?;
+                (read, permit, None)
+            }
+        }
     } else {
-        None
+        let (_, common::ReadSource::Captured(read), permit) = common::open_read_source(&[]).await?;
+        (read, permit, None)
     };
+    // Keep the read admission alive until the query finishes.
+    #[cfg(not(feature = "semantic-search"))]
+    let (_, common::ReadSource::Captured(read), _permit) = common::open_read_source(&[]).await?;
 
     // Build composite filter from CLI flags.
     let filter = build_filter(kind, status, depth, with_evidence, no_evidence, since_dt);
 
     match mode {
-        SearchMode::Keyword => {
-            run_keyword(
+        SearchMode::Keyword => run_keyword(query, kind, filter.as_ref(), limit, json, &read).await,
+        SearchMode::Semantic => {
+            run_constellation(
+                &read,
                 query,
-                kind,
                 filter.as_ref(),
                 limit,
                 json,
-                read.as_ref(),
+                #[cfg(feature = "semantic-search")]
                 &permit,
+                #[cfg(feature = "semantic-search")]
+                settled.as_ref().expect("semantic authorization"),
             )
             .await
         }
-        SearchMode::Semantic => match read.as_ref() {
-            Some(read) => run_constellation(read, query, filter.as_ref(), limit, json).await,
-            None => run_semantic_only(query, filter.as_ref(), limit, json, &permit).await,
-        },
         SearchMode::Smart => {
             run_smart(
                 query,
@@ -84,8 +222,9 @@ pub async fn run(
                 no_expand,
                 limit,
                 json,
-                read.as_ref(),
-                &permit,
+                &read,
+                #[cfg(feature = "semantic-search")]
+                settled.as_ref().map(|settled| (settled, &permit)),
             )
             .await
         }
@@ -98,49 +237,35 @@ async fn run_constellation(
     filter: Option<&forgeplan_core::search::filter::ArtifactFilter>,
     limit: usize,
     json: bool,
+    #[cfg(feature = "semantic-search")]
+    permit: &forgeplan_core::workspace::lock::WorkspaceReadAdmission,
+    #[cfg(feature = "semantic-search")] settled: &SettledSearch,
 ) -> anyhow::Result<()> {
     #[cfg(not(feature = "semantic-search"))]
     {
         let _ = (read, query, filter, limit, json);
-        anyhow::bail!(
-            "Semantic search requires a binary built with the `semantic-search` feature.\n\
-                       Fix: cargo install --git https://github.com/ForgePlan/forgeplan --features semantic-search"
-        );
+        Err(anyhow::Error::new(SemanticUnavailable::FeatureDisabled))
     }
     #[cfg(feature = "semantic-search")]
     {
-        use forgeplan_core::constellation::{facade, jobs, runtime};
-        let profile = read.view().semantic_profile_id().ok_or_else(|| {
-            anyhow::anyhow!("No embedding profile is published; run forgeplan embed first")
-        })?;
-        // Nothing eligible under the pinned profile means the model load
-        // cannot change the answer; refuse with the reason instead of
-        // spending seconds to rank an empty set.
-        match facade::count_eligible_semantic(read.index_root(), read.view(), profile).await {
-            Ok(0) => anyhow::bail!(
-                "No eligible vectors under the published profile: every current input is \
-                 pending, failed, or changed since it was embedded. Run `forgeplan embed` first."
-            ),
-            Ok(_) => {}
-            Err(error) => return Err(error.into()),
-        }
-        let (profile, vector) = runtime::cached_query_embedding(
-            jobs::DEFAULT_MODEL_NAME,
-            Some(profile),
-            read.captured().body_prefix_chars,
+        use forgeplan_core::search::semantic::SettledSemanticOutcome;
+        let row_limit = read
+            .records()
+            .len()
+            .saturating_add(
+                read.rooted_basis()
+                    .and_then(|basis| basis.manifest())
+                    .map_or(0, |manifest| manifest.section_bindings.len()),
+            )
+            .max(1);
+        let outcome = forgeplan_core::search::semantic::query_settled_semantic(
+            read,
+            permit,
+            &settled.authorization,
+            &settled.proof,
             query,
-        )
-        .await?;
-        let outcome = facade::search_semantic_in_view(
-            read.index_root(),
-            read.view(),
-            &vector,
-            &profile,
-            read.records()
-                .len()
-                .saturating_add(read.captured().sections.len())
-                .max(1),
-            &facade::PinnedFilter::default(),
+            row_limit,
+            settled.deadline,
         )
         .await?;
         let expected_keys: std::collections::HashSet<_> = read
@@ -149,77 +274,134 @@ async fn run_constellation(
             .filter(|record| semantic_matches(filter, record))
             .map(|record| record.canonical_key.as_str())
             .collect();
-        // Expected rows are the CURRENT source set under this filter: one per
-        // artifact, plus one per section the capture actually holds for those
-        // artifacts. See [`expected_rows_for_capture`] for why that is a
-        // membership count and not a table-version check.
-        let expected_rows = expected_rows_for_capture(read, &expected_keys);
+        let expected_rows = match &outcome {
+            SettledSemanticOutcome::Managed(_) => expected_rows_for_capture(read, &expected_keys)?,
+            SettledSemanticOutcome::LegacyV5 { .. } => expected_keys.len(),
+        };
         let mut scores = std::collections::HashMap::<&str, f64>::new();
         let mut eligible_rows = 0;
-        for hit in &outcome.hits {
-            let key = hit.parent_key.as_deref().unwrap_or(&hit.canonical_key);
-            let record = read
-                .get_record_by_key(key)
-                .ok_or_else(|| anyhow::anyhow!("Search hit {key} has no captured artifact"))?;
-            if !semantic_matches(filter, record) || !hit.similarity.is_finite() {
-                continue;
+        let (index, semantic_scope, available) = match &outcome {
+            SettledSemanticOutcome::Managed(result) => {
+                for hit in &result.hits {
+                    let key = hit.parent_key.as_deref().unwrap_or(&hit.canonical_key);
+                    let record = read
+                        .get_record_by_key(key)
+                        .ok_or_else(|| anyhow::anyhow!("semantic hit has no captured artifact"))?;
+                    if !semantic_matches(filter, record) || !hit.similarity.is_finite() {
+                        continue;
+                    }
+                    eligible_rows += 1;
+                    scores
+                        .entry(key)
+                        .and_modify(|score| *score = score.max(hit.similarity))
+                        .or_insert(hit.similarity);
+                }
+                (
+                    "constellation",
+                    result.semantic_scope,
+                    result.eligible_rows > 0,
+                )
             }
-            eligible_rows += 1;
-            scores
-                .entry(key)
-                .and_modify(|score| *score = score.max(hit.similarity))
-                .or_insert(hit.similarity);
+            SettledSemanticOutcome::LegacyV5 {
+                hits,
+                eligible_rows: total,
+                ..
+            } => {
+                for hit in hits {
+                    let key = hit.record.canonical_key.as_str();
+                    let record = read
+                        .get_record_by_key(key)
+                        .ok_or_else(|| anyhow::anyhow!("semantic hit has no captured artifact"))?;
+                    let similarity = hit.similarity();
+                    if !semantic_matches(filter, record) || !similarity.is_finite() {
+                        continue;
+                    }
+                    eligible_rows += 1;
+                    scores
+                        .entry(key)
+                        .and_modify(|score| *score = score.max(similarity))
+                        .or_insert(similarity);
+                }
+                ("identity-v5", "prefix", *total > 0)
+            }
+        };
+        if !available {
+            return Err(anyhow::Error::new(SemanticUnavailable::NoEligibleRows {
+                eligible_rows: 0,
+                expected_rows,
+            }));
         }
         let mut ranked: Vec<_> = scores.into_iter().collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         ranked.truncate(limit);
-        let mut rows = Vec::with_capacity(ranked.len());
-        for (key, similarity) in ranked {
-            let record = read
-                .get_record_by_key(key)
-                .ok_or_else(|| anyhow::anyhow!("Search hit {key} has no captured artifact"))?;
-            rows.push(serde_json::json!({
-                "id": record.id, "title": record.title, "kind": record.kind,
-                "status": record.status, "similarity": similarity,
-                "score": similarity, "distance": 1.0 - similarity,
-                "canonical_key": record.canonical_key, "document_key": key,
-                "mode": "semantic",
-            }));
-        }
+        let count = ranked.len();
+        let records = ranked.into_iter().map(|(key, similarity)| {
+            read.get_record_by_key(key)
+                .map(|record| (record, key, similarity))
+                .ok_or_else(|| anyhow::anyhow!("Search hit {key} has no captured artifact"))
+        });
         if json {
-            // `semantic_scope` is passed through unchanged — this surface does
-            // not decide it. CONSUMER-VISIBLE VALUE CHANGE: it used to be
-            // derived from "a sections table version is pinned", and reported
-            // `prefix+sections` whenever one was. It is now derived from the
-            // published section MEMBERSHIP, so a generation that pins the
-            // sections table with zero rows — what a `semantic_unavailable`
-            // capture publishes — reports `prefix` instead. The field, its
-            // name and its two possible values are unchanged; only which of the
-            // two a given workspace receives has moved, and it moves toward the
-            // honest answer (no section rows → no section coverage advertised).
-            // `expected_rows` above now counts membership too, so the two
-            // fields cannot disagree.
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "results": rows, "index": "constellation", "mode": "semantic",
-                    "semantic_available": outcome.eligible_rows > 0,
-                    "eligible_rows": eligible_rows, "expected_rows": expected_rows,
-                    "semantic_scope": outcome.semantic_scope, "snapshot_id": read.snapshot_id(),
-                    "persisted": read.is_persisted(),
-                    "source_set_digest": read.source_set_digest(),
-                }))?
-            );
-        } else {
-            for row in &rows {
-                println!(
-                    "{}  {:.3}  {}",
-                    row["id"].as_str().unwrap_or(""),
-                    row["similarity"].as_f64().unwrap_or_default(),
-                    row["title"].as_str().unwrap_or("")
+            let mut rows = Vec::with_capacity(count);
+            for hit in records {
+                let (record, key, similarity) = hit?;
+                rows.push(semantic_json_row(record, key, similarity));
+            }
+            let mut payload = serde_json::json!({
+                "results": rows, "index": index, "mode": "semantic",
+                "semantic_available": available,
+                "eligible_rows": eligible_rows, "expected_rows": expected_rows,
+                "semantic_scope": semantic_scope, "snapshot_id": read.snapshot_id(),
+                "persisted": matches!(&outcome, SettledSemanticOutcome::LegacyV5 { .. }) || read.is_persisted(),
+                "source_set_digest": read.source_set_digest(),
+            });
+            if crate::json_envelope::selected_version()
+                == Some(crate::json_envelope::JsonVersion::V2)
+                && let (
+                    forgeplan_core::constellation::runtime::SemanticSettle::LegacyV5(proof),
+                    SettledSemanticOutcome::LegacyV5 {
+                        artifacts_version,
+                        relations_version,
+                        evidence_version,
+                        ..
+                    },
+                ) = (&settled.proof, &outcome)
+            {
+                let object = payload.as_object_mut().expect("semantic report");
+                object.insert(
+                    "profile_digest".into(),
+                    serde_json::json!(proof.profile_digest()),
+                );
+                object.insert(
+                    "model_snapshot_digest".into(),
+                    serde_json::json!(proof.snapshot_digest()),
+                );
+                object.insert(
+                    "legacy_source_digest".into(),
+                    serde_json::json!(proof.source_digest()),
+                );
+                object.insert(
+                    "pinned_artifacts_version".into(),
+                    serde_json::json!(artifacts_version),
+                );
+                object.insert(
+                    "pinned_relations_version".into(),
+                    serde_json::json!(relations_version),
+                );
+                object.insert(
+                    "pinned_evidence_version".into(),
+                    serde_json::json!(evidence_version),
                 );
             }
-            ui::info(&format!("{} semantic results", rows.len()));
+            crate::json_envelope::emit_result(&payload)?;
+        } else {
+            {
+                let mut out = std::io::stdout().lock();
+                for hit in records {
+                    let (record, _, similarity) = hit?;
+                    write_semantic_row(&mut out, record, similarity)?;
+                }
+            }
+            ui::info(&format!("{count} semantic results"));
             if eligible_rows < expected_rows {
                 ui::info(&format!(
                     "Semantic coverage: {}/{} current input rows are eligible",
@@ -229,6 +411,32 @@ async fn run_constellation(
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "semantic-search")]
+fn semantic_json_row(record: &ArtifactRecord, key: &str, similarity: f64) -> serde_json::Value {
+    serde_json::json!({
+        "id": record.id, "title": record.title, "kind": record.kind,
+        "status": record.status, "similarity": similarity,
+        "score": similarity, "distance": 1.0 - similarity,
+        "canonical_key": record.canonical_key, "document_key": key,
+        "mode": "semantic",
+    })
+}
+
+#[cfg(feature = "semantic-search")]
+fn write_semantic_row(
+    out: &mut impl std::io::Write,
+    record: &ArtifactRecord,
+    similarity: f64,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "{}  {:.3}  {}",
+        record.id,
+        similarity,
+        sanitize_for_hint(&record.title)
+    )
 }
 
 /// How many semantic rows the current source set is expected to hold under the
@@ -247,8 +455,20 @@ async fn run_constellation(
 fn expected_rows_for_capture(
     read: &WorkspaceRead,
     expected_keys: &std::collections::HashSet<&str>,
-) -> usize {
-    expected_rows(read.captured().sections.as_slice(), expected_keys)
+) -> anyhow::Result<usize> {
+    if let Some(basis) = read.rooted_basis() {
+        Ok(
+            forgeplan_core::constellation::facade::rooted_expected_semantic_rows(
+                basis,
+                expected_keys,
+            )?,
+        )
+    } else {
+        let capture = read
+            .captured()
+            .ok_or_else(|| anyhow::anyhow!("semantic capture is unavailable"))?;
+        Ok(expected_rows(capture.sections.as_slice(), expected_keys))
+    }
 }
 
 /// The membership count itself, over the section slice — separated from the
@@ -317,18 +537,9 @@ async fn run_keyword(
     filter: Option<&forgeplan_core::search::filter::ArtifactFilter>,
     limit: usize,
     json: bool,
-    read: Option<&WorkspaceRead>,
-    permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
+    read: &WorkspaceRead,
 ) -> anyhow::Result<()> {
-    let mut hits = match read {
-        Some(read) => read.search_body(query, kind),
-        None => {
-            common::store()
-                .await?
-                .search_body(permit, query, kind)
-                .await?
-        }
-    };
+    let mut hits = read.search_body(query, kind);
     hits.retain(|record| filter.is_none_or(|filter| filter.matches(record)));
     hits.truncate(limit);
 
@@ -341,7 +552,7 @@ async fn run_keyword(
                 "results": [],
                 "_next_action": hints::primary_action(&advisory),
             });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            crate::json_envelope::emit_result(&payload)?;
         } else {
             ui::info(&format!("No results for \"{}\"", query));
             print!("{}", forgeplan_core::hints::format_hints(&advisory));
@@ -372,7 +583,7 @@ async fn run_keyword(
             "results": json_data,
             "_next_action": hints::primary_action(&next_hints),
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
         return Ok(());
     }
 
@@ -422,157 +633,6 @@ async fn run_keyword(
     Ok(())
 }
 
-/// How many artifacts carry no vector, and are therefore invisible to a
-/// semantic query no matter how well it is phrased.
-///
-/// PROB-093: a semantic search over a partially-indexed workspace returns a
-/// smaller world and says nothing about it. That is the failure mode the whole
-/// problem is about — not an error, a plausible answer with the relevant
-/// artifact quietly missing. Reporting the count turns "no match" into "no
-/// match among the N I could see".
-///
-/// Cost is one read of the record list; no inference. Failure here must never
-/// fail the search — an unavailable count is a missing warning, not a missing
-/// result — so this returns 0 rather than propagating.
-#[cfg(feature = "semantic-search")]
-async fn unindexed_count(
-    store: &forgeplan_core::db::store::LanceStore,
-    permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
-) -> usize {
-    match store.list_records(permit, None).await {
-        Ok(records) => records.iter().filter(|r| r.embedding.is_none()).count(),
-        Err(_) => 0,
-    }
-}
-
-/// Emit the "N artifacts are not indexed" warning, when there are any.
-#[cfg(feature = "semantic-search")]
-fn warn_unindexed(n: usize) {
-    if n == 0 {
-        return;
-    }
-    ui::info(&format!(
-        "{n} artifact(s) have no embedding and cannot appear in semantic results. \
-         Run `forgeplan embed` — it now only encodes what changed."
-    ));
-}
-
-/// Semantic-only search (vector similarity).
-async fn run_semantic_only(
-    query: &str,
-    filter: Option<&forgeplan_core::search::filter::ArtifactFilter>,
-    limit: usize,
-    json: bool,
-    permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
-) -> anyhow::Result<()> {
-    #[cfg(feature = "semantic-search")]
-    {
-        let store = common::store().await?;
-
-        let count = store.list_records(permit, None).await?.len();
-        let all_hits = store.vector_search(permit, query, count.max(1)).await?;
-        let mut hits: Vec<_> = all_hits
-            .into_iter()
-            .filter(|hit| semantic_matches(filter, &hit.record))
-            .collect();
-        hits.sort_by(|a, b| {
-            b.similarity()
-                .total_cmp(&a.similarity())
-                .then_with(|| a.record.canonical_key.cmp(&b.record.canonical_key))
-        });
-        hits.truncate(limit);
-
-        // PROB-093: how much of the workspace this query could not reach.
-        let unindexed = unindexed_count(&store, permit).await;
-
-        if hits.is_empty() {
-            // PRD-071: surface a primary fix-action.
-            let next_hints: Vec<Hint> = vec![
-                Hint::warning(format!("No semantic results for \"{}\"", query))
-                    .with_action("forgeplan embed".to_string()),
-            ];
-            if json {
-                let payload = serde_json::json!({
-                    "results": [],
-                    "unindexed_artifacts": unindexed,
-                    "_next_action": hints::primary_action(&next_hints),
-                });
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-            } else {
-                ui::info(&format!("No semantic results for \"{}\"", query));
-                warn_unindexed(unindexed);
-                print!("{}", hints::render_next_action_line(&next_hints));
-            }
-            return Ok(());
-        }
-
-        let top_id = hits[0].record.id.clone();
-        let next_hints: Vec<Hint> = vec![
-            Hint::info("Top semantic result").with_action(format!("forgeplan get {}", top_id)),
-        ];
-
-        if json {
-            let json_data: Vec<_> = hits
-                .iter()
-                .map(|h| {
-                    serde_json::json!({
-                        "id": h.record.id,
-                        "canonical_key": h.record.canonical_key,
-                        "kind": h.record.kind,
-                        "status": h.record.status,
-                        "title": h.record.title,
-                        "similarity": (h.similarity() * 100.0).round() / 100.0,
-                        "distance": (h.distance * 1000.0).round() / 1000.0,
-                        "mode": "semantic",
-                    })
-                })
-                .collect();
-            let payload = serde_json::json!({
-                "results": json_data,
-                "unindexed_artifacts": unindexed,
-                "_next_action": hints::primary_action(&next_hints),
-            });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
-            return Ok(());
-        }
-
-        println!(
-            "Found {} artifact(s) semantically similar to \"{}\":\n",
-            hits.len(),
-            query
-        );
-        for h in &hits {
-            // SEC-H1: sanitize attacker-controllable title before TTY emission.
-            println!(
-                "  {:.2}  {} [{}] \"{}\"",
-                h.similarity(),
-                h.record.id,
-                h.record.kind,
-                sanitize_for_hint(&h.record.title)
-            );
-        }
-
-        // Deliberately printed AFTER a non-empty result list, where it matters
-        // most: results on screen read as the whole answer. "Found 10" plus a
-        // silent hole is more misleading than "found nothing".
-        println!();
-        warn_unindexed(unindexed);
-
-        print!("{}", hints::render_next_action_line(&next_hints));
-
-        Ok(())
-    }
-    #[cfg(not(feature = "semantic-search"))]
-    {
-        let _ = (query, filter, limit, json, permit);
-        anyhow::bail!(
-            "Semantic search requires a binary built with the `semantic-search` feature.\n\
-             Fix: cargo install --git https://github.com/ForgePlan/forgeplan --features semantic-search\n\
-             For automatic fallback, use smart search (default) without --semantic."
-        );
-    }
-}
-
 /// Smart search: keyword + semantic + graph boosters.
 /// Graceful degradation: if embeddings unavailable, uses keyword only + hint.
 async fn run_smart(
@@ -581,29 +641,15 @@ async fn run_smart(
     no_expand: bool,
     limit: usize,
     json: bool,
-    read: Option<&WorkspaceRead>,
-    permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit,
+    read: &WorkspaceRead,
+    #[cfg(feature = "semantic-search")] semantic: Option<(
+        &SettledSearch,
+        &forgeplan_core::workspace::lock::WorkspaceReadAdmission,
+    )>,
 ) -> anyhow::Result<()> {
-    use forgeplan_core::graph::knowledge::KnowledgeGraph;
     use forgeplan_core::search::smart;
 
-    let store = if read.is_none() {
-        Some(common::store().await?)
-    } else {
-        None
-    };
-    let legacy_records;
-    let records = match read {
-        Some(read) => read.records(),
-        None => {
-            legacy_records = store
-                .as_ref()
-                .expect("legacy source was opened")
-                .list_records(permit, None)
-                .await?;
-            &legacy_records
-        }
-    };
+    let records = read.records();
     if records.is_empty() {
         // PRD-071: empty workspace — primary action is to create something.
         let next_hints: Vec<Hint> = vec![
@@ -615,7 +661,7 @@ async fn run_smart(
                 "results": [],
                 "_next_action": hints::primary_action(&next_hints),
             });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            crate::json_envelope::emit_result(&payload)?;
         } else {
             ui::info("No artifacts found.");
             let advisory = forgeplan_core::hints::search_hints(query, 0);
@@ -625,33 +671,38 @@ async fn run_smart(
         return Ok(());
     }
 
-    // Try to get semantic scores (graceful degradation)
-    let (semantic_scores, has_embeddings) = match read {
-        Some(read) => {
-            forgeplan_core::search::semantic::workspace_semantic_scores(read, permit, query).await?
-        }
-        None => {
-            forgeplan_core::search::semantic::semantic_scores_with_limit(
-                store.as_ref().expect("legacy source was opened"),
-                permit,
-                query,
-                records.len(),
-            )
-            .await?
-        }
+    #[cfg(feature = "semantic-search")]
+    let (semantic_scores, has_embeddings) = if let Some((settled, permit)) = semantic {
+        forgeplan_core::search::semantic::workspace_semantic_scores_settled(
+            read,
+            permit,
+            &settled.authorization,
+            &settled.proof,
+            query,
+            read.records()
+                .len()
+                .saturating_add(
+                    read.rooted_basis()
+                        .and_then(|basis| basis.manifest())
+                        .map_or(0, |manifest| manifest.section_bindings.len()),
+                )
+                .max(1),
+            settled.deadline,
+        )
+        .await?
+    } else {
+        (None, false)
     };
+    #[cfg(not(feature = "semantic-search"))]
+    let (semantic_scores, has_embeddings) = (None, false);
 
     // Build knowledge graph for centrality booster + neighbor expansion.
     // --no-expand disables expansion (graph passed as None) AND drops the
     // centrality booster — acceptable trade-off for "strict matches only".
     let graph = if no_expand {
         None
-    } else if let Some(read) = read {
-        Some(read.knowledge_graph())
     } else {
-        KnowledgeGraph::from_store(store.as_ref().expect("legacy source was opened"), permit)
-            .await
-            .ok()
+        Some(read.knowledge_graph())
     };
 
     let results = smart::smart_search(
@@ -670,7 +721,7 @@ async fn run_smart(
                 "results": [],
                 "_next_action": hints::primary_action(&advisory),
             });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            crate::json_envelope::emit_result(&payload)?;
         } else {
             ui::info(&format!("No results for \"{}\"", query));
             print!("{}", forgeplan_core::hints::format_hints(&advisory));
@@ -716,7 +767,7 @@ async fn run_smart(
             "semantic_available": has_embeddings,
             "_next_action": hints::primary_action(&next_hints),
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        crate::json_envelope::emit_result(&payload)?;
     } else {
         println!(
             "Found {} result(s) for \"{}\" (smart search):\n",
@@ -769,7 +820,41 @@ mod tests {
 
     use forgeplan_core::constellation::capture::CapturedSection;
     use std::collections::HashSet;
-    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn semantic_rows_sanitize_only_terminal_titles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace =
+            forgeplan_core::workspace::init_workspace(tmp.path(), "Semantic title fixture")
+                .unwrap();
+        let title = "Safe \u{200B}to\u{202E} read\nnow";
+        std::fs::write(
+            workspace.join("prds/prd-title-safety.md"),
+            format!(
+                "---\nid: PRD-001\nslug: prd-title-safety\nkind: prd\nstatus: draft\n\
+                 title: {}\n---\n\nBody.\n",
+                serde_json::to_string(title).unwrap(),
+            ),
+        )
+        .unwrap();
+        let read = crate::commands::common::workspace_read(&workspace)
+            .await
+            .unwrap();
+        let key = "prd-title-safety";
+        let record = read.get_record_by_key(key).unwrap();
+
+        let mut output = Vec::new();
+        super::write_semantic_row(&mut output, record, 0.75).unwrap();
+        assert_eq!(output, b"PRD-001  0.750  Safe to readnow\n");
+        assert_eq!(
+            super::semantic_json_row(record, key, 0.75),
+            serde_json::json!({
+                "id": "PRD-001", "title": title, "kind": "prd", "status": "draft",
+                "similarity": 0.75, "score": 0.75, "distance": 0.25,
+                "canonical_key": key, "document_key": key, "mode": "semantic",
+            }),
+        );
+    }
 
     fn section(parent: &str, ordinal: u32) -> CapturedSection {
         let start = ordinal as usize * 10;
@@ -781,7 +866,8 @@ mod tests {
             byte_end: start + 10,
             heading: None,
             level: None,
-            content: Arc::from("body"),
+            content: forgeplan_core::constellation::capture::CapturedText::try_copy_from("body")
+                .unwrap(),
             input_digest: String::new(),
             parent_input_digest: String::new(),
         }

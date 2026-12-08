@@ -1,0 +1,6 @@
+Source: https://github.com/pasqal-io/starlight-client-mermaid
+Commit: 1264f7399ba7d9f930d922fb9496fab14e799254
+Directory: packages/starlight-client-mermaid
+License: Apache-2.0 (see LICENSE)
+Local changes: omit upstream devDependencies (which pull Astro 5 into a local npm link), mark the package private, display renderer errors as text, and serialize page/theme redraws.
+Remove the local copy after a compatible upstream package is published and verified.

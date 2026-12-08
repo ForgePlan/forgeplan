@@ -43,7 +43,7 @@ pub async fn run(
 ) -> Result<()> {
     let format = parse_output(output)?;
 
-    let (ws, source, _read_guard) = common::open_read_source().await?;
+    let (ws, source, _read_guard) = common::open_read_source(&[]).await?;
 
     // `find_workspace` returns the `.forgeplan/` directory; git commands run
     // against the parent (the actual repo root).
@@ -51,18 +51,8 @@ pub async fn run(
         .parent()
         .ok_or_else(|| anyhow::anyhow!("workspace has no parent — bad .forgeplan/ path"))?;
 
-    // The git walk is identical on both layouts; only the artifact lookup the
-    // classifier performs differs. On a migrated workspace the old code opened
-    // a `LanceStore` directly — the one read path that still resurrected the
-    // retired table instead of going through the shared open.
-    let notes = match &source {
-        common::ReadSource::Legacy(store) => {
-            release_notes::generate(store, &_read_guard, repo_root, since, until, draft).await?
-        }
-        common::ReadSource::Captured(read) => {
-            release_notes::generate_captured(read, repo_root, since, until, draft).await?
-        }
-    };
+    let common::ReadSource::Captured(read) = &source;
+    let notes = release_notes::generate_captured(read, repo_root, since, until, draft).await?;
 
     match format {
         OutputFormat::Markdown => print!("{}", release_notes::format_markdown(&notes)),
