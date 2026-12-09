@@ -764,6 +764,21 @@ fn has_managed_index_state(index_root: &Path) -> Result<bool, ConstellationError
     }
     has_generation_manifest(index_root)
 }
+
+/// Check managed metadata before a repair creates its journal. The caller
+/// already holds the workspace lock; this never acquires the index owner.
+pub(crate) fn preflight_repair_index(workspace: &Path) -> Result<(), ConstellationError> {
+    if !has_managed_index_state(&workspace.join("lance"))? {
+        return Ok(());
+    }
+    let mut budget =
+        CaptureBudget::until(std::time::Instant::now() + CaptureLimits::default().budget);
+    let root = super::source_root::OpenedSourceRoot::open_registered(workspace, &mut budget)?;
+    let storage = storage::RootedIndexStorage::open_existing(&root, workspace)?;
+    storage.repair_managed_state(workspace)?;
+    Ok(())
+}
+
 type EdgeIdentity = (String, String, String, String, u64, u64);
 
 fn exact_edge_set(
@@ -3812,22 +3827,8 @@ pub async fn repair_uses_managed_index(
     let admission = begin_rooted_repair(&publisher, transaction_id, deadline).await?;
     let guard = rooted_workspace_guard(&publisher, Some(&admission), deadline).await?;
     match publisher.marker()? {
-        IndexProtocolState::Active(marker) | IndexProtocolState::Initializing(marker) => {
-            marker.check_identity(&path_bound_checkout_id(
-                &publisher.workspace().join("lance"),
-            ))?;
-            let (descriptor, _) = publisher.current()?.ok_or_else(|| {
-                ConstellationError::IndexGenerationUnavailable {
-                    detail: "managed repair routing requires an existing valid CURRENT".into(),
-                }
-            })?;
-            if marker.checkout_id != descriptor.checkout_id
-                || marker.index_epoch != descriptor.index_epoch
-            {
-                return Err(ConstellationError::IndexIdentityMismatch {
-                    detail: "repair marker and published manifest identities differ".into(),
-                });
-            }
+        IndexProtocolState::Active(_) | IndexProtocolState::Initializing(_) => {
+            publisher.repair_managed_state()?;
             return Ok(true);
         }
         IndexProtocolState::Uninitialized => {}
@@ -3912,18 +3913,19 @@ pub async fn reconcile_identity_repair(
                     detail: error.to_string(),
                 },
             )?;
-            let (descriptor, baseline) = publisher.current()?.ok_or_else(|| {
-                ConstellationError::IndexGenerationUnavailable {
-                    detail: "explicit managed repair requires an existing valid CURRENT".into(),
-                }
-            })?;
-            super::publisher::bootstrap_or_recover_rooted(
+            super::publisher::bootstrap_repair_rooted(
                 &publisher,
                 &guard,
+                &admission,
                 CaptureLimits::default(),
                 deadline,
             )
             .await?;
+            let (descriptor, baseline) = publisher.current()?.ok_or_else(|| {
+                ConstellationError::IndexGenerationUnavailable {
+                    detail: "explicit managed repair requires a valid CURRENT".into(),
+                }
+            })?;
             let marker = active_rooted_marker(&publisher, &descriptor)?;
             // Only rollback needs to inspect the pre-maintenance corpus. If it
             // has no diagnostic inventory, carry its charges through reconcile.
@@ -4424,6 +4426,31 @@ async fn reconcile_rollback_diagnostic(
         });
     }
     let marker = active_rooted_marker(publisher, descriptor)?;
+    if published.source_set_digest == captured.source_set_digest
+        && published.config_digest == captured.config_digest
+        && published.conflict_inventory == conflicts
+        && published.semantic_blocked_paths == captured.enumerated_paths
+    {
+        let guard = rooted_workspace_guard(publisher, Some(repair), deadline).await?;
+        return finish_installed_rollback_diagnostic(
+            RollbackDiagnosticRequest {
+                transaction_id,
+                deadline,
+                publisher,
+                repair,
+                descriptor,
+                published,
+                captured,
+                conflicts,
+            },
+            &guard,
+            &marker,
+            budget,
+            capture_paused_at,
+            true,
+        )
+        .await;
+    }
     let baseline = published_baseline(descriptor, published)?;
     let guard = rooted_workspace_guard(publisher, Some(repair), deadline).await?;
     let tables = publisher.open_tables(&guard, &marker).await?;
@@ -4581,26 +4608,76 @@ async fn reconcile_rollback_diagnostic(
         });
     }
     let installed = publisher.publish(&guard, &next, None)?;
+    let next = Arc::new(next);
+    finish_installed_rollback_diagnostic(
+        RollbackDiagnosticRequest {
+            transaction_id,
+            deadline,
+            publisher,
+            repair,
+            descriptor: &installed,
+            published: &next,
+            captured,
+            conflicts,
+        },
+        &guard,
+        &marker,
+        budget,
+        capture_paused_at,
+        false,
+    )
+    .await
+}
+
+async fn finish_installed_rollback_diagnostic(
+    request: RollbackDiagnosticRequest<'_, '_>,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    marker: &super::manifest::ProtocolMarker,
+    budget: &mut CaptureBudget,
+    capture_paused_at: std::time::Instant,
+    reack_current: bool,
+) -> Result<RepairReconcileOutcome, ConstellationError> {
+    let RollbackDiagnosticRequest {
+        transaction_id,
+        deadline,
+        publisher,
+        repair,
+        descriptor,
+        published: manifest,
+        captured,
+        conflicts,
+    } = request;
     let confirmed =
         publisher
             .current()?
             .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
                 detail: "diagnostic publication lost CURRENT".into(),
             })?;
-    if confirmed.1 != next || confirmed.0 != installed {
+    if &confirmed.0 != descriptor || &confirmed.1 != manifest.as_ref() {
         return Err(ConstellationError::IndexGenerationUnavailable {
-            detail: "diagnostic publication did not retain its exact manifest".to_string(),
+            detail: "diagnostic publication did not retain its exact manifest".into(),
         });
     }
-    let pins = open_rooted_pins(publisher, &guard, &marker, versions, deadline).await?;
-    verify_rooted_staging(publisher, &guard, &marker, versions, captured, deadline).await?;
+    let status = crate::workspace::lock::rooted_repair_status(repair, guard).map_err(|error| {
+        ConstellationError::Io {
+            detail: error.to_string(),
+        }
+    })?;
+    if status != crate::artifact::identity_repair::JournalStatus::RolledBackIndexPending {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "diagnostic completion requires rollback/index_pending".into(),
+        });
+    }
+    let versions = manifest.table_versions;
+    let pins = open_rooted_pins(publisher, guard, marker, versions, deadline).await?;
+    verify_rooted_staging(publisher, guard, marker, versions, captured, deadline).await?;
     verify_diagnostic_tables(&pins).await?;
     budget.resume_after_non_capture(capture_paused_at, deadline);
     let final_capture = capture_rooted_for_index(
         publisher,
-        &guard,
-        &marker,
-        Some(Arc::clone(published)),
+        guard,
+        marker,
+        Some(Arc::new(confirmed.1)),
         CaptureLimits::default(),
         budget,
     )
@@ -4611,15 +4688,25 @@ async fn reconcile_rollback_diagnostic(
         || final_capture.diagnostic_inventory().as_ref() != Some(&conflicts)
     {
         return Err(ConstellationError::SourceUnavailable {
-            detail: "rollback corpus changed during diagnostic proof".to_string(),
+            detail: "rollback corpus changed during diagnostic proof".into(),
         });
     }
     if std::time::Instant::now() >= deadline {
         return Err(ConstellationError::IndexBusy {
-            detail: "rollback diagnostic deadline expired before journal completion".to_string(),
+            detail: "rollback diagnostic deadline expired before journal completion".into(),
         });
     }
-    crate::workspace::lock::finish_rooted_repair_index_admission(repair, &guard).map_err(
+    if reack_current {
+        let index = guard.index_dir().map_err(|error| ConstellationError::Io {
+            detail: format!("cannot access rooted index for CURRENT acknowledgement: {error}"),
+        })?;
+        index
+            .sync()
+            .map_err(|error| ConstellationError::PublicationUncertain {
+                detail: format!("rooted CURRENT is visible but its directory sync failed: {error}"),
+            })?;
+    }
+    crate::workspace::lock::finish_rooted_repair_index_admission(repair, guard).map_err(
         |error| ConstellationError::Io {
             detail: format!("cannot finish rollback journal: {error}"),
         },
@@ -4628,9 +4715,9 @@ async fn reconcile_rollback_diagnostic(
         proof: RepairIndexProof {
             transaction_id: transaction_id.to_string(),
             journal_digest: repair.journal_digest().to_string(),
-            generation_id,
-            source_set_digest: next.source_set_digest,
-            config_digest: next.config_digest,
+            generation_id: manifest.generation_id.clone(),
+            source_set_digest: manifest.source_set_digest.clone(),
+            config_digest: manifest.config_digest.clone(),
             table_versions: versions,
         },
         conflicts,
