@@ -614,6 +614,60 @@ impl RootedIndexStorage {
         })
     }
 
+    pub(crate) fn verified_current(
+        &self,
+    ) -> Result<Option<(CurrentDescriptor, GenerationManifest)>, ConstellationError> {
+        let Some(descriptor) = self.read_current()? else {
+            return Ok(None);
+        };
+        let manifest = self.read_manifest(&descriptor)?;
+        manifest.validate_for_publication()?;
+        let expected = descriptor_for(
+            &manifest,
+            descriptor.owner_epoch,
+            &descriptor.manifest_sha256,
+            descriptor.profile_id.as_deref(),
+        );
+        if descriptor != expected {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "rooted CURRENT disagrees with its manifest".into(),
+            });
+        }
+        Ok(Some((descriptor, manifest)))
+    }
+
+    pub(crate) fn repair_managed_state(
+        &self,
+        workspace: &Path,
+    ) -> Result<bool, ConstellationError> {
+        let state = self.read_marker()?;
+        let current = self.verified_current()?;
+        let Some(marker) = state.marker() else {
+            return Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "managed index has no valid protocol marker".into(),
+            });
+        };
+        marker.check_identity(&super::owner::IndexIdentity::path_bound_checkout_id(
+            &super::owner::IndexLocation::new(&workspace.join("lance")),
+        ))?;
+        match current {
+            Some((descriptor, _)) => {
+                if marker.checkout_id != descriptor.checkout_id
+                    || marker.index_epoch != descriptor.index_epoch
+                {
+                    return Err(ConstellationError::IndexIdentityMismatch {
+                        detail: "repair marker and published manifest identities differ".into(),
+                    });
+                }
+                Ok(true)
+            }
+            None if marker.state == BootstrapState::Initializing => Ok(false),
+            None => Err(ConstellationError::IndexGenerationUnavailable {
+                detail: "managed repair requires CURRENT unless bootstrap is initializing".into(),
+            }),
+        }
+    }
+
     pub(crate) fn read_marker(&self) -> Result<IndexProtocolState, ConstellationError> {
         let Some(directory) = self
             .index

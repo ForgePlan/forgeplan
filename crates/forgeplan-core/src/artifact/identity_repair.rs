@@ -4542,6 +4542,7 @@ fn apply_repair_plan_locked(
     if operations.is_empty() {
         bail!("the repair plan touches no document — there is nothing to repair");
     }
+    crate::constellation::facade::preflight_repair_index(&workspace)?;
 
     // The journal is durable before the first mutation.
     let transaction_id = new_transaction_id();
