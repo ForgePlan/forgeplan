@@ -303,10 +303,12 @@ pub const ROOT_BINDING_CHANGED_CLASS: &str = "root_binding_changed";
 /// Whether a strict read's error detail is the stored-binding refusal.
 ///
 /// The detail is the `federation::source_unavailable` spelling —
-/// `required source <path> is unavailable: <reason>` — so the check keys on
-/// the reason text, which that module owns and this work does not edit.
+/// `required source <path> is unavailable: <reason>` — so the check keys
+/// on the reason at the exact suffix [`root_binding_rebind_hint`] strips.
+/// Anchoring at the end matters: a registered path whose *name* embeds the
+/// frozen reason text must not classify any failure as this one.
 pub fn root_binding_changed(detail: &str) -> bool {
-    detail.contains(ROOT_BINDING_MISMATCH_REASON)
+    detail.ends_with(&format!(" is unavailable: {ROOT_BINDING_MISMATCH_REASON}"))
 }
 
 /// The PRD-071 `Fix:` line for that refusal, naming the registered source.
@@ -951,6 +953,26 @@ mod tests {
             root_binding_rebind_hint("required source /x is unavailable: something else broke")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn hostile_path_embedding_the_reason_text_is_not_classified() {
+        // A registered path whose *name* contains the frozen reason text:
+        // `contains`-style matching would label any failure from this source
+        // `root_binding_changed` and offer a rebind for an unrelated fault.
+        let hostile = format!(
+            "required source /tmp/registered source root changed; explicitly rebind it/x \
+             is unavailable: disk on fire"
+        );
+        assert!(!root_binding_changed(&hostile), "{hostile}");
+        assert!(root_binding_rebind_hint(&hostile).is_none(), "{hostile}");
+        // The classification anchors where the hint strips: a genuine
+        // mismatch still classifies even when the path embeds the text.
+        let genuine = format!(
+            "required source /tmp/registered source root changed; explicitly rebind it/x \
+             is unavailable: {ROOT_BINDING_MISMATCH_REASON}"
+        );
+        assert!(root_binding_changed(&genuine), "{genuine}");
     }
 
     #[test]

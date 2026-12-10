@@ -257,6 +257,85 @@ fn check_budget(budget: &mut CaptureBudget) -> Result<(), ConstellationError> {
     budget.snapshot_source().check_read_admission()
 }
 
+/// The treatment of one extended-ACL text line for user-state trust.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum AclClass {
+    /// No new writer is granted: a `deny` entry, the `!#acl` header, an
+    /// empty line, or an `allow` entry for the file's owner matched by
+    /// directory-services UUID.
+    Accept,
+    /// The entry would grant a principal we cannot prove harmless, or its
+    /// shape is unprovable; the string names the entry for the refusal.
+    Refuse(String),
+}
+
+/// Parse the UUID text form Darwin prints as an ACL qualifier
+/// (`5E76EF2D-D45F-41F6-9002-AB841D4400F9`), returning its raw bytes.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_acl_uuid(text: &str) -> Option<[u8; 16]> {
+    let hex: String = text.chars().filter(|&c| c != '-').collect();
+    if hex.len() != 32 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut uuid = [0u8; 16];
+    for (index, pair) in hex.as_bytes().chunks(2).enumerate() {
+        uuid[index] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(uuid)
+}
+
+/// Classify one line of `acl_to_text` output for a held user-state file.
+///
+/// `owner_uuid` is the directory-services UUID of the file's owner
+/// (`mbr_uid_to_uuid(geteuid())`), or `None` when the membership database
+/// cannot resolve it — then no `allow` entry can be proven harmless and
+/// everything fails closed. Owner matching is by UUID because Darwin keys
+/// ACL principals by UUID: a rendered uid can be shared by a foreign
+/// directory-services record, which must never pass as "the owner".
+///
+/// Pure string logic so the fail-closed branches are unit-testable on
+/// every platform; the Darwin caller is macOS-only.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn classify_acl_entry(line: &str, owner_uuid: Option<&[u8; 16]>) -> AclClass {
+    if line.is_empty() || line.starts_with("!#acl") {
+        return AclClass::Accept;
+    }
+    // `tag:uuid:name:id:allow|deny:perms` — anything else is not a shape
+    // we can prove safe.
+    let fields: Vec<&str> = line.split(':').collect();
+    if fields.len() < 6 {
+        return AclClass::Refuse(line.to_string());
+    }
+    let rendered = {
+        let who = if fields[2].is_empty() {
+            fields[3]
+        } else {
+            fields[2]
+        };
+        format!(
+            "{}:{} {} {}",
+            fields[0],
+            who,
+            fields[4],
+            fields[5..].join(":")
+        )
+    };
+    match fields[4] {
+        "deny" => AclClass::Accept,
+        "allow" => {
+            let owner = fields[0] == "user"
+                && owner_uuid.is_some_and(|owner| parse_acl_uuid(fields[1]) == Some(*owner));
+            if owner {
+                AclClass::Accept
+            } else {
+                AclClass::Refuse(rendered)
+            }
+        }
+        _ => AclClass::Refuse(line.to_string()),
+    }
+}
+
 fn persistent_identity(
     identity: &PhysicalIdentity,
     created: std::io::Result<std::time::SystemTime>,
@@ -504,6 +583,18 @@ mod platform {
     pub(crate) fn opened_file_identity(file: &File) -> io::Result<PhysicalIdentity> {
         PhysicalIdentity::of(file)
     }
+    /// The directory-services UUID of the file's owner, or `None` when the
+    /// membership database cannot resolve it — `classify_acl_entry` then
+    /// refuses every `allow` entry, because owner-allow cannot be proven.
+    fn owner_uuid() -> Option<[u8; 16]> {
+        unsafe extern "C" {
+            // libSystem <membership.h>: kern_return_t, uuid_t = u8[16].
+            fn mbr_uid_to_uuid(uid: libc::uid_t, uuid: *mut u8) -> libc::c_int;
+        }
+        let mut uuid = [0u8; 16];
+        let status = unsafe { mbr_uid_to_uuid(libc::geteuid(), uuid.as_mut_ptr()) };
+        (status == 0).then_some(uuid)
+    }
     /// Refuse an extended ACL that could grant a *new* writer access.
     ///
     /// `deny` entries only restrict: a default macOS home carries
@@ -554,50 +645,22 @@ mod platform {
         }
         // Text form: `!#acl 1` header, then `tag:uuid:name:id:allow|deny:perms`
         // per entry (observed on APFS: `group:…:everyone:12:deny:delete`).
+        // Owner matching runs on the directory-services UUID resolved once
+        // here; when it cannot be resolved, no `allow` entry is provable.
+        let owner = owner_uuid();
         let mut refused: Option<String> = None;
         for line in bytes.split(|&byte| byte == b'\n') {
-            if line.is_empty() || line.starts_with(b"!#acl") {
-                continue;
-            }
-            let entry = match std::str::from_utf8(line) {
-                Ok(entry) => entry,
+            let line = match std::str::from_utf8(line) {
+                Ok(line) => line,
                 Err(_) => {
                     refused = Some("<unparseable ACL entry>".to_string());
                     break;
                 }
             };
-            let fields: Vec<&str> = entry.split(':').collect();
-            if fields.len() < 6 {
-                refused = Some(entry.to_string());
+            if let super::AclClass::Refuse(entry) = super::classify_acl_entry(line, owner.as_ref())
+            {
+                refused = Some(entry);
                 break;
-            }
-            match fields[4] {
-                "deny" => continue,
-                "allow" => {
-                    let owner = fields[0] == "user"
-                        && fields[3].parse::<libc::uid_t>().ok()
-                            == Some(unsafe { libc::geteuid() });
-                    if owner {
-                        continue;
-                    }
-                    let who = if fields[2].is_empty() {
-                        fields[3]
-                    } else {
-                        fields[2]
-                    };
-                    refused = Some(format!(
-                        "{}:{} {} {}",
-                        fields[0],
-                        who,
-                        fields[4],
-                        fields[5..].join(":")
-                    ));
-                    break;
-                }
-                _ => {
-                    refused = Some(entry.to_string());
-                    break;
-                }
             }
         }
         match refused {
@@ -3711,6 +3774,7 @@ mod tests {
         let deny = base.join("deny");
         std::fs::create_dir(&deny).unwrap();
         if !apply(&deny, "group:everyone deny delete") {
+            eprintln!("skipping: chmod +a unsupported");
             return; // filesystem without extended-ACL support: nothing to prove
         }
         bind(&deny).expect("a deny-only ACL is restrictive, not untrusted user state");
@@ -3722,6 +3786,7 @@ mod tests {
             .trim()
             .to_string();
         if !apply(&owner, &format!("user:{who} allow read")) {
+            eprintln!("skipping: chmod +a unsupported");
             return;
         }
         bind(&owner).expect("an allow entry for the owner grants nothing the owner lacks");
@@ -3729,6 +3794,7 @@ mod tests {
         let allow = base.join("allow");
         std::fs::create_dir(&allow).unwrap();
         if !apply(&allow, "group:staff allow read") {
+            eprintln!("skipping: chmod +a unsupported");
             return;
         }
         let error = bind(&allow)
@@ -3736,6 +3802,94 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("extended ACL on user state"), "{message}");
         assert!(message.contains("group:staff allow read"), "{message}");
+    }
+
+    /// `classify_acl_entry` is pure string logic, so every platform's CI
+    /// exercises the fail-closed branches the macOS-only Darwin caller
+    /// depends on — including the shapes that previously had no tests.
+    #[test]
+    fn acl_entry_classification_fails_closed_and_accepts_only_owner_allow_by_uuid() {
+        let owner_hex = "5E76EF2D-D45F-41F6-9002-AB841D4400F9";
+        let owner = parse_acl_uuid(owner_hex).unwrap();
+        let foreign_hex = "ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C";
+        let classify = |line: &str, owner: Option<&[u8; 16]>| classify_acl_entry(line, owner);
+
+        // The header and empty lines are not entries.
+        assert_eq!(classify("", Some(&owner)), AclClass::Accept);
+        assert_eq!(classify("!#acl 1", Some(&owner)), AclClass::Accept);
+        // A line too short to be an entry shape fails closed, naming itself.
+        assert_eq!(
+            classify("user:only:three", Some(&owner)),
+            AclClass::Refuse("user:only:three".into())
+        );
+        // The type must be exactly `deny` or `allow` — wrong case refuses.
+        let wrong_case = format!("user:{owner_hex}:alice:501:Allow:read");
+        assert_eq!(
+            classify(&wrong_case, Some(&owner)),
+            AclClass::Refuse(wrong_case)
+        );
+        // An unknown type tag refuses, naming the entry.
+        let unknown = format!("group:{foreign_hex}:staff:20:grant:read");
+        assert_eq!(classify(&unknown, Some(&owner)), AclClass::Refuse(unknown));
+        // Owner-allow with an unparseable UUID and an empty name refuses,
+        // rendered with the numeric id it does carry.
+        assert_eq!(
+            classify("user:not-a-uuid::501:allow:read", Some(&owner)),
+            AclClass::Refuse("user:501 allow read".into())
+        );
+        // Embedded colons beyond the perms field do not break the shape:
+        // deny stays accepted, owner-allow stays accepted.
+        assert_eq!(
+            classify(
+                &format!("group:{foreign_hex}:everyone:12:deny:delete:extra"),
+                Some(&owner)
+            ),
+            AclClass::Accept
+        );
+        assert_eq!(
+            classify(
+                &format!("user:{owner_hex}:alice:501:allow:read:write"),
+                Some(&owner)
+            ),
+            AclClass::Accept
+        );
+        // Deny entries restrict: always accepted.
+        assert_eq!(
+            classify(
+                &format!("group:{foreign_hex}:everyone:12:deny:delete"),
+                Some(&owner)
+            ),
+            AclClass::Accept
+        );
+        // Allow for another principal refuses and names the entry — the
+        // rendered uid is never the comparison, the UUID is.
+        assert_eq!(
+            classify(
+                &format!("group:{foreign_hex}:staff:20:allow:read"),
+                Some(&owner)
+            ),
+            AclClass::Refuse("group:staff allow read".into())
+        );
+        assert_eq!(
+            classify(
+                &format!("user:{foreign_hex}:bob:502:allow:read"),
+                Some(&owner)
+            ),
+            AclClass::Refuse("user:bob allow read".into())
+        );
+        // Allow for the owner, matched by directory-services UUID, accepts.
+        assert_eq!(
+            classify(
+                &format!("user:{owner_hex}:alice:501:allow:read"),
+                Some(&owner)
+            ),
+            AclClass::Accept
+        );
+        // The same line when the owner's UUID cannot be resolved: refused.
+        assert_eq!(
+            classify(&format!("user:{owner_hex}:alice:501:allow:read"), None),
+            AclClass::Refuse("user:alice allow read".into())
+        );
     }
     #[test]
     fn staged_table_directory_moves_to_live_without_overwriting_backup() {

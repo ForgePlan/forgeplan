@@ -2204,7 +2204,7 @@ fn walk_legacy_source_set(
         {
             return Err(ConstellationError::SourceUnavailable {
                 detail: format!(
-                    "source directory changed during capture: {}",
+                    "source directory changed during capture, or the entry is on a different volume than its root: {}",
                     parent.display()
                 ),
             });
