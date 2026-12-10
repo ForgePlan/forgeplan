@@ -18,13 +18,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use forgeplan_core::constellation::ConstellationError;
 use forgeplan_core::constellation::context_pack;
 use forgeplan_core::constellation::federation::{self, QueryMode};
 use forgeplan_core::constellation::graph::{self, GraphBounds};
 use forgeplan_core::constellation::impact::{self, ImpactBounds};
 use forgeplan_core::constellation::registry;
 use forgeplan_core::constellation::snapshot::{self, ConstellationSnapshot};
+use forgeplan_core::constellation::{ConstellationError, DiagnosticCode};
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, ProtocolVersion};
@@ -144,7 +144,13 @@ impl ScopeHandle {
             else {
                 return Err("source is not part of this scope; reopen it".into());
             };
-            if current[index].0 != self.versions[index] {
+            // A failed capture maps to `None` — the same witness a source
+            // that failed at open carries, so two failures still match.
+            let observed = match &current[index] {
+                Ok((version, _)) => Some(version.as_str()),
+                Err(_) => None,
+            };
+            if observed != self.versions[index].as_deref() {
                 return Err(
                     "source changed or could not be verified; reopen the scope or take a snapshot"
                         .into(),
@@ -427,7 +433,11 @@ impl ConstellationReadServer {
         scope: &ScopeHandle,
         specs: &[federation::SourceSpec],
     ) -> Result<(), String> {
-        let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+        // Sized like the open it mirrors, so a five-source scope is never
+        // prechecked under a smaller cap than the open that created it.
+        let mut budget = forgeplan_core::constellation::capture::CaptureBudget::for_live_federation(
+            scope.specs.len(),
+        );
         let current = scope.registered.version_tokens(&mut budget).await;
         for spec in specs {
             let Some(index) = scope
@@ -437,7 +447,11 @@ impl ConstellationReadServer {
             else {
                 return Err("source is not in opened scope".to_string());
             };
-            if current[index].0 != scope.versions[index] {
+            let observed = match &current[index] {
+                Ok((version, _)) => Some(version.as_str()),
+                Err(_) => None,
+            };
+            if observed != scope.versions[index].as_deref() {
                 return Err(format!("{} changed before the query", spec.path.display()));
             }
         }
@@ -486,7 +500,10 @@ impl ConstellationReadServer {
             Some(specs) => specs,
             None => return fail("no_scope", format!("no constellation named {name:?}")),
         };
-        let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+        // One aggregate budget for this open, sized by the scope's own
+        // source count — no margin beyond it.
+        let mut budget =
+            forgeplan_core::constellation::capture::CaptureBudget::for_live_federation(specs.len());
         let registered = match registry::bind_named_sources(&registry, &name, &mut budget) {
             Some(sources) => sources,
             None => return fail("no_scope", format!("no constellation named {name:?}")),
@@ -496,13 +513,25 @@ impl ConstellationReadServer {
         let mut versions = Vec::with_capacity(specs.len());
         let mut source_ids = Vec::with_capacity(specs.len());
         let mut sources: Vec<serde_json::Value> = Vec::with_capacity(specs.len());
-        for (spec, (version, source_id)) in specs.iter().zip(tokens) {
-            sources.push(json!({
+        for (spec, token) in specs.iter().zip(tokens) {
+            let (version, source_id, busy) = match token {
+                Ok((version, source_id)) => (Some(version), Some(source_id), false),
+                Err(DiagnosticCode::SourceBusy) => (None, None, true),
+                Err(_) => (None, None, false),
+            };
+            let mut source = json!({
                 "path": ".",
                 "source_id": source_id,
                 "role": spec.role.as_str(),
                 "version": version,
-            }));
+            });
+            // Additive and typed: only a busy capture says so, and the
+            // marker carries no path or raw error. An unavailable root
+            // keeps the old wire exactly — version null, no error field.
+            if busy {
+                source["error"] = json!("source_busy");
+            }
+            sources.push(source);
             versions.push(version);
             source_ids.push(source_id);
         }
@@ -678,7 +707,13 @@ impl ConstellationReadServer {
                 }
                 #[cfg(test)]
                 self.pause_before_live_query().await;
-                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                // One aggregate budget for the live query over this scope's
+                // sources — binding already happened at open; this covers
+                // capture and verified basis selection.
+                let mut budget =
+                    forgeplan_core::constellation::capture::CaptureBudget::for_live_federation(
+                        scope.specs.len(),
+                    );
                 match federation::search_registered(
                     &scope.registered,
                     &p.query,
@@ -704,13 +739,24 @@ impl ConstellationReadServer {
                             "truncated": outcome.truncated,
                         }))
                     }
-                    Err(e) => match scope
-                        .verify_failed_read(&scope.specs, &e, &mut budget)
-                        .await
-                    {
-                        Err(detail) => fail("snapshot_expired", detail),
-                        Ok(()) => fail_read(e),
-                    },
+                    Err(e) => {
+                        // A busy refusal means the aggregate capture budget
+                        // ran out mid-query; re-running version capture on
+                        // that expired budget would manufacture a mismatch.
+                        // The refusal carries no data, so it goes out
+                        // without a witness check — results are never
+                        // served unverified.
+                        if matches!(e, ConstellationError::SourceBusy { .. }) {
+                            return fail_read(e);
+                        }
+                        match scope
+                            .verify_failed_read(&scope.specs, &e, &mut budget)
+                            .await
+                        {
+                            Err(detail) => fail("snapshot_expired", detail),
+                            Ok(()) => fail_read(e),
+                        }
+                    }
                 }
             }
             Some(Handle::Snapshot(_)) => {

@@ -100,6 +100,12 @@ pub fn json_v2_failure<'a>(
     leaf: &str,
 ) -> Option<(&'static str, &'a serde_json::Map<String, serde_json::Value>)> {
     let error = error.downcast_ref::<PublicReadError>()?;
+    // A busy strict search refuses with no data; its typed code is
+    // `source_busy`. Mapped here for the search leaf only, so pack and
+    // every other leaf keep emitting exactly what they emitted before.
+    if leaf == "search" && error.legacy_code == "source_busy" {
+        return Some(("source_busy", &error.details));
+    }
     let allowed = match leaf {
         "search" => error.v2_code == "constellation_source_unavailable",
         "pack" => true,
@@ -647,7 +653,18 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                         "no active constellation — `forgeplan constellation create` then `add`"
                     )
                 })?;
-                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                // One aggregate capture budget for binding and the live
+                // search, sized from the selected registry scope: the count
+                // comes from the definition itself, without copying specs.
+                let source_count = registry
+                    .constellations
+                    .get(name)
+                    .map(|definition| definition.sources.len())
+                    .unwrap_or(0);
+                let mut budget =
+                    forgeplan_core::constellation::capture::CaptureBudget::for_live_federation(
+                        source_count,
+                    );
                 let selected = registry::bind_named_sources(&registry, name, &mut budget)
                     .ok_or_else(|| anyhow::anyhow!("active constellation is not registered"))?;
                 if selected.is_empty() {
@@ -1244,6 +1261,9 @@ fn print_search_text(outcome: &federation::FederatedSearchOutcome) {
                     println!("    filing: {filing_instruction}");
                     println!("    repair: {repair_instruction}");
                 }
+                federation::SearchDiagnostic::SourceBusy => {
+                    println!("  source busy: no verified read was available in time");
+                }
                 federation::SearchDiagnostic::InvalidLinks {
                     relative_path,
                     detail,
@@ -1674,4 +1694,23 @@ mod pack_render_tests {
         assert_eq!(details["budget_tokens"], options.budget_tokens);
         assert_eq!(details["smallest_unit_tokens"], required);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn v2_live_search_keeps_the_busy_code_without_changing_pack() {
+    let error = public_read_error(
+        forgeplan_core::constellation::ConstellationError::SourceBusy {
+            attempts: 1,
+            elapsed_ms: 5000,
+        },
+    );
+
+    let (code, details) = json_v2_failure(&error, "search").unwrap();
+    assert_eq!(code, "source_busy");
+    assert!(
+        details.is_empty(),
+        "the public refusal must not disclose source details"
+    );
+    assert_eq!(json_v2_failure(&error, "pack").unwrap().0, "internal");
 }

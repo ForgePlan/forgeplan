@@ -364,6 +364,22 @@ impl CaptureBudget {
         budget
     }
 
+    /// Opt-in operation budget for live federated reads: one aggregate
+    /// deadline, started at construction, covering root binding and every
+    /// selected source. The total is the ordinary per-source window scaled
+    /// by the source count, floored at one window and capped so a huge
+    /// selection cannot claim an unbounded clock. Quotas stay at their
+    /// defaults; each source's own window is enforced when that source is
+    /// selected, so a single source still gets at most one ordinary window
+    /// across capture and verified basis selection.
+    pub fn for_live_federation(source_count: usize) -> Self {
+        let mut budget = Self::default();
+        let per_source = Duration::from_millis(DEFAULT_CAPTURE_BUDGET_MS);
+        let scaled = per_source.saturating_mul(u32::try_from(source_count).unwrap_or(u32::MAX));
+        budget.duration = scaled.clamp(per_source, Duration::from_secs(25));
+        budget
+    }
+
     /// Resume capture accounting after waiting for work that uses its own
     /// budgets (for example, a semantic settler). Keep all accumulated I/O
     /// charges and the remaining capture time, bounded by the outer deadline.
@@ -2315,8 +2331,15 @@ async fn capture_census_at_with_scan(
             detail: "capture request does not match registered root".to_string(),
         });
     }
-    let started = operation.started;
-    let duration = limits.budget.min(operation.duration);
+    // The census window starts here, not at operation entry: one federated
+    // operation shares its aggregate deadline across several sources, so
+    // each source's capture is bounded by the outer budget's remaining time
+    // instead of by time earlier sources already consumed. The outer
+    // operation deadline still clamps the window, so an expired operation
+    // fails closed exactly as before.
+    let started = Instant::now();
+    let outer_remaining = operation.deadline().saturating_duration_since(started);
+    let duration = limits.budget.min(outer_remaining);
     for attempt in 1..=limits.max_attempts {
         let mut budget = PassBudget {
             read_bytes: &mut operation.read_bytes,
@@ -3550,6 +3573,90 @@ async fn expired_operation_does_not_read_or_publish_capture() {
     assert!(matches!(result, Err(ConstellationError::SourceBusy { .. })));
     assert_eq!(budget.read_bytes, 0);
     assert_eq!(budget.logical_bytes, 0);
+}
+
+#[test]
+fn live_federation_budget_scales_per_source_and_stays_bounded() {
+    let window = Duration::from_millis(DEFAULT_CAPTURE_BUDGET_MS);
+    for (sources, expected) in [
+        (0usize, window),
+        (1, window),
+        (3, window * 3),
+        (5, Duration::from_secs(25)),
+        (usize::MAX, Duration::from_secs(25)),
+    ] {
+        let budget = CaptureBudget::for_live_federation(sources);
+        assert_eq!(
+            budget.deadline() - budget.started,
+            expected,
+            "sources={sources}"
+        );
+    }
+    // Opting in changes the clock only; every quota stays at its default.
+    let budget = CaptureBudget::for_live_federation(2);
+    assert_eq!(budget.read_byte_limit, MAX_CAPTURE_READ_BYTES);
+    assert_eq!(budget.operation_byte_limit, MAX_OPERATION_BYTES);
+    assert_eq!(budget.operation_candidate_limit, MAX_OPERATION_CANDIDATES);
+    assert_eq!(budget.source_byte_limit, MAX_SOURCE_BYTES);
+    assert_eq!(budget.source_candidate_limit, MAX_SOURCE_CANDIDATES);
+}
+
+#[tokio::test]
+async fn later_source_capture_starts_a_fresh_window_after_the_first_source_elapsed() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+    std::fs::create_dir_all(workspace.join("notes")).unwrap();
+    let markdown = b"---\nid: NOTE-001\nkind: note\ntitle: Later\n---\n\nbody\n";
+    std::fs::write(workspace.join("notes/note.md"), markdown).unwrap();
+    let mut budget = CaptureBudget::for_live_federation(5);
+    let root =
+        super::source_root::OpenedSourceRoot::open_registered(&workspace, &mut budget).unwrap();
+    // The first source has already spent a full ordinary window inside the
+    // shared operation; a later source must still get its own window and a
+    // real markdown capture must succeed through it.
+    budget.started = Instant::now() - Duration::from_secs(6);
+    let capture = capture_canonical_census_at_with_budget(
+        &CaptureRequest::new(&workspace),
+        CaptureLimits::default(),
+        &mut budget,
+        &root,
+    )
+    .await
+    .expect("a later source must start its own window");
+    assert_eq!(capture.artifacts().len(), 1);
+    // Accounting is shared: this source's reads charge the same operation.
+    assert!(budget.read_bytes > 0);
+}
+
+#[tokio::test]
+async fn exhausted_federation_operation_still_fails_the_census_closed() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+    std::fs::create_dir_all(workspace.join("notes")).unwrap();
+    std::fs::write(
+        workspace.join("notes/note.md"),
+        b"---\nid: NOTE-001\nkind: note\ntitle: T\n---\n\nbody\n",
+    )
+    .unwrap();
+    let mut budget = CaptureBudget::for_live_federation(5);
+    let root =
+        super::source_root::OpenedSourceRoot::open_registered(&workspace, &mut budget).unwrap();
+    // The whole 25s aggregate is spent before this source starts.
+    budget.started = Instant::now() - Duration::from_secs(30);
+    let before = (budget.read_bytes, budget.logical_bytes, budget.candidates);
+    let error = capture_canonical_census_at_with_budget(
+        &CaptureRequest::new(&workspace),
+        CaptureLimits::default(),
+        &mut budget,
+        &root,
+    )
+    .await
+    .expect_err("an exhausted aggregate must not capture");
+    assert!(matches!(error, ConstellationError::SourceBusy { .. }));
+    assert_eq!(
+        (budget.read_bytes, budget.logical_bytes, budget.candidates),
+        before
+    );
 }
 
 /// Observe canonical identities and diagnostics without deriving token windows.

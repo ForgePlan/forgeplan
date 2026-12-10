@@ -309,13 +309,16 @@ fn constellation_get_reports_ambiguous_duplicate_id() {
 }
 
 /// `constellation search` fans out across sources — a term unique to source B
-/// must be findable from the active scope.
+/// must be findable from the active scope. Extended to five independent
+/// required roots: every source answers from its own markdown with a
+/// stable source id and version, and repeating the query reproduces both.
 #[test]
 fn constellation_search_fans_out_across_sources() {
     let home = TempDir::new().unwrap();
     let a = workspace();
     let b = workspace();
     new_artifact(b.path(), "adr", "Unique Federation Term XYZ");
+    new_artifact(b.path(), "adr", "fiveneedle root b");
 
     cmd(&home, a.path(), &["constellation", "create", "mine"]);
     cmd(
@@ -338,6 +341,71 @@ fn constellation_search_fans_out_across_sources() {
     assert!(
         out.contains("Unique") || out.contains("XYZ") || out.contains("adr"),
         "cross-source search must surface B's artifact; got:\n{out}"
+    );
+
+    // Four more required roots, each holding its own `fiveneedle`
+    // artifact. They stay registered for the rest of the test — their
+    // TempDirs must outlive every query below.
+    let mut extra = Vec::new();
+    for n in 0..4 {
+        let root = workspace();
+        new_artifact(root.path(), "adr", &format!("fiveneedle root {n}"));
+        let (ok, _, err) = cmd(
+            &home,
+            a.path(),
+            &[
+                "constellation",
+                "add",
+                root.path().join(".forgeplan").to_str().unwrap(),
+            ],
+        );
+        assert!(ok, "add root {n}: {err}");
+        extra.push(root);
+    }
+
+    let search_five = || {
+        let (ok, out, err) = cmd(
+            &home,
+            a.path(),
+            &["constellation", "search", "fiveneedle", "--json"],
+        );
+        assert!(ok, "five-source search: {err}");
+        out
+    };
+    let out = search_five();
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let hits = parsed["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 5, "one hit per root; got:\n{out}");
+    let mut versions = std::collections::BTreeMap::new();
+    for hit in hits {
+        assert_eq!(hit["source"]["path"], ".", "{hit}");
+        let source_id = hit["source"]["source_id"].as_str().unwrap().to_string();
+        let version = hit["source"]["version_key"].as_str().unwrap();
+        assert!(!version.is_empty(), "stable version per hit: {hit}");
+        assert!(
+            versions.insert(source_id, version.to_string()).is_none(),
+            "one hit per distinct root; got:\n{out}"
+        );
+    }
+    assert_eq!(versions.len(), 5, "five distinct sources; got:\n{out}");
+
+    // The same query again reports the same source ids at the same versions.
+    let again = search_five();
+    let parsed: serde_json::Value = serde_json::from_str(&again).unwrap();
+    let stable = parsed["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            (
+                hit["source"]["source_id"].as_str().unwrap().to_string(),
+                hit["source"]["version_key"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        stable, versions,
+        "sources and versions stay stable; got:\n{again}"
     );
 }
 
