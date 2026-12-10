@@ -37,11 +37,21 @@ struct PublicReadError {
     legacy_code: String,
     v2_code: &'static str,
     details: serde_json::Map<String, serde_json::Value>,
+    /// PRD-071 remediation, set only for failures that name one repair.
+    fix: Option<String>,
 }
 
 impl std::fmt::Display for PublicReadError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.legacy_code)
+        formatter.write_str(&self.legacy_code)?;
+        // Human path only: JSON envelopes carry `details.class` instead,
+        // and their stderr bytes are contract-frozen.
+        if let Some(fix) = &self.fix
+            && crate::json_envelope::selected_version().is_none()
+        {
+            write!(formatter, "\n{fix}")?;
+        }
+        Ok(())
     }
 }
 
@@ -52,8 +62,21 @@ fn public_read_error(error: forgeplan_core::constellation::ConstellationError) -
     use forgeplan_core::constellation::ConstellationError;
     let legacy_code = error.code().as_str().to_owned();
     let mut details = serde_json::Map::new();
+    let mut fix = None;
     let v2_code = match error {
-        ConstellationError::SourceUnavailable { .. } => "constellation_source_unavailable",
+        ConstellationError::SourceUnavailable { detail } => {
+            // A stored `root_binding` the live root no longer matches (e.g.
+            // a dev-based binding from before a macOS reboot): typed class
+            // for machines, a same-path rebind `Fix:` line for humans.
+            if registry::root_binding_changed(&detail) {
+                details.insert(
+                    "class".into(),
+                    serde_json::json!(registry::ROOT_BINDING_CHANGED_CLASS),
+                );
+                fix = registry::root_binding_rebind_hint(&detail);
+            }
+            "constellation_source_unavailable"
+        }
         ConstellationError::InvalidPackRequest { .. } => "invalid_pack_options",
         ConstellationError::Resolve(ResolveError::InvalidSelector { .. }) => "invalid_cursor",
         ConstellationError::IncompletePack { .. } => {
@@ -77,6 +100,7 @@ fn public_read_error(error: forgeplan_core::constellation::ConstellationError) -
         legacy_code,
         v2_code,
         details,
+        fix,
     })
 }
 

@@ -288,6 +288,42 @@ fn opened_root_binding(path: &str) -> Result<String, ConstellationError> {
         })
 }
 
+/// The reason a live read emits when stored `root_binding` verification
+/// rejects a source — the frozen text `federation::open_source_root`
+/// produces for a mismatch (e.g. a dev-based binding from before a macOS
+/// reboot, or a checkout replaced under the same path).
+pub const ROOT_BINDING_MISMATCH_REASON: &str =
+    "registered source root changed; explicitly rebind it";
+
+/// The machine class for that refusal, carried in JSON `error.details.class`
+/// so consumers can branch on the cause instead of matching prose. The class
+/// is a constant: no absolute source path rides in it.
+pub const ROOT_BINDING_CHANGED_CLASS: &str = "root_binding_changed";
+
+/// Whether a strict read's error detail is the stored-binding refusal.
+///
+/// The detail is the `federation::source_unavailable` spelling —
+/// `required source <path> is unavailable: <reason>` — so the check keys on
+/// the reason text, which that module owns and this work does not edit.
+pub fn root_binding_changed(detail: &str) -> bool {
+    detail.contains(ROOT_BINDING_MISMATCH_REASON)
+}
+
+/// The PRD-071 `Fix:` line for that refusal, naming the registered source.
+///
+/// Same-path rebind is the refresh path after any binding-format change:
+/// [`rebind_source`] allows `new_path` equal to the stored path and
+/// recomputes `root_binding` from the live root. Returns `None` for every
+/// other failure — a hint that names the wrong repair is worse than none.
+pub fn root_binding_rebind_hint(detail: &str) -> Option<String> {
+    let path = detail
+        .strip_prefix("required source ")?
+        .strip_suffix(&format!(" is unavailable: {ROOT_BINDING_MISMATCH_REASON}"))?;
+    Some(format!(
+        "Fix: forgeplan constellation rebind --skip-index-marker {path} {path}"
+    ))
+}
+
 /// Validate and add a source to a constellation.
 ///
 /// The path must resolve to a real `.forgeplan` workspace (artifact dirs
@@ -760,7 +796,14 @@ mod tests {
             .root_binding
             .clone()
             .unwrap();
-        assert!(original_binding.starts_with("v1:"));
+        // The versioned spelling: dev-based `v1:unix:` elsewhere, the
+        // reboot-persistent `v2:unix-uuid:` on macOS.
+        let expected_prefix = if cfg!(target_os = "macos") {
+            "v2:unix-uuid:"
+        } else {
+            "v1:"
+        };
+        assert!(original_binding.starts_with(expected_prefix));
         let registry_file = holder.path().join("constellations.yaml");
         save(&registry_file, &registry).unwrap();
         registry = load(&registry_file).unwrap();
@@ -848,6 +891,66 @@ mod tests {
         .unwrap();
         let failure = selected.bindings[0].root.as_ref().unwrap_err();
         assert!(failure.reason.contains("explicitly rebind"));
+    }
+
+    #[test]
+    fn pre_reboot_root_binding_fails_closed_with_class_and_rebind_hint() {
+        // What a macOS registry held before the reboot that renumbered
+        // `st_dev`: a dev-based v1 spelling whose dev no longer matches the
+        // live filesystem. On every platform this stored value must fail
+        // closed, and the refusal must carry both the typed class and the
+        // same-path rebind remediation.
+        let ws = workspace();
+        let mut registry = ConstellationRegistry::default();
+        create(&mut registry, "c").unwrap();
+        let canonical = add_source(&mut registry, "c", ws.path(), SourceRole::Required).unwrap();
+        registry.constellations.get_mut("c").unwrap().sources[0].root_binding =
+            Some("v1:unix:0000000001000011:0000000000000002:0000000000000000:00000000".into());
+
+        let selected = bind_named_sources(
+            &registry,
+            "c",
+            &mut super::super::capture::CaptureBudget::default(),
+        )
+        .unwrap();
+        let failure = selected.bindings[0].root.as_ref().unwrap_err();
+        // Fail closed: the strict read maps this failure to the stable
+        // `source_unavailable` error rather than serving the source.
+        let detail = match super::super::federation::source_unavailable(failure) {
+            ConstellationError::SourceUnavailable { detail } => detail,
+            other => panic!("expected source_unavailable, got {other}"),
+        };
+        // Typed class for JSON diagnostics — a constant, no path in it.
+        assert!(root_binding_changed(&detail), "{detail}");
+        assert_eq!(ROOT_BINDING_CHANGED_CLASS, "root_binding_changed");
+        // The human Fix line names the real registered source, twice: the
+        // same-path rebind is what refreshes a stale binding in place.
+        assert_eq!(
+            root_binding_rebind_hint(&detail).as_deref(),
+            Some(
+                format!(
+                    "Fix: forgeplan constellation rebind --skip-index-marker {canonical} {canonical}"
+                )
+                .as_str()
+            )
+        );
+        // Same-path rebind remains the refresh path after the format change.
+        rebind_source(&mut registry, "c", &canonical, Path::new(&canonical)).unwrap();
+        let refreshed = bind_named_sources(
+            &registry,
+            "c",
+            &mut super::super::capture::CaptureBudget::default(),
+        )
+        .unwrap();
+        assert!(refreshed.bindings[0].root.is_ok());
+        // Every other failure carries no hint that would name a wrong fix.
+        assert!(!root_binding_changed(
+            "required source /x is unavailable: something else broke"
+        ));
+        assert!(
+            root_binding_rebind_hint("required source /x is unavailable: something else broke")
+                .is_none()
+        );
     }
 
     #[test]

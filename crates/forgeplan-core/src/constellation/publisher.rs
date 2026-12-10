@@ -639,8 +639,13 @@ impl RootedIndexPublisher {
                 .map_err(rebind_namespace_error)?
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(rebind_namespace_error)?;
+            // The volume component: the filesystem UUID on macOS (16 bytes,
+            // reboot-stable), `st_dev` elsewhere.
+            #[cfg(target_os = "macos")]
+            digest.field(&id.0);
+            #[cfg(not(target_os = "macos"))]
+            digest.field(&id.0.to_be_bytes());
             digest
-                .field(&id.0.to_be_bytes())
                 .field(&id.1.to_be_bytes())
                 .field(&created.as_secs().to_be_bytes())
                 .field(&created.subsec_nanos().to_be_bytes());

@@ -11,6 +11,18 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Привязки корней источников на macOS переживают перезагрузку.** Identity
+  источника больше не включает `st_dev` (номер тома назначается при
+  монтировании и меняется после перезагрузки, из-за чего вся федерация
+  отключалась до ручного обновления привязок) — вместо него filesystem UUID
+  тома. Формат wire id: `v2:unix-uuid:…`; прежние `v1:unix:…` привязки
+  отвергаются как устаревшие. После обновления обновите привязки один раз:
+  `forgeplan constellation rebind --skip-index-marker <path> <path>` на каждый
+  источник (гранты семантики пересоздаются через `forgeplan setup --semantic`).
+  На Linux и Windows формат не изменился.
+
 ### Fixed
 
 - Живой `constellation search` и открытие области чтения через MCP больше
@@ -18,6 +30,17 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
   каждого источника по-прежнему ограничена пятью секундами, общий предел
   проверки — 25 секунд. Строгий поиск сообщает `source_busy`, если не
   успел проверить обязательный источник, и не выдаёт неполный ответ.
+
+- Расширенные ACL различают `deny` и `allow`: штатный `group:everyone deny
+  delete` на домашней папке macOS больше не блокирует запись служебного
+  состояния (index reconciliation завершался ошибкой «untrusted user state
+  parent», а `validate` застревал в `source still moving`). Записи `allow` для
+  других пользователей по-прежнему отвергаются с указанием конкретной записи.
+
+- Отказ из-за изменившейся identity источника стал отличимым: JSON-ошибки
+  несут класс `root_binding_changed` без путей источников, а
+  человекочитаемый вывод печатает готовую команду
+  `Fix: forgeplan constellation rebind --skip-index-marker <path> <path>`.
 
 ## [0.39.1] - 2026-12-08
 

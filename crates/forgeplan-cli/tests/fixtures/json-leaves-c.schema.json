@@ -4694,7 +4694,9 @@
                     },
                     "details": {
                       "type": "object",
-                      "properties": {},
+                      "properties": {
+                        "class": {"const": "root_binding_changed"}
+                      },
                       "required": [],
                       "additionalProperties": false
                     }
@@ -6191,7 +6193,8 @@
                       "properties": {
                         "detail": {"type": "string"},
                         "budget_tokens": {"type": "integer", "minimum": 0},
-                        "smallest_unit_tokens": {"type": "integer", "minimum": 0}
+                        "smallest_unit_tokens": {"type": "integer", "minimum": 0},
+                        "class": {"const": "root_binding_changed"}
                       },
                       "additionalProperties": false
                     }
