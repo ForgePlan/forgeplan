@@ -586,9 +586,11 @@ mod platform {
     /// The directory-services UUID of the file's owner, or `None` when the
     /// membership database cannot resolve it — `classify_acl_entry` then
     /// refuses every `allow` entry, because owner-allow cannot be proven.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn owner_uuid() -> Option<[u8; 16]> {
         unsafe extern "C" {
             // libSystem <membership.h>: kern_return_t, uuid_t = u8[16].
+            #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
             fn mbr_uid_to_uuid(uid: libc::uid_t, uuid: *mut u8) -> libc::c_int;
         }
         let mut uuid = [0u8; 16];
