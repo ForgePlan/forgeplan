@@ -15,42 +15,42 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
 
 ### Changed
 
-- **Привязки корней источников на macOS переживают перезагрузку.** Identity
-  источника больше не включает `st_dev` (номер тома назначается при
-  монтировании и меняется после перезагрузки, из-за чего вся федерация
-  отключалась до ручного обновления привязок) — вместо него filesystem UUID
-  тома. Формат wire id: `v2:unix-uuid:…`; прежние `v1:unix:…` привязки
-  отвергаются как устаревшие. После обновления обновите привязки один раз:
-  `forgeplan constellation rebind --skip-index-marker <path> <path>` на каждый
-  источник (гранты семантики пересоздаются через `forgeplan setup --semantic`).
-  На Linux и Windows формат не изменился.
+- **macOS source-root bindings now survive reboots.** Source identity no
+  longer embeds `st_dev` (which macOS reassigns at every mount — after a
+  reboot the whole federation went silent until bindings were refreshed by
+  hand); it keys on the volume filesystem UUID instead. Wire id format:
+  `v2:unix-uuid:…`; previous `v1:unix:…` bindings are refused as stale.
+  After upgrading, refresh bindings once:
+  `forgeplan constellation rebind --skip-index-marker <path> <path>` per
+  source (semantic grants are re-established via `forgeplan setup
+  --semantic`). Linux and Windows formats are unchanged.
 
 ### Fixed
 
-- Живой `constellation search` и открытие области чтения через MCP больше
-  не делят один пятисекундный лимит между всеми источниками. Проверка
-  каждого источника по-прежнему ограничена пятью секундами, общий предел
-  проверки — 25 секунд. Строгий поиск сообщает `source_busy`, если не
-  успел проверить обязательный источник, и не выдаёт неполный ответ.
+- Live `constellation search` and MCP scope opens no longer split one
+  five-second limit across all sources. Each source check is still bounded
+  at five seconds, with a 25-second overall verification cap. Strict search
+  reports `source_busy` when it cannot verify a required source instead of
+  returning a partial answer.
 
-- Расширенные ACL различают `deny` и `allow`: штатный `group:everyone deny
-  delete` на домашней папке macOS больше не блокирует запись служебного
-  состояния (index reconciliation завершался ошибкой «untrusted user state
-  parent», а `validate` застревал в `source still moving`). Записи `allow` для
-  других пользователей по-прежнему отвергаются с указанием конкретной записи.
+- Extended ACLs now distinguish `deny` from `allow`: the default macOS home
+  ACL (`group:everyone deny delete`) no longer blocks user-state writes
+  (index reconciliation used to fail with "untrusted user state parent", and
+  `validate` got stuck in a `source still moving` loop). `allow` entries for
+  other principals are still refused, naming the offending entry.
 
-- Отказ из-за изменившейся identity источника стал отличимым: JSON-ошибки
-  несут класс `root_binding_changed` без путей источников, а
-  человекочитаемый вывод печатает готовую команду
+- A root-binding mismatch is now attributable: JSON errors carry the
+  `root_binding_changed` class without source paths, and the human-readable
+  output prints a ready-to-run
   `Fix: forgeplan constellation rebind --skip-index-marker <path> <path>`.
 
-- Обслуживание индекса (`forgeplan index`) измеряло окно захвата от создания
-  бюджета при открытии capability: на больших workspace подготовка съедала
-  почти всё пяти-секундное окно, обслуживание стабильно падало
-  `source_busy` и оставляло managed index без CURRENT — все записи
-  блокировались ошибкой `index_generation_unavailable`. Окно теперь
-  считается от входа в захват, а `--deadline-secs` ограничивает прогон так,
-  как задокументировано.
+- `forgeplan index` measured its capture window from capability-open budget
+  creation, so setup on large workspaces (registry, root identity, index
+  generations) consumed nearly the whole barrier and maintenance runs
+  consistently failed `source_busy`, leaving the managed index without
+  CURRENT and every write refused with `index_generation_unavailable`. The
+  window is now measured from capture entry, and `--deadline-secs` bounds
+  the pass as documented.
 
 ## [0.39.1] - 2026-12-08
 
