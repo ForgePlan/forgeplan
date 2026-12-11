@@ -257,6 +257,85 @@ fn check_budget(budget: &mut CaptureBudget) -> Result<(), ConstellationError> {
     budget.snapshot_source().check_read_admission()
 }
 
+/// The treatment of one extended-ACL text line for user-state trust.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum AclClass {
+    /// No new writer is granted: a `deny` entry, the `!#acl` header, an
+    /// empty line, or an `allow` entry for the file's owner matched by
+    /// directory-services UUID.
+    Accept,
+    /// The entry would grant a principal we cannot prove harmless, or its
+    /// shape is unprovable; the string names the entry for the refusal.
+    Refuse(String),
+}
+
+/// Parse the UUID text form Darwin prints as an ACL qualifier
+/// (`5E76EF2D-D45F-41F6-9002-AB841D4400F9`), returning its raw bytes.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_acl_uuid(text: &str) -> Option<[u8; 16]> {
+    let hex: String = text.chars().filter(|&c| c != '-').collect();
+    if hex.len() != 32 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut uuid = [0u8; 16];
+    for (index, pair) in hex.as_bytes().chunks(2).enumerate() {
+        uuid[index] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(uuid)
+}
+
+/// Classify one line of `acl_to_text` output for a held user-state file.
+///
+/// `owner_uuid` is the directory-services UUID of the file's owner
+/// (`mbr_uid_to_uuid(geteuid())`), or `None` when the membership database
+/// cannot resolve it — then no `allow` entry can be proven harmless and
+/// everything fails closed. Owner matching is by UUID because Darwin keys
+/// ACL principals by UUID: a rendered uid can be shared by a foreign
+/// directory-services record, which must never pass as "the owner".
+///
+/// Pure string logic so the fail-closed branches are unit-testable on
+/// every platform; the Darwin caller is macOS-only.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn classify_acl_entry(line: &str, owner_uuid: Option<&[u8; 16]>) -> AclClass {
+    if line.is_empty() || line.starts_with("!#acl") {
+        return AclClass::Accept;
+    }
+    // `tag:uuid:name:id:allow|deny:perms` — anything else is not a shape
+    // we can prove safe.
+    let fields: Vec<&str> = line.split(':').collect();
+    if fields.len() < 6 {
+        return AclClass::Refuse(line.to_string());
+    }
+    let rendered = {
+        let who = if fields[2].is_empty() {
+            fields[3]
+        } else {
+            fields[2]
+        };
+        format!(
+            "{}:{} {} {}",
+            fields[0],
+            who,
+            fields[4],
+            fields[5..].join(":")
+        )
+    };
+    match fields[4] {
+        "deny" => AclClass::Accept,
+        "allow" => {
+            let owner = fields[0] == "user"
+                && owner_uuid.is_some_and(|owner| parse_acl_uuid(fields[1]) == Some(*owner));
+            if owner {
+                AclClass::Accept
+            } else {
+                AclClass::Refuse(rendered)
+            }
+        }
+        _ => AclClass::Refuse(line.to_string()),
+    }
+}
+
 fn persistent_identity(
     identity: &PhysicalIdentity,
     created: std::io::Result<std::time::SystemTime>,
@@ -269,8 +348,11 @@ fn persistent_identity(
                 "birth time predates the supported epoch",
             )
         })?;
+    // `wire_id` carries the format version and the identity basis, so a
+    // binding stored by an older computation can never spell the same
+    // string as a fresh one — stale rows fail closed at verification.
     Ok(format!(
-        "v1:{}:{:016x}:{:08x}",
+        "{}:{:016x}:{:08x}",
         identity.wire_id(),
         created.as_secs(),
         created.subsec_nanos()
@@ -379,21 +461,156 @@ mod platform {
     // The stream has exclusive ownership and is only accessed through &mut self.
     // readdir's thread-local errno is obtained afresh on every call.
     unsafe impl Send for DirEntries {}
+    /// A file's physical identity: the volume it lives on, plus its inode.
+    ///
+    /// On macOS the volume component is the filesystem UUID of the volume
+    /// holding the file, not `st_dev`: `st_dev` is renumbered when the
+    /// machine reboots, which silently invalidated every stored
+    /// `root_binding` and grant identity after an upgrade (all sources
+    /// failed `source_unavailable` until rebound). Other Unix targets keep
+    /// `st_dev`, whose major:minor numbering is stable across reboots
+    /// there. Windows already uses a volume serial number.
+    #[cfg(target_os = "macos")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct PhysicalIdentity(pub(crate) [u8; 16], pub(crate) u64);
+    #[cfg(not(target_os = "macos"))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct PhysicalIdentity(pub(crate) u64, pub(crate) u64);
     impl PhysicalIdentity {
+        /// The versioned wire prefix stored in `root_binding` and grants.
+        ///
+        /// `v2:unix-uuid:` names both the format version and the identity
+        /// basis, so a stored dev-based `v1:unix:` binding can never equal
+        /// a freshly computed macOS identity: old bindings fail closed at
+        /// verification instead of matching by accident. The fields stay
+        /// fixed width (32-hex UUID, 16-hex inode) so the string remains
+        /// positionally parseable.
+        #[cfg(target_os = "macos")]
         pub(super) fn wire_id(&self) -> String {
-            format!("unix:{:016x}:{:016x}", self.0, self.1)
+            format!(
+                "v2:unix-uuid:{}:{:016x}",
+                super::super::hex_encode(&self.0),
+                self.1
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        pub(super) fn wire_id(&self) -> String {
+            format!("v1:unix:{:016x}:{:016x}", self.0, self.1)
+        }
+        /// Identity of an open handle: its volume plus its inode.
+        #[cfg(target_os = "macos")]
+        fn of(file: &File) -> io::Result<PhysicalIdentity> {
+            let metadata = file.metadata()?;
+            Ok(PhysicalIdentity(volume_uuid(file)?, metadata.ino()))
+        }
+        #[cfg(not(target_os = "macos"))]
+        fn of(file: &File) -> io::Result<PhysicalIdentity> {
+            let metadata = file.metadata()?;
+            Ok(PhysicalIdentity(metadata.dev(), metadata.ino()))
         }
     }
-    pub(crate) fn opened_file_identity(file: &File) -> io::Result<PhysicalIdentity> {
-        let metadata = file.metadata()?;
-        Ok(PhysicalIdentity(metadata.dev(), metadata.ino()))
+    /// The filesystem UUID of the volume holding `file`.
+    ///
+    /// Read through Darwin's `fgetattrlist` with `ATTR_VOL_INFO|ATTR_VOL_UUID`
+    /// in the same raw-FFI style as `acl_get_fd_np` below. The returned
+    /// buffer holds one packed record: a little-endian `u32` length (20)
+    /// followed by the 16 UUID bytes — verified against `diskutil info`
+    /// on both the system Data volume and an external APFS volume. The
+    /// UUID belongs to the volume, so it survives reboots; `st_dev` does
+    /// not. Any failure is loud (`Unsupported`/`InvalidData`): identity is
+    /// fail-closed at `add` and at every grant check, never a fallback
+    /// value that would drift from what is already stored.
+    #[cfg(target_os = "macos")]
+    pub(super) fn volume_uuid(file: &File) -> io::Result<[u8; 16]> {
+        #[repr(C)]
+        struct AttrList {
+            bitmapcount: u16,
+            reserved: u16,
+            commonattr: u32,
+            volattr: u32,
+            dirattr: u32,
+            fileattr: u32,
+            forkattr: u32,
+        }
+        unsafe extern "C" {
+            fn fgetattrlist(
+                fd: libc::c_int,
+                attrlist: *const AttrList,
+                attrbuf: *mut libc::c_void,
+                attrbufsize: usize,
+                options: u32,
+            ) -> libc::c_int;
+        }
+        // Darwin <sys/attr.h>: ATTR_BIT_MAP_COUNT is 5, and the volume
+        // attribute groups are ATTR_VOL_INFO | ATTR_VOL_UUID.
+        let attrs = AttrList {
+            bitmapcount: 5,
+            reserved: 0,
+            commonattr: 0,
+            volattr: 0x8000_0000 | 0x0004_0000,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let mut buffer = [0u8; 64];
+        let result = unsafe {
+            fgetattrlist(
+                file.as_raw_fd(),
+                &attrs,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                0,
+            )
+        };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("volume UUID unavailable: {error}"),
+            ));
+        }
+        let length = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
+        if length != 20 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("volume UUID unavailable: unexpected attribute record length {length}"),
+            ));
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&buffer[4..20]);
+        Ok(uuid)
     }
+    pub(crate) fn opened_file_identity(file: &File) -> io::Result<PhysicalIdentity> {
+        PhysicalIdentity::of(file)
+    }
+    /// The directory-services UUID of the file's owner, or `None` when the
+    /// membership database cannot resolve it — `classify_acl_entry` then
+    /// refuses every `allow` entry, because owner-allow cannot be proven.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn owner_uuid() -> Option<[u8; 16]> {
+        unsafe extern "C" {
+            // libSystem <membership.h>: kern_return_t, uuid_t = u8[16].
+            #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+            fn mbr_uid_to_uuid(uid: libc::uid_t, uuid: *mut u8) -> libc::c_int;
+        }
+        let mut uuid = [0u8; 16];
+        let status = unsafe { mbr_uid_to_uuid(libc::geteuid(), uuid.as_mut_ptr()) };
+        (status == 0).then_some(uuid)
+    }
+    /// Refuse an extended ACL that could grant a *new* writer access.
+    ///
+    /// `deny` entries only restrict: a default macOS home carries
+    /// `group:everyone deny delete`, which must not read as untrusted
+    /// user state. An `allow` entry for the file's owner grants nothing
+    /// the owner does not already have; an `allow` entry for any other
+    /// principal (user, group, everyone) keeps failing closed exactly as
+    /// before, now naming the entry that made the state untrusted.
+    /// Anything this cannot parse fails closed too — never assume benign.
     #[cfg(target_os = "macos")]
     fn verify_no_extended_acl(file: &File) -> io::Result<()> {
         unsafe extern "C" {
             fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
+            fn acl_to_text(acl: *mut libc::c_void, len_p: *mut libc::c_long) -> *mut libc::c_char;
             fn acl_free(object: *mut libc::c_void) -> libc::c_int;
         }
         // Darwin's ACL_TYPE_EXTENDED, from <sys/acl.h>. No named lookup.
@@ -406,13 +623,55 @@ mod platform {
                 Err(error)
             };
         }
-        unsafe {
-            acl_free(acl);
+        // Free the handle on every path below; the text buffer is freed as
+        // soon as its bytes are copied out.
+        struct AclHandle(*mut libc::c_void);
+        impl Drop for AclHandle {
+            fn drop(&mut self) {
+                unsafe {
+                    acl_free(self.0);
+                }
+            }
         }
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "extended ACL on user state",
-        ))
+        let _handle = AclHandle(acl);
+        let mut length: libc::c_long = 0;
+        let text = unsafe { acl_to_text(acl, &mut length) };
+        if text.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let bytes = unsafe { std::ffi::CStr::from_ptr(text) }
+            .to_bytes()
+            .to_vec();
+        unsafe {
+            acl_free(text.cast());
+        }
+        // Text form: `!#acl 1` header, then `tag:uuid:name:id:allow|deny:perms`
+        // per entry (observed on APFS: `group:…:everyone:12:deny:delete`).
+        // Owner matching runs on the directory-services UUID resolved once
+        // here; when it cannot be resolved, no `allow` entry is provable.
+        let owner = owner_uuid();
+        let mut refused: Option<String> = None;
+        for line in bytes.split(|&byte| byte == b'\n') {
+            let line = match std::str::from_utf8(line) {
+                Ok(line) => line,
+                Err(_) => {
+                    refused = Some("<unparseable ACL entry>".to_string());
+                    break;
+                }
+            };
+            if let super::AclClass::Refuse(entry) = super::classify_acl_entry(line, owner.as_ref())
+            {
+                refused = Some(entry);
+                break;
+            }
+        }
+        match refused {
+            Some(entry) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("extended ACL on user state: {entry}"),
+            )),
+            None => Ok(()),
+        }
     }
     #[cfg(not(target_os = "macos"))]
     fn verify_no_extended_acl(_file: &File) -> io::Result<()> {
@@ -477,9 +736,23 @@ mod platform {
         Ok(unsafe { stat.assume_init() })
     }
 
+    /// Identity of a name enumerated under the held directory `volume_of`.
+    ///
+    /// The entry's volume is the held directory's volume — only a mount
+    /// point could differ, and a source containing one fails the later
+    /// identity check instead of trusting a foreign UUID here.
     #[allow(clippy::unnecessary_cast)] // Unix targets use different widths for dev_t and ino_t.
-    fn stat_identity(stat: &libc::stat) -> PhysicalIdentity {
-        PhysicalIdentity(stat.st_dev as u64, stat.st_ino as u64)
+    #[cfg(target_os = "macos")]
+    fn stat_identity(volume_of: &File, stat: &libc::stat) -> io::Result<PhysicalIdentity> {
+        Ok(PhysicalIdentity(
+            volume_uuid(volume_of)?,
+            stat.st_ino as u64,
+        ))
+    }
+    #[allow(clippy::unnecessary_cast)] // Unix targets use different widths for dev_t and ino_t.
+    #[cfg(not(target_os = "macos"))]
+    fn stat_identity(_volume_of: &File, stat: &libc::stat) -> io::Result<PhysicalIdentity> {
+        Ok(PhysicalIdentity(stat.st_dev as u64, stat.st_ino as u64))
     }
 
     fn child(parent: &File, name: &OsStr, flags: i32) -> io::Result<Option<File>> {
@@ -540,7 +813,7 @@ mod platform {
             let stat = stat?;
             use super::SourceEntryKind::*;
             Ok(match stat.st_mode & libc::S_IFMT {
-                libc::S_IFDIR => Directory(stat_identity(&stat)),
+                libc::S_IFDIR => Directory(stat_identity(&self.0, &stat)?),
                 libc::S_IFREG => File,
                 libc::S_IFLNK => Symlink,
                 _ => Other,
@@ -570,15 +843,11 @@ mod platform {
             Ok(Some(DirReadFile(file)))
         }
         pub(crate) fn identity(&self) -> io::Result<PhysicalIdentity> {
-            let m = self.0.metadata()?;
-            Ok(PhysicalIdentity(m.dev(), m.ino()))
+            PhysicalIdentity::of(&self.0)
         }
         pub(super) fn persistent_identity(&self) -> io::Result<String> {
             let metadata = self.0.metadata()?;
-            super::persistent_identity(
-                &PhysicalIdentity(metadata.dev(), metadata.ino()),
-                metadata.created(),
-            )
+            super::persistent_identity(&PhysicalIdentity::of(&self.0)?, metadata.created())
         }
         pub(crate) fn entries(&self) -> io::Result<DirEntries> {
             self.entries_checked(&|| Ok(()))
@@ -753,8 +1022,7 @@ mod platform {
             Ok(DirRead(self.0.try_clone()?))
         }
         pub(crate) fn identity(&self) -> io::Result<PhysicalIdentity> {
-            let meta = self.0.metadata()?;
-            Ok(PhysicalIdentity(meta.dev(), meta.ino()))
+            PhysicalIdentity::of(&self.0)
         }
         pub(super) fn from_held_dir(dir: DirRead) -> Self {
             Self(dir.0)
@@ -762,10 +1030,7 @@ mod platform {
         #[cfg(test)]
         pub(crate) fn persistent_identity(&self) -> io::Result<String> {
             let metadata = self.0.metadata()?;
-            super::persistent_identity(
-                &PhysicalIdentity(metadata.dev(), metadata.ino()),
-                metadata.created(),
-            )
+            super::persistent_identity(&PhysicalIdentity::of(&self.0)?, metadata.created())
         }
         pub(crate) fn verify_supported_volume(&self) -> io::Result<()> {
             // Match the POSIX durability policy: barriers determine support.
@@ -926,7 +1191,7 @@ mod platform {
                 let stat = stat_at(&self.0, name)?;
                 if stat.st_mode & libc::S_IFMT != libc::S_IFREG
                     || stat.st_nlink != 2
-                    || stat_identity(&stat) != destination_id
+                    || stat_identity(&self.0, &stat)? != destination_id
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -974,7 +1239,7 @@ mod platform {
             if !destination_meta.is_file() || destination_meta.nlink() != 2 {
                 return Ok(None);
             }
-            let destination_id = PhysicalIdentity(destination_meta.dev(), destination_meta.ino());
+            let destination_id = PhysicalIdentity::of(&destination)?;
             let read = self.as_read_dir()?;
             let mut entries = read.entries_checked(gate)?;
             let mut scanned = 0usize;
@@ -996,7 +1261,7 @@ mod platform {
                 if !candidate_meta.is_file() {
                     return Ok(None);
                 }
-                if PhysicalIdentity(candidate_meta.dev(), candidate_meta.ino()) == destination_id {
+                if PhysicalIdentity::of(&candidate)? == destination_id {
                     if sibling.is_some() || candidate_meta.nlink() != 2 {
                         return Ok(None);
                     }
@@ -1012,8 +1277,7 @@ mod platform {
             let destination_meta = destination.metadata()?;
             if !destination_meta.is_file()
                 || destination_meta.nlink() != 2
-                || PhysicalIdentity(destination_meta.dev(), destination_meta.ino())
-                    != destination_id
+                || PhysicalIdentity::of(&destination)? != destination_id
             {
                 return Ok(None);
             }
@@ -1161,12 +1425,11 @@ mod platform {
             Ok(ReadFileMetadata {
                 len: m.len(),
                 modified: m.modified()?,
-                identity: PhysicalIdentity(m.dev(), m.ino()),
+                identity: PhysicalIdentity::of(&self.0)?,
             })
         }
         pub(crate) fn identity(&self) -> io::Result<PhysicalIdentity> {
-            let m = self.0.metadata()?;
-            Ok(PhysicalIdentity(m.dev(), m.ino()))
+            PhysicalIdentity::of(&self.0)
         }
         pub(crate) fn try_lock_shared(&self) -> io::Result<()> {
             fs2::FileExt::try_lock_shared(&self.0)
@@ -1412,7 +1675,7 @@ mod platform {
     impl PhysicalIdentity {
         pub(super) fn wire_id(&self) -> String {
             format!(
-                "windows:{:016x}:{}",
+                "v1:windows:{:016x}:{}",
                 self.0,
                 super::super::hex_encode(&self.1)
             )
@@ -3357,7 +3620,13 @@ mod tests {
         let tick_ns = if cfg!(windows) { 100 } else { 1 };
         let later = first + std::time::Duration::from_nanos(tick_ns);
         let encoded = persistent_identity(&identity, Ok(first)).unwrap();
-        assert!(encoded.starts_with("v1:"));
+        // Versioned spelling: `v2:unix-uuid:` on macOS, `v1:` elsewhere.
+        let expected_prefix = if cfg!(target_os = "macos") {
+            "v2:unix-uuid:"
+        } else {
+            "v1:"
+        };
+        assert!(encoded.starts_with(expected_prefix), "{encoded}");
         assert_eq!(encoded, persistent_identity(&identity, Ok(first)).unwrap());
         assert_ne!(encoded, persistent_identity(&identity, Ok(later)).unwrap());
     }
@@ -3377,6 +3646,252 @@ mod tests {
             }
             Err(_) => assert!(write.persistent_identity().is_err()),
         }
+    }
+
+    /// The reboot-persistent macOS identity: the volume UUID is the only
+    /// volume component, so no `st_dev` value can enter the stored
+    /// spelling — identical uuid/ino/birth always spells one identity,
+    /// and a dev-based `v1:` binding from before a reboot can never match.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn persistent_identity_is_pinned_to_the_volume_uuid_not_the_device() {
+        let birth = || -> std::io::Result<std::time::SystemTime> {
+            Ok(std::time::UNIX_EPOCH + std::time::Duration::new(25, 123))
+        };
+        let volume = [0xab; 16];
+        let encoded = persistent_identity(&PhysicalIdentity(volume, 42), birth()).unwrap();
+        assert_eq!(
+            encoded,
+            format!(
+                "v2:unix-uuid:{}:000000000000002a:0000000000000019:0000007b",
+                "ab".repeat(16)
+            )
+        );
+        // Simulated dev change: `st_dev` is not an input at all, so the
+        // identity stays stable where the old dev-based spelling did not.
+        assert_eq!(
+            encoded,
+            persistent_identity(&PhysicalIdentity(volume, 42), birth()).unwrap()
+        );
+        // Same ino and birth on a different volume is a different identity.
+        assert_ne!(
+            encoded,
+            persistent_identity(&PhysicalIdentity([0xcd; 16], 42), birth()).unwrap()
+        );
+        // The exact spelling the pre-reboot registry stored for this
+        // directory (real dev, ino and birth) can never match either.
+        assert_ne!(
+            encoded,
+            "v1:unix:0000000001000011:000000000000002a:0000000000000019:0000007b"
+        );
+    }
+
+    /// macOS volume-UUID extraction: one UUID per volume, read from any
+    /// handle on it, and embedded verbatim in the file's identity.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn volume_uuid_reads_the_files_volume_and_matches_identity() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let first = std::fs::File::create(temp.path().join("first")).unwrap();
+        let second = std::fs::File::create(temp.path().join("second")).unwrap();
+        let uuid = platform::volume_uuid(&first).unwrap();
+        // Two files on one volume report one UUID.
+        assert_eq!(uuid, platform::volume_uuid(&second).unwrap());
+        // Readable and real — not a zero placeholder.
+        assert_ne!(uuid, [0u8; 16]);
+        // The opened file's identity embeds exactly this UUID.
+        let metadata = first.metadata().unwrap();
+        assert_eq!(
+            opened_file_identity(&first).unwrap(),
+            PhysicalIdentity(uuid, metadata.ino())
+        );
+    }
+
+    /// The grants decision: a stored dev-based identity from before the
+    /// upgrade is never re-granted silently. Every semantic-grant check is
+    /// plain string equality against `persistent_identity`, so this
+    /// mismatch denies until explicit setup recomputes the grant.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_dev_based_grant_identity_fails_closed_after_the_upgrade() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir(&source).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&source, &mut CaptureBudget::default()).unwrap();
+        // Exactly what the pre-upgrade binary stored for THIS directory:
+        // dev, inode and birth time of the held root, in the v1 format.
+        let metadata = std::fs::metadata(&source).unwrap();
+        let created = metadata
+            .created()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let legacy = format!(
+            "v1:unix:{:016x}:{:016x}:{:016x}:{:08x}",
+            metadata.dev(),
+            metadata.ino(),
+            created.as_secs(),
+            created.subsec_nanos()
+        );
+        let current = root.persistent_identity().unwrap();
+        assert!(current.starts_with("v2:unix-uuid:"), "{current}");
+        assert_ne!(current, legacy);
+    }
+
+    /// The user-state parent check treats a deny-only ACL as restrictive
+    /// (a default macOS home carries `group:everyone deny delete`), while
+    /// an `allow` entry for another principal keeps failing closed and
+    /// names the offending entry. An `allow` entry for the owner grants
+    /// nothing the owner lacks and is accepted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn deny_only_extended_acl_is_trusted_but_allow_entry_for_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let temp = tempfile::tempdir().unwrap();
+        // Registered sources are canonical by construction; the held-root
+        // opener refuses symlinked path components (`/var` on macOS).
+        let base = temp.path().canonicalize().unwrap();
+        let apply = |path: &std::path::Path, entry: &str| {
+            let status = Command::new("chmod")
+                .arg("+a")
+                .arg(entry)
+                .arg(path)
+                .status()
+                .unwrap();
+            status.success()
+        };
+        let bind = |path: &std::path::Path| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            OpenedSourceRoot::open_registered(path, &mut CaptureBudget::default())
+                .unwrap()
+                .write_dir()
+                .unwrap()
+                .verify_trusted_user_parent()
+        };
+
+        let deny = base.join("deny");
+        std::fs::create_dir(&deny).unwrap();
+        if !apply(&deny, "group:everyone deny delete") {
+            eprintln!("skipping: chmod +a unsupported");
+            return; // filesystem without extended-ACL support: nothing to prove
+        }
+        bind(&deny).expect("a deny-only ACL is restrictive, not untrusted user state");
+
+        let owner = base.join("owner");
+        std::fs::create_dir(&owner).unwrap();
+        let who = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        if !apply(&owner, &format!("user:{who} allow read")) {
+            eprintln!("skipping: chmod +a unsupported");
+            return;
+        }
+        bind(&owner).expect("an allow entry for the owner grants nothing the owner lacks");
+
+        let allow = base.join("allow");
+        std::fs::create_dir(&allow).unwrap();
+        if !apply(&allow, "group:staff allow read") {
+            eprintln!("skipping: chmod +a unsupported");
+            return;
+        }
+        let error = bind(&allow)
+            .expect_err("an allow entry for another principal must keep failing closed");
+        let message = error.to_string();
+        assert!(message.contains("extended ACL on user state"), "{message}");
+        assert!(message.contains("group:staff allow read"), "{message}");
+    }
+
+    /// `classify_acl_entry` is pure string logic, so every platform's CI
+    /// exercises the fail-closed branches the macOS-only Darwin caller
+    /// depends on — including the shapes that previously had no tests.
+    #[test]
+    fn acl_entry_classification_fails_closed_and_accepts_only_owner_allow_by_uuid() {
+        let owner_hex = "5E76EF2D-D45F-41F6-9002-AB841D4400F9";
+        let owner = parse_acl_uuid(owner_hex).unwrap();
+        let foreign_hex = "ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C";
+        let classify = |line: &str, owner: Option<&[u8; 16]>| classify_acl_entry(line, owner);
+
+        // The header and empty lines are not entries.
+        assert_eq!(classify("", Some(&owner)), AclClass::Accept);
+        assert_eq!(classify("!#acl 1", Some(&owner)), AclClass::Accept);
+        // A line too short to be an entry shape fails closed, naming itself.
+        assert_eq!(
+            classify("user:only:three", Some(&owner)),
+            AclClass::Refuse("user:only:three".into())
+        );
+        // The type must be exactly `deny` or `allow` — wrong case refuses.
+        let wrong_case = format!("user:{owner_hex}:alice:501:Allow:read");
+        assert_eq!(
+            classify(&wrong_case, Some(&owner)),
+            AclClass::Refuse(wrong_case)
+        );
+        // An unknown type tag refuses, naming the entry.
+        let unknown = format!("group:{foreign_hex}:staff:20:grant:read");
+        assert_eq!(classify(&unknown, Some(&owner)), AclClass::Refuse(unknown));
+        // Owner-allow with an unparseable UUID and an empty name refuses,
+        // rendered with the numeric id it does carry.
+        assert_eq!(
+            classify("user:not-a-uuid::501:allow:read", Some(&owner)),
+            AclClass::Refuse("user:501 allow read".into())
+        );
+        // Embedded colons beyond the perms field do not break the shape:
+        // deny stays accepted, owner-allow stays accepted.
+        assert_eq!(
+            classify(
+                &format!("group:{foreign_hex}:everyone:12:deny:delete:extra"),
+                Some(&owner)
+            ),
+            AclClass::Accept
+        );
+        assert_eq!(
+            classify(
+                &format!("user:{owner_hex}:alice:501:allow:read:write"),
+                Some(&owner)
+            ),
+            AclClass::Accept
+        );
+        // Deny entries restrict: always accepted.
+        assert_eq!(
+            classify(
+                &format!("group:{foreign_hex}:everyone:12:deny:delete"),
+                Some(&owner)
+            ),
+            AclClass::Accept
+        );
+        // Allow for another principal refuses and names the entry — the
+        // rendered uid is never the comparison, the UUID is.
+        assert_eq!(
+            classify(
+                &format!("group:{foreign_hex}:staff:20:allow:read"),
+                Some(&owner)
+            ),
+            AclClass::Refuse("group:staff allow read".into())
+        );
+        assert_eq!(
+            classify(
+                &format!("user:{foreign_hex}:bob:502:allow:read"),
+                Some(&owner)
+            ),
+            AclClass::Refuse("user:bob allow read".into())
+        );
+        // Allow for the owner, matched by directory-services UUID, accepts.
+        assert_eq!(
+            classify(
+                &format!("user:{owner_hex}:alice:501:allow:read"),
+                Some(&owner)
+            ),
+            AclClass::Accept
+        );
+        // The same line when the owner's UUID cannot be resolved: refused.
+        assert_eq!(
+            classify(&format!("user:{owner_hex}:alice:501:allow:read"), None),
+            AclClass::Refuse("user:alice allow read".into())
+        );
     }
     #[test]
     fn staged_table_directory_moves_to_live_without_overwriting_backup() {

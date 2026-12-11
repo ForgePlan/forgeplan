@@ -533,23 +533,11 @@ impl RootedIndexPublisher {
     pub(crate) fn current(
         &self,
     ) -> Result<Option<(CurrentDescriptor, GenerationManifest)>, ConstellationError> {
-        let Some(descriptor) = self.metadata.read_current()? else {
-            return Ok(None);
-        };
-        let manifest = self.metadata.read_manifest(&descriptor)?;
-        manifest.validate_for_publication()?;
-        let expected = storage::descriptor_for(
-            &manifest,
-            descriptor.owner_epoch,
-            &descriptor.manifest_sha256,
-            descriptor.profile_id.as_deref(),
-        );
-        if descriptor != expected {
-            return Err(ConstellationError::IndexGenerationUnavailable {
-                detail: "rooted CURRENT disagrees with its manifest".into(),
-            });
-        }
-        Ok(Some((descriptor, manifest)))
+        self.metadata.verified_current()
+    }
+
+    pub(crate) fn repair_managed_state(&self) -> Result<bool, ConstellationError> {
+        self.metadata.repair_managed_state(&self.workspace)
     }
 
     pub(crate) async fn open_tables(
@@ -651,8 +639,13 @@ impl RootedIndexPublisher {
                 .map_err(rebind_namespace_error)?
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(rebind_namespace_error)?;
+            // The volume component: the filesystem UUID on macOS (16 bytes,
+            // reboot-stable), `st_dev` elsewhere.
+            #[cfg(target_os = "macos")]
+            digest.field(&id.0);
+            #[cfg(not(target_os = "macos"))]
+            digest.field(&id.0.to_be_bytes());
             digest
-                .field(&id.0.to_be_bytes())
                 .field(&id.1.to_be_bytes())
                 .field(&created.as_secs().to_be_bytes())
                 .field(&created.subsec_nanos().to_be_bytes());
@@ -1283,12 +1276,60 @@ pub(crate) async fn bootstrap_or_recover_rooted(
     bootstrap_or_recover_rooted_using(publisher, guard, limits, deadline, None).await
 }
 
+pub(super) async fn bootstrap_repair_rooted(
+    publisher: &RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    repair: &crate::workspace::lock::RootedRepairIndexAdmission<'_>,
+    limits: super::capture::CaptureLimits,
+    deadline: std::time::Instant,
+) -> Result<BootstrapProgress, ConstellationError> {
+    let status = crate::workspace::lock::rooted_repair_status(repair, guard).map_err(|error| {
+        ConstellationError::Io {
+            detail: error.to_string(),
+        }
+    })?;
+    if !publisher.repair_managed_state()? {
+        use crate::artifact::identity_repair::JournalStatus;
+        if !matches!(
+            status,
+            JournalStatus::CanonicalCommittedIndexPending | JournalStatus::RolledBackIndexPending
+        ) {
+            return Err(ConstellationError::SourceUnavailable {
+                detail: "first repair publication requires an index-pending journal".into(),
+            });
+        }
+    }
+    bootstrap_or_recover_rooted_impl(
+        publisher,
+        guard,
+        limits,
+        deadline,
+        None,
+        Some((repair, status)),
+    )
+    .await
+}
+
 pub(super) async fn bootstrap_or_recover_rooted_using(
     publisher: &RootedIndexPublisher,
     guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
     limits: super::capture::CaptureLimits,
     deadline: std::time::Instant,
+    shared_capture: Option<&mut (super::capture::CaptureBudget, std::time::Instant)>,
+) -> Result<BootstrapProgress, ConstellationError> {
+    bootstrap_or_recover_rooted_impl(publisher, guard, limits, deadline, shared_capture, None).await
+}
+
+async fn bootstrap_or_recover_rooted_impl(
+    publisher: &RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    limits: super::capture::CaptureLimits,
+    deadline: std::time::Instant,
     mut shared_capture: Option<&mut (super::capture::CaptureBudget, std::time::Instant)>,
+    repair: Option<(
+        &crate::workspace::lock::RootedRepairIndexAdmission<'_>,
+        crate::artifact::identity_repair::JournalStatus,
+    )>,
 ) -> Result<BootstrapProgress, ConstellationError> {
     use super::capture::{
         CaptureBudget, CaptureRequest, FilesystemSupport, capture_source_at_with_budget,
@@ -1422,9 +1463,9 @@ pub(super) async fn bootstrap_or_recover_rooted_using(
         }
         return Ok(BootstrapProgress::FinishedActivation { generation_id });
     }
-    if guard.is_repair_admission() {
+    if guard.is_repair_admission() && repair.is_none() {
         return Err(ConstellationError::IndexGenerationUnavailable {
-            detail: "identity repair requires an existing published generation".into(),
+            detail: "identity repair requires explicit bootstrap admission".into(),
         });
     }
     let (epoch, attempt) = match &state {
@@ -1466,7 +1507,14 @@ pub(super) async fn bootstrap_or_recover_rooted_using(
     // Staging and pin verification use the bootstrap deadline, not capture time.
     let capture_paused_at = std::time::Instant::now();
     let generation_id = generation_id_for(&captured.evaluated_at);
-    first_generation(&captured, &generation_id, tables.head_versions().await?)?;
+    let diagnostic = repair
+        .filter(|(_, status)| {
+            *status == crate::artifact::identity_repair::JournalStatus::RolledBackIndexPending
+        })
+        .and_then(|_| captured.diagnostic_inventory());
+    if diagnostic.is_none() {
+        first_generation(&captured, &generation_id, tables.head_versions().await?)?;
+    }
     let (artifacts, sections) = stage_complete_replacement(&tables, &captured).await?;
     let versions = tables.head_versions().await?;
     let pinned = ConfinedReadTables {
@@ -1556,7 +1604,10 @@ pub(super) async fn bootstrap_or_recover_rooted_using(
     if let Some(paused_at) = shared_pause {
         *paused_at = std::time::Instant::now();
     }
-    if !recheck.is_complete()
+    if (diagnostic.is_none() && !recheck.is_complete())
+        || (diagnostic.is_some()
+            && (recheck.diagnostic_inventory() != diagnostic
+                || recheck.enumerated_paths != captured.enumerated_paths))
         || recheck.source_set_digest != captured.source_set_digest
         || recheck.config_digest != captured.config_digest
         || publisher.current()?.is_some()
@@ -1569,7 +1620,24 @@ pub(super) async fn bootstrap_or_recover_rooted_using(
     if std::time::Instant::now() >= deadline {
         return Err(expired());
     }
-    let manifest = first_generation(&captured, &generation_id, versions)?;
+    if let Some((admission, status)) = repair {
+        let current_status = crate::workspace::lock::rooted_repair_status(admission, guard)
+            .map_err(|error| ConstellationError::Io {
+                detail: error.to_string(),
+            })?;
+        if current_status != status {
+            return Err(ConstellationError::SourceUnavailable {
+                detail: "repair journal changed before first publication".into(),
+            });
+        }
+    }
+    let manifest = if diagnostic.is_some() {
+        let manifest = GenerationManifest::from_capture(&captured, &generation_id, versions);
+        manifest.validate_for_publication()?;
+        manifest
+    } else {
+        first_generation(&captured, &generation_id, versions)?
+    };
     publisher.publish(guard, &manifest, None)?;
     publisher.mark_active(guard, &mut marker)?;
     Ok(if created {

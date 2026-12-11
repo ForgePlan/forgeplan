@@ -2040,6 +2040,126 @@ async fn unchanged_missing_required_source_remains_source_unavailable() {
     assert_eq!(result["error"], "source_unavailable", "{}", env.raw_text);
 }
 
+/// Five independent required Markdown roots open with stable sources and
+/// versions, and a live search returns one hit from each real root — no
+/// index publication, no git, no sleeps, no installed dependencies.
+#[tokio::test]
+#[serial(env_home)]
+async fn five_required_markdown_roots_open_stable_and_search_hits_every_root() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    pin_home(&home);
+    let mut registry = registry::ConstellationRegistry::default();
+    registry::create(&mut registry, "five").unwrap();
+    for n in 0..5 {
+        let project = tmp.path().join(format!("source-{n}"));
+        std::fs::create_dir_all(&project).unwrap();
+        let workspace = seeded_workspace(&project);
+        std::fs::write(
+            workspace.join(format!("adrs/ADR-2{n}-needle.md")),
+            format!(
+                "---\nid: ADR-2{n}\nkind: adr\nstatus: accepted\ntitle: Needle {n}\n---\n\nfiveneedle payload {n}.\n"
+            ),
+        )
+        .unwrap();
+        registry::add_source(
+            &mut registry,
+            "five",
+            &workspace,
+            registry::SourceRole::Required,
+        )
+        .unwrap();
+    }
+    registry.current = Some("five".into());
+    registry::save(&registry::registry_path(&home), &registry).unwrap();
+
+    let fixture = ReadFixture::new().await;
+    let opened = fixture
+        .call("constellation_open", serde_json::json!({}))
+        .await;
+    let opened = opened.assert_ok();
+    let scope = opened["scope_handle"].as_str().unwrap().to_string();
+    let sources = opened["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 5, "{opened}");
+    let mut versions = std::collections::BTreeMap::new();
+    for source in sources {
+        assert_eq!(source["role"], "required", "{opened}");
+        let source_id = source["source_id"].as_str().unwrap().to_string();
+        let version = source["version"].as_str().unwrap();
+        assert!(!version.is_empty(), "stable version at open: {opened}");
+        assert!(source.get("error").is_none(), "healthy source: {opened}");
+        assert!(
+            versions.insert(source_id, version.to_string()).is_none(),
+            "{opened}"
+        );
+    }
+    assert_eq!(versions.len(), 5, "{opened}");
+
+    // A second open over the same corpus reports the same sources at the
+    // same versions.
+    let reopened = fixture
+        .call("constellation_open", serde_json::json!({}))
+        .await;
+    let reopened = reopened.assert_ok();
+    let repeated: std::collections::BTreeMap<String, String> = reopened["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| {
+            (
+                source["source_id"].as_str().unwrap().to_string(),
+                source["version"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(repeated, versions, "{reopened}");
+
+    let env = fixture
+        .call(
+            "constellation_search",
+            serde_json::json!({"query": "fiveneedle", "scope_handle": scope, "limit": 10}),
+        )
+        .await;
+    let result = env.assert_ok();
+    assert_eq!(result["partial"], false, "{}", env.raw_text);
+    assert_eq!(
+        result["sources"].as_array().unwrap().len(),
+        5,
+        "{}",
+        env.raw_text
+    );
+    let hits = result["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 5, "one hit per root: {}", env.raw_text);
+    let mut hit_versions = std::collections::BTreeMap::new();
+    for hit in hits {
+        assert_eq!(hit["source"]["path"], ".", "{}", env.raw_text);
+        let source_id = hit["source"]["source_id"].as_str().unwrap().to_string();
+        let version = hit["source"]["version_key"].as_str().unwrap();
+        let opened_version = versions.get(&source_id).unwrap_or_else(|| {
+            panic!("hit from a source outside the scope: {source_id}: {result}")
+        });
+        assert_eq!(
+            version, opened_version,
+            "hit version must equal the open version: {}",
+            env.raw_text
+        );
+        assert!(
+            hit_versions
+                .insert(source_id, version.to_string())
+                .is_none(),
+            "one hit per distinct root: {}",
+            env.raw_text
+        );
+    }
+    assert_eq!(hit_versions.len(), 5, "{}", env.raw_text);
+    assert!(
+        !env.raw_text.contains(tmp.path().to_str().unwrap()),
+        "{}",
+        env.raw_text
+    );
+}
+
 #[tokio::test]
 #[serial(env_home)]
 async fn live_scope_rejects_content_change_after_open_for_all_four_handlers() {

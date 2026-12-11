@@ -137,6 +137,14 @@
         {
           "type": "object",
           "properties": {
+            "class": { "const": "source_busy" }
+          },
+          "required": ["class"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
             "class": { "const": "invalid_links" },
             "relative_path": { "$ref": "#/$defs/ConstellationSearchRelativePath" },
             "detail": { "type": "string" }
@@ -4679,14 +4687,16 @@
                   "type": "object",
                   "properties": {
                     "code": {
-                      "enum": ["constellation_source_unavailable", "internal"]
+                      "enum": ["constellation_source_unavailable", "source_busy", "internal"]
                     },
                     "message": {
                       "type": "string"
                     },
                     "details": {
                       "type": "object",
-                      "properties": {},
+                      "properties": {
+                        "class": {"const": "root_binding_changed"}
+                      },
                       "required": [],
                       "additionalProperties": false
                     }
@@ -6183,7 +6193,8 @@
                       "properties": {
                         "detail": {"type": "string"},
                         "budget_tokens": {"type": "integer", "minimum": 0},
-                        "smallest_unit_tokens": {"type": "integer", "minimum": 0}
+                        "smallest_unit_tokens": {"type": "integer", "minimum": 0},
+                        "class": {"const": "root_binding_changed"}
                       },
                       "additionalProperties": false
                     }

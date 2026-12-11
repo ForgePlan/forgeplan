@@ -10,12 +10,13 @@
 //! empty. Semantic state is exposed only from a matching verified generation.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::capture::{CaptureBudget, CaptureLimits, CaptureRequest};
+use super::capture::{CaptureBudget, CaptureLimits, CaptureRequest, DEFAULT_CAPTURE_BUDGET_MS};
 use super::registry::SourceRole;
-use super::{ConstellationError, sha256_hex};
+use super::{ConstellationError, DiagnosticCode, sha256_hex};
 
 /// A `.forgeplan` directory named by the caller — the unit of federation.
 ///
@@ -240,6 +241,10 @@ pub enum SearchDiagnostic {
         relative_path: Option<String>,
         detail: String,
     },
+    /// The source's capture or selection reached its deadline. A unit
+    /// variant on purpose: the class is the whole diagnostic, so no path
+    /// or raw I/O detail can leak through it.
+    SourceBusy,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -299,6 +304,19 @@ impl SearchSourceDiagnostics {
             SearchCoverage::Skipped,
             "source was not pinned",
         )
+    }
+
+    /// A source whose own clock ran out: same unavailable coverage, but the
+    /// typed `source_busy` class instead of a generic unavailable detail.
+    pub(crate) fn busy(source_id: String) -> Self {
+        Self {
+            source_id,
+            version: None,
+            coverage: SearchCoverage::Unavailable,
+            observed_group_count: 0,
+            details_complete: false,
+            diagnostics: vec![SearchDiagnostic::SourceBusy],
+        }
     }
 
     fn unobserved(
@@ -505,21 +523,29 @@ pub struct RegisteredSources {
 
 impl RegisteredSources {
     /// Read opening tokens using the already-bound roots and one operation budget.
+    ///
+    /// One entry per binding, in order: the captured source-set digest and
+    /// source id, or the standardized diagnostic code — `source_busy` for
+    /// exhausted capture or selection time, `source_unavailable` for every
+    /// other detection. A source that cannot answer never yields a version,
+    /// and the vector's length and order always match the bindings.
     pub async fn version_tokens(
         &self,
         budget: &mut CaptureBudget,
-    ) -> Vec<(Option<String>, Option<String>)> {
+    ) -> Vec<Result<(String, String), DiagnosticCode>> {
         let mut tokens = Vec::with_capacity(self.bindings.len());
         for binding in &self.bindings {
-            match select_registered_source(binding, budget).await {
-                Ok(basis) => {
-                    tokens.push((
-                        Some(basis.census().source_set_digest().to_string()),
-                        Some(source_id_for(&binding.spec.path)),
-                    ));
-                }
-                _ => tokens.push((None, None)),
-            }
+            tokens.push(
+                select_registered_source_typed(binding, budget)
+                    .await
+                    .map(|basis| {
+                        (
+                            basis.census().source_set_digest().to_string(),
+                            source_id_for(&binding.spec.path),
+                        )
+                    })
+                    .map_err(|failed| failed.token_code()),
+            );
         }
         tokens
     }
@@ -590,41 +616,105 @@ pub(crate) fn bind_ad_hoc_sources(
     }
 }
 
-pub(crate) async fn select_registered_source(
+/// A selection failure that keeps its typed error alongside the stable
+/// per-source failure record, so live surfaces can tell an exhausted clock
+/// from any other unavailability without matching diagnostic strings.
+pub(crate) struct SelectedSourceFailure {
+    pub(crate) failure: SourceFailure,
+    pub(crate) error: ConstellationError,
+}
+
+impl SelectedSourceFailure {
+    fn new(path: String, error: ConstellationError) -> Self {
+        let failure = SourceFailure {
+            path,
+            reason: error.to_string(),
+        };
+        Self { failure, error }
+    }
+
+    /// The version-token wire code: exhausted time stays `source_busy`;
+    /// every other detection standardizes to `source_unavailable`.
+    fn token_code(&self) -> DiagnosticCode {
+        match self.error.code() {
+            DiagnosticCode::SourceBusy => DiagnosticCode::SourceBusy,
+            _ => DiagnosticCode::SourceUnavailable,
+        }
+    }
+
+    /// The strict-mode answer: a timed-out required source keeps its
+    /// `SourceBusy`; every other failure keeps the stable unavailable shape.
+    fn into_strict_error(self) -> ConstellationError {
+        if matches!(self.error, ConstellationError::SourceBusy { .. }) {
+            self.error
+        } else {
+            source_unavailable(&self.failure)
+        }
+    }
+}
+
+/// Select one bound source under a single per-source deadline.
+///
+/// The deadline is computed once, at entry to this source's capture and
+/// index selection, so both share one window of at most the ordinary
+/// capture budget, clamped by the operation's remaining time. Attempt and
+/// read quotas are untouched; the typed failure keeps whichever error the
+/// capture or selection actually produced.
+pub(crate) async fn select_registered_source_typed(
     binding: &RegisteredSourceBinding,
     budget: &mut CaptureBudget,
-) -> Result<super::read_selection::SelectedSourceBasis, SourceFailure> {
-    let root = binding.root.as_ref().map_err(Clone::clone)?;
+) -> Result<super::read_selection::SelectedSourceBasis, SelectedSourceFailure> {
+    let root = binding
+        .root
+        .as_ref()
+        .map_err(|failure| SelectedSourceFailure {
+            failure: failure.clone(),
+            error: ConstellationError::SourceUnavailable {
+                detail: failure.reason.clone(),
+            },
+        })?;
+    let now = Instant::now();
+    let per_source = Duration::from_millis(DEFAULT_CAPTURE_BUDGET_MS);
+    let source_deadline = budget.deadline().min(
+        now.checked_add(per_source)
+            .unwrap_or_else(|| budget.deadline()),
+    );
+    let path = binding.spec.path.display().to_string();
+    let mut limits = CaptureLimits::default();
+    limits.budget = limits
+        .budget
+        .min(source_deadline.saturating_duration_since(Instant::now()));
     let capture = super::capture::capture_canonical_census_at_with_budget(
         &CaptureRequest::new(&binding.spec.path),
-        CaptureLimits::default(),
+        limits,
         budget,
         root,
     )
     .await
-    .map_err(|error| SourceFailure {
-        path: binding.spec.path.display().to_string(),
-        reason: error.to_string(),
-    })?;
+    .map_err(|error| SelectedSourceFailure::new(path.clone(), error))?;
     let basis = super::read_selection::select_federated_source_basis_at(
         root,
         std::sync::Arc::new(capture),
         budget,
+        source_deadline,
     )
     .await
-    .map_err(|error| SourceFailure {
-        path: binding.spec.path.display().to_string(),
-        reason: error.to_string(),
-    })?;
+    .map_err(|error| SelectedSourceFailure::new(path.clone(), error))?;
     // This surface has no compatible config-invalid diagnostic block. Refuse
     // rather than serving a view which looks as though configuration decoded.
     if let Some(error) = basis.config_error() {
-        return Err(SourceFailure {
-            path: binding.spec.path.display().to_string(),
-            reason: error.to_string(),
-        });
+        return Err(SelectedSourceFailure::new(path, error.clone()));
     }
     Ok(basis)
+}
+
+pub(crate) async fn select_registered_source(
+    binding: &RegisteredSourceBinding,
+    budget: &mut CaptureBudget,
+) -> Result<super::read_selection::SelectedSourceBasis, SourceFailure> {
+    select_registered_source_typed(binding, budget)
+        .await
+        .map_err(|failed| failed.failure)
 }
 
 pub(crate) fn registered_source_ref(
@@ -786,17 +876,20 @@ pub async fn search_registered(
     let needle = query.to_lowercase();
     let candidate_limit = limit.saturating_add(1);
     for binding in &selected.bindings {
-        let basis = match select_registered_source(binding, budget).await {
+        let basis = match select_registered_source_typed(binding, budget).await {
             Ok(basis) => basis,
-            Err(failure) => {
+            Err(failed) => {
                 if failure_is_fatal(&binding.spec, mode) {
-                    return Err(source_unavailable(&failure));
+                    return Err(failed.into_strict_error());
                 }
-                diagnostics.push(SearchSourceDiagnostics::unavailable(
-                    source_id_for(Path::new(&failure.path)),
-                    None,
-                ));
-                failures.push(failure);
+                let source_id = source_id_for(Path::new(&failed.failure.path));
+                let busy = matches!(failed.error, ConstellationError::SourceBusy { .. });
+                diagnostics.push(if busy {
+                    SearchSourceDiagnostics::busy(source_id)
+                } else {
+                    SearchSourceDiagnostics::unavailable(source_id, None)
+                });
+                failures.push(failed.failure);
                 continue;
             }
         };
@@ -993,9 +1086,12 @@ pub async fn search_registered(
 ///
 /// `mode` draws the line between "partial" and "refused": under
 /// [`QueryMode::Strict`] a failed `required` source aborts the whole
-/// search with [`ConstellationError::SourceUnavailable`]; under
-/// [`QueryMode::AllowPartial`] — or for an `optional` source in any mode —
-/// the failure is a named `failures` entry and the answer is `partial`.
+/// search with [`ConstellationError::SourceUnavailable`] — or with
+/// [`ConstellationError::SourceBusy`] when that source simply ran out of
+/// time; under [`QueryMode::AllowPartial`] — or for an `optional` source
+/// in any mode — the failure is a named `failures` entry (busy sources
+/// additionally carry the typed `source_busy` diagnostic) and the answer
+/// is `partial`.
 pub async fn federated_search(
     specs: &[SourceSpec],
     query: &str,
@@ -1408,6 +1504,121 @@ mod tests {
         assert_eq!(outcome.failures.len(), 1);
         assert_eq!(outcome.hits.len(), 1);
         assert_eq!(outcome.hits[0].canonical_key, "SPEC-001");
+    }
+
+    fn registered_fixture_source(path: &Path) -> SourceSpec {
+        use crate::constellation::registry;
+
+        let mut registry = registry::ConstellationRegistry::default();
+        registry::create(&mut registry, "fixture").unwrap();
+        registry::add_source(&mut registry, "fixture", path, SourceRole::Required).unwrap();
+        registry::named_sources(&registry, "fixture")
+            .unwrap()
+            .pop()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn version_tokens_keep_order_and_type_busy_versus_unavailable() {
+        let good = workspace_with(&[(
+            "adrs",
+            "ADR-001-a.md",
+            &artifact("ADR-001", "adr", "One", "needle"),
+        )]);
+        let live = registered_fixture_source(good.path());
+        let source_id = source_id_for(&live.path);
+        let missing = live.path.join("missing-workspace");
+        let specs = vec![live, SourceSpec::new(missing)];
+        // Binding runs under a healthy budget; the token reads below run
+        // under separate budgets so exhaustion can be simulated exactly.
+        let mut binding_budget = CaptureBudget::for_live_federation(specs.len());
+        let selected = bind_registered_sources(specs, &mut binding_budget);
+
+        let mut healthy = CaptureBudget::for_live_federation(2);
+        let tokens = selected.version_tokens(&mut healthy).await;
+        assert_eq!(tokens.len(), 2, "one entry per binding, in order");
+        let first = tokens[0].as_ref().expect("healthy source yields a version");
+        assert!(!first.0.is_empty(), "Ok carries the census digest");
+        assert_eq!(first.1, source_id);
+        assert_eq!(
+            tokens[1].as_ref().unwrap_err(),
+            &DiagnosticCode::SourceUnavailable
+        );
+
+        // `until(now)` leaves no remaining time: the healthy source's
+        // capture is out of clock and must be typed busy, while the
+        // source that failed detection stays unavailable.
+        let mut exhausted = CaptureBudget::until(std::time::Instant::now());
+        let tokens = selected.version_tokens(&mut exhausted).await;
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0].as_ref().unwrap_err(), &DiagnosticCode::SourceBusy);
+        assert_eq!(
+            tokens[1].as_ref().unwrap_err(),
+            &DiagnosticCode::SourceUnavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_time_fails_strict_search_busy_and_lands_typed_in_partial() {
+        let good = workspace_with(&[(
+            "adrs",
+            "ADR-001-a.md",
+            &artifact("ADR-001", "adr", "One", "needle"),
+        )]);
+        let live = registered_fixture_source(good.path());
+        let source_id = source_id_for(&live.path);
+        let source_path = live.path.display().to_string();
+        let missing = live.path.join("missing-workspace");
+        let specs = vec![live, SourceSpec::new_optional(missing)];
+        let mut binding_budget = CaptureBudget::for_live_federation(specs.len());
+        let selected = bind_registered_sources(specs, &mut binding_budget);
+
+        // Strict: the required source is out of time, so the whole search
+        // is refused with the typed busy error, not unavailable.
+        let mut exhausted = CaptureBudget::until(std::time::Instant::now());
+        let strict =
+            search_registered(&selected, "needle", 10, QueryMode::Strict, &mut exhausted).await;
+        assert!(
+            matches!(strict, Err(ConstellationError::SourceBusy { .. })),
+            "{strict:?}"
+        );
+
+        // Permissive: the same exhaustion is a named failure carrying the
+        // typed `source_busy` class, with no path or raw I/O in the detail.
+        let mut exhausted = CaptureBudget::until(std::time::Instant::now());
+        let outcome = search_registered(
+            &selected,
+            "needle",
+            10,
+            QueryMode::AllowPartial,
+            &mut exhausted,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.partial);
+        assert_eq!(outcome.failures.len(), 2);
+        assert!(outcome.hits.is_empty(), "busy sources never yield hits");
+        let busy = outcome
+            .diagnostics
+            .sources
+            .iter()
+            .find(|source| source.source_id == source_id)
+            .expect("the timed-out source is named");
+        assert!(matches!(busy.coverage, SearchCoverage::Unavailable));
+        assert!(matches!(
+            busy.diagnostics.as_slice(),
+            [SearchDiagnostic::SourceBusy]
+        ));
+        let busy_failure = outcome
+            .failures
+            .iter()
+            .find(|failure| failure.path == source_path)
+            .expect("the timed-out source is recorded as failed");
+        assert!(
+            busy_failure.reason.starts_with("source_busy"),
+            "{}",
+            busy_failure.reason
+        );
     }
 
     #[tokio::test]
