@@ -42,6 +42,14 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
   человекочитаемый вывод печатает готовую команду
   `Fix: forgeplan constellation rebind --skip-index-marker <path> <path>`.
 
+- Обслуживание индекса (`forgeplan index`) измеряло окно захвата от создания
+  бюджета при открытии capability: на больших workspace подготовка съедала
+  почти всё пяти-секундное окно, обслуживание стабильно падало
+  `source_busy` и оставляло managed index без CURRENT — все записи
+  блокировались ошибкой `index_generation_unavailable`. Окно теперь
+  считается от входа в захват, а `--deadline-secs` ограничивает прогон так,
+  как задокументировано.
+
 ## [0.39.1] - 2026-12-08
 
 Исправления 0.39.0 для чтения через CLI и MCP, семантического поиска и запуска на Windows.
