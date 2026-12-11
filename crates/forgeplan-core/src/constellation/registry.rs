@@ -960,9 +960,9 @@ mod tests {
         // A registered path whose *name* contains the frozen reason text:
         // `contains`-style matching would label any failure from this source
         // `root_binding_changed` and offer a rebind for an unrelated fault.
-        let hostile = format!(
+        let hostile = String::from(
             "required source /tmp/registered source root changed; explicitly rebind it/x \
-             is unavailable: disk on fire"
+             is unavailable: disk on fire",
         );
         assert!(!root_binding_changed(&hostile), "{hostile}");
         assert!(root_binding_rebind_hint(&hostile).is_none(), "{hostile}");
