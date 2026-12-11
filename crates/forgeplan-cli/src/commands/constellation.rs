@@ -37,11 +37,21 @@ struct PublicReadError {
     legacy_code: String,
     v2_code: &'static str,
     details: serde_json::Map<String, serde_json::Value>,
+    /// PRD-071 remediation, set only for failures that name one repair.
+    fix: Option<String>,
 }
 
 impl std::fmt::Display for PublicReadError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.legacy_code)
+        formatter.write_str(&self.legacy_code)?;
+        // Human path only: JSON envelopes carry `details.class` instead,
+        // and their stderr bytes are contract-frozen.
+        if let Some(fix) = &self.fix
+            && crate::json_envelope::selected_version().is_none()
+        {
+            write!(formatter, "\n{fix}")?;
+        }
+        Ok(())
     }
 }
 
@@ -52,8 +62,21 @@ fn public_read_error(error: forgeplan_core::constellation::ConstellationError) -
     use forgeplan_core::constellation::ConstellationError;
     let legacy_code = error.code().as_str().to_owned();
     let mut details = serde_json::Map::new();
+    let mut fix = None;
     let v2_code = match error {
-        ConstellationError::SourceUnavailable { .. } => "constellation_source_unavailable",
+        ConstellationError::SourceUnavailable { detail } => {
+            // A stored `root_binding` the live root no longer matches (e.g.
+            // a dev-based binding from before a macOS reboot): typed class
+            // for machines, a same-path rebind `Fix:` line for humans.
+            if registry::root_binding_changed(&detail) {
+                details.insert(
+                    "class".into(),
+                    serde_json::json!(registry::ROOT_BINDING_CHANGED_CLASS),
+                );
+                fix = registry::root_binding_rebind_hint(&detail);
+            }
+            "constellation_source_unavailable"
+        }
         ConstellationError::InvalidPackRequest { .. } => "invalid_pack_options",
         ConstellationError::Resolve(ResolveError::InvalidSelector { .. }) => "invalid_cursor",
         ConstellationError::IncompletePack { .. } => {
@@ -77,6 +100,7 @@ fn public_read_error(error: forgeplan_core::constellation::ConstellationError) -
         legacy_code,
         v2_code,
         details,
+        fix,
     })
 }
 
@@ -100,6 +124,12 @@ pub fn json_v2_failure<'a>(
     leaf: &str,
 ) -> Option<(&'static str, &'a serde_json::Map<String, serde_json::Value>)> {
     let error = error.downcast_ref::<PublicReadError>()?;
+    // A busy strict search refuses with no data; its typed code is
+    // `source_busy`. Mapped here for the search leaf only, so pack and
+    // every other leaf keep emitting exactly what they emitted before.
+    if leaf == "search" && error.legacy_code == "source_busy" {
+        return Some(("source_busy", &error.details));
+    }
     let allowed = match leaf {
         "search" => error.v2_code == "constellation_source_unavailable",
         "pack" => true,
@@ -647,7 +677,18 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
                         "no active constellation — `forgeplan constellation create` then `add`"
                     )
                 })?;
-                let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                // One aggregate capture budget for binding and the live
+                // search, sized from the selected registry scope: the count
+                // comes from the definition itself, without copying specs.
+                let source_count = registry
+                    .constellations
+                    .get(name)
+                    .map(|definition| definition.sources.len())
+                    .unwrap_or(0);
+                let mut budget =
+                    forgeplan_core::constellation::capture::CaptureBudget::for_live_federation(
+                        source_count,
+                    );
                 let selected = registry::bind_named_sources(&registry, name, &mut budget)
                     .ok_or_else(|| anyhow::anyhow!("active constellation is not registered"))?;
                 if selected.is_empty() {
@@ -1244,6 +1285,9 @@ fn print_search_text(outcome: &federation::FederatedSearchOutcome) {
                     println!("    filing: {filing_instruction}");
                     println!("    repair: {repair_instruction}");
                 }
+                federation::SearchDiagnostic::SourceBusy => {
+                    println!("  source busy: no verified read was available in time");
+                }
                 federation::SearchDiagnostic::InvalidLinks {
                     relative_path,
                     detail,
@@ -1674,4 +1718,23 @@ mod pack_render_tests {
         assert_eq!(details["budget_tokens"], options.budget_tokens);
         assert_eq!(details["smallest_unit_tokens"], required);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn v2_live_search_keeps_the_busy_code_without_changing_pack() {
+    let error = public_read_error(
+        forgeplan_core::constellation::ConstellationError::SourceBusy {
+            attempts: 1,
+            elapsed_ms: 5000,
+        },
+    );
+
+    let (code, details) = json_v2_failure(&error, "search").unwrap();
+    assert_eq!(code, "source_busy");
+    assert!(
+        details.is_empty(),
+        "the public refusal must not disclose source details"
+    );
+    assert_eq!(json_v2_failure(&error, "pack").unwrap().0, "internal");
 }

@@ -19,6 +19,20 @@ fn unavailable(detail: impl Into<String>) -> ConstellationError {
     }
 }
 
+/// A stage-guard failure carrying `TimedOut` means the selection reached
+/// its deadline — the same typed `source_busy` an exhausted capture
+/// reports. Every other guard failure keeps its unavailable shape.
+fn stage_error(error: std::io::Error, context: &str) -> ConstellationError {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        ConstellationError::SourceBusy {
+            attempts: 1,
+            elapsed_ms: 0,
+        }
+    } else {
+        unavailable(format!("{context}: {error}"))
+    }
+}
+
 fn arrow_text(column: &arrow_array::ArrayRef, row: usize) -> Option<&str> {
     column
         .as_any()
@@ -233,28 +247,28 @@ impl SelectedSourceBasis {
 fn read_open_file(file: &DirReadFile, stage: &ReadStage) -> Result<Vec<u8>, ConstellationError> {
     stage
         .check()
-        .map_err(|error| unavailable(format!("selection expired: {error}")))?;
+        .map_err(|error| stage_error(error, "selection expired"))?;
     let length = file
         .metadata()
         .map_err(|error| unavailable(format!("cannot stat index metadata: {error}")))?
         .len;
     stage
         .check()
-        .map_err(|error| unavailable(format!("selection expired: {error}")))?;
+        .map_err(|error| stage_error(error, "selection expired"))?;
     let mut result = Vec::new();
     let mut offset = 0u64;
     let mut chunk = [0u8; 64 * 1024];
     while offset < length {
         stage
             .check()
-            .map_err(|error| unavailable(format!("selection expired: {error}")))?;
+            .map_err(|error| stage_error(error, "selection expired"))?;
         let amount = (length - offset).min(chunk.len() as u64) as usize;
         let count = file
             .read_at(offset, &mut chunk[..amount])
             .map_err(|error| unavailable(format!("cannot read index metadata: {error}")))?;
         stage
             .check()
-            .map_err(|error| unavailable(format!("selection expired: {error}")))?;
+            .map_err(|error| stage_error(error, "selection expired"))?;
         if count == 0 {
             return Err(unavailable("index metadata shortened while reading"));
         }
@@ -281,7 +295,7 @@ fn open_file(
     stage: &ReadStage,
 ) -> Result<Option<DirReadFile>, ConstellationError> {
     dir.open_file_checked(name, &|| stage.check())
-        .map_err(|error| unavailable(format!("cannot open index metadata: {error}")))
+        .map_err(|error| stage_error(error, "cannot open index metadata"))
 }
 
 fn open_dir(
@@ -290,7 +304,7 @@ fn open_dir(
     stage: &ReadStage,
 ) -> Result<Option<DirRead>, ConstellationError> {
     dir.open_dir_checked(name, &|| stage.check())
-        .map_err(|error| unavailable(format!("cannot open index directory: {error}")))
+        .map_err(|error| stage_error(error, "cannot open index directory"))
 }
 
 fn read_optional(
@@ -337,9 +351,9 @@ fn read_current(
 fn has_managed_state(index: &DirRead, stage: &ReadStage) -> Result<bool, ConstellationError> {
     let mut entries = index
         .entries_checked(&|| stage.check())
-        .map_err(|error| unavailable(format!("cannot enumerate index: {error}")))?;
+        .map_err(|error| stage_error(error, "cannot enumerate index"))?;
     while let Some(name) = entries.next_checked(&|| stage.check()) {
-        let name = name.map_err(|error| unavailable(format!("cannot enumerate index: {error}")))?;
+        let name = name.map_err(|error| stage_error(error, "cannot enumerate index"))?;
         let name = name.to_string_lossy();
         if name == "CURRENT.json"
             || name.ends_with(".legacy-backup")
@@ -357,10 +371,9 @@ fn has_managed_state(index: &DirRead, stage: &ReadStage) -> Result<bool, Constel
     if let Some(generations) = open_dir(index, OsStr::new(storage::GENERATIONS_DIR), stage)? {
         let mut entries = generations
             .entries_checked(&|| stage.check())
-            .map_err(|error| unavailable(format!("cannot enumerate generations: {error}")))?;
+            .map_err(|error| stage_error(error, "cannot enumerate generations"))?;
         while let Some(name) = entries.next_checked(&|| stage.check()) {
-            let name = name
-                .map_err(|error| unavailable(format!("cannot enumerate generations: {error}")))?;
+            let name = name.map_err(|error| stage_error(error, "cannot enumerate generations"))?;
             if Path::new(&name)
                 .extension()
                 .is_some_and(|extension| extension == "json")
@@ -401,7 +414,7 @@ fn pin_manifest(
     let file = open_file(&parent, name, stage)?.ok_or_else(|| unavailable("manifest is absent"))?;
     stage
         .check()
-        .map_err(|error| unavailable(format!("selection expired: {error}")))?;
+        .map_err(|error| stage_error(error, "selection expired"))?;
     file.try_lock_shared()
         .map_err(|error| unavailable(format!("cannot lock manifest: {error}")))?;
     let bytes = read_open_file(&file, stage)?;
@@ -567,7 +580,7 @@ async fn verify_matching_capture(
     for canonical in census.artifacts() {
         stage
             .check()
-            .map_err(|error| unavailable(format!("selection expired: {error}")))?;
+            .map_err(|error| stage_error(error, "selection expired"))?;
         let entry = by_key
             .get(canonical.canonical_key.as_str())
             .ok_or_else(|| unavailable("published source key missing"))?;
@@ -619,7 +632,7 @@ async fn verify_matching_capture(
         for artifact in &artifacts {
             stage
                 .check()
-                .map_err(|error| unavailable(format!("selection expired: {error}")))?;
+                .map_err(|error| stage_error(error, "selection expired"))?;
             sections.extend(super::capture::sections_for(artifact, tokenizer, &budgets)?);
         }
         super::capture::verify_bodies_are_fully_covered(&artifacts, &sections)?;
@@ -702,7 +715,7 @@ pub(crate) fn classify_derived_index_at(
     }
     stage
         .check()
-        .map_err(|error| unavailable(format!("classification expired: {error}")))?;
+        .map_err(|error| stage_error(error, "classification expired"))?;
     Ok(class)
 }
 
@@ -712,22 +725,29 @@ pub async fn select_source_basis_at(
     census: Arc<CanonicalSourceCapture>,
     budget: &mut CaptureBudget,
 ) -> Result<SelectedSourceBasis, ConstellationError> {
-    select_source_basis_impl(root, census, budget, false).await
+    let deadline = budget.deadline();
+    select_source_basis_impl(root, census, budget, deadline, false).await
 }
 
 /// Federated reads can represent every claimant of a diagnostic generation.
+///
+/// `deadline` is the source deadline computed once when this source's
+/// selection began; the operation budget may only tighten it further, so
+/// capture and verified basis selection share one window per source.
 pub(crate) async fn select_federated_source_basis_at(
     root: &OpenedSourceRoot,
     census: Arc<CanonicalSourceCapture>,
     budget: &mut CaptureBudget,
+    deadline: Instant,
 ) -> Result<SelectedSourceBasis, ConstellationError> {
-    select_source_basis_impl(root, census, budget, true).await
+    select_source_basis_impl(root, census, budget, deadline, true).await
 }
 
 async fn select_source_basis_impl(
     root: &OpenedSourceRoot,
     census: Arc<CanonicalSourceCapture>,
     budget: &mut CaptureBudget,
+    source_deadline: Instant,
     allow_diagnostic: bool,
 ) -> Result<SelectedSourceBasis, ConstellationError> {
     if !census.matches_root(root) || !root.matches_request(census.workspace()) {
@@ -735,13 +755,13 @@ async fn select_source_basis_impl(
             detail: "capture and source root have different bindings".into(),
         });
     }
-    let stage = Arc::new(ReadStage::new(budget.deadline()));
+    let stage = Arc::new(ReadStage::new(source_deadline.min(budget.deadline())));
     let index = open_dir(root.dir(), OsStr::new("lance"), &stage)?;
     let Some(index) = index else {
         let config_error = full_prefix(&census).err();
         stage
             .check()
-            .map_err(|error| unavailable(format!("selection expired: {error}")))?;
+            .map_err(|error| stage_error(error, "selection expired"))?;
         stage.finish_selection();
         return Ok(SelectedSourceBasis {
             root: root.clone(),
@@ -767,7 +787,7 @@ async fn select_source_basis_impl(
         let config_error = full_prefix(&census).err();
         stage
             .check()
-            .map_err(|error| unavailable(format!("selection expired: {error}")))?;
+            .map_err(|error| stage_error(error, "selection expired"))?;
         stage.finish_selection();
         return Ok(SelectedSourceBasis {
             root: root.clone(),
@@ -831,7 +851,7 @@ async fn select_source_basis_impl(
     if let Ok(prefix) = config.as_ref() {
         stage
             .check()
-            .map_err(|error| unavailable(format!("selection expired: {error}")))?;
+            .map_err(|error| stage_error(error, "selection expired"))?;
         let resolution = crate::embed::tokenizer::resolve_layout(super::jobs::DEFAULT_MODEL_REPO);
         let (config_digest, source_digest) =
             census.managed_digests(&resolution.layout().fingerprint());
@@ -868,7 +888,7 @@ async fn select_source_basis_impl(
     }
     stage
         .check()
-        .map_err(|error| unavailable(format!("selection expired: {error}")))?;
+        .map_err(|error| stage_error(error, "selection expired"))?;
     stage.finish_selection();
     Ok(SelectedSourceBasis {
         root: root.clone(),
@@ -991,9 +1011,11 @@ mod tests {
             CaptureBudget::for_fixture(16 * 1024 * 1024, 2048, std::time::Duration::from_secs(120));
         let (opened, captured) = census(&root, &mut budget).await;
         let before = workspace_image(&root);
-        let basis = select_federated_source_basis_at(&opened, captured.clone(), &mut budget)
-            .await
-            .unwrap();
+        let deadline = budget.deadline();
+        let basis =
+            select_federated_source_basis_at(&opened, captured.clone(), &mut budget, deadline)
+                .await
+                .unwrap();
         assert!(basis.is_persisted());
         assert!(!basis.census().coverage().is_complete());
         assert_eq!(basis.census().coverage().excluded, 2);
@@ -1051,9 +1073,11 @@ mod tests {
             .unwrap(),
         );
         let changed_image = workspace_image(&root);
-        let stale_basis = select_federated_source_basis_at(&opened, stale, &mut budget)
-            .await
-            .unwrap();
+        let stale_deadline = budget.deadline();
+        let stale_basis =
+            select_federated_source_basis_at(&opened, stale, &mut budget, stale_deadline)
+                .await
+                .unwrap();
         assert!(!stale_basis.is_persisted());
         assert!(!stale_basis.census().coverage().is_complete());
         assert_eq!(stale_basis.census().conflict_artifacts().len(), 2);
@@ -1101,9 +1125,15 @@ mod tests {
             std::fs::write(&manifest_path, &bytes).unwrap();
             std::fs::write(&current_path, serde_json::to_vec(&current).unwrap()).unwrap();
             let damaged = workspace_image(&root);
-            let error = select_federated_source_basis_at(&opened, captured.clone(), &mut budget)
-                .await
-                .unwrap_err();
+            let corrupt_deadline = budget.deadline();
+            let error = select_federated_source_basis_at(
+                &opened,
+                captured.clone(),
+                &mut budget,
+                corrupt_deadline,
+            )
+            .await
+            .unwrap_err();
             let detail = error.to_string();
             let expected = match case {
                 "malformed" => "manifest does not parse",
@@ -1122,9 +1152,11 @@ mod tests {
             std::fs::write(&manifest_path, &original_manifest).unwrap();
             std::fs::write(&current_path, &original_current).unwrap();
         }
-        let recovered = select_federated_source_basis_at(&opened, captured, &mut budget)
-            .await
-            .unwrap();
+        let recovered_deadline = budget.deadline();
+        let recovered =
+            select_federated_source_basis_at(&opened, captured, &mut budget, recovered_deadline)
+                .await
+                .unwrap();
         assert!(recovered.is_persisted());
         assert_eq!(workspace_image(&root), before);
     }
@@ -1147,6 +1179,22 @@ mod tests {
                 .is_err()
         );
         assert!(!root.join("lance").exists());
+    }
+
+    #[tokio::test]
+    async fn federated_selection_reaching_its_explicit_deadline_is_typed_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut budget = CaptureBudget::default();
+        let (opened, captured) = census(&root, &mut budget).await;
+        let expired = Instant::now() - std::time::Duration::from_millis(1);
+        let error = select_federated_source_basis_at(&opened, captured, &mut budget, expired)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ConstellationError::SourceBusy { .. }),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

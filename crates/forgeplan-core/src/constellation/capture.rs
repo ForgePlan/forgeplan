@@ -315,6 +315,12 @@ fn captured_text_clones_share_their_backing() {
 #[derive(Debug)]
 pub struct CaptureBudget {
     started: Instant,
+    /// The true operation deadline. `Some` when the operation was bounded by
+    /// an existing deadline (`until`), which this stores verbatim so later
+    /// stages never see a silent five-second cap. `None` derives
+    /// `started + duration`, keeping `duration` the single source of the
+    /// ordinary and fixture operation windows.
+    deadline: Option<Instant>,
     read_bytes: u64,
     logical_bytes: u64,
     candidates: usize,
@@ -330,8 +336,10 @@ pub struct CaptureBudget {
 
 impl Default for CaptureBudget {
     fn default() -> Self {
+        let started = Instant::now();
         Self {
-            started: Instant::now(),
+            started,
+            deadline: None,
             read_bytes: 0,
             logical_bytes: 0,
             candidates: 0,
@@ -361,6 +369,26 @@ impl CaptureBudget {
         budget.duration = budget
             .duration
             .min(deadline.saturating_duration_since(budget.started));
+        // The passed deadline IS the operation deadline. `duration` keeps the
+        // ordinary per-capture policy, but must not hide a farther deadline
+        // from later stages — that silent five-second cap is the bug.
+        budget.deadline = Some(deadline);
+        budget
+    }
+
+    /// Opt-in operation budget for live federated reads: one aggregate
+    /// deadline, started at construction, covering root binding and every
+    /// selected source. The total is the ordinary per-source window scaled
+    /// by the source count, floored at one window and capped so a huge
+    /// selection cannot claim an unbounded clock. Quotas stay at their
+    /// defaults; each source's own window is enforced when that source is
+    /// selected, so a single source still gets at most one ordinary window
+    /// across capture and verified basis selection.
+    pub fn for_live_federation(source_count: usize) -> Self {
+        let mut budget = Self::default();
+        let per_source = Duration::from_millis(DEFAULT_CAPTURE_BUDGET_MS);
+        let scaled = per_source.saturating_mul(u32::try_from(source_count).unwrap_or(u32::MAX));
+        budget.duration = scaled.clamp(per_source, Duration::from_secs(25));
         budget
     }
 
@@ -375,13 +403,25 @@ impl CaptureBudget {
             .saturating_sub(active)
             .min(deadline.saturating_duration_since(now));
         self.started = now;
+        // After a wait the next capture is a fresh stage: it gets its own
+        // window bounded by the outer deadline the caller passed, not a
+        // remainder of wall-clock time earlier stages already consumed —
+        // the same rule the census window follows. Quotas stay charged and
+        // `duration` keeps its remaining-capture-time bookkeeping; only the
+        // operation deadline is re-bound, and never past `deadline`.
+        self.deadline = Some(deadline);
     }
 
-    /// Shared absolute operation deadline; an unrepresentable value fails closed.
+    /// Shared absolute operation deadline: the deadline the operation was
+    /// bounded by when one was supplied (`until`), otherwise `started +
+    /// duration`. An unrepresentable derived value fails closed by
+    /// collapsing to `started`, which is already in the past.
     pub(crate) fn deadline(&self) -> Instant {
-        self.started
-            .checked_add(self.duration)
-            .unwrap_or(self.started)
+        self.deadline.unwrap_or_else(|| {
+            self.started
+                .checked_add(self.duration)
+                .unwrap_or(self.started)
+        })
     }
 
     /// Start accounting for one pinned source.
@@ -405,7 +445,7 @@ impl SnapshotSourceBudget<'_> {
                 detail: "snapshot source is incomplete".to_string(),
             });
         }
-        if self.operation.started.elapsed() >= self.operation.duration {
+        if Instant::now() >= self.operation.deadline() {
             return Err(busy(1, self.operation.started));
         }
         if self.operation.read_bytes > self.operation.read_byte_limit {
@@ -418,12 +458,16 @@ impl SnapshotSourceBudget<'_> {
 
     /// Absolute deadline of the shared operation, for child-process watchdogs.
     pub(crate) fn deadline(&self) -> Result<Instant, ConstellationError> {
-        self.operation
-            .started
-            .checked_add(self.operation.duration)
-            .ok_or_else(|| ConstellationError::SourceUnavailable {
-                detail: "capture deadline is not representable".to_string(),
-            })
+        match self.operation.deadline {
+            Some(deadline) => Ok(deadline),
+            None => self
+                .operation
+                .started
+                .checked_add(self.operation.duration)
+                .ok_or_else(|| ConstellationError::SourceUnavailable {
+                    detail: "capture deadline is not representable".to_string(),
+                }),
+        }
     }
 
     /// Maximum next auxiliary read, including one byte to detect overflow.
@@ -490,7 +534,7 @@ impl SnapshotSourceBudget<'_> {
         let mut chunk = [0u8; 8192];
         let mut length = 0u64;
         loop {
-            if self.operation.started.elapsed() >= self.operation.duration {
+            if Instant::now() >= self.operation.deadline() {
                 return Err(busy(1, self.operation.started));
             }
             let count = std::io::Read::read(&mut reader, &mut chunk).map_err(|error| {
@@ -511,7 +555,7 @@ impl SnapshotSourceBudget<'_> {
             }
             extend_retained(&mut bytes, &mut reservation, &chunk[..count], limit)?;
         }
-        if self.operation.started.elapsed() >= self.operation.duration {
+        if Instant::now() >= self.operation.deadline() {
             return Err(busy(1, self.operation.started));
         }
         if length > limit {
@@ -540,7 +584,7 @@ impl SnapshotSourceBudget<'_> {
                 detail: "snapshot source is incomplete".to_string(),
             });
         }
-        if self.operation.started.elapsed() >= self.operation.duration {
+        if Instant::now() >= self.operation.deadline() {
             return Err(busy(1, self.operation.started));
         }
         Ok(())
@@ -2188,7 +2232,7 @@ fn walk_legacy_source_set(
         {
             return Err(ConstellationError::SourceUnavailable {
                 detail: format!(
-                    "source directory changed during capture: {}",
+                    "source directory changed during capture, or the entry is on a different volume than its root: {}",
                     parent.display()
                 ),
             });
@@ -2315,8 +2359,15 @@ async fn capture_census_at_with_scan(
             detail: "capture request does not match registered root".to_string(),
         });
     }
-    let started = operation.started;
-    let duration = limits.budget.min(operation.duration);
+    // The census window starts here, not at operation entry: one federated
+    // operation shares its aggregate deadline across several sources, so
+    // each source's capture is bounded by the outer budget's remaining time
+    // instead of by time earlier sources already consumed. The outer
+    // operation deadline still clamps the window, so an expired operation
+    // fails closed exactly as before.
+    let started = Instant::now();
+    let outer_remaining = operation.deadline().saturating_duration_since(started);
+    let duration = limits.budget.min(outer_remaining);
     for attempt in 1..=limits.max_attempts {
         let mut budget = PassBudget {
             read_bytes: &mut operation.read_bytes,
@@ -3552,6 +3603,146 @@ async fn expired_operation_does_not_read_or_publish_capture() {
     assert_eq!(budget.logical_bytes, 0);
 }
 
+#[test]
+fn until_stores_the_passed_deadline_instead_of_the_silent_five_second_cap() {
+    let far_future = Instant::now() + Duration::from_secs(600);
+    let budget = CaptureBudget::until(far_future);
+    // The passed deadline is the operation deadline, verbatim: the old
+    // `started + duration` view capped it at DEFAULT_CAPTURE_BUDGET_MS.
+    assert_eq!(budget.deadline(), far_future);
+    // The ordinary per-capture duration policy itself is unchanged.
+    assert!(
+        budget.duration <= Duration::from_millis(DEFAULT_CAPTURE_BUDGET_MS),
+        "until must not widen the per-capture duration policy"
+    );
+    // Aging the start does not move the stored operation deadline.
+    let aged = CaptureBudget {
+        started: Instant::now() - Duration::from_secs(6),
+        ..CaptureBudget::until(far_future)
+    };
+    assert_eq!(aged.deadline(), far_future);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn capture_entered_after_the_budget_duration_elapsed_still_runs_its_full_window() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(tmp.path().join("notes")).unwrap();
+    let bytes = b"---\nid: NOTE-001\nkind: note\ntitle: Late\n---\n\nbody\n";
+    std::fs::write(tmp.path().join("notes/test.md"), bytes).unwrap();
+
+    // The budget was created six seconds ago: its duration-based clock
+    // (DEFAULT_CAPTURE_BUDGET_MS) has already elapsed, but the deadline it
+    // was bounded by is still a minute away. Measured from operation entry
+    // this capture refused with SourceBusy before reading anything; the
+    // window now starts at capture entry and gets the full per-capture
+    // budget.
+    let far_future = Instant::now() + Duration::from_secs(60);
+    let mut budget = CaptureBudget {
+        started: Instant::now() - Duration::from_secs(6),
+        ..CaptureBudget::until(far_future)
+    };
+    assert!(
+        budget.started.elapsed() > Duration::from_millis(DEFAULT_CAPTURE_BUDGET_MS),
+        "the duration-based clock has already elapsed"
+    );
+    let capture = capture_source_with_budget(
+        &CaptureRequest::new(tmp.path()),
+        CaptureLimits::default(),
+        &mut budget,
+    )
+    .await
+    .expect("a capture started more than 5s after budget creation must run its full window");
+    assert_eq!(capture.artifacts.len(), 1);
+    assert!(budget.read_bytes > 0);
+    // The stored deadline is the passed one, not a silent 5s cap.
+    assert_eq!(budget.deadline(), far_future);
+}
+
+#[test]
+fn live_federation_budget_scales_per_source_and_stays_bounded() {
+    let window = Duration::from_millis(DEFAULT_CAPTURE_BUDGET_MS);
+    for (sources, expected) in [
+        (0usize, window),
+        (1, window),
+        (3, window * 3),
+        (5, Duration::from_secs(25)),
+        (usize::MAX, Duration::from_secs(25)),
+    ] {
+        let budget = CaptureBudget::for_live_federation(sources);
+        assert_eq!(
+            budget.deadline() - budget.started,
+            expected,
+            "sources={sources}"
+        );
+    }
+    // Opting in changes the clock only; every quota stays at its default.
+    let budget = CaptureBudget::for_live_federation(2);
+    assert_eq!(budget.read_byte_limit, MAX_CAPTURE_READ_BYTES);
+    assert_eq!(budget.operation_byte_limit, MAX_OPERATION_BYTES);
+    assert_eq!(budget.operation_candidate_limit, MAX_OPERATION_CANDIDATES);
+    assert_eq!(budget.source_byte_limit, MAX_SOURCE_BYTES);
+    assert_eq!(budget.source_candidate_limit, MAX_SOURCE_CANDIDATES);
+}
+
+#[tokio::test]
+async fn later_source_capture_starts_a_fresh_window_after_the_first_source_elapsed() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+    std::fs::create_dir_all(workspace.join("notes")).unwrap();
+    let markdown = b"---\nid: NOTE-001\nkind: note\ntitle: Later\n---\n\nbody\n";
+    std::fs::write(workspace.join("notes/note.md"), markdown).unwrap();
+    let mut budget = CaptureBudget::for_live_federation(5);
+    let root =
+        super::source_root::OpenedSourceRoot::open_registered(&workspace, &mut budget).unwrap();
+    // The first source has already spent a full ordinary window inside the
+    // shared operation; a later source must still get its own window and a
+    // real markdown capture must succeed through it.
+    budget.started = Instant::now() - Duration::from_secs(6);
+    let capture = capture_canonical_census_at_with_budget(
+        &CaptureRequest::new(&workspace),
+        CaptureLimits::default(),
+        &mut budget,
+        &root,
+    )
+    .await
+    .expect("a later source must start its own window");
+    assert_eq!(capture.artifacts().len(), 1);
+    // Accounting is shared: this source's reads charge the same operation.
+    assert!(budget.read_bytes > 0);
+}
+
+#[tokio::test]
+async fn exhausted_federation_operation_still_fails_the_census_closed() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+    std::fs::create_dir_all(workspace.join("notes")).unwrap();
+    std::fs::write(
+        workspace.join("notes/note.md"),
+        b"---\nid: NOTE-001\nkind: note\ntitle: T\n---\n\nbody\n",
+    )
+    .unwrap();
+    let mut budget = CaptureBudget::for_live_federation(5);
+    let root =
+        super::source_root::OpenedSourceRoot::open_registered(&workspace, &mut budget).unwrap();
+    // The whole 25s aggregate is spent before this source starts.
+    budget.started = Instant::now() - Duration::from_secs(30);
+    let before = (budget.read_bytes, budget.logical_bytes, budget.candidates);
+    let error = capture_canonical_census_at_with_budget(
+        &CaptureRequest::new(&workspace),
+        CaptureLimits::default(),
+        &mut budget,
+        &root,
+    )
+    .await
+    .expect_err("an exhausted aggregate must not capture");
+    assert!(matches!(error, ConstellationError::SourceBusy { .. }));
+    assert_eq!(
+        (budget.read_bytes, budget.logical_bytes, budget.candidates),
+        before
+    );
+}
+
 /// Observe canonical identities and diagnostics without deriving token windows.
 ///
 /// Canonical-only admission and reads need identities, bodies and diagnostics,
@@ -3630,7 +3821,12 @@ async fn capture_with_mode_at(
         FilesystemSupport,
     )>,
 ) -> Result<CapturedSourceView, ConstellationError> {
-    let started = operation.started;
+    // The capture window starts here, not at operation entry: the budget
+    // may have been created long before this capture (registry load, root
+    // binding and index inspection all run first), and the operation's true
+    // deadline — not time already spent — bounds the pass. Same shape as the
+    // census window in `capture_census_at_with_scan`.
+    let started = Instant::now();
     let workspace = request.workspace.as_path();
     // Outside tests the only reachable mode is `Semantic`, which always
     // resolves the published layout; the admission mode exists for the census
@@ -3639,7 +3835,9 @@ async fn capture_with_mode_at(
     let resolve_layout = !matches!(mode, CaptureMode::MutationAdmission);
     #[cfg(not(test))]
     let resolve_layout = true;
-    let duration = limits.budget.min(operation.duration);
+    let duration = limits
+        .budget
+        .min(operation.deadline().saturating_duration_since(started));
     for attempt in 1..=limits.max_attempts {
         let mut budget = PassBudget {
             read_bytes: &mut operation.read_bytes,
