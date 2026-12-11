@@ -11,6 +11,8 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
 
 ## [Unreleased]
 
+## [0.39.2] - 2026-12-11
+
 ### Changed
 
 - **Привязки корней источников на macOS переживают перезагрузку.** Identity
