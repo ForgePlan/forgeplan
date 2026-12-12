@@ -3,19 +3,31 @@ title: Dev Toolkit Plugin
 description: Deprecated Dev Toolkit, its shipped commands, and earlier catalog examples
 ---
 
-:::caution[Deprecated plugin]
+::::caution[Deprecated plugin]
 The reviewed marketplace revision
 [`b4e8a1b9`](https://github.com/ForgePlan/marketplace/tree/b4e8a1b9bfaa4c9c44e6f8dc1039e09fa1b193f7)
 marks `dev-toolkit` 1.9.1 deprecated in favor of `fpl-skills`. Existing
 installations can remain; new users should follow the upstream migration
 guide. The install block below is for the legacy plugin.
-:::
+::::
 
 ## What It Does
 
 The **dev-toolkit** plugin supplies `/audit`, `/sprint`, `/recall` and
 `/report`, plus an advisor and hooks. The broader research/build list below
 is retained from the earlier portal catalog, not the 1.9.1 shipped manifest.
+
+## Choose by task
+
+| If you need to… | Start with… |
+|---|---|
+| Install the current replacement | [Installation guide](/docs/getting-started/installation/) |
+| Compare current plugin versions and client support | [Generated Marketplace catalog](/docs/marketplace/catalog/) |
+| Find current command behavior | [Commands reference](/docs/marketplace/commands/) |
+| Read the upstream deprecation/migration record | [Marketplace repository](https://github.com/ForgePlan/marketplace) |
+
+The historical command examples on this page are not a current installation
+guide. Check the installed plugin manifest before relying on a command.
 
 ## Installation
 
@@ -129,7 +141,7 @@ Takes any task description and figures out the right approach: research, build, 
 
 ## /wave -- Quick Wave Execution
 
-Plans and executes from current chat context without a separate research phase. Good for well-understood tasks.
+Plans and executes from current chat context without a separate research phase. Good for well-understood changes.
 
 ```
 /wave "refactor the scoring module into separate files"
@@ -161,6 +173,11 @@ Launches parallel Agent Teams for tasks that span multiple domains (e.g., backen
 
 ## See Also
 
+- [Generated Marketplace catalog](/docs/marketplace/catalog/) -- release-pinned versions and client support
+- [Installation guide](/docs/getting-started/installation/) -- current Claude Code and OMP setup, updates and troubleshooting
 - [Commands Reference](/docs/marketplace/commands/) -- selected commands and historical examples
 - [Marketplace Overview](/docs/marketplace/overview/) -- full plugin catalog
 - [Forgeplan Workflow](/docs/marketplace/forgeplan-workflow/) -- methodology-aware commands
+
+[Full Dev Toolkit page (Markdown)](https://github.com/ForgePlan/forgeplan/blob/dev/website/src/content/docs/docs/marketplace/dev-toolkit.md).
+[Original plugin definitions and migration guidance](https://github.com/ForgePlan/marketplace).

@@ -133,12 +133,14 @@ sync, then waits for confirmation. It is not automatic background sync.
 
 ## UX Commands (laws-of-ux plugin)
 
-### /ux-review
+<a id="ux-review"></a>
+### /laws-of-ux:ux-review
 **Plugin**: laws-of-ux
 
 Reviews frontend code against 30 UX psychology laws. Reports violations with severity and fix suggestions.
 
-### /ux-law "law name"
+<a id="ux-law-law-name"></a>
+### /laws-of-ux:ux-law "law name"
 Look up a specific UX law with examples, violations, and best practices.
 
 ---
@@ -218,7 +220,7 @@ Claude Code can suggest commands based on what you're doing:
 | Understanding a system | `/fpf decompose "system"` |
 | Debugging issue | `/fpf reason "why X"` |
 | Restoring context | `/recall` or `/session` |
-| Frontend quality | `/ux-review` |
+| Frontend quality | `/laws-of-ux:ux-review` |
 
 ## Workflow Chains
 

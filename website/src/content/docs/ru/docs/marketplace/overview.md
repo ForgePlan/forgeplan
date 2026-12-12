@@ -8,6 +8,20 @@ description: Экосистема плагинов для Claude Code - навы
 адаптеры: переносимый текст не делает команды, hooks и permissions Claude
 автоматически равнозначными в Cursor, Windsurf или Codex.
 
+## Выбор по задаче
+
+| Что нужно сделать | Начните здесь |
+|---|---|
+| Выбрать плагин для workflow | [Сгенерированный каталог плагинов](/ru/docs/marketplace/catalog/) |
+| Установить или обновить плагин | [Руководство по установке](/ru/docs/getting-started/installation/) |
+| Найти slash-команду | [Справочник команд](/ru/docs/marketplace/commands/) |
+| Создать плагин | [Руководство по разработке](/ru/docs/marketplace/development/) |
+| Найти историю Dev Toolkit | [Архивная страница Dev Toolkit](/ru/docs/marketplace/dev-toolkit/) |
+
+Руководства объясняют, как выполнить задачу; каталог и список команд —
+справочные материалы. Используйте сгенерированный каталог для версий плагинов
+и поддержки клиентов, закреплённых за выпуском, а не выводите их из этого обзора.
+
 ## Что внутри
 
 Marketplace поставляется с плагинами, охватывающими методологию, инструменты разработки, рассуждения, оркестрацию и UX. Точное количество варьируется от релиза к релизу - просмотрите [репозиторий GitHub](https://github.com/ForgePlan/marketplace) для получения актуального каталога.
@@ -62,8 +76,14 @@ Skills могут использовать **agentic RAG**: `SKILL.md` напр�
 
 ## Узнать больше
 
+- [Сгенерированный каталог плагинов](/ru/docs/marketplace/catalog/) — версии плагинов из закреплённого релиза и поддерживаемые клиенты
+- [Руководство по установке](/ru/docs/getting-started/installation/) — настройка Claude Code и OMP по задаче, обновление и диагностика
 - [Forgeplan Workflow](/ru/docs/marketplace/forgeplan-workflow/) - workflow plugin и отдельный встроенный `/forge`
 - [Dev Toolkit](/ru/docs/marketplace/dev-toolkit/) - исторический пакет, заменённый `fpl-skills`
 - [Справочник команд](/ru/docs/marketplace/commands/) - команды пакетов
 - [Разработка плагинов](/ru/docs/marketplace/development/) - создайте свой собственный плагин
 - [Репозиторий GitHub](https://github.com/ForgePlan/marketplace)
+
+[Полный обзор Marketplace (Markdown)](https://github.com/ForgePlan/forgeplan/blob/dev/website/src/content/docs/ru/docs/marketplace/overview.md).
+[Первоисточник плагинов и версий](https://github.com/ForgePlan/marketplace).
+

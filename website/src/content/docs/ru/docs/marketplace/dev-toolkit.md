@@ -17,6 +17,18 @@ migration guide. Блок установки ниже относится к lega
 а также advisor и hooks. Более широкий research/build список ниже сохранён
 из прежнего каталога портала, не из поставляемого manifest 1.9.1.
 
+## Выбор по задаче
+
+| Что нужно сделать | Начните здесь |
+|---|---|
+| Установить актуальную замену | [Руководство по установке](/ru/docs/getting-started/installation/) |
+| Сравнить текущие версии плагинов и поддержку клиентов | [Сгенерированный каталог Marketplace](/ru/docs/marketplace/catalog/) |
+| Найти актуальное поведение команд | [Справочник команд](/ru/docs/marketplace/commands/) |
+| Прочитать исходные сведения об устаревании и миграции | [Репозиторий Marketplace](https://github.com/ForgePlan/marketplace) |
+
+Исторические примеры команд — не руководство по текущей установке. Перед
+использованием команды проверьте manifest установленного плагина.
+
 ## Установка
 
 ```bash
@@ -161,6 +173,11 @@ memory tools. Hindsight — один из возможных memory integrations
 
 ## Смотрите также
 
+- [Сгенерированный каталог Marketplace](/ru/docs/marketplace/catalog/) — версии из закреплённого релиза и поддержка клиентов
+- [Руководство по установке](/ru/docs/getting-started/installation/) — текущая настройка Claude Code и OMP, обновление и диагностика
 - [Справочник команд](/ru/docs/marketplace/commands/) — избранные команды и исторические примеры
 - [Обзор Marketplace](/ru/docs/marketplace/overview/) — каталог плагинов
 - [Рабочий процесс Forgeplan](/ru/docs/marketplace/forgeplan-workflow/) — команды с учётом методологии
+
+[Полная страница Dev Toolkit (Markdown)](https://github.com/ForgePlan/forgeplan/blob/dev/website/src/content/docs/ru/docs/marketplace/dev-toolkit.md).
+[Первоисточник плагинов и руководство по миграции](https://github.com/ForgePlan/marketplace).
