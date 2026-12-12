@@ -3,6 +3,22 @@ title: Установка
 description: Установите Forgeplan - CLI, AI Skill или MCP Server
 ---
 
+## Выберите задачу и клиент
+
+Начните с задачи, которую хотите выполнить, затем выберите настройку клиента:
+
+| Что нужно сделать | Начните здесь |
+|---|---|
+| Установить или обновить Forgeplan CLI | [Установка и обновление CLI](#бинарный-файл-cli) |
+| Настроить Forgeplan в Claude Code | [Набор плагинов Claude Code](#полный-harness-комплект-claude-code) |
+| Настроить Forgeplan в OMP | [Настройка OMP](#настройка-omp) |
+| Подключить AI-клиент к Forgeplan через MCP | [MCP-сервер](#mcp-server-для-ai-агентов) |
+| Разобраться с отсутствующей командой или ошибкой health-check | [Проверка установки](#проверка-установки) |
+| Посмотреть плагины и поддерживаемые клиенты | [Сгенерированный каталог Marketplace](/ru/docs/marketplace/catalog/) |
+
+Установка CLI, добавление или обновление каталога плагинов, установка плагина
+и настройка MCP — отдельные операции. Одна не выполняет автоматически остальные.
+
 ## Сначала прочитайте это: три вещи, которые установка бинарника не делает
 
 Бинарник, файлы модели и векторы workspace - разные prerequisites.
@@ -167,7 +183,7 @@ forgeplan setup-skill
 brew install forgeplan/tap/forgeplan
 ```
 
-:::note[Homebrew 6.0+ требует доверия к tap]
+::::note[Homebrew 6.0+ требует доверия к tap]
 В Homebrew 6.0 сторонние tap'ы стали **недоверенными по умолчанию**. Если видите
 `Error: Refusing to load formula forgeplan/tap/forgeplan from untrusted tap`,
 один раз отметьте tap доверенным и повторите установку:
@@ -179,7 +195,7 @@ brew install forgeplan/tap/forgeplan
 
 Это разовое (на машину) подтверждение, что вы доверяете tap'у ForgePlan.
 На Homebrew < 6.0 обычный `brew install` выше работает без этого шага.
-:::
+::::
 
 ### Из исходного кода (Rust)
 
@@ -270,13 +286,113 @@ forgeplan init -y
 попадает в копию. Затем выполните `reindex`.
 См. [конфигурацию](/ru/docs/getting-started/configuration/).
 
+<a id="проверка-и-диагностика"></a>
 ## Проверка установки
+
+Проверяйте CLI из директории проекта:
 
 ```bash
 forgeplan --version
 forgeplan health
 ```
 
-:::note
+В новой сессии Claude Code убедитесь, что плагин установлен, и запустите
+его namespaced-команду из примера ниже. В OMP откройте новую сессию и
+запустите показанный там skill. Если чего-то не хватает, проверьте поддержку
+клиента в [сгенерированном каталоге](/ru/docs/marketplace/catalog/) и scope
+установки, затем выполните [инструкции обновления](#обновление-cli-или-плагинов).
+
+Если `forgeplan health` завершается ошибкой, убедитесь, что shell открыт в
+нужном проекте, выполните `forgeplan init -y` и повторите проверку. Для
+семантического поиска отдельно проверьте поддержку сборки командой
+`forgeplan embed`, подготовьте веса через `forgeplan setup` и убедитесь, что
+индекс workspace создан. Если FPF ничего не находит, проверьте
+`forgeplan fpf status`: команда отличает отсутствующий корпус от пустого.
+
 AI-агенты всегда должны использовать `forgeplan init -y` (неинтерактивный режим).
-:::
+
+## Настройка OMP
+
+Безопасный первый результат в Claude Code использует namespaced-команду плагина:
+
+```text
+/plugin marketplace add ForgePlan/marketplace
+/plugin install laws-of-ux@ForgePlan-marketplace
+/laws-of-ux:ux-law fitts
+```
+
+Если Claude Code спросит область установки, выберите **User**, чтобы плагин
+был доступен во всех ваших проектах. Если активация ещё не завершена, выполните
+`/reload-plugins` или заново откройте сессию Claude Code перед запуском команды.
+
+В OMP перед установкой проверьте поддержку клиента в
+[сгенерированном каталоге](/ru/docs/marketplace/catalog/): команды, hooks и
+permissions Claude Code не становятся автоматически эквивалентными в OMP.
+
+Выполните эти команды в терминале:
+
+```bash
+omp plugin marketplace add ForgePlan/marketplace
+omp plugin install --scope project structurizr-c4@forgeplan-marketplace
+```
+
+Затем откройте новую сессию OMP и попросите skill объяснить C4 без изменений:
+
+```text
+/skill:structurizr-c4 Explain the C4 levels without writing
+```
+
+Чтобы предварительно проверить установку без изменений в проекте, добавьте
+`--dry-run`:
+
+```bash
+omp plugin install --scope project --dry-run structurizr-c4@forgeplan-marketplace
+```
+
+`forgeplan setup-skill` устанавливает skill только для Claude Code — это не
+установщик плагинов OMP. Для установки только CLI см.
+[инструкции CLI](#бинарный-файл-cli).
+
+## Обновление CLI или плагинов
+
+Это разные операции.
+
+```bash
+# CLI, установленный через Homebrew
+brew upgrade forgeplan
+
+# CLI, установленный через Cargo
+cargo install forgeplan
+```
+
+В Claude Code обновите каталог, затем через настройки `/plugin` обновите или
+переустановите плагин и перезагрузите сессию:
+
+```text
+/plugin marketplace update ForgePlan-marketplace
+/plugin
+/reload-plugins
+```
+
+В OMP выполните команды из директории проекта. Обновление Marketplace делает
+новые версии доступными, но не обновляет установленные плагины:
+
+```bash
+omp plugin marketplace update forgeplan-marketplace
+omp plugin upgrade --scope project --dry-run structurizr-c4@forgeplan-marketplace
+omp plugin upgrade --scope project structurizr-c4@forgeplan-marketplace
+omp plugin doctor
+```
+
+`--scope project` задаёт установку для проекта; используйте тот же scope, что
+у установленного плагина. `omp plugin doctor --fix` пытается исправить
+обнаруженные проблемы — запускайте его только если согласны на эти изменения.
+В новой сессии Claude Code проверьте версию плагина и выполните
+`/laws-of-ux:ux-law fitts`; в OMP проверьте установленную версию и выполните
+`/skill:structurizr-c4 Explain the C4 levels without writing`.
+
+
+
+
+[Полная страница установки (Markdown)](https://github.com/ForgePlan/forgeplan/blob/dev/website/src/content/docs/ru/docs/getting-started/installation.md).
+[Первоисточник и версии плагинов](https://github.com/ForgePlan/marketplace).

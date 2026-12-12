@@ -1,0 +1,17 @@
+{
+  "algorithm": "sha256",
+  "pairs": {
+    "src/content/docs/docs/marketplace/overview.md": {
+      "en": "955f8c6c9ad7e8889a87f64183469c1fefda5fe74f0754a13801abfb21d0d6ea",
+      "ru": "498e6b327fe97fe1214e6472f50d66ada08422212359d152fc8283869c9bd651"
+    },
+    "src/content/docs/docs/marketplace/dev-toolkit.md": {
+      "en": "031e1e9ec912cda706edab890c5245c32b382ca6a0964139d3e11df4794e5490",
+      "ru": "d745b37abb11115aafa954465517bcc1af995040bc5d02f8a1947004403460bd"
+    },
+    "src/content/docs/docs/getting-started/installation.md": {
+      "en": "fbb0ff86efef7b0b6cef6eb55af4dcf99be90fc706adcf7ef961bc8e648128d8",
+      "ru": "c58b10615807f856b8ef6534f7fa2451231403fd34ef3a45cd89dbd8dd756337"
+    }
+  }
+}

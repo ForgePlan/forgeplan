@@ -1,0 +1,80 @@
+name: Marketplace catalog docs
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/marketplace-catalog.yml'
+      - 'website/package.json'
+      - 'website/package-lock.json'
+      - 'website/scripts/generate-marketplace-catalog.mjs'
+      - 'website/scripts/check-marketplace-docs.mjs'
+      - 'website/scripts/test-marketplace-catalog.mjs'
+      - 'website/scripts/data/marketplace-*.json'
+      - 'website/src/content/docs/**/marketplace/catalog.md'
+      - 'website/src/content/docs/**/marketplace/*.md'
+      - 'website/src/content/docs/ru/docs/marketplace/**'
+      - 'website/src/content/docs/docs/marketplace/**'
+      - 'website/src/content/docs/**/getting-started/installation.md'
+      - 'website/public/llms.txt'
+  push:
+    branches: [dev, main]
+    paths:
+      - '.github/workflows/marketplace-catalog.yml'
+      - 'website/package.json'
+      - 'website/package-lock.json'
+      - 'website/scripts/generate-marketplace-catalog.mjs'
+      - 'website/scripts/check-marketplace-docs.mjs'
+      - 'website/scripts/test-marketplace-catalog.mjs'
+      - 'website/scripts/data/marketplace-*.json'
+      - 'website/src/content/docs/**/marketplace/catalog.md'
+      - 'website/src/content/docs/**/marketplace/*.md'
+      - 'website/src/content/docs/ru/docs/marketplace/**'
+      - 'website/src/content/docs/docs/marketplace/**'
+      - 'website/src/content/docs/**/getting-started/installation.md'
+      - 'website/public/llms.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  marketplace-catalog:
+    name: Generate and validate marketplace catalog docs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Setup Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version: '22.23.5'
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install website dependencies
+        working-directory: website
+        run: npm ci
+
+      - name: Test manifest, commands, versions, links and locale output
+        working-directory: website
+        run: npm run catalog:test
+
+      - name: Check committed EN/RU catalog against pinned manifest
+        working-directory: website
+        run: npm run catalog:check
+
+      - name: Check paired pages and source links
+        working-directory: website
+        run: npm run docs:check
+      - name: Build website
+        working-directory: website
+        run: npm run build
+
+      - name: Check translated documentation presence and review candidates
+        working-directory: website
+        run: node scripts/check-translation-drift.mjs --verbose
+
+      - name: Check built internal links
+        working-directory: website
+        run: node scripts/check-dead-links.mjs
