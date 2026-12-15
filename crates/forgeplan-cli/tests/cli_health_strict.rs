@@ -322,3 +322,170 @@ fn health_strict_exits_zero_on_advisory_only_signals() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// Build one active PRD without evidence. It is nonempty, has one blind spot
+/// and one orphan, and independently trips the `--strict` gate.
+fn create_active_blind_spot(ws: &std::path::Path) {
+    forgeplan()
+        .args(["init", "-y"])
+        .current_dir(ws)
+        .assert()
+        .success();
+    forgeplan()
+        .args(["new", "prd", "CI Threshold Fixture"])
+        .current_dir(ws)
+        .assert()
+        .success();
+    let prd = first_id_with_prefix(ws, "prds", "PRD-");
+    forgeplan()
+        .args(["activate", &prd, "--force"])
+        .current_dir(ws)
+        .assert()
+        .success();
+}
+
+#[test]
+fn health_ci_threshold_failure_applies_to_every_output_format() {
+    let tmp = TempDir::new().unwrap();
+    create_active_blind_spot(tmp.path());
+
+    let cases: &[(&[&str], bool)] = &[
+        (&["health", "--ci"], false),
+        (&["health", "--compact", "--ci"], false),
+        (&["health", "--ci", "--json"], true),
+        (&["health", "--ci", "--json-version=2"], true),
+    ];
+    for (args, is_json) in cases {
+        let out = forgeplan()
+            .args(*args)
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?} must fail CI thresholds; stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("blind_spots: 1"), "{args:?}: {stderr}");
+        assert!(stderr.contains("orphans: 1"), "{args:?}: {stderr}");
+        if *is_json {
+            let _: serde_json::Value = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|e| panic!("{args:?}: invalid JSON stdout: {e}"));
+            assert!(
+                !String::from_utf8_lossy(&out.stdout).contains("CI FAILED"),
+                "{args:?} must keep diagnostics off JSON stdout"
+            );
+        }
+        if args.contains(&"--compact") {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("Project:"), "compact output lost: {stdout}");
+            assert!(!stdout.contains("CI FAILED"), "compact stdout: {stdout}");
+            assert!(!stdout.contains("CI PASSED"), "compact stdout: {stdout}");
+        }
+    }
+}
+
+#[test]
+fn health_custom_ci_threshold_does_not_disable_strict_gate() {
+    let tmp = TempDir::new().unwrap();
+    create_active_blind_spot(tmp.path());
+
+    let cases: &[(&[&str], bool, bool)] = &[
+        (&[], false, false),
+        (&["--compact"], false, true),
+        (&["--json"], true, false),
+        (&["--json-version=2"], true, false),
+    ];
+    for (format_args, is_json, is_compact) in cases {
+        let out = forgeplan()
+            .args(["health", "--ci", "--fail-on", "blind_spots=1,orphans=1"])
+            .args(*format_args)
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{format_args:?} custom thresholds should allow one blind spot and one orphan; \
+             stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if *is_json {
+            let _: serde_json::Value = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|e| panic!("{format_args:?}: invalid JSON stdout: {e}"));
+            assert!(
+                !String::from_utf8_lossy(&out.stdout).contains("CI PASSED"),
+                "JSON stdout must not contain CI prose"
+            );
+        } else if *is_compact {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("Blind spots: 1"), "{stdout}");
+            assert!(!stdout.contains("CI PASSED"), "{stdout}");
+        } else {
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("CI PASSED"),
+                "text mode should retain the CI success message"
+            );
+        }
+    }
+
+    for args in [
+        &[
+            "health",
+            "--ci",
+            "--fail-on",
+            "blind_spots=1,orphans=1",
+            "--strict",
+        ][..],
+        &[
+            "health",
+            "--ci",
+            "--fail-on",
+            "blind_spots=1,orphans=1",
+            "--compact",
+            "--strict",
+        ][..],
+        &["health", "--compact", "--strict"][..],
+    ] {
+        let strict = forgeplan()
+            .args(args)
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            strict.status.code(),
+            Some(1),
+            "{args:?}: custom CI thresholds must not disable --strict; stdout={} stderr={}",
+            String::from_utf8_lossy(&strict.stdout),
+            String::from_utf8_lossy(&strict.stderr)
+        );
+        if args.contains(&"--compact") {
+            let stdout = String::from_utf8_lossy(&strict.stdout);
+            assert!(stdout.contains("Blind spots: 1"), "{stdout}");
+            assert!(!stdout.contains("CI PASSED"), "{stdout}");
+        } else {
+            assert!(
+                String::from_utf8_lossy(&strict.stdout).contains("CI PASSED"),
+                "CI threshold passes before independent strict failure"
+            );
+        }
+    }
+
+    let ci_before_strict = forgeplan()
+        .args(["health", "--compact", "--ci", "--strict"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(ci_before_strict.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&ci_before_strict.stderr);
+    assert!(stderr.contains("CI FAILED"), "{stderr}");
+    assert!(stderr.contains("blind_spots: 1"), "{stderr}");
+    assert!(stderr.contains("orphans: 1"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&ci_before_strict.stdout);
+    assert!(stdout.contains("Blind spots: 1"), "{stdout}");
+    assert!(!stdout.contains("CI FAILED"), "{stdout}");
+    assert!(!stdout.contains("CI PASSED"), "{stdout}");
+}

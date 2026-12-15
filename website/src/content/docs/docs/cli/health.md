@@ -36,9 +36,9 @@ forgeplan health [OPTIONS]
 ```text
       --compact            Compact one-line output for hooks/scripts
       --json               Output as JSON for machine consumption
-      --ci                 Text-mode gate: fail when configured debt thresholds are exceeded
+      --ci                 Fail when configured debt thresholds are exceeded
       --fail-on <FAIL_ON>  Fail thresholds for --ci (e.g., "orphans=5,blind_spots=3,stale=2")
-      --strict             Fail on critical health signals; also applies with --json
+      --strict             Fail on critical health signals regardless of output format
   -h, --help               Print help
   -V, --version            Print version
 ```
@@ -130,7 +130,7 @@ blocker** rather than a purely advisory check at session start.
 
 - Plain `health --ci` fails on any `orphans` or `blind_spots`; omitted `stale` and `at_risk` thresholds are unbounded.
 - `--fail-on` accepts comma-separated `metric=N` thresholds for `orphans`, `blind_spots`, `stale`, and `at_risk`; failure means a count exceeds its threshold.
-- In this selected implementation `--json` and `--compact` return before the `--ci` branch. Do not rely on `--ci` with those output modes. Use the separately implemented `--strict` gate for JSON automation; `--strict` and `--ci` are different policies.
+- `--json` and `--compact` change the report format, not the `--ci` thresholds or exit status. In JSON mode, threshold failures are reported on stderr so stdout remains machine-readable. `--strict` is a separate policy.
 
 ### GitHub Actions snippet
 
