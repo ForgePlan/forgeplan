@@ -455,6 +455,7 @@ def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
 
 def run(
     cmd: list[str], cwd: Path, timeout: int, *, env: dict[str, str] | None = None,
+    umask: int | None = None,
 ) -> CommandResult:
     log(f"  $ {' '.join(cmd)}")
     before = source_fingerprints()
@@ -463,6 +464,8 @@ def run(
         popen_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         popen_options["start_new_session"] = True
+        if umask is not None:
+            popen_options["umask"] = umask
     try:
         proc = subprocess.Popen(
             cmd,
@@ -960,6 +963,19 @@ def isolated_test_env(scratch: Path) -> dict[str, str]:
     return env
 
 
+def _run_test_command(
+    cmd: list[str], cwd: Path, timeout: int, env: dict[str, str],
+) -> CommandResult:
+    capture = env.get("FORGEPLAN_JSON_CONTRACT_CAPTURE")
+    if capture is not None:
+        directory = cwd / capture
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise Failure(f"could not prepare JSON contract capture directory {directory}: {exc}") from exc
+    return run(cmd, cwd, timeout, env=env, umask=0o077)
+
+
 def execute(executable: str, timeout: int, *, manifest: Path, test_parent: Path) -> dict:
     """Use Cargo's package cwd with a private fixture environment and capture the actual exit."""
     try:
@@ -971,7 +987,7 @@ def execute(executable: str, timeout: int, *, manifest: Path, test_parent: Path)
     with tempfile.TemporaryDirectory(prefix="forgeplan-rust-test-", dir=test_parent) as scratch:
         env = isolated_test_env(Path(scratch))
         env.update(CARGO_MANIFEST_DIR=str(manifest.parent), CARGO_MANIFEST_PATH=str(manifest))
-        proc = run(command, manifest.parent, timeout, env=env)
+        proc = _run_test_command(command, manifest.parent, timeout, env)
     counts = _libtest_counts(proc.stdout)
     binary_after = binary_sha256(executable)
     return {
@@ -1006,7 +1022,8 @@ def doctests(
     cmd.extend(["--", "--test-threads=1"])
     before = free_bytes(REPO)
     with tempfile.TemporaryDirectory(prefix="forgeplan-doctest-", dir=test_parent) as scratch:
-        proc = run(cmd, manifest_dir, timeout, env=isolated_test_env(Path(scratch)))
+        # Cargo runs each doctest in its package, not in this launch directory.
+        proc = run(cmd, manifest_dir, timeout, env=isolated_test_env(Path(scratch)), umask=0o077)
     counts = parse_test_counts(proc.stdout)
     ran_nothing = counts["passed"] == 0 and counts["failed"] == 0
     return {
