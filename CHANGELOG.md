@@ -11,6 +11,23 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
 
 ## [Unreleased]
 
+### Fixed
+
+- `forgeplan health --ci` applies the configured limits with text, compact
+  and both JSON formats. JSON stdout remains available to CI consumers even
+  when the limits fail. ([#545](https://github.com/ForgePlan/forgeplan/issues/545))
+- `forgeplan update` and `forgeplan_update` reject an explicit `draft` status
+  for artifacts that are no longer drafts, before applying accompanying
+  edits. ([#550](https://github.com/ForgePlan/forgeplan/issues/550))
+- `forgeplan renew` requires a stored `stale` status. Use `forgeplan activate`
+  to activate a draft. ([#547](https://github.com/ForgePlan/forgeplan/issues/547))
+
+### Internal
+
+- The acceptance runner uses a private Unix umask for Rust test and doctest
+  subprocesses without changing the caller's umask.
+  ([#596](https://github.com/ForgePlan/forgeplan/issues/596))
+
 ## [0.39.2] - 2026-12-11
 
 ### Changed
