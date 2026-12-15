@@ -5626,16 +5626,10 @@ impl ForgeplanServer {
             ));
         }
 
-        // ADR-020 audit BLOCKER (CLI parity + gate integrity): status writes
-        // that carry lifecycle meaning must go through the lifecycle tools.
-        // `active` would bypass the validation/R_eff/provenance gates of
-        // forgeplan_activate; `superseded`/`deprecated` are score-relevant
-        // displacement (the pack leaves the R_eff min) and previously formed a
-        // one-call score-laundering vector with no successor, edge, journal,
-        // or transition validation. Only `draft` remains a raw write — it is
-        // score-neutral-or-lowering and doubles as the recovery path for an
-        // accidental terminal write.
-        if let Some(ref s) = p.status {
+        // Lifecycle-only targets retain their established guided errors. For
+        // a raw `draft` write, validate against the canonical Markdown status;
+        // a legacy index row is not authoritative for this transition.
+        if let Some(s) = &p.status {
             match s {
                 StatusKind::Active => {
                     return Ok(err_result(&format!(
@@ -5648,7 +5642,43 @@ impl ForgeplanServer {
                         s.as_str()
                     )));
                 }
-                StatusKind::Draft => {}
+                StatusKind::Draft => {
+                    let current_status = match &read {
+                        ReadSource::Workspace(canonical_read) => canonical_read
+                            .get_record_by_key(&canonical)
+                            .map(|record| record.status.clone()),
+                        ReadSource::Legacy(_) => {
+                            let canonical_read = match self
+                                .read_source_for(&ws, _permit, None)
+                                .await
+                            {
+                                Ok(ReadSource::Workspace(read)) => read,
+                                Ok(ReadSource::Legacy(_)) => {
+                                    return Ok(err_result(
+                                        "Canonical source read did not return Markdown records.",
+                                    ));
+                                }
+                                Err(error) => return read_source_error_result(error),
+                            };
+                            canonical_read
+                                .get_record_by_key(&canonical)
+                                .map(|record| record.status.clone())
+                        }
+                    };
+                    let Some(current_status) = current_status else {
+                        return Ok(artifact_not_found(&p.id));
+                    };
+                    let current_status = current_status.to_ascii_lowercase();
+                    if current_status != "draft"
+                        && let Err(error) =
+                            forgeplan_core::lifecycle::transitions::validate_transition(
+                                &current_status,
+                                s.as_str(),
+                            )
+                    {
+                        return Ok(err_result(&error.to_string()));
+                    }
+                }
             }
         }
 

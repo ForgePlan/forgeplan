@@ -88,10 +88,9 @@ schema validation alone are not activation readiness.
 
 **Renew** when a stale artifact is still valid. Your ADR chose LanceDB a year ago and it expired. You re-evaluated and LanceDB is still the right choice. Renew it with a new expiration date.
 
-`renew` checks the stored status, not merely membership in `stale` output.
-An expired record still stored as `active` cannot pass active→active through
-that guard. The generic guard also admits draft→active; neither fact makes
-date-only renewal proof of re-verification.
+`renew` requires a stored `stale` status. A result from `forgeplan stale`
+only reports an overdue date. Extending the date does not establish that
+the decision has been verified again.
 
 **Reopen** when an active or stale artifact needs a major rethink. It creates
 a new draft with lineage and deprecates the original.

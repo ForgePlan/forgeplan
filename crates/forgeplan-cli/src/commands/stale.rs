@@ -23,20 +23,17 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // PRD-071: primary action — renew the first stale artifact, providing
-    // a deterministic copy-pasteable command with a real ID.
-    let top_id = &stale_records[0].id;
-    let next_year_end = format!("{}-12-31", Utc::now().date_naive().year() + 1);
-    let next_hints: Vec<Hint> = vec![
-        Hint::warning(format!(
-            "{} stale artifact(s) — renew the most recent",
-            stale_records.len()
-        ))
-        .with_action(format!(
-            "forgeplan renew {} --reason \"<why still relevant>\" --until {}",
-            top_id, next_year_end
-        )),
-    ];
+    let next_hint = stale_records
+        .iter()
+        .find(|record| record.status == "stale")
+        .map(|record| {
+            let next_year_end = format!("{}-12-31", Utc::now().date_naive().year() + 1);
+            Hint::warning("An expired artifact is eligible for renewal").with_action(format!(
+                "forgeplan renew {} --reason \"<why still relevant>\" --until {}",
+                record.id, next_year_end
+            ))
+        });
+    let next_hints = next_hint.as_slice();
 
     if json {
         let today = Utc::now().date_naive();
@@ -49,7 +46,7 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
         }).collect();
         let payload = serde_json::json!({
             "stale": data,
-            "_next_action": hints::primary_action(&next_hints),
+            "_next_action": hints::primary_action(next_hints),
         });
         crate::json_envelope::emit_result(&payload)?;
         return Ok(());
@@ -87,7 +84,11 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
     println!();
     println!("Hint: Use `forgeplan score <ID>` to check R_eff impact of stale evidence.");
 
-    print!("{}", hints::render_next_action_line(&next_hints));
+    if next_hints.is_empty() {
+        println!("Done.");
+    } else {
+        print!("{}", hints::render_next_action_line(next_hints));
+    }
 
     Ok(())
 }

@@ -937,6 +937,71 @@ fn deprecate_on_a_migrated_workspace_writes_status_and_reason_to_markdown() {
     );
 }
 
+/// A terminal-to-draft update carrying a title must be refused before the
+/// canonical Markdown changes on a migrated workspace.
+#[test]
+fn update_on_a_migrated_workspace_refuses_terminal_to_draft_without_writing() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let ws = legacy_workspace(tmp.path(), &home);
+
+    home_env(
+        forgeplan().args(["new", "note", "Terminal cutover title"]),
+        &home,
+    )
+    .current_dir(&ws)
+    .assert()
+    .success();
+    home_env(
+        forgeplan().args(["update", "NOTE-001", "--body", "terminal cutover reason"]),
+        &home,
+    )
+    .current_dir(&ws)
+    .assert()
+    .success();
+    migrate_in_place(&ws, &home);
+
+    let canonical_path = canonical_document(&ws, "NOTE-001").expect("canonical note projection");
+    let canonical =
+        std::fs::read_to_string(&canonical_path).expect("read original draft projection");
+    assert!(canonical.contains("status: draft"));
+    let terminal = canonical.replacen("status: draft", "status: deprecated", 1);
+    assert_ne!(canonical, terminal, "fixture must change canonical status");
+    std::fs::write(&canonical_path, terminal).expect("make canonical source terminal");
+    let before = std::fs::read(&canonical_path).expect("read terminal canonical projection");
+    let before_text = String::from_utf8_lossy(&before);
+    assert!(before_text.contains("status: deprecated"));
+    assert!(before_text.contains("Terminal cutover title"));
+    assert!(before_text.contains("terminal cutover reason"));
+    home_env(
+        forgeplan().args([
+            "update",
+            "NOTE-001",
+            "--status",
+            "draft",
+            "--title",
+            "Must not be written",
+        ]),
+        &home,
+    )
+    .current_dir(&ws)
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("deprecated → draft"));
+
+    assert_eq!(
+        std::fs::read(&canonical_path).expect("read terminal projection after refusal"),
+        before,
+        "a refused lifecycle transition must leave status, title, and body byte-identical"
+    );
+    assert_eq!(
+        legacy_tables(&ws),
+        Vec::<String>::new(),
+        "the refused update resurrected retired legacy tables"
+    );
+}
+
 /// `supersede` writes the successor edge into the source file's `links:` block
 /// and flips the displaced artifact's status — both canonical, no store.
 #[test]
@@ -1074,40 +1139,46 @@ fn renew_on_a_migrated_workspace_writes_section_status_and_valid_until() {
     .success();
     migrate_in_place(&ws, &home);
 
-    // `stale → active` is the transition renew allows, so the note has to
-    // reach `stale` first. Activation alone only reaches `active`, and renew
-    // refuses `active → active` on both layouts — so the earlier version of
-    // this test asserted success against a refusal.
-    //
-    // Nothing in the CLI writes `stale`: it is the status an EXPIRED
-    // `valid_until` leaves behind, and `active → stale` is FSM-legal but
-    // undriven. On this migrated, file-first workspace the status is
-    // therefore edited in the canonical Markdown directly — the same bytes an
-    // expiry would have produced — and republished so the pinned generation
-    // sees them.
+    let note_path = canonical_document(&ws, "NOTE-001").expect("canonical note projection");
+    let draft_before = std::fs::read(&note_path).expect("read draft canonical note");
+    let until = "2099-12-31";
+    home_env(
+        forgeplan().args([
+            "renew",
+            "NOTE-001",
+            "--reason",
+            "still current",
+            "--until",
+            until,
+        ]),
+        &home,
+    )
+    .current_dir(&ws)
+    .assert()
+    .failure();
+    assert_eq!(
+        std::fs::read(&note_path).expect("read draft after refused renew"),
+        draft_before,
+        "renew must not mutate a draft note"
+    );
+    assert_eq!(
+        legacy_tables(&ws),
+        Vec::<String>::new(),
+        "a refused renew resurrected a legacy table"
+    );
+
     home_env(forgeplan().args(["activate", "NOTE-001"]), &home)
         .current_dir(&ws)
         .assert()
         .success();
-    let note_path = std::fs::read_dir(ws.join(".forgeplan/notes"))
-        .expect("the notes directory exists")
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|ext| ext.to_str()) == Some("md"))
-        .find(|p| declared_id(p).is_some_and(|id| id == "NOTE-001"))
-        .expect("NOTE-001 exists under .forgeplan/notes");
-    let note = std::fs::read_to_string(&note_path).unwrap();
-    std::fs::write(
-        &note_path,
-        note.replacen("status: active", "status: stale", 1),
+    home_env(
+        forgeplan().args(["update", "NOTE-001", "--status", "stale"]),
+        &home,
     )
-    .unwrap();
-    home_env(forgeplan().args(["index"]), &home)
-        .current_dir(&ws)
-        .assert()
-        .success();
+    .current_dir(&ws)
+    .assert()
+    .success();
 
-    let until = "2099-12-31";
     home_env(
         forgeplan().args([
             "renew",

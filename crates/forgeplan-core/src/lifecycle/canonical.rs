@@ -369,7 +369,7 @@ pub async fn renew_captured(
     super::validate_date(new_valid_until)?;
 
     let record = resolve(read, artifact_id)?.clone();
-    transitions::validate_transition(&record.status, "active")?;
+    super::validate_renew_transition(&record.status)?;
 
     let old_valid_until = record.valid_until.clone();
     let safe_reason = super::sanitize_reason(reason);

@@ -13,6 +13,7 @@ pub async fn run(
     depth: Option<&str>,
     body: Option<&str>,
 ) -> anyhow::Result<()> {
+    let mut status = status;
     // Wave 9 SEC-C1: validate new title BEFORE acquiring lock / touching DB.
     // Mirrors `forgeplan new` — rejects empty/whitespace, oversize, control
     // chars (incl. ANSI ESC), and bidi overrides (Trojan Source CWE-1007).
@@ -22,10 +23,10 @@ pub async fn run(
         forgeplan_core::artifact::validate_title(t)?;
     }
 
-    let (ws, _lock, store) = common::open_store_locked_checked(&[(id, true)]).await?;
-    let Some(store) = store else {
+    let (ws, _lock) = common::open_workspace_locked().await?;
+    if common::index_migrated(&ws) {
         return run_file_first(ws, _lock, id, status, title, depth, body).await;
-    };
+    }
 
     let resolution = common::resolve_against_workspace(&ws, id).await?;
     let (canonical_key, display_id) = common::require_found_identity(id, &resolution)?;
@@ -36,21 +37,10 @@ pub async fn run(
     // answer on both layouts: say what to pass instead.
     if status.is_none() && title.is_none() && depth.is_none() && body.is_none() {
         anyhow::bail!(
-            "Nothing to update. Use --status, --title, --depth, or --body.\nFix: forgeplan update {} --status draft",
+            "Nothing to update. Use --status, --title, --depth, or --body.\nFix: forgeplan get {}",
             id
         );
     }
-
-    // Verify artifact exists (keep original for old projection cleanup)
-    let original = store.get_record(&_lock, id).await?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "Artifact '{}' not found
-Fix: forgeplan list",
-            id
-        )
-    })?;
-
-    let body_content = prepare_body_update(body, &original.canonical_key).await?;
 
     // Block direct status change to "active" — must go through lifecycle gates.
     // PRD-071 contract: pair `Error:` with a structured `Fix:` line that the
@@ -65,12 +55,8 @@ Fix: forgeplan list",
         );
     }
 
-    // ADR-020 audit BLOCKER: terminal statuses are score-relevant displacement
-    // (a terminal evidence pack leaves the R_eff min), so they must go through
-    // the lifecycle verbs — validated transition, successor (`supersede --by`)
-    // or reason (`deprecate --reason`), journal entry. A raw metadata write
-    // here was a one-call score-laundering vector: `update --status superseded`
-    // cleared an active refutes pack with no successor, no edge, no gate.
+    // Terminal statuses are score-relevant displacement, so their existing
+    // lifecycle-only errors above remain the actionable path.
     if let Some(s) = status
         && (s.eq_ignore_ascii_case("superseded") || s.eq_ignore_ascii_case("deprecated"))
     {
@@ -80,6 +66,16 @@ Fix: forgeplan list",
             id,
             id
         );
+    }
+
+    if let Some(s) = status {
+        let canonical_source = common::read_source_for_selector(&ws, &_lock, id).await?;
+        let common::ReadSource::Captured(canonical_read) = canonical_source;
+        let canonical_status = canonical_read
+            .get_record_by_key(id)
+            .map(|record| record.status.clone())
+            .ok_or_else(|| anyhow::anyhow!("Artifact '{id}' not found in canonical source"))?;
+        status = Some(validate_status_update(&canonical_status, s)?);
     }
 
     // Validate depth string up-front so the inner helper doesn't see invalid input.
@@ -95,7 +91,16 @@ Fix: forgeplan list",
         })?;
     }
 
-    common::ensure_ordinary_mutation_allowed(&ws)?;
+    let body_content = prepare_body_update(body, id).await?;
+    let Some(store) = common::prepare_store_locked_checked(&ws, &_lock, &[(id, true)]).await?
+    else {
+        return run_file_first(ws, _lock, id, status, title, depth, body).await;
+    };
+    // Keep the original row for old projection cleanup and audit history.
+    let original = store
+        .get_record(&_lock, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Artifact '{id}' not found\nFix: forgeplan list"))?;
     let ctx = projection::MutationContext::new(&ws, &_lock, Some(&store));
     // Update metadata (status, title) FIRST so subsequent renders see the new title.
     if status.is_some() || title.is_some() {
@@ -224,6 +229,7 @@ async fn run_file_first(
     depth: Option<&str>,
     body: Option<&str>,
 ) -> anyhow::Result<()> {
+    let mut status = status;
     let resolution = common::resolve_against_workspace(&ws, id).await?;
     let (canonical_key, _) = common::require_found_identity(id, &resolution)?;
     let artifact_path =
@@ -244,12 +250,11 @@ async fn run_file_first(
     let id = id_owned.as_str();
     let current_key =
         forgeplan_core::artifact::canonical_key::canonical_key_from_document(id, &content);
-    let body_content = prepare_body_update(body, &current_key).await?;
 
     if status.is_none() && title.is_none() && depth.is_none() && body.is_none() {
         anyhow::bail!(
-            "Nothing to update. Use --status, --title, --depth, or --body.\nFix: forgeplan update {} --status draft",
-            id
+            "Nothing to update. Use --status, --title, --depth, or --body.\nFix: forgeplan get {}",
+            canonical_key
         );
     }
 
@@ -261,9 +266,6 @@ async fn run_file_first(
             id
         );
     }
-
-    // Same lifecycle-laundering guard as the store path — terminal statuses
-    // go through `supersede`/`deprecate` even on a migrated workspace.
     if let Some(s) = status
         && (s.eq_ignore_ascii_case("superseded") || s.eq_ignore_ascii_case("deprecated"))
     {
@@ -275,6 +277,16 @@ async fn run_file_first(
         );
     }
 
+    // Match the legacy path: use the status from the same canonical document
+    // capture that will be mutated below.
+    if let Some(s) = status {
+        let current_status = fm
+            .get("status")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| anyhow::anyhow!("Artifact '{id}' has no lifecycle status"))?;
+        status = Some(validate_status_update(current_status, s)?);
+    }
+
     if let Some(d) = depth {
         let _: forgeplan_core::artifact::types::Mode = d.parse().map_err(|_| {
             anyhow::anyhow!(
@@ -284,6 +296,8 @@ async fn run_file_first(
             )
         })?;
     }
+
+    let body_content = prepare_body_update(body, &current_key).await?;
 
     // Metadata first (renames the file on --title), then body against the
     // possibly-renamed path — mirrors the store path's ordering.
@@ -386,6 +400,31 @@ async fn run_file_first(
 
     Ok(())
 }
+fn validate_status_update(current: &str, target: &str) -> anyhow::Result<&'static str> {
+    let target = if target.eq_ignore_ascii_case("draft") {
+        "draft"
+    } else if target.eq_ignore_ascii_case("active") {
+        "active"
+    } else if target.eq_ignore_ascii_case("superseded") {
+        "superseded"
+    } else if target.eq_ignore_ascii_case("deprecated") {
+        "deprecated"
+    } else if target.eq_ignore_ascii_case("stale") {
+        "stale"
+    } else {
+        anyhow::bail!(
+            "Invalid status '{}'. Valid: draft, active, superseded, deprecated, stale",
+            target
+        );
+    };
+
+    let current = current.to_ascii_lowercase();
+    if current != target {
+        forgeplan_core::lifecycle::transitions::validate_transition(&current, target)?;
+    }
+    Ok(target)
+}
+
 async fn prepare_body_update(
     body: Option<&str>,
     current_key: &str,
