@@ -543,7 +543,17 @@ impl McpProcess {
     }
 
     async fn assert_get_matches_file(&self, artifact: &Path, workspace: Option<&Path>) -> Value {
-        let mut arguments = json!({ "id": ARTIFACT_ID });
+        self.assert_get_matches_file_for_id(ARTIFACT_ID, artifact, workspace)
+            .await
+    }
+
+    async fn assert_get_matches_file_for_id(
+        &self,
+        id: &str,
+        artifact: &Path,
+        workspace: Option<&Path>,
+    ) -> Value {
+        let mut arguments = json!({ "id": id });
         if let Some(workspace) = workspace {
             arguments["workspace"] = json!(workspace);
         }
@@ -552,7 +562,7 @@ impl McpProcess {
             std::fs::read_to_string(artifact).expect("read canonical bytes after the response");
         let (_, expected_body) = forgeplan_core::artifact::frontmatter::parse_frontmatter(&raw)
             .expect("parse the canonical document body");
-        assert_eq!(payload["id"], ARTIFACT_ID);
+        assert_eq!(payload["id"], id);
         assert_eq!(
             payload.get("maintenance_pending"),
             None,
@@ -1091,6 +1101,187 @@ async fn migrated_host_outlives_startup_publishes_editor_saves_and_reconciles_af
     assert_no_legacy_tables(&fixture.workspace);
 }
 
+const MCP_LIFECYCLE_LOOKALIKE_BODY: &str =
+    "---\nid: NOTE-001\nkind: note\nstatus: draft\n---\n\n# Repro\n\nBody via MCP.\n";
+const MCP_SLUGLESS_LOOKALIKE_BODY: &str =
+    "---\nid: NOTE-002\nkind: note\nstatus: draft\n---\n\n# Slugless control.\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(model_cache_layout)]
+async fn body_replacement_cannot_change_lifecycle_from_leading_yaml_over_stdio() {
+    let tmp = TempDir::new().expect("isolated lifecycle update fixtures");
+    let home = isolated_home(tmp.path());
+    let _layout = LayoutOverride::install(home.join("models"));
+
+    let migrated_root = tmp.path().join("migrated");
+    std::fs::create_dir_all(&migrated_root).expect("create migrated project root");
+    let migrated_root = migrated_root
+        .canonicalize()
+        .expect("canonical migrated root");
+    let migrated_workspace =
+        forgeplan_core::workspace::init_workspace(&migrated_root, "s1-lifecycle-regression")
+            .expect("initialize migrated lifecycle fixture");
+    let migrated_artifact = migrated_workspace.join("notes/NOTE-001-repro.md");
+    let migrated_source = "---\nid: NOTE-001\nkind: note\nstatus: active\ntitle: Repro note\ndepth: tactical\nslug: note-repro\n---\n\nOriginal body.\n";
+    std::fs::write(&migrated_artifact, migrated_source).expect("write active slugged note");
+    let slugless_artifact = migrated_workspace.join("notes/NOTE-002-slugless.md");
+    let slugless_source = "---\nid: NOTE-002\nkind: note\nstatus: active\ntitle: Slugless control\ndepth: tactical\n---\n\nOriginal slugless body.\n";
+    std::fs::write(&slugless_artifact, slugless_source).expect("write active slugless note");
+    let deadline = std::time::Instant::now() + FIXTURE_TIMEOUT;
+    let capability = opened_maintenance_capability(&migrated_workspace, deadline);
+    timeout(
+        FIXTURE_TIMEOUT,
+        maintain_index(&capability, CaptureLimits::default(), deadline),
+    )
+    .await
+    .expect("publish active migrated fixture")
+    .expect("publish active migrated fixture source");
+
+    let migrated_process =
+        McpProcess::start(&migrated_root, None, None, &home, "mcp-status-migrated").await;
+    let migrated_update = migrated_process
+        .call(
+            "forgeplan_update",
+            json!({ "id": "NOTE-001", "body": MCP_LIFECYCLE_LOOKALIKE_BODY }),
+        )
+        .await;
+    assert_eq!(migrated_update["id"], "NOTE-001", "{migrated_update}");
+    assert_eq!(migrated_update["status"], "active", "{migrated_update}");
+    let migrated_saved =
+        std::fs::read_to_string(&migrated_artifact).expect("read migrated updated note");
+    let (migrated_outer, _) =
+        parse_frontmatter(&migrated_saved).expect("parse migrated outer metadata");
+    assert_eq!(
+        migrated_outer
+            .get("status")
+            .and_then(serde_yaml::Value::as_str),
+        Some("active"),
+        "canonical outer status must remain active"
+    );
+    assert_eq!(
+        canonical_prose(&migrated_artifact),
+        MCP_LIFECYCLE_LOOKALIKE_BODY,
+        "the exact issue payload must remain the literal body"
+    );
+    let migrated_fresh = migrated_process
+        .assert_get_matches_file_for_id("NOTE-001", &migrated_artifact, None)
+        .await;
+    assert_eq!(migrated_fresh["status"], "active", "{migrated_fresh}");
+
+    let slugless_update = migrated_process
+        .call(
+            "forgeplan_update",
+            json!({ "id": "NOTE-002", "body": MCP_SLUGLESS_LOOKALIKE_BODY }),
+        )
+        .await;
+    assert_eq!(slugless_update["id"], "NOTE-002", "{slugless_update}");
+    assert_eq!(slugless_update["status"], "active", "{slugless_update}");
+    let slugless_saved =
+        std::fs::read_to_string(&slugless_artifact).expect("read updated slugless note");
+    let (slugless_outer, _) =
+        parse_frontmatter(&slugless_saved).expect("parse slugless outer metadata");
+    assert_eq!(
+        slugless_outer
+            .get("status")
+            .and_then(serde_yaml::Value::as_str),
+        Some("active")
+    );
+    assert_eq!(
+        canonical_prose(&slugless_artifact),
+        MCP_SLUGLESS_LOOKALIKE_BODY,
+        "bare lifecycle YAML on a slugless note remains literal body content"
+    );
+    let slugless_fresh = migrated_process
+        .assert_get_matches_file_for_id("NOTE-002", &slugless_artifact, None)
+        .await;
+    assert_eq!(slugless_fresh["status"], "active", "{slugless_fresh}");
+    migrated_process.close().await;
+
+    let legacy_workspace = forgeplan_core::db::migrate::populated_identity_v4_workspace_for_test(
+        &tmp.path().join("legacy"),
+    )
+    .await
+    .expect("populate legacy fixture");
+    let legacy_root = legacy_workspace.parent().expect("legacy project root");
+    let seed_process =
+        McpProcess::start(legacy_root, None, None, &home, "mcp-status-legacy-seed").await;
+    let created = seed_process
+        .call(
+            "forgeplan_new",
+            json!({ "kind": "note", "title": "Repro note" }),
+        )
+        .await;
+    assert_eq!(created["id"], "NOTE-001", "{created}");
+    seed_process.close().await;
+
+    let legacy_artifact =
+        forgeplan_core::artifact::store::resolve_artifact_path(&legacy_workspace, "NOTE-001")
+            .await
+            .expect("created legacy note exists");
+    let legacy_lock = forgeplan_core::workspace::lock::acquire_workspace_lock(&legacy_workspace)
+        .await
+        .expect("lock legacy fixture");
+    let legacy_store =
+        forgeplan_core::db::store::LanceStore::open_for_write(&legacy_workspace, &legacy_lock)
+            .await
+            .expect("open legacy fixture store");
+    let legacy_ctx = forgeplan_core::projection::MutationContext::new(
+        &legacy_workspace,
+        &legacy_lock,
+        Some(&legacy_store),
+    );
+    forgeplan_core::projection::update_metadata_with_projection(
+        &legacy_ctx,
+        "NOTE-001",
+        Some("active"),
+        None,
+    )
+    .await
+    .expect("set legacy note status");
+    drop(legacy_store);
+    drop(legacy_lock);
+    let legacy_before = std::fs::read_to_string(&legacy_artifact).expect("read active legacy note");
+    let (legacy_before_outer, _) =
+        parse_frontmatter(&legacy_before).expect("parse active legacy metadata");
+
+    let legacy_process =
+        McpProcess::start(legacy_root, None, None, &home, "mcp-status-legacy-update").await;
+    let legacy_update = legacy_process
+        .call(
+            "forgeplan_update",
+            json!({ "id": "NOTE-001", "body": MCP_LIFECYCLE_LOOKALIKE_BODY }),
+        )
+        .await;
+    assert_eq!(legacy_update["id"], "NOTE-001", "{legacy_update}");
+    assert_eq!(legacy_update["status"], "active", "{legacy_update}");
+    let legacy_saved = std::fs::read_to_string(&legacy_artifact).expect("read legacy updated note");
+    let (legacy_outer, legacy_body) =
+        parse_frontmatter(&legacy_saved).expect("parse legacy outer metadata");
+    assert_eq!(
+        legacy_outer
+            .get("status")
+            .and_then(serde_yaml::Value::as_str),
+        Some("active"),
+        "legacy canonical outer status must remain active"
+    );
+    for key in ["assigned_number", "predicted_number", "slug"] {
+        assert_eq!(
+            legacy_outer.get(key),
+            legacy_before_outer.get(key),
+            "legacy update must preserve outer {key}"
+        );
+    }
+    let (_, legacy_prose) = parse_frontmatter(&legacy_body).expect("parse legacy body metadata");
+    assert_eq!(
+        legacy_prose, "# Repro\n\nBody via MCP.\n",
+        "legacy update must preserve the exact user prose"
+    );
+    let legacy_fresh = legacy_process
+        .assert_get_matches_file_for_id("NOTE-001", &legacy_artifact, None)
+        .await;
+    assert_eq!(legacy_fresh["status"], "active", "{legacy_fresh}");
+    legacy_process.close().await;
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(model_cache_layout)]
 async fn legacy_write_preparation_body_mismatch_surfaces_safe_diagnostic_over_stdio() {

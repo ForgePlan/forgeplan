@@ -2863,6 +2863,18 @@ fn merge_body_metadata(outer: &mut Frontmatter, incoming: &Frontmatter) {
     }
 }
 
+/// Whether `incoming` is only the three lifecycle/identity keys that can make
+/// an ordinary body update resemble a full document without carrying its
+/// physical outer metadata.
+fn is_bare_lifecycle_lookalike(incoming: &str) -> bool {
+    parse_outer_frontmatter(incoming).is_ok_and(|metadata| {
+        metadata.len() == 3
+            && ["id", "kind", "status"]
+                .iter()
+                .all(|key| metadata.contains_key(*key))
+    })
+}
+
 /// Return the physical body only when `incoming` is the same artifact document.
 fn matching_full_document_parts<'a>(
     current_outer: &Frontmatter,
@@ -3113,6 +3125,28 @@ pub async fn update_body_with_projection(
     id: &str,
     body: &str,
 ) -> MutationResult<()> {
+    update_body_with_projection_inner(ctx, id, body, true).await
+}
+
+/// Replace an artifact body without deriving lifecycle status from body YAML.
+///
+/// Ordinary MCP body replacement treats a leading YAML block as content, not
+/// as a lifecycle command. Dedicated lifecycle operations continue to use
+/// [`update_body_with_projection`] and may intentionally derive status.
+pub async fn update_body_preserving_status_with_projection(
+    ctx: &MutationContext<'_>,
+    id: &str,
+    body: &str,
+) -> MutationResult<()> {
+    update_body_with_projection_inner(ctx, id, body, false).await
+}
+
+async fn update_body_with_projection_inner(
+    ctx: &MutationContext<'_>,
+    id: &str,
+    body: &str,
+    derive_status: bool,
+) -> MutationResult<()> {
     ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
     let store = ctx.legacy_sink;
@@ -3130,7 +3164,7 @@ pub async fn update_body_with_projection(
         let path = find_existing_projection_file(workspace, id, None)
             .await?
             .ok_or_else(|| MutationError::RowNotFound { id: id.to_string() })?;
-        update_body_file_first(&path, body).await?;
+        update_body_file_first_with_status_policy(&path, body, derive_status).await?;
         return Ok(());
     };
     let record = match store.get_record(ctx.guard(), id).await? {
@@ -3176,9 +3210,13 @@ pub async fn update_body_with_projection(
     };
     refuse_assignment_identity_change(&current_metadata, current_body, body)
         .map_err(MutationError::StoreFatal)?;
-    let normalized_body = current_document
-        .as_deref()
-        .and_then(|_| normalize_matching_full_document_copy(&current_metadata, current_body, body));
+    let normalized_body = if !derive_status && is_bare_lifecycle_lookalike(body) {
+        None
+    } else {
+        current_document.as_deref().and_then(|_| {
+            normalize_matching_full_document_copy(&current_metadata, current_body, body)
+        })
+    };
     let body = normalized_body.as_deref().unwrap_or(body);
     let body_metadata = frontmatter::parse_frontmatter(body).ok().map(|(fm, _)| fm);
 
@@ -3203,13 +3241,17 @@ pub async fn update_body_with_projection(
     // Title sync is intentionally NOT included here: title changes are
     // structural (touch slug, file path, links) and need dedicated path
     // through `update_title_with_projection`. Only `status` is in scope.
-    let derived_status = crate::artifact::frontmatter::parse_frontmatter(body)
-        .ok()
-        .and_then(|(fm, _)| {
-            fm.get("status")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        });
+    let derived_status = if derive_status {
+        crate::artifact::frontmatter::parse_frontmatter(body)
+            .ok()
+            .and_then(|(fm, _)| {
+                fm.get("status")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+    } else {
+        None
+    };
 
     // 1. File first — write the user's body to the markdown projection. This
     //    establishes the source of truth before the derived index is touched.
@@ -3841,6 +3883,14 @@ pub async fn update_metadata_file_first(
 ///   projection-owned metadata other than status remains unchanged.
 /// - the write is atomic and skipped when nothing would change.
 pub async fn update_body_file_first(artifact_path: &Path, new_body: &str) -> anyhow::Result<()> {
+    update_body_file_first_with_status_policy(artifact_path, new_body, true).await
+}
+
+async fn update_body_file_first_with_status_policy(
+    artifact_path: &Path,
+    new_body: &str,
+    derive_status: bool,
+) -> anyhow::Result<()> {
     let content = tokio::fs::read_to_string(artifact_path).await?;
     let current_outer = parse_outer_frontmatter(&content)?;
     let (mut fm, body) = frontmatter::parse_frontmatter(&content)?;
@@ -3854,7 +3904,11 @@ pub async fn update_body_file_first(artifact_path: &Path, new_body: &str) -> any
     };
     frontmatter::refuse_canonical_key_change(&current_key, new_body)?;
     refuse_assignment_identity_change(&current_outer, &body, new_body)?;
-    let normalized_body = normalize_matching_full_document_copy(&current_outer, &body, new_body);
+    let normalized_body = if !derive_status && is_bare_lifecycle_lookalike(new_body) {
+        None
+    } else {
+        normalize_matching_full_document_copy(&current_outer, &body, new_body)
+    };
     let new_body = normalized_body.as_deref().unwrap_or(new_body);
     for key in ["assigned_number", "predicted_number"] {
         if !current_outer.contains_key(key) {
@@ -3867,14 +3921,15 @@ pub async fn update_body_file_first(artifact_path: &Path, new_body: &str) -> any
     if let Ok((incoming, _)) = frontmatter::parse_frontmatter(new_body) {
         merge_body_metadata(&mut fm, &incoming);
     }
-    if let Some(derived_status) =
-        frontmatter::parse_frontmatter(&carried)
-            .ok()
-            .and_then(|(bfm, _)| {
-                bfm.get("status")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            })
+    if derive_status
+        && let Some(derived_status) =
+            frontmatter::parse_frontmatter(&carried)
+                .ok()
+                .and_then(|(bfm, _)| {
+                    bfm.get("status")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
     {
         fm.insert(
             "status".to_string(),

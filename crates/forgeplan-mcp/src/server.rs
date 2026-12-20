@@ -5886,7 +5886,7 @@ impl ForgeplanServer {
         }
 
         if let Some(ref body) = expanded_body {
-            projection::update_body_with_projection(&ctx, &canonical, body)
+            projection::update_body_preserving_status_with_projection(&ctx, &canonical, body)
                 .await
                 .map_err(|e| safe_partial_mutation_error(migrated, e))?;
         }
