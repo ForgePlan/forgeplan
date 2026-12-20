@@ -491,7 +491,31 @@ async fn read_preserved_fm(path: &Path) -> Option<Frontmatter> {
     }
     let content = tokio::fs::read_to_string(path).await.ok()?;
     let (fm, _body) = frontmatter::parse_frontmatter(&content).ok()?;
-    filter_preserved(&fm)
+    let outer = parse_outer_frontmatter(&content).ok()?;
+    let mut preserved = filter_preserved(&fm)?;
+    for key in ["assigned_number", "predicted_number"] {
+        if !outer.contains_key(key) {
+            preserved.remove(key);
+        }
+    }
+    if preserved.is_empty() {
+        None
+    } else {
+        Some(preserved)
+    }
+}
+
+/// Parse only the document's own block, without inheriting metadata from its body.
+fn parse_outer_frontmatter(content: &str) -> anyhow::Result<Frontmatter> {
+    let content = content.trim_start();
+    let after_opening = content
+        .strip_prefix("---")
+        .ok_or_else(|| anyhow::anyhow!("No YAML frontmatter found (missing opening ---)"))?;
+    let end = after_opening
+        .find("\n---")
+        .ok_or_else(|| anyhow::anyhow!("No closing --- found for frontmatter"))?;
+    let block_end = 3 + end + 4;
+    frontmatter::parse_frontmatter(&content[..block_end]).map(|(fm, _)| fm)
 }
 
 /// Retain only keys outside `KNOWN_FM_KEYS`. Returns `None` when nothing is
@@ -2829,12 +2853,237 @@ fn carry_identity_forward(old_body: &str, new_body: &str) -> String {
     frontmatter::render_frontmatter(&fm, &prose).unwrap_or_else(|_| new_body.to_string())
 }
 
-// Lifecycle state belongs to the body but may have an older outer copy.
+// Lifecycle state and context belong to the body but may have an older outer copy.
 // Identity, assignment and other metadata retain their existing ownership.
 fn merge_body_metadata(outer: &mut Frontmatter, incoming: &Frontmatter) {
-    if let Some(state) = incoming.get("hypothesis_state") {
-        outer.insert("hypothesis_state".to_string(), state.clone());
+    for key in ["hypothesis_state", "context"] {
+        if let Some(value) = incoming.get(key) {
+            outer.insert(key.to_string(), value.clone());
+        }
     }
+}
+
+/// Return the physical body only when `incoming` is the same artifact document.
+fn matching_full_document_parts<'a>(
+    current_outer: &Frontmatter,
+    incoming: &'a str,
+) -> Option<(Frontmatter, &'a str)> {
+    let incoming_outer = parse_outer_frontmatter(incoming).ok()?;
+    for key in ["id", "kind", "slug"] {
+        if let Some(current_value) = current_outer.get(key)
+            && incoming_outer.get(key) != Some(current_value)
+        {
+            return None;
+        }
+    }
+    if current_outer
+        .get("id")
+        .and_then(|value| value.as_str())
+        .is_none()
+        || current_outer
+            .get("kind")
+            .and_then(|value| value.as_str())
+            .is_none()
+    {
+        return None;
+    }
+    let (_, incoming_body) = frontmatter::parse_frontmatter_borrowed(incoming).ok()?;
+    Some((incoming_outer, incoming_body))
+}
+
+/// Allow only an unchanged inner `null` when the matching full document keeps
+/// the concrete CI assignment in its outer block.
+fn preserves_stale_inner_null(
+    current_outer: &Frontmatter,
+    current_body: &str,
+    incoming_outer: &Frontmatter,
+    incoming_body: &str,
+    key: &str,
+) -> bool {
+    let Some(outer_value) = current_outer.get(key).filter(|value| !value.is_null()) else {
+        return false;
+    };
+    if incoming_outer.get(key) != Some(outer_value) {
+        return false;
+    }
+    let Ok(current_inner) = parse_outer_frontmatter(current_body) else {
+        return false;
+    };
+    let Ok(incoming_inner) = parse_outer_frontmatter(incoming_body) else {
+        return false;
+    };
+    current_inner
+        .get(key)
+        .is_some_and(serde_yaml::Value::is_null)
+        && incoming_inner
+            .get(key)
+            .is_some_and(serde_yaml::Value::is_null)
+}
+
+/// Return whether `incoming` is the same canonical artifact document as the
+/// current projection. CLI preparation uses this to preserve the original
+/// document until assignment validation and normalization run under the lock.
+pub fn is_matching_full_document_copy(current_document: &str, incoming: &str) -> bool {
+    parse_outer_frontmatter(current_document)
+        .ok()
+        .and_then(|current_outer| matching_full_document_parts(&current_outer, incoming))
+        .is_some()
+}
+
+/// Strip exactly the copied projection block, leaving its physical body block
+/// as the replacement body and applying explicit body-owned metadata.
+fn normalize_matching_full_document_copy(
+    current_outer: &Frontmatter,
+    current_body: &str,
+    incoming: &str,
+) -> Option<String> {
+    let (incoming_outer, incoming_body) = matching_full_document_parts(current_outer, incoming)?;
+
+    let (mut body_metadata, prose) = match frontmatter::parse_frontmatter(incoming_body) {
+        Ok((metadata, prose)) => (metadata, prose),
+        Err(_) => (Frontmatter::new(), incoming_body.to_string()),
+    };
+    let current_body_metadata = frontmatter::parse_frontmatter(current_body)
+        .map(|(metadata, _)| metadata)
+        .unwrap_or_default();
+    let inner_context_changed = body_metadata
+        .get("context")
+        .is_some_and(|value| current_body_metadata.get("context") != Some(value));
+    let outer_context_changed = incoming_outer
+        .get("context")
+        .is_some_and(|value| current_outer.get("context") != Some(value));
+    let context = if inner_context_changed {
+        body_metadata.get("context")
+    } else if outer_context_changed {
+        incoming_outer.get("context")
+    } else {
+        incoming_outer
+            .get("context")
+            .or_else(|| body_metadata.get("context"))
+    }
+    .cloned();
+
+    body_metadata.remove("status");
+    body_metadata.remove("context");
+    if let Some(context) = context {
+        body_metadata.insert("context".to_string(), context);
+    }
+    let mut wrapper_metadata = incoming_outer;
+    wrapper_metadata.remove("context");
+    merge_body_metadata(&mut body_metadata, &wrapper_metadata);
+    if body_metadata.is_empty() {
+        Some(prose)
+    } else {
+        frontmatter::render_frontmatter(&body_metadata, &prose).ok()
+    }
+}
+
+/// Reject incoming declarations that would change the effective assignment
+/// identity. These two fields are CI-owned and write-once; unlike other
+/// unknown body metadata, they cannot be introduced or changed by `update --body`.
+fn refuse_assignment_identity_change(
+    current_outer: &Frontmatter,
+    current_body: &str,
+    incoming: &str,
+) -> anyhow::Result<()> {
+    let current_body_metadata = frontmatter::parse_frontmatter(current_body)
+        .map(|(fm, _)| fm)
+        .unwrap_or_default();
+    let full_document = matching_full_document_parts(current_outer, incoming);
+    let mut remaining = incoming;
+    let mut block_depth = 0;
+    while remaining.trim_start().starts_with("---") {
+        let Ok((declared, body)) = frontmatter::parse_frontmatter_borrowed(remaining) else {
+            break;
+        };
+        for key in ["assigned_number", "predicted_number"] {
+            let current = current_outer
+                .get(key)
+                .or_else(|| current_body_metadata.get(key));
+            if let Some(value) = declared.get(key)
+                && current != Some(value)
+            {
+                let unchanged_inner_null = block_depth == 1
+                    && full_document.as_ref().is_some_and(|(outer, inner_body)| {
+                        preserves_stale_inner_null(
+                            current_outer,
+                            current_body,
+                            outer,
+                            inner_body,
+                            key,
+                        )
+                    });
+                if !unchanged_inner_null {
+                    anyhow::bail!("ordinary body update cannot change `{key}`");
+                }
+            }
+        }
+        if body.len() >= remaining.len() {
+            break;
+        }
+        remaining = body;
+        block_depth += 1;
+    }
+    Ok(())
+}
+
+/// Validate a replacement body's assignment declarations against the canonical document.
+///
+/// Callers that also mutate metadata must invoke this after selecting the canonical
+/// document under the workspace lock and before any write or migration preparation.
+pub fn validate_body_assignment(current_document: &str, incoming: &str) -> anyhow::Result<()> {
+    let (current_metadata, current_body) = frontmatter::parse_frontmatter(current_document)?;
+    refuse_assignment_identity_change(&current_metadata, &current_body, incoming)
+}
+
+/// Keep CI-owned assignment fields in the body block that already owns them.
+fn apply_assignment_identity(
+    current_outer: &Frontmatter,
+    current_body: &str,
+    body: &str,
+) -> String {
+    let current_body_metadata = frontmatter::parse_frontmatter(current_body)
+        .map(|(fm, _)| fm)
+        .unwrap_or_default();
+    let full_document = matching_full_document_parts(current_outer, body);
+    let (mut incoming, prose) = match frontmatter::parse_frontmatter(body) {
+        Ok((fm, prose)) => (fm, prose),
+        Err(_) => (Frontmatter::new(), body.to_string()),
+    };
+    let mut changed = false;
+    for key in ["assigned_number", "predicted_number"] {
+        match current_body_metadata.get(key) {
+            Some(value) if incoming.get(key) != Some(value) => {
+                let unchanged_inner_null = value.is_null()
+                    && full_document.as_ref().is_some_and(|(outer, inner_body)| {
+                        preserves_stale_inner_null(
+                            current_outer,
+                            current_body,
+                            outer,
+                            inner_body,
+                            key,
+                        )
+                    });
+                let already_effective_assignment = value.is_null()
+                    && current_outer
+                        .get(key)
+                        .is_some_and(|outer| !outer.is_null() && incoming.get(key) == Some(outer));
+                if !unchanged_inner_null && !already_effective_assignment {
+                    incoming.insert(key.to_string(), value.clone());
+                    changed = true;
+                }
+            }
+            None if incoming.remove(key).is_some() => changed = true,
+            _ => {}
+        }
+    }
+    if !changed {
+        return body.to_string();
+    }
+    if incoming.is_empty() {
+        return prose;
+    }
+    frontmatter::render_frontmatter(&incoming, &prose).unwrap_or_else(|_| body.to_string())
 }
 
 /// Replace artifact body with the supplied content. Unlike other mutation
@@ -2905,6 +3154,32 @@ pub async fn update_body_with_projection(
     let links = store.get_relations(ctx.guard(), &current_key).await?;
     frontmatter::refuse_canonical_key_change(&current_key, body)
         .map_err(MutationError::StoreFatal)?;
+    let projection_path = find_existing_projection_file(workspace, id, Some(&current_key)).await?;
+    let current_document = if let Some(path) = projection_path.as_deref() {
+        Some(
+            tokio::fs::read_to_string(path)
+                .await
+                .map_err(anyhow::Error::from)?,
+        )
+    } else {
+        None
+    };
+    let current_metadata = match current_document.as_deref() {
+        Some(document) => parse_outer_frontmatter(document)?,
+        None => frontmatter::parse_frontmatter(&record.body)
+            .map(|(metadata, _)| metadata)
+            .unwrap_or_default(),
+    };
+    let current_body = match current_document.as_deref() {
+        Some(document) => frontmatter::parse_frontmatter_borrowed(document)?.1,
+        None => record.body.as_str(),
+    };
+    refuse_assignment_identity_change(&current_metadata, current_body, body)
+        .map_err(MutationError::StoreFatal)?;
+    let normalized_body = current_document
+        .as_deref()
+        .and_then(|_| normalize_matching_full_document_copy(&current_metadata, current_body, body));
+    let body = normalized_body.as_deref().unwrap_or(body);
     let body_metadata = frontmatter::parse_frontmatter(body).ok().map(|(fm, _)| fm);
 
     // PROB-060 / ADR-012: preserve the body-frontmatter fields the replacement
@@ -2912,7 +3187,8 @@ pub async fn update_body_with_projection(
     // the identity triple this originally carried. Must happen before
     // `derived_status` is parsed and before either write, so file and index
     // agree on one body.
-    let carried = carry_identity_forward(&record.body, body);
+    let carried = carry_identity_forward(current_body, body);
+    let carried = apply_assignment_identity(&current_metadata, current_body, &carried);
     let body: &str = &carried;
 
     // Audit-r7 F1 (CRITICAL): parse the new body's frontmatter and sync
@@ -2956,7 +3232,7 @@ pub async fn update_body_with_projection(
         true,
         ProjectionBodyMode::Body,
         Some(&current_key),
-        None,
+        projection_path,
         false,
         body_metadata.as_ref(),
     )
@@ -3566,6 +3842,7 @@ pub async fn update_metadata_file_first(
 /// - the write is atomic and skipped when nothing would change.
 pub async fn update_body_file_first(artifact_path: &Path, new_body: &str) -> anyhow::Result<()> {
     let content = tokio::fs::read_to_string(artifact_path).await?;
+    let current_outer = parse_outer_frontmatter(&content)?;
     let (mut fm, body) = frontmatter::parse_frontmatter(&content)?;
 
     // The canonical key is immutable through an ordinary update. A body
@@ -3576,8 +3853,17 @@ pub async fn update_body_file_first(artifact_path: &Path, new_body: &str) -> any
         crate::artifact::canonical_key::canonical_key_from_document(id, &content)
     };
     frontmatter::refuse_canonical_key_change(&current_key, new_body)?;
+    refuse_assignment_identity_change(&current_outer, &body, new_body)?;
+    let normalized_body = normalize_matching_full_document_copy(&current_outer, &body, new_body);
+    let new_body = normalized_body.as_deref().unwrap_or(new_body);
+    for key in ["assigned_number", "predicted_number"] {
+        if !current_outer.contains_key(key) {
+            fm.remove(key);
+        }
+    }
 
     let carried = carry_identity_forward(&body, new_body);
+    let carried = apply_assignment_identity(&current_outer, &body, &carried);
     if let Ok((incoming, _)) = frontmatter::parse_frontmatter(new_body) {
         merge_body_metadata(&mut fm, &incoming);
     }
@@ -4618,7 +4904,7 @@ mod tests {
                 kind: "hypothesis".to_string(),
                 status: "draft".to_string(),
                 title: "First hypothesis".to_string(),
-                body: "---\nhypothesis_state: parked\ncustom_body: retained\nassigned_number: 7\n---\n\n## Lifecycle State\n".to_string(),
+                body: "---\nhypothesis_state: parked\ncontext: stale-grouping-tag\ncustom_body: retained\nassigned_number: 7\npredicted_number: 7\n---\n\n## Lifecycle State\n".to_string(),
                 depth: "standard".to_string(),
                 author: None,
                 parent_epic: None,
@@ -4630,7 +4916,7 @@ mod tests {
                 .unwrap();
             // The explicit outer state wins over the contradictory nested state.
             let original = format!(
-                "---\nid: HYP-001\nkind: hypothesis\ntitle: First hypothesis\nstatus: draft\nslug: {key}\nhypothesis_state: strong-inferred\n---\n\n{}",
+                "---\nid: HYP-001\nkind: hypothesis\ntitle: First hypothesis\nstatus: draft\nslug: {key}\nhypothesis_state: strong-inferred\ncontext: stale-grouping-tag\nassigned_number: 7\npredicted_number: 7\n---\n\n{}",
                 artifact.body
             );
             tokio::fs::write(&path, &original).await.unwrap();
@@ -4670,6 +4956,7 @@ mod tests {
                 Some("retained")
             );
             assert_eq!(fm.get("assigned_number").and_then(|v| v.as_i64()), Some(7));
+            assert_eq!(fm.get("predicted_number").and_then(|v| v.as_i64()), Some(7));
             assert!(
                 persisted.contains(
                     "strong-inferred → verified (refs: evid-first; rationale: confirmed)"
@@ -4689,7 +4976,7 @@ mod tests {
             // Omitted body-owned fields survive, while a body update cannot
             // change projection-owned title. The new state must beat the
             // previously explicit outer state.
-            let replacement = "---\nhypothesis_state: refuted\nstatus: deprecated\ntitle: Wrong title\n---\n\nReplacement.\n";
+            let replacement = "---\nhypothesis_state: refuted\ncontext: constellation-ordinary-read-615\nstatus: deprecated\ntitle: Wrong title\n---\n\nReplacement.\n";
             if legacy {
                 update_body_with_projection(&ctx, key, replacement)
                     .await
@@ -4713,6 +5000,10 @@ mod tests {
             );
             assert_eq!(fm.get("slug").and_then(|v| v.as_str()), Some(key));
             assert_eq!(
+                fm.get("context").and_then(|v| v.as_str()),
+                Some("constellation-ordinary-read-615")
+            );
+            assert_eq!(
                 fm.get("custom_body").and_then(|v| v.as_str()),
                 Some("retained")
             );
@@ -4727,7 +5018,7 @@ mod tests {
                 padded_slug.as_str(),
             ] {
                 let replacement = format!(
-                    "---\n{slug}\nassigned_number: 999\nhypothesis_state: refuted\nstatus: deprecated\n---\n\nReplacement.\n"
+                    "---\n{slug}\nassigned_number: 7\npredicted_number: 7\nhypothesis_state: refuted\nstatus: deprecated\n---\n\nReplacement.\n"
                 );
                 if legacy {
                     update_body_with_projection(&ctx, key, &replacement)
@@ -4744,8 +5035,653 @@ mod tests {
                     Some(7)
                 );
                 assert_eq!(
+                    fm.get("predicted_number").and_then(|value| value.as_i64()),
+                    Some(7)
+                );
+                assert_eq!(
+                    fm.get("context").and_then(|value| value.as_str()),
+                    Some("constellation-ordinary-read-615")
+                );
+                assert_eq!(
                     current_state_from_frontmatter(&fm),
                     HypothesisState::Refuted
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_body_assignment_checks_effective_outer_and_inner_identity() {
+        let outer_identity = "---\nid: HYP-001\nkind: hypothesis\nslug: hyp-assignment-k0123456789abcdef0123456789abcdef\nassigned_number: 7\npredicted_number: 7\n---\n\nOriginal body.\n";
+        let inner_identity = "---\nid: HYP-001\nkind: hypothesis\nslug: hyp-assignment-k0123456789abcdef0123456789abcdef\n---\n\n---\nassigned_number: 7\npredicted_number: 7\n---\n\nOriginal body.\n";
+        let matching_top_level =
+            "---\nassigned_number: 7\npredicted_number: 7\n---\n\nUpdated body.\n";
+        let changed_top_level =
+            "---\nassigned_number: 8\npredicted_number: 7\n---\n\nUpdated body.\n";
+        let changed_nested = "---\ncontext: ordinary-update\n---\n\n---\nassigned_number: 7\npredicted_number: 8\n---\n\nUpdated body.\n";
+
+        for current_document in [outer_identity, inner_identity] {
+            validate_body_assignment(current_document, matching_top_level)
+                .expect("matching effective assignment values are allowed");
+            assert!(
+                validate_body_assignment(current_document, changed_top_level)
+                    .expect_err("changed top-level assignment must be rejected")
+                    .to_string()
+                    .contains("assigned_number")
+            );
+            assert!(
+                validate_body_assignment(current_document, changed_nested)
+                    .expect_err("changed nested assignment must be rejected")
+                    .to_string()
+                    .contains("predicted_number")
+            );
+        }
+
+        let no_identity =
+            "---\nid: HYP-002\nkind: hypothesis\nslug: hyp-no-assignment\n---\n\nOriginal body.\n";
+        assert!(
+            validate_body_assignment(no_identity, matching_top_level)
+                .expect_err("an ordinary update cannot introduce assigned numbers")
+                .to_string()
+                .contains("assigned_number")
+        );
+    }
+
+    #[tokio::test]
+    async fn body_update_uses_inner_assignments_from_canonical_file_when_legacy_row_is_stale() {
+        use crate::db::store::{LanceStore, NewArtifact};
+        use crate::workspace::{init_workspace, lock::acquire_workspace_lock};
+
+        let key = "hyp-assignment-k0123456789abcdef0123456789abcdef";
+        let tmp = TempDir::new().unwrap();
+        let ws = init_workspace(tmp.path(), "stale-assignment-row").unwrap();
+        let lock = acquire_workspace_lock(&ws).await.unwrap();
+        let store = LanceStore::init_new(&ws, &lock).await.unwrap();
+        let ctx = MutationContext::new(&ws, &lock, Some(&store));
+        let artifact = NewArtifact {
+            canonical_key: key.to_string(),
+            id: "HYP-001".to_string(),
+            kind: "hypothesis".to_string(),
+            status: "draft".to_string(),
+            title: "Assignment identity".to_string(),
+            body: "Original body.\n".to_string(),
+            depth: "standard".to_string(),
+            author: None,
+            parent_epic: None,
+            valid_until: None,
+            tags: vec![],
+        };
+        let path = create_artifact_with_canonical_key(&ctx, &artifact)
+            .await
+            .unwrap();
+        let canonical_document = format!(
+            "---\nid: HYP-001\nkind: hypothesis\ntitle: Assignment identity\nstatus: draft\nslug: {key}\n---\n\n---\nassigned_number: 7\npredicted_number: 7\n---\n\nCanonical body.\n"
+        );
+        tokio::fs::write(&path, canonical_document).await.unwrap();
+
+        update_body_with_projection(&ctx, key, "Replacement body.\n")
+            .await
+            .unwrap();
+
+        let persisted = tokio::fs::read_to_string(&path).await.unwrap();
+        let outer_metadata = parse_outer_frontmatter(&persisted).unwrap();
+        let (_, body_after) = frontmatter::parse_frontmatter(&persisted).unwrap();
+        let inner_metadata = frontmatter::parse_frontmatter(&body_after)
+            .map(|(metadata, _)| metadata)
+            .unwrap_or_default();
+        for field in ["assigned_number", "predicted_number"] {
+            assert!(
+                !outer_metadata.contains_key(field),
+                "inner-owned {field} must not move to outer frontmatter"
+            );
+            assert_eq!(
+                inner_metadata.get(field).and_then(|value| value.as_i64()),
+                Some(7),
+                "inner-owned {field} must come from canonical file, not stale row"
+            );
+        }
+        assert!(persisted.contains("Replacement body."));
+    }
+
+    #[test]
+    fn one_block_plain_full_copy_does_not_add_empty_frontmatter() {
+        let current = "---\nid: HYP-001\nkind: hypothesis\nstatus: active\nslug: hyp-one-block\n---\n\nCurrent prose.\n";
+        let incoming = "---\nid: HYP-001\nkind: hypothesis\nstatus: draft\nslug: hyp-one-block\n---\n\nReplacement prose.\n";
+
+        let current_outer = parse_outer_frontmatter(current).unwrap();
+        let current_body = frontmatter::parse_frontmatter(current).unwrap().1;
+        let normalized =
+            normalize_matching_full_document_copy(&current_outer, &current_body, incoming).unwrap();
+        assert_eq!(normalized, "Replacement prose.\n");
+    }
+
+    #[tokio::test]
+    async fn unchanged_stale_inner_null_is_allowed_only_in_matching_full_document() {
+        use crate::db::store::{LanceStore, NewArtifact};
+        use crate::workspace::{init_workspace, lock::acquire_workspace_lock};
+
+        let key = "hyp-assignment-k0123456789abcdef0123456789abcdef";
+        for legacy in [true, false] {
+            for concrete_inner_assignment in [false, true] {
+                for include_inner_block in [false, true] {
+                    for inner_context_only in [false, true] {
+                        if inner_context_only && !include_inner_block {
+                            continue;
+                        }
+                        let tmp = TempDir::new().unwrap();
+                        let root = std::fs::canonicalize(tmp.path()).unwrap();
+                        let ws = init_workspace(&root, "stale-inner-assignment").unwrap();
+                        let lock = acquire_workspace_lock(&ws).await.unwrap();
+                        let store = if legacy {
+                            Some(LanceStore::init_new(&ws, &lock).await.unwrap())
+                        } else {
+                            None
+                        };
+                        let ctx = MutationContext::new(&ws, &lock, store.as_ref());
+                        let artifact = NewArtifact {
+                            canonical_key: key.to_string(),
+                            id: "HYP-001".to_string(),
+                            kind: "hypothesis".to_string(),
+                            status: "active".to_string(),
+                            title: "Assignment identity".to_string(),
+                            body: format!(
+                                "---\nstatus: active\ncontext: old-inner-context\nassigned_number: {assignment}\npredicted_number: {assignment}\n---\n\nOriginal body.\n",
+                                assignment = if concrete_inner_assignment {
+                                    "74"
+                                } else {
+                                    "null"
+                                }
+                            ),
+                            depth: "standard".to_string(),
+                            author: None,
+                            parent_epic: None,
+                            valid_until: None,
+                            tags: vec![],
+                        };
+                        let path = create_artifact_with_canonical_key(&ctx, &artifact)
+                            .await
+                            .unwrap();
+                        let original = format!(
+                            "---\nid: HYP-001\nkind: hypothesis\ntitle: Assignment identity\nstatus: active\nslug: {key}\ncontext: old-outer-context\nassigned_number: 74\npredicted_number: 74\n---\n\n{}",
+                            artifact.body
+                        );
+                        tokio::fs::write(&path, &original).await.unwrap();
+
+                        let full_copy = if inner_context_only {
+                            original
+                                .replace("context: old-inner-context", "context: new-inner-context")
+                                .replace("status: active", "status: draft")
+                        } else {
+                            original
+                                .replace("context: old-outer-context", "context: new-outer-context")
+                                .replace("status: active", "status: draft")
+                        };
+                        let update = if include_inner_block {
+                            full_copy
+                        } else {
+                            let (outer, _) = full_copy.split_once("\n---\n\n").unwrap();
+                            format!("{outer}\n---\n\nOriginal body.\n")
+                        };
+                        let update = if include_inner_block && !concrete_inner_assignment {
+                            update.replace(
+                                "assigned_number: null",
+                                "\"assigned_number\": !!null null",
+                            )
+                        } else {
+                            update
+                        };
+                        validate_body_assignment(&original, &update).expect(
+                            "unchanged physical assignment values in a matching copy are allowed",
+                        );
+                        let body_only = original.split_once("\n---\n\n").unwrap().1;
+                        if concrete_inner_assignment {
+                            validate_body_assignment(&original, body_only)
+                                .expect("an unchanged concrete inner assignment is allowed");
+                        } else {
+                            assert!(
+                                validate_body_assignment(&original, body_only)
+                                    .expect_err(
+                                        "stale null without its matching outer document is rejected"
+                                    )
+                                    .to_string()
+                                    .contains("assigned_number")
+                            );
+                        }
+
+                        if legacy {
+                            update_body_with_projection(&ctx, key, &update)
+                                .await
+                                .unwrap();
+                        } else {
+                            update_body_file_first(&path, &update).await.unwrap();
+                        }
+                        let persisted = tokio::fs::read_to_string(&path).await.unwrap();
+                        let outer = parse_outer_frontmatter(&persisted).unwrap();
+                        let (_, body_after) = frontmatter::parse_frontmatter(&persisted).unwrap();
+                        let (inner, prose) = frontmatter::parse_frontmatter(&body_after).unwrap();
+                        for field in ["assigned_number", "predicted_number"] {
+                            assert_eq!(
+                                outer.get(field).and_then(|value| value.as_i64()),
+                                Some(74),
+                                "effective {field} must stay in the outer block for legacy={legacy}"
+                            );
+                            if concrete_inner_assignment {
+                                assert_eq!(
+                                    inner.get(field).and_then(|value| value.as_i64()),
+                                    Some(74),
+                                    "physical inner {field} must be preserved for legacy={legacy}"
+                                );
+                            } else {
+                                assert!(
+                                    inner.get(field).is_some_and(serde_yaml::Value::is_null),
+                                    "physical null {field} must remain present for legacy={legacy}"
+                                );
+                            }
+                        }
+                        let expected_context = if inner_context_only {
+                            "new-inner-context"
+                        } else {
+                            "new-outer-context"
+                        };
+                        assert_eq!(
+                            outer.get("context").and_then(|value| value.as_str()),
+                            Some(expected_context)
+                        );
+                        assert_eq!(
+                            outer.get("status").and_then(|value| value.as_str()),
+                            Some("active"),
+                            "copied status must not replace the current outer status for legacy={legacy}"
+                        );
+                        assert_eq!(
+                            inner.get("context").and_then(|value| value.as_str()),
+                            Some(expected_context)
+                        );
+                        assert_eq!(prose, "Original body.\n");
+
+                        validate_body_assignment(&persisted, &persisted)
+                            .expect("the normalized result remains valid as a full-document copy");
+                        if legacy {
+                            update_body_with_projection(&ctx, key, &persisted)
+                                .await
+                                .unwrap();
+                        } else {
+                            update_body_file_first(&path, &persisted).await.unwrap();
+                        }
+                        let repeated = tokio::fs::read_to_string(&path).await.unwrap();
+                        assert_eq!(repeated, persisted);
+                        assert_eq!(
+                            parse_outer_frontmatter(&repeated)
+                                .unwrap()
+                                .get("status")
+                                .and_then(|value| value.as_str()),
+                            Some("active"),
+                            "repeated full-document update must retain the outer status for legacy={legacy}"
+                        );
+
+                        let before_rejection = persisted;
+                        let tampered = if include_inner_block && !concrete_inner_assignment {
+                            update.replace(
+                                "\"assigned_number\": !!null null",
+                                "\"assigned_number\": !!int 75",
+                            )
+                        } else {
+                            update.replacen("assigned_number: 74", "assigned_number: 75", 1)
+                        };
+                        assert_ne!(
+                            tampered, update,
+                            "tampered full copy must change a present assignment declaration for legacy={legacy}, inner={include_inner_block}"
+                        );
+                        let error = if legacy {
+                            update_body_with_projection(&ctx, key, &tampered)
+                                .await
+                                .expect_err("changed inner assignment must be rejected")
+                                .to_string()
+                        } else {
+                            update_body_file_first(&path, &tampered)
+                                .await
+                                .expect_err("changed inner assignment must be rejected")
+                                .to_string()
+                        };
+                        assert!(error.contains("assigned_number"));
+                        assert_eq!(
+                            tokio::fs::read_to_string(&path).await.unwrap(),
+                            before_rejection,
+                            "tampered full document must not be written"
+                        );
+                        let cli_processed = "---\ncontext: cli-context\nassigned_number: 74\npredicted_number: 74\n---\n\nCLI body.\n";
+                        validate_body_assignment(&before_rejection, cli_processed)
+                            .expect("CLI-prepared effective assignments remain valid");
+                        if legacy {
+                            update_body_with_projection(&ctx, key, cli_processed)
+                                .await
+                                .unwrap();
+                        } else {
+                            update_body_file_first(&path, cli_processed).await.unwrap();
+                        }
+                        let cli_persisted = tokio::fs::read_to_string(&path).await.unwrap();
+                        let (_, cli_body) = frontmatter::parse_frontmatter(&cli_persisted).unwrap();
+                        let (cli_inner, cli_prose) =
+                            frontmatter::parse_frontmatter(&cli_body).unwrap();
+                        assert_eq!(
+                            cli_inner
+                                .get("assigned_number")
+                                .and_then(|value| value.as_i64()),
+                            Some(74)
+                        );
+                        assert_eq!(
+                            cli_inner
+                                .get("predicted_number")
+                                .and_then(|value| value.as_i64()),
+                            Some(74)
+                        );
+                        assert_eq!(
+                            cli_inner.get("context").and_then(|value| value.as_str()),
+                            Some("cli-context")
+                        );
+                        assert_eq!(cli_prose, "CLI body.\n");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn body_updates_preserve_effective_assignment_identity_for_both_owners() {
+        use crate::db::store::{LanceStore, NewArtifact};
+        use crate::workspace::{init_workspace, lock::acquire_workspace_lock};
+
+        let key = "hyp-assignment-k0123456789abcdef0123456789abcdef";
+        for legacy in [false, true] {
+            for source in ["absent", "outer", "inner", "both"] {
+                let tmp = TempDir::new().unwrap();
+                let ws = init_workspace(tmp.path(), "assignment-identity").unwrap();
+                let lock = acquire_workspace_lock(&ws).await.unwrap();
+                let store = if legacy {
+                    Some(LanceStore::init_new(&ws, &lock).await.unwrap())
+                } else {
+                    None
+                };
+                let ctx = MutationContext::new(&ws, &lock, store.as_ref());
+                let inner_identity = if matches!(source, "inner" | "both") {
+                    "assigned_number: 7\npredicted_number: 7\n"
+                } else {
+                    ""
+                };
+                let artifact = NewArtifact {
+                    canonical_key: key.to_string(),
+                    id: "HYP-001".to_string(),
+                    kind: "hypothesis".to_string(),
+                    status: "draft".to_string(),
+                    title: "Assignment identity".to_string(),
+                    body: format!(
+                        "---\ncontext: old-body-context\n{inner_identity}custom_body: retained\n---\n\nOriginal body.\n"
+                    ),
+                    depth: "standard".to_string(),
+                    author: None,
+                    parent_epic: None,
+                    valid_until: None,
+                    tags: vec![],
+                };
+                let path = create_artifact_with_canonical_key(&ctx, &artifact)
+                    .await
+                    .unwrap();
+                let outer_identity = if matches!(source, "outer" | "both") {
+                    "assigned_number: 7\npredicted_number: 7\n"
+                } else {
+                    ""
+                };
+                let original = format!(
+                    "---\nid: HYP-001\nkind: hypothesis\ntitle: Assignment identity\nstatus: draft\nslug: {key}\ncontext: old-outer-context\n{outer_identity}---\n\n{}",
+                    artifact.body
+                );
+                tokio::fs::write(&path, &original).await.unwrap();
+
+                let update =
+                    "---\ncontext: constellation-ordinary-read-615\n---\n\nUpdated body.\n";
+                if legacy {
+                    update_body_with_projection(&ctx, key, update)
+                        .await
+                        .unwrap();
+                } else {
+                    update_body_file_first(&path, update).await.unwrap();
+                }
+                let persisted = tokio::fs::read_to_string(&path).await.unwrap();
+                let (fm, body_after) = frontmatter::parse_frontmatter(&persisted).unwrap();
+                let outer_metadata = parse_outer_frontmatter(&persisted).unwrap();
+                let body_metadata = frontmatter::parse_frontmatter(&body_after)
+                    .map(|(metadata, _)| metadata)
+                    .unwrap_or_default();
+                assert_eq!(
+                    fm.get("context").and_then(|value| value.as_str()),
+                    Some("constellation-ordinary-read-615")
+                );
+                let expected_outer = matches!(source, "outer" | "both").then_some(7);
+                let expected_body = matches!(source, "inner" | "both").then_some(7);
+                for field in ["assigned_number", "predicted_number"] {
+                    assert_eq!(
+                        outer_metadata.get(field).and_then(|value| value.as_i64()),
+                        expected_outer,
+                        "{field} changed for {source} identity in legacy={legacy}"
+                    );
+                    assert_eq!(
+                        outer_metadata.contains_key(field),
+                        expected_outer.is_some(),
+                        "{field} outer ownership changed for {source} identity in legacy={legacy}"
+                    );
+                    assert_eq!(
+                        body_metadata.get(field).and_then(|value| value.as_i64()),
+                        expected_body,
+                        "{field} body ownership changed for {source} identity in legacy={legacy}"
+                    );
+                    assert_eq!(
+                        body_metadata.contains_key(field),
+                        expected_body.is_some(),
+                        "{field} body presence changed for {source} identity in legacy={legacy}"
+                    );
+                }
+
+                // A body update may not inject a CI assignment into an artifact
+                // that had none, nor change an existing effective value from
+                // either the projection block or the body block.
+                let before_rejection = persisted;
+                for field in ["assigned_number", "predicted_number"] {
+                    let forged = format!(
+                        "---\ncontext: rejected-context\n{field}: 999\n---\n\nRejected body.\n"
+                    );
+                    let error = if legacy {
+                        update_body_with_projection(&ctx, key, &forged)
+                            .await
+                            .expect_err("body update must reject assignment changes")
+                            .to_string()
+                    } else {
+                        update_body_file_first(&path, &forged)
+                            .await
+                            .expect_err("body update must reject assignment changes")
+                            .to_string()
+                    };
+                    assert!(
+                        error.contains(field),
+                        "expected `{field}` rejection, got: {error}"
+                    );
+                    assert_eq!(
+                        tokio::fs::read_to_string(&path).await.unwrap(),
+                        before_rejection,
+                        "rejected update must not modify the projection"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn outer_assignment_identity_is_not_copied_into_empty_or_plain_body() {
+        use crate::db::store::{LanceStore, NewArtifact};
+        use crate::workspace::{init_workspace, lock::acquire_workspace_lock};
+
+        let key = "note-assignment-owner-k0123456789abcdef0123456789abcdef";
+        for legacy in [false, true] {
+            for (replacement, expected_body) in [
+                ("", ""),
+                ("Plain replacement.\n", "Plain replacement.\n"),
+                ("---\nassigned_number: 7\npredicted_number: 7\n---\n", ""),
+            ] {
+                let tmp = TempDir::new().unwrap();
+                let ws = init_workspace(tmp.path(), "outer-assignment-owner").unwrap();
+                let lock = acquire_workspace_lock(&ws).await.unwrap();
+                let store = if legacy {
+                    Some(LanceStore::init_new(&ws, &lock).await.unwrap())
+                } else {
+                    None
+                };
+                let ctx = MutationContext::new(&ws, &lock, store.as_ref());
+                let artifact = NewArtifact {
+                    canonical_key: key.to_string(),
+                    id: "NOTE-001".to_string(),
+                    kind: "note".to_string(),
+                    status: "draft".to_string(),
+                    title: "Outer assignment".to_string(),
+                    body: "Original body.\n".to_string(),
+                    depth: "standard".to_string(),
+                    author: None,
+                    parent_epic: None,
+                    valid_until: None,
+                    tags: vec![],
+                };
+                let path = create_artifact_with_canonical_key(&ctx, &artifact)
+                    .await
+                    .unwrap();
+                let original = format!(
+                    "---\nid: NOTE-001\nkind: note\nstatus: draft\ntitle: Outer assignment\nslug: {key}\nassigned_number: 7\npredicted_number: 7\n---\n\nOriginal body.\n"
+                );
+                tokio::fs::write(&path, original).await.unwrap();
+
+                if legacy {
+                    update_body_with_projection(&ctx, key, replacement)
+                        .await
+                        .unwrap();
+                } else {
+                    update_body_file_first(&path, replacement).await.unwrap();
+                }
+
+                let persisted = tokio::fs::read_to_string(&path).await.unwrap();
+                let (outer, body_after) = frontmatter::parse_frontmatter(&persisted).unwrap();
+                for field in ["assigned_number", "predicted_number"] {
+                    assert_eq!(
+                        outer.get(field).and_then(|value| value.as_i64()),
+                        Some(7),
+                        "outer-owned {field} must survive in legacy={legacy}"
+                    );
+                }
+                assert_eq!(
+                    body_after, expected_body,
+                    "body replacement must not gain an assignment block in legacy={legacy}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn double_block_problems_preserve_assignment_owner_and_context_on_omission() {
+        use crate::db::store::{LanceStore, NewArtifact};
+        use crate::workspace::{init_workspace, lock::acquire_workspace_lock};
+
+        for (id, number, key, initial_context) in [
+            (
+                "PROB-112",
+                112,
+                "prob-stable-markdown-reads-k0123456789abcdef0123456789abcdef",
+                "constellation-ordinary-read-615",
+            ),
+            (
+                "PROB-113",
+                113,
+                "prob-legacy-mismatch-kabcdef0123456789abcdef0123456789",
+                "legacy-migration-diagnostic-614",
+            ),
+        ] {
+            for legacy in [false, true] {
+                let tmp = TempDir::new().unwrap();
+                let ws = init_workspace(tmp.path(), "double-block-problems").unwrap();
+                let lock = acquire_workspace_lock(&ws).await.unwrap();
+                let store = if legacy {
+                    Some(LanceStore::init_new(&ws, &lock).await.unwrap())
+                } else {
+                    None
+                };
+                let ctx = MutationContext::new(&ws, &lock, store.as_ref());
+                let inner = format!(
+                    "---\ncontext: {initial_context}\nassigned_number: {number}\npredicted_number: {number}\n---\n\nOriginal body.\n"
+                );
+                let title = format!("{id} body-update fixture");
+                let artifact = NewArtifact {
+                    canonical_key: key.to_string(),
+                    id: id.to_string(),
+                    kind: "problem".to_string(),
+                    status: "draft".to_string(),
+                    title: title.clone(),
+                    body: inner.clone(),
+                    depth: "standard".to_string(),
+                    author: None,
+                    parent_epic: None,
+                    valid_until: None,
+                    tags: vec![],
+                };
+                let path = create_artifact_with_canonical_key(&ctx, &artifact)
+                    .await
+                    .unwrap();
+                let original = format!(
+                    "---\nid: {id}\nkind: problem\nstatus: draft\ntitle: {title}\nslug: {key}\ncontext: {initial_context}\nassigned_number: {number}\npredicted_number: {number}\n---\n\n{inner}"
+                );
+                tokio::fs::write(&path, original).await.unwrap();
+
+                let explicit = "---\ncontext: explicit-override\n---\n\nExplicit body.\n";
+                if legacy {
+                    update_body_with_projection(&ctx, key, explicit)
+                        .await
+                        .unwrap();
+                } else {
+                    update_body_file_first(&path, explicit).await.unwrap();
+                }
+
+                let omitted = "Plain replacement with omitted context.\n";
+                if legacy {
+                    update_body_with_projection(&ctx, key, omitted)
+                        .await
+                        .unwrap();
+                } else {
+                    update_body_file_first(&path, omitted).await.unwrap();
+                }
+
+                let persisted = tokio::fs::read_to_string(&path).await.unwrap();
+                let outer = parse_outer_frontmatter(&persisted).unwrap();
+                let (_, body_after) = frontmatter::parse_frontmatter(&persisted).unwrap();
+                let (inner, prose) = frontmatter::parse_frontmatter(&body_after).unwrap();
+                assert_eq!(
+                    outer.get("context").and_then(|value| value.as_str()),
+                    Some("explicit-override")
+                );
+                assert_eq!(
+                    inner.get("context").and_then(|value| value.as_str()),
+                    Some("explicit-override")
+                );
+                for metadata in [&outer, &inner] {
+                    assert_eq!(
+                        metadata
+                            .get("assigned_number")
+                            .and_then(|value| value.as_i64()),
+                        Some(number)
+                    );
+                    assert_eq!(
+                        metadata
+                            .get("predicted_number")
+                            .and_then(|value| value.as_i64()),
+                        Some(number)
+                    );
+                }
+                assert_eq!(prose, omitted);
+                assert!(
+                    !prose.trim_start().starts_with("---"),
+                    "body update must preserve exactly the two existing frontmatter blocks"
                 );
             }
         }

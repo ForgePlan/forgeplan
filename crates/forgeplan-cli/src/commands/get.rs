@@ -29,18 +29,25 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
             .map(|(source, relation)| (name(&source), source, relation))
             .collect::<Vec<_>>();
         let generation_id = selected.generation_id();
+        let maintenance_pending = selected.is_maintenance_pending();
         let show_metadata = json
-            && (generation_id.is_some()
+            && (maintenance_pending
+                || generation_id.is_some()
                 || crate::json_envelope::selected_version()
                     == Some(crate::json_envelope::JsonVersion::V2));
         let metadata = show_metadata.then(|| {
-            serde_json::json!({
+            let mut metadata = serde_json::json!({
                 "index": if generation_id.is_some() { "constellation" } else { "canonical" },
                 "generation_id": generation_id,
                 "snapshot_id": selected.snapshot_id(),
                 "source_set_digest": selected.source_set_digest(),
                 "persisted": selected.is_persisted(),
-            })
+            });
+            if maintenance_pending {
+                metadata["maintenance_pending"] = serde_json::Value::Bool(true);
+                metadata["semantic_available"] = serde_json::Value::Bool(false);
+            }
+            metadata
         });
         (record, relations, incoming, metadata)
     };

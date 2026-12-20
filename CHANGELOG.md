@@ -13,6 +13,19 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
 
 ### Fixed
 
+- Updating an artifact body now honors an explicit `context` and preserves
+  the existing one when omitted. Ordinary body updates cannot assign or
+  change `assigned_number` or `predicted_number`. Omit these fields when
+  replacing the body of a legacy artifact that has no numbers.
+- `forgeplan get` and `forgeplan_get` can return current Markdown while
+  semantic section work is pending. A deadline no longer implies that
+  files changed. Explicit `index` can finish building sections beyond the
+  source stability window, within `--deadline-secs`.
+  ([#615](https://github.com/ForgePlan/forgeplan/issues/615))
+- MCP write preparation identifies a verified legacy Markdown mismatch
+  by artifact and field without returning document contents. The write
+  still stops before overwriting divergent data.
+  ([#614](https://github.com/ForgePlan/forgeplan/issues/614))
 - `forgeplan health --ci` applies the configured limits with text, compact
   and both JSON formats. JSON stdout remains available to CI consumers even
   when the limits fail. ([#545](https://github.com/ForgePlan/forgeplan/issues/545))

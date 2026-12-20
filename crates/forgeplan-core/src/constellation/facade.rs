@@ -39,7 +39,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::capture::{
-    CaptureBudget, CaptureLimits, CaptureRequest, CapturedSourceView, capture_source,
+    CaptureBudget, CaptureLimits, CaptureMode, CaptureRequest, CapturedSourceView,
+    RootedCaptureOptions, canonical_capture_matches, capture_source,
+    capture_source_at_with_mode_and_budget,
 };
 use super::manifest::{CurrentDescriptor, GenerationManifest, PendingArtifactJobs};
 use super::storage::{self, IndexProtocolState};
@@ -239,13 +241,6 @@ pub(crate) fn ensure_workspace_config_valid(workspace: &Path) -> Result<(), Cons
                 detail: "config admission thread panicked".into(),
             })?
     })
-}
-
-pub(crate) fn ensure_workspace_config_valid_at(
-    workspace: &Path,
-    opened_root: &super::source_root::OpenedSourceRoot,
-) -> Result<(), ConstellationError> {
-    ensure_workspace_config_valid_at_using(workspace, opened_root, None)
 }
 
 pub(super) fn ensure_workspace_config_valid_at_using(
@@ -511,7 +506,93 @@ pub async fn open_rooted_canonical_read(
             },
         ));
     }
-    super::read_selection::select_source_basis_at(&root, captured, &mut budget).await
+    super::read_selection::select_ordinary_basis_at(&root, captured, &mut budget).await
+}
+
+fn same_canonical_witness(
+    root: &super::source_root::OpenedSourceRoot,
+    expected: &super::capture::CanonicalSourceCapture,
+    observed: &super::capture::CanonicalSourceCapture,
+) -> bool {
+    expected.matches_root(root)
+        && observed.matches_root(root)
+        && expected.workspace() == observed.workspace()
+        && expected.is_complete()
+        && observed.is_complete()
+        && expected.source_set_digest() == observed.source_set_digest()
+        && expected.config_digest() == observed.config_digest()
+        && expected.config_disposition() == observed.config_disposition()
+        && expected.config_bytes() == observed.config_bytes()
+        && expected.coverage() == observed.coverage()
+        && expected.enumerated_paths() == observed.enumerated_paths()
+        && expected.path_digests().eq(observed.path_digests())
+}
+
+/// Revalidate the source and publication before an ordinary read falls back
+/// from a timed-out derived refresh. This is not a maintenance retry: it uses
+/// the existing root and exact selected descriptor, and cannot publish.
+async fn revalidate_pending_stale_basis(
+    basis: &super::read_selection::SelectedSourceBasis,
+    expected_descriptor: &CurrentDescriptor,
+    deadline: std::time::Instant,
+) -> Result<(), ConstellationError> {
+    revalidate_pending_stale_basis_with_hook(basis, expected_descriptor, deadline, || {}, || {})
+        .await
+}
+
+async fn revalidate_pending_stale_basis_with_hook(
+    basis: &super::read_selection::SelectedSourceBasis,
+    expected_descriptor: &CurrentDescriptor,
+    deadline: std::time::Instant,
+    after_pin_verification: impl FnOnce(),
+    after_final_census: impl FnOnce(),
+) -> Result<(), ConstellationError> {
+    basis.recheck_index_directory_identity_at(deadline)?;
+    let mut budget = CaptureBudget::until(deadline);
+    budget.set_expected_raw_source_set_digest(basis.census().source_set_digest());
+    let observed = Arc::new(
+        super::capture::capture_canonical_census_at_with_budget(
+            &CaptureRequest::new(basis.census().workspace()),
+            CaptureLimits::default(),
+            &mut budget,
+            basis.root(),
+        )
+        .await?,
+    );
+    if !same_canonical_witness(basis.root(), basis.census(), &observed) {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "canonical source changed while derived refresh was pending".into(),
+        });
+    }
+
+    let revalidated = super::read_selection::revalidate_pending_basis_at(
+        basis.root(),
+        Arc::clone(&observed),
+        expected_descriptor,
+        deadline,
+    )
+    .await?;
+    if !revalidated.has_same_index_directory_identity(basis) {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "index directory changed during pending revalidation".into(),
+        });
+    }
+    after_pin_verification();
+    let final_witness = super::capture::capture_canonical_census_at_with_budget(
+        &CaptureRequest::new(basis.census().workspace()),
+        CaptureLimits::default(),
+        &mut budget,
+        basis.root(),
+    )
+    .await?;
+    if !same_canonical_witness(basis.root(), basis.census(), &final_witness) {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "canonical source moved during pending-basis revalidation".into(),
+        });
+    }
+    after_final_census();
+    revalidated.recheck_verified_pin_identity_at(deadline)?;
+    Ok(())
 }
 
 /// Refresh an already-managed local index and reattach the exact publication
@@ -524,22 +605,56 @@ pub async fn refresh_stale_managed_read(
     basis: super::read_selection::SelectedSourceBasis,
     deadline: std::time::Instant,
 ) -> Result<(super::read_selection::SelectedSourceBasis, usize), ConstellationError> {
+    refresh_stale_managed_read_with_derived_deadline(basis, deadline, deadline).await
+}
+
+async fn refresh_stale_managed_read_with_derived_deadline(
+    basis: super::read_selection::SelectedSourceBasis,
+    deadline: std::time::Instant,
+    derived_deadline: std::time::Instant,
+) -> Result<(super::read_selection::SelectedSourceBasis, usize), ConstellationError> {
     let Some(previous) = basis.stale_managed_manifest() else {
         return Ok((basis, 0));
     };
-    let capability = MaintainCapability::from_opened_root(
-        basis.census().workspace().to_path_buf(),
-        basis.root().clone(),
-    )?;
-    let (published, _) = maintain_index(&capability, CaptureLimits::default(), deadline).await?;
-    let selected = basis
-        .repin_after_maintenance(&published.descriptor, deadline)
-        .await?;
+    let expected_descriptor = basis.descriptor().cloned().ok_or_else(|| {
+        ConstellationError::IndexGenerationUnavailable {
+            detail: "stale managed basis has no verified CURRENT descriptor".into(),
+        }
+    })?;
     let mut previous_sources =
         std::collections::HashMap::with_capacity(previous.source_entries.len());
     for entry in &previous.source_entries {
         previous_sources.insert(entry.relative_path.as_str(), entry.source_digest.as_str());
     }
+    let capability = MaintainCapability::from_opened_root(
+        basis.census().workspace().to_path_buf(),
+        basis.root().clone(),
+    )?;
+    let (published, _) = match maintain_index_with_derived_deadline(
+        &capability,
+        CaptureLimits::default(),
+        deadline,
+        DerivedCapturePolicy {
+            deadline: derived_deadline,
+            allowance: Some(std::time::Duration::from_secs(2)),
+            expected_raw_source_set_digest: Some(basis.census().source_set_digest()),
+        },
+    )
+    .await
+    {
+        Ok(published) => published,
+        Err(ConstellationError::SourceDeadline {
+            stage: "derived_sections",
+            ..
+        }) => {
+            revalidate_pending_stale_basis(&basis, &expected_descriptor, deadline).await?;
+            return Ok((basis.into_pending_read(), 0));
+        }
+        Err(error) => return Err(error),
+    };
+    let selected = basis
+        .repin_after_maintenance(&published.descriptor, deadline)
+        .await?;
     let changed = published
         .manifest
         .source_entries
@@ -779,8 +894,10 @@ pub(crate) fn preflight_repair_index(workspace: &Path) -> Result<(), Constellati
     Ok(())
 }
 
+#[cfg(test)]
 type EdgeIdentity = (String, String, String, String, u64, u64);
 
+#[cfg(test)]
 fn exact_edge_set(
     expected: &std::collections::BTreeSet<EdgeIdentity>,
     rows: impl IntoIterator<Item = EdgeIdentity>,
@@ -810,6 +927,7 @@ async fn verify_captured_edges(
     verify_captured_edge_batches(&batches, captured)
 }
 
+#[cfg(test)]
 pub(super) fn verify_captured_edge_batches(
     batches: &[arrow_array::RecordBatch],
     captured: &CapturedSourceView,
@@ -817,29 +935,39 @@ pub(super) fn verify_captured_edge_batches(
     verify_artifact_edge_batches(batches, &captured.artifacts)
 }
 
+#[cfg(test)]
 pub(super) fn verify_artifact_edge_batches(
     batches: &[arrow_array::RecordBatch],
     artifacts: &[Arc<super::capture::ParsedArtifact>],
 ) -> Result<(), ConstellationError> {
+    verify_artifact_edge_batches_with_check(batches, artifacts, &|| Ok(()))
+}
+
+pub(super) fn verify_artifact_edge_batches_with_check(
+    batches: &[arrow_array::RecordBatch],
+    artifacts: &[Arc<super::capture::ParsedArtifact>],
+    check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+) -> Result<(), ConstellationError> {
     use arrow_array::{Array, StringArray, UInt64Array};
 
-    let expected = artifacts
-        .iter()
-        .flat_map(|artifact| {
-            artifact.outgoing.iter().map(move |edge| {
-                (
-                    artifact.canonical_key.clone(),
-                    edge.target.clone(),
-                    edge.relation.clone(),
-                    artifact.source_digest.clone(),
-                    artifact.row_revision,
-                    artifact.incarnation,
-                )
-            })
-        })
-        .collect();
-    let mut rows = Vec::new();
+    let mut expected = std::collections::BTreeSet::new();
+    for artifact in artifacts {
+        check()?;
+        for edge in &artifact.outgoing {
+            check()?;
+            expected.insert((
+                artifact.canonical_key.clone(),
+                edge.target.clone(),
+                edge.relation.clone(),
+                artifact.source_digest.clone(),
+                artifact.row_revision,
+                artifact.incarnation,
+            ));
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
     for batch in batches {
+        check()?;
         let column = |name: &str| {
             batch
                 .column_by_name(name)
@@ -863,6 +991,7 @@ pub(super) fn verify_artifact_edge_batches(
         let revisions = integer_column("row_revision")?;
         let incarnations = integer_column("incarnation")?;
         for row in 0..batch.num_rows() {
+            check()?;
             if keys.is_null(row)
                 || targets.is_null(row)
                 || relations.is_null(row)
@@ -874,17 +1003,29 @@ pub(super) fn verify_artifact_edge_batches(
                     detail: "the pinned relations contain a null edge identity".to_string(),
                 });
             }
-            rows.push((
+            let edge = (
                 keys.value(row).to_owned(),
                 targets.value(row).to_owned(),
                 relations.value(row).to_owned(),
                 digests.value(row).to_owned(),
                 revisions.value(row),
                 incarnations.value(row),
-            ));
+            );
+            if !expected.contains(&edge) || !seen.insert(edge) {
+                return Err(ConstellationError::IndexGenerationUnavailable {
+                    detail: "the pinned relations contain an unexpected or duplicate edge"
+                        .to_string(),
+                });
+            }
         }
     }
-    exact_edge_set(&expected, rows)
+    check()?;
+    if seen.len() != expected.len() {
+        return Err(ConstellationError::IndexGenerationUnavailable {
+            detail: "the pinned relations are missing captured edges".to_string(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "semantic-search"))]
@@ -1808,8 +1949,9 @@ pub(super) async fn restore_diverged_heads(
                 detail: "restore baseline differs from the owner-validated manifest".into(),
             });
         }
+        maintenance_budget(deadline)?;
         tables
-            .restore_rooted_role(role, pinned, publisher, &guard)
+            .restore_rooted_role_with_deadline(role, pinned, publisher, &guard, deadline)
             .await?;
         drop(guard);
     }
@@ -1834,7 +1976,17 @@ pub(super) async fn acquire_index_workspace_lock(
     })
 }
 
-fn maintenance_budget(
+fn report_reconcile_timing(stage: &str, started: std::time::Instant, count: usize) {
+    if std::env::var_os("FORGEPLAN_RECONCILE_TIMING").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        eprintln!(
+            "forgeplan_reconcile_timing stage={stage} elapsed_ns={} count={count}",
+            started.elapsed().as_nanos()
+        );
+    }
+}
+
+pub(super) fn maintenance_budget(
     deadline: std::time::Instant,
 ) -> Result<std::time::Duration, ConstellationError> {
     if !is_admitting() {
@@ -1870,6 +2022,7 @@ async fn rooted_workspace_guard<'a>(
         .map_err(|error| ConstellationError::Io {
             detail: error.to_string(),
         })?;
+    maintenance_budget(deadline)?;
     Ok(guard)
 }
 
@@ -1974,6 +2127,47 @@ async fn capture_rooted_for_index(
     .await?;
     Ok(Arc::new(capture))
 }
+
+async fn recheck_rooted_for_index(
+    publisher: &super::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    marker: &super::manifest::ProtocolMarker,
+    previous: Option<Arc<GenerationManifest>>,
+    expected: &CapturedSourceView,
+    limits: CaptureLimits,
+    budget: &mut super::capture::CaptureBudget,
+) -> Result<Arc<CapturedSourceView>, ConstellationError> {
+    guard
+        .validate_for(publisher)
+        .map_err(|error| ConstellationError::Io {
+            detail: format!("invalid index workspace guard: {error}"),
+        })?;
+    let mut request = CaptureRequest::new(publisher.workspace());
+    if let Some(previous) = previous {
+        request = request.with_published_manifest(previous);
+    }
+    let canonical = capture_source_at_with_mode_and_budget(
+        &request,
+        limits,
+        budget,
+        RootedCaptureOptions::new(
+            publisher.opened_root(),
+            &marker.checkout_id,
+            marker.index_epoch,
+            super::capture::FilesystemSupport::Supported,
+            CaptureMode::CanonicalRead,
+        ),
+    )
+    .await?;
+    if !canonical_capture_matches(expected, &canonical) {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "canonical source, config, layout or diagnostics moved during publication"
+                .into(),
+        });
+    }
+    Ok(Arc::new(canonical))
+}
+
 async fn open_rooted_pins(
     publisher: &super::publisher::RootedIndexPublisher,
     guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
@@ -2034,6 +2228,18 @@ async fn open_rooted_pins(
     })
 }
 
+fn map_verification_failure(
+    error: super::publisher::VerifyFailure,
+    context: &str,
+) -> ConstellationError {
+    match error {
+        super::publisher::VerifyFailure::Deadline(error) => error,
+        error => ConstellationError::IndexGenerationUnavailable {
+            detail: format!("{context}: {error}"),
+        },
+    }
+}
+
 async fn verify_rooted_staging(
     publisher: &super::publisher::RootedIndexPublisher,
     guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
@@ -2092,11 +2298,16 @@ async fn verify_rooted_staging(
         expected_capture: Some(captured),
         expected_sections: &sections,
     };
-    verify_confined_pins(&request, &tables)
+    verify_confined_pins(&request, &tables, deadline)
         .await
-        .map_err(|error| ConstellationError::IndexGenerationUnavailable {
-            detail: format!("rooted staged verification failed: {error}"),
-        })
+        .map_err(|error| map_verification_failure(error, "rooted staged verification failed"))
+}
+
+#[derive(Clone, Copy)]
+struct DerivedCapturePolicy<'a> {
+    deadline: std::time::Instant,
+    allowance: Option<std::time::Duration>,
+    expected_raw_source_set_digest: Option<&'a str>,
 }
 
 /// Run one steady-state maintenance pass.
@@ -2150,24 +2361,49 @@ pub async fn maintain_index(
     capture_limits: super::capture::CaptureLimits,
     deadline: std::time::Instant,
 ) -> Result<(PublishedReadView, ReconcileOutcome), ConstellationError> {
+    maintain_index_with_derived_deadline(
+        capability,
+        capture_limits,
+        deadline,
+        DerivedCapturePolicy {
+            deadline,
+            allowance: None,
+            expected_raw_source_set_digest: None,
+        },
+    )
+    .await
+}
+
+async fn maintain_index_with_derived_deadline(
+    capability: &MaintainCapability,
+    capture_limits: CaptureLimits,
+    deadline: std::time::Instant,
+    capture_policy: DerivedCapturePolicy<'_>,
+) -> Result<(PublishedReadView, ReconcileOutcome), ConstellationError> {
     if !is_admitting() || std::time::Instant::now() >= deadline {
         return Err(ConstellationError::IndexBusy {
             detail: "maintenance is not admitted or its deadline has expired".to_string(),
         });
     }
     let workspace = capability.workspace();
-    // A malformed CURRENT has historically been the primary recovery error;
-    // preserve that precedence before decoding the workspace config.
     super::storage::read_current(&workspace.join("lance"))?;
-    ensure_workspace_config_valid_at(workspace, capability.opened_root()?)?;
-    let publisher = super::publisher::RootedIndexPublisher::acquire_for_bootstrap(
+    maintenance_budget(deadline)?;
+    let opened_root = capability.opened_root()?;
+    let mut config_budget = CaptureBudget::for_source_admission_until(
+        deadline,
+        capture_policy.expected_raw_source_set_digest,
+    );
+    ensure_workspace_config_valid_at_using(workspace, opened_root, Some(&mut config_budget))?;
+    let publisher = super::publisher::RootedIndexPublisher::acquire_for_bootstrap_with_check(
         capability.opened_root()?,
         capability.workspace(),
         maintenance_budget(deadline)?,
+        &|| maintenance_budget(deadline).map(|_| ()),
     )?;
     maintain_index_owned(
         capture_limits,
         deadline,
+        capture_policy,
         &publisher,
         None,
         capability.explicit_legacy_handoff,
@@ -2178,6 +2414,7 @@ pub async fn maintain_index(
 async fn maintain_index_owned(
     capture_limits: super::capture::CaptureLimits,
     deadline: std::time::Instant,
+    capture_policy: DerivedCapturePolicy<'_>,
     publisher: &super::publisher::RootedIndexPublisher,
     repair: Option<&crate::workspace::lock::RootedRepairIndexAdmission<'_>>,
     explicit_legacy_handoff: bool,
@@ -2185,6 +2422,7 @@ async fn maintain_index_owned(
     maintain_index_owned_using(
         capture_limits,
         deadline,
+        capture_policy,
         publisher,
         repair,
         explicit_legacy_handoff,
@@ -2196,12 +2434,13 @@ async fn maintain_index_owned(
 async fn maintain_index_owned_using(
     capture_limits: CaptureLimits,
     deadline: std::time::Instant,
+    capture_policy: DerivedCapturePolicy<'_>,
     publisher: &super::publisher::RootedIndexPublisher,
     repair: Option<&crate::workspace::lock::RootedRepairIndexAdmission<'_>>,
     explicit_legacy_handoff: bool,
     mut shared_capture: Option<&mut (CaptureBudget, std::time::Instant)>,
 ) -> Result<(PublishedReadView, ReconcileOutcome), ConstellationError> {
-    use super::publisher::{artifacts_batch, plan_commits, stage_sequence};
+    use super::publisher::{plan_commits, stage_sequence};
 
     if !is_admitting() {
         return Err(ConstellationError::IndexBusy {
@@ -2245,7 +2484,29 @@ async fn maintain_index_owned_using(
             }
         }
     }
-    let progress = super::publisher::bootstrap_or_recover_rooted_using(
+    let mut expected_capture = None;
+    if let Some(expected_digest) = capture_policy.expected_raw_source_set_digest {
+        if let Some((budget, _)) = shared_capture.as_deref_mut() {
+            budget.set_derived_deadline(capture_policy.deadline);
+            if let Some(allowance) = capture_policy.allowance {
+                budget.set_derived_allowance(allowance);
+            }
+            budget.set_expected_raw_source_set_digest(expected_digest);
+        } else {
+            let capture = expected_capture
+                .get_or_insert_with(|| (CaptureBudget::until(deadline), std::time::Instant::now()));
+            capture.0.set_derived_deadline(capture_policy.deadline);
+            if let Some(allowance) = capture_policy.allowance {
+                capture.0.set_derived_allowance(allowance);
+            }
+            capture
+                .0
+                .set_expected_raw_source_set_digest(expected_digest);
+            shared_capture = Some(capture);
+        }
+    }
+
+    let (progress, bootstrap_capture) = super::publisher::bootstrap_or_recover_rooted_using(
         publisher,
         &guard,
         capture_limits,
@@ -2264,6 +2525,43 @@ async fn maintain_index_owned_using(
     // Recover the baseline. Matching heads restore nothing and commit
     // nothing — the rule that stops a pointless commit before every stage.
     let baseline = published_baseline(&descriptor, &published)?;
+
+    // Bootstrap has already staged, verified and acknowledged this complete
+    // generation. Do not spend the remaining maintenance budget on a second
+    // source capture; a deadline expiring after the acknowledged publication
+    // must not turn a successful first index into a reported failure.
+    //
+    // Diagnostic generations and activation-only recovery deliberately keep
+    // the established path below: diagnostic recovery remains strict, and
+    // FinishedActivation still reconciles the already-published generation.
+    if !published.is_diagnostic()
+        && matches!(
+            &progress,
+            super::publisher::BootstrapProgress::CreatedTables { .. }
+                | super::publisher::BootstrapProgress::RestartedExistingTables { .. }
+        )
+    {
+        active_rooted_marker(publisher, &descriptor)?;
+        let lexical_index = bootstrap_capture.as_ref().and_then(|captured| {
+            rebind_lexical_index(publisher, &guard, &published, captured, deadline)
+        });
+        let table_versions = published.table_versions;
+        return Ok((
+            PublishedReadView {
+                descriptor,
+                manifest: Arc::clone(&published),
+            },
+            ReconcileOutcome {
+                progress,
+                generation_id: published.generation_id.clone(),
+                table_versions,
+                commits: Vec::new(),
+                verification: None,
+                head_versions: table_versions,
+                lexical_index,
+            },
+        ));
+    }
 
     let marker = active_rooted_marker(publisher, &descriptor)?;
     let tables = publisher.open_tables(&guard, &marker).await?;
@@ -2284,16 +2582,24 @@ async fn maintain_index_owned_using(
     let (budget, shared_pause) = match shared_capture {
         Some((budget, paused_at)) => {
             budget.resume_after_non_capture(*paused_at, deadline);
+            budget.set_derived_deadline(capture_policy.deadline);
+            if let Some(allowance) = capture_policy.allowance {
+                budget.set_derived_allowance(allowance);
+            }
             (budget, Some(paused_at))
         }
         None => {
-            let capture_deadline = std::time::Instant::now()
-                .checked_add(capture_limits.budget)
-                .map_or(deadline, |limit| deadline.min(limit));
-            local_budget = CaptureBudget::until(capture_deadline);
+            local_budget = CaptureBudget::until(deadline);
+            local_budget.set_derived_deadline(capture_policy.deadline);
+            if let Some(allowance) = capture_policy.allowance {
+                local_budget.set_derived_allowance(allowance);
+            }
             (&mut local_budget, None)
         }
     };
+    if let Some(expected_digest) = capture_policy.expected_raw_source_set_digest {
+        budget.set_expected_raw_source_set_digest(expected_digest);
+    }
     let captured = capture_rooted_for_index(
         publisher,
         &guard,
@@ -2368,7 +2674,9 @@ async fn maintain_index_owned_using(
         .filter(|artifact| changed_keys.contains(&artifact.canonical_key))
         .cloned()
         .collect();
-    let edge_batch = super::publisher::relations_batch(&changed_artifacts)?;
+    let check_deadline = || maintenance_budget(deadline).map(|_| ());
+    let edge_batch =
+        super::publisher::relations_batch_with_check(&changed_artifacts, &check_deadline)?;
     let relations_plan = super::publisher::RelationsPlan {
         delete_keys: relations_delete_keys,
         merge_rows: edge_batch.num_rows(),
@@ -2410,7 +2718,11 @@ async fn maintain_index_owned_using(
         )
     };
 
-    let section_batch = super::publisher::sections_batch(&captured, &preserved_sections)?;
+    let section_batch = super::publisher::sections_batch_with_check(
+        &captured,
+        &preserved_sections,
+        &check_deadline,
+    )?;
     let mut parent_delete_keys: std::collections::BTreeSet<String> = reconcile
         .tombstones
         .iter()
@@ -2456,22 +2768,28 @@ async fn maintain_index_owned_using(
     let mut committed_versions = head_versions;
 
     if !sequence.is_empty() {
-        let batch = artifacts_batch(
+        let batch = super::publisher::artifacts_batch_with_check(
             &captured.artifacts,
             captured.index_epoch,
             &captured.checkout_id,
             &preserved_artifacts,
+            &check_deadline,
         )?;
 
         for op in &sequence.ops {
             // One lock per commit, released before the next. Never across two.
             let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+            maintenance_budget(deadline)?;
             match op {
                 super::publisher::CommitOp::MergeUpsert {
                     full_source_batch, ..
                 } => {
                     let outcome = tables
-                        .merge_into_artifacts(std::sync::Arc::clone(&batch), *full_source_batch)
+                        .merge_into_artifacts_with_check(
+                            std::sync::Arc::clone(&batch),
+                            *full_source_batch,
+                            &check_deadline,
+                        )
                         .await?;
                     commits.push(CommitSummary {
                         kind: "merge",
@@ -2482,7 +2800,9 @@ async fn maintain_index_owned_using(
                     });
                 }
                 super::publisher::CommitOp::ColumnUpdate { keys, assignments } => {
-                    let outcome = tables.update_artifacts_columns(keys, assignments).await?;
+                    let outcome = tables
+                        .update_artifacts_columns_with_check(keys, assignments, &check_deadline)
+                        .await?;
                     commits.push(CommitSummary {
                         kind: "column_update",
                         version: outcome.version,
@@ -2490,7 +2810,9 @@ async fn maintain_index_owned_using(
                     });
                 }
                 super::publisher::CommitOp::DeleteByPredicate { keys } => {
-                    let outcome = tables.delete_from_artifacts(keys).await?;
+                    let outcome = tables
+                        .delete_from_artifacts_with_check(keys, &check_deadline)
+                        .await?;
                     commits.push(CommitSummary {
                         kind: "delete",
                         version: outcome.version,
@@ -2498,7 +2820,9 @@ async fn maintain_index_owned_using(
                     });
                 }
                 super::publisher::CommitOp::RelationsDelete { keys } => {
-                    let outcome = tables.delete_from_relations(keys).await?;
+                    let outcome = tables
+                        .delete_from_relations_with_check(keys, &check_deadline)
+                        .await?;
                     commits.push(CommitSummary {
                         kind: "relations_delete",
                         version: outcome.version,
@@ -2507,7 +2831,11 @@ async fn maintain_index_owned_using(
                 }
                 super::publisher::CommitOp::RelationsMerge { .. } => {
                     let outcome = tables
-                        .merge_into_relations(std::sync::Arc::clone(&edge_batch), false)
+                        .merge_into_relations_with_check(
+                            std::sync::Arc::clone(&edge_batch),
+                            false,
+                            &check_deadline,
+                        )
                         .await?;
                     commits.push(CommitSummary {
                         kind: "relations_merge",
@@ -2518,7 +2846,9 @@ async fn maintain_index_owned_using(
                     });
                 }
                 super::publisher::CommitOp::SectionsDelete { parent_keys } => {
-                    let outcome = tables.delete_from_sections(parent_keys).await?;
+                    let outcome = tables
+                        .delete_from_sections_with_check(parent_keys, &check_deadline)
+                        .await?;
                     commits.push(CommitSummary {
                         kind: "sections_delete",
                         version: outcome.version,
@@ -2529,9 +2859,10 @@ async fn maintain_index_owned_using(
                     full_source_batch, ..
                 } => {
                     let outcome = tables
-                        .merge_into_sections(
+                        .merge_into_sections_with_check(
                             std::sync::Arc::clone(&section_batch),
                             *full_source_batch,
+                            &check_deadline,
                         )
                         .await?;
                     commits.push(CommitSummary {
@@ -2553,6 +2884,7 @@ async fn maintain_index_owned_using(
         committed_versions = tables.head_versions().await?;
 
         let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+        let verification_started = std::time::Instant::now();
         verification = Some(
             verify_rooted_staging(
                 publisher,
@@ -2563,6 +2895,11 @@ async fn maintain_index_owned_using(
                 deadline,
             )
             .await?,
+        );
+        report_reconcile_timing(
+            "rooted_verification",
+            verification_started,
+            captured.artifacts.len(),
         );
         drop(guard);
     }
@@ -2578,6 +2915,7 @@ async fn maintain_index_owned_using(
         && captured.config_digest == published.config_digest
     {
         let guard = rooted_workspace_guard(publisher, repair, deadline).await?;
+        let verification_started = std::time::Instant::now();
         verify_rooted_staging(
             publisher,
             &guard,
@@ -2587,12 +2925,18 @@ async fn maintain_index_owned_using(
             deadline,
         )
         .await?;
+        report_reconcile_timing(
+            "rooted_verification",
+            verification_started,
+            captured.artifacts.len(),
+        );
         budget.resume_after_non_capture(capture_paused_at, deadline);
-        let recheck = capture_rooted_for_index(
+        let recheck = recheck_rooted_for_index(
             publisher,
             &guard,
             &marker,
             Some(Arc::clone(&published)),
+            &captured,
             capture_limits,
             budget,
         )
@@ -2645,11 +2989,12 @@ async fn maintain_index_owned_using(
     // asking whether the source moved.
     let publish_guard = rooted_workspace_guard(publisher, repair, deadline).await?;
     budget.resume_after_non_capture(capture_paused_at, deadline);
-    let recheck = capture_rooted_for_index(
+    let recheck = recheck_rooted_for_index(
         publisher,
         &publish_guard,
         &marker,
         Some(Arc::clone(&published)),
+        &captured,
         capture_limits,
         budget,
     )
@@ -2749,8 +3094,18 @@ async fn maintain_index_owned_using(
     //
     // Surviving pending jobs retain their exact admission tokens.
     maintenance_budget(deadline)?;
-    let new_descriptor =
-        publisher.publish(&publish_guard, &next, descriptor.profile_id.as_deref())?;
+    let publication_started = std::time::Instant::now();
+    let new_descriptor = publisher.publish_before(
+        &publish_guard,
+        &next,
+        descriptor.profile_id.as_deref(),
+        deadline,
+    )?;
+    report_reconcile_timing(
+        "rooted_publication",
+        publication_started,
+        next.source_entries.len(),
+    );
     let lexical_index = rebind_lexical_index(publisher, &publish_guard, &next, &captured, deadline);
     // The lock is released before the post-publish reads below: they are
     // observation, not part of the switch, and nothing may block on them.
@@ -2889,7 +3244,8 @@ async fn rebind_index_identity_using(
         }
         _ => {}
     }
-    ensure_workspace_config_valid_at(workspace, &root)?;
+    let mut config_budget = CaptureBudget::for_source_admission_until(deadline, None);
+    ensure_workspace_config_valid_at_using(workspace, &root, Some(&mut config_budget))?;
     let publisher = RootedIndexPublisher::acquire(
         &root,
         workspace,
@@ -2918,16 +3274,22 @@ async fn rebind_index_identity_using(
     if paired && marker.checkout_id == new_checkout {
         if marker.state == BootstrapState::Active {
             verify_rebind_pins(&publisher, &guard, marker, &previous, deadline).await?;
-        } else {
-            publisher::bootstrap_or_recover_rooted(
-                &publisher,
-                &guard,
-                CaptureLimits::default(),
-                deadline,
-            )
-            .await?;
+            maintenance_budget(deadline)?;
+            publisher.finish_rebind(&guard, &prior.generation_id)?;
+            return Ok(RebindIndexOutcome::AlreadyBound);
         }
-        publisher.finish_rebind(&guard, &prior.generation_id)?;
+
+        // Recovery activates the rebound generation and retires its witness.
+        // Check before that irreversible completion; once it succeeds, return
+        // AlreadyBound without a post-ACK deadline check or cleanup call.
+        maintenance_budget(deadline)?;
+        publisher::bootstrap_or_recover_rooted(
+            &publisher,
+            &guard,
+            CaptureLimits::default(),
+            deadline,
+        )
+        .await?;
         return Ok(RebindIndexOutcome::AlreadyBound);
     }
 
@@ -2965,6 +3327,7 @@ async fn rebind_index_identity_using(
     prior_marker.index_epoch = prior.index_epoch;
     verify_rebind_pins(&publisher, &guard, &prior_marker, &previous, deadline).await?;
     let limits = CaptureLimits::default();
+    budget.set_derived_deadline(deadline);
     let captured =
         capture_rooted_for_index(&publisher, &guard, &next_marker, None, limits, &mut budget)
             .await?;
@@ -2976,13 +3339,17 @@ async fn rebind_index_identity_using(
             ),
         });
     }
+    let capture_paused_at = std::time::Instant::now();
     let generation_id =
         RootedIndexPublisher::rebind_generation_id(&captured.evaluated_at, &witness);
     // Retired jobs, vectors and any completed repair stay in the old generation.
     maintenance_budget(deadline)?;
     let tables = publisher.open_tables(&guard, marker).await?;
-    tables.restore_rooted_heads(&publisher, &guard).await?;
-    publisher::stage_complete_replacement(&tables, &captured).await?;
+    tables
+        .restore_rooted_heads_with_deadline(&publisher, &guard, deadline)
+        .await?;
+    maintenance_budget(deadline)?;
+    publisher::stage_complete_replacement(&tables, &captured, deadline).await?;
     let versions = tables.head_versions().await?;
     verify_rooted_staging(
         &publisher,
@@ -2993,19 +3360,31 @@ async fn rebind_index_identity_using(
         deadline,
     )
     .await?;
-    let recheck =
-        capture_rooted_for_index(&publisher, &guard, &next_marker, None, limits, &mut budget)
-            .await?;
-    require_same_capture(&captured, &recheck)?;
+    budget.resume_after_non_capture(capture_paused_at, deadline);
+    drop(
+        recheck_rooted_for_index(
+            &publisher,
+            &guard,
+            &next_marker,
+            None,
+            &captured,
+            limits,
+            &mut budget,
+        )
+        .await?,
+    );
     let next = publisher::first_generation(&captured, &generation_id, versions)?;
     maintenance_budget(deadline)?;
     publisher.publish_rebound(
         &guard,
-        &prior,
-        marker,
-        &mut next_marker,
-        &next,
-        &mut boundary,
+        publisher::ReboundPublication {
+            prior: &prior,
+            held_marker: marker,
+            next_marker: &mut next_marker,
+            manifest: &next,
+            boundary: &mut boundary,
+            deadline,
+        },
     )?;
     Ok(RebindIndexOutcome::Rebound(RebindReport {
         old_checkout_id: prior.checkout_id,
@@ -3042,6 +3421,7 @@ async fn verify_rebind_pins(
         marker,
         manifest,
         &pinned,
+        deadline,
     )
     .await
 }
@@ -3970,6 +4350,11 @@ pub async fn reconcile_identity_repair(
             maintain_index_owned_using(
                 CaptureLimits::default(),
                 deadline,
+                DerivedCapturePolicy {
+                    deadline,
+                    allowance: None,
+                    expected_raw_source_set_digest: None,
+                },
                 &publisher,
                 Some(&admission),
                 false,
@@ -10568,6 +10953,503 @@ mod tests {
         tmp
     }
 
+    #[test]
+    fn verification_deadline_error_is_preserved() {
+        let mapped = map_verification_failure(
+            super::super::publisher::VerifyFailure::Deadline(ConstellationError::SourceDeadline {
+                stage: "staged_verification",
+                elapsed_ms: 17,
+            }),
+            "staged verification failed",
+        );
+
+        assert!(matches!(
+            mapped,
+            ConstellationError::SourceDeadline {
+                stage: "staged_verification",
+                elapsed_ms: 17
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn pending_timeout_refuses_to_return_the_old_pin_after_source_moves() {
+        resume_admission();
+        let tmp = linked_workspace();
+        let canonical = tmp.path().canonicalize().unwrap();
+        let capability = bound_capability(canonical.clone());
+        let (published, _) = maintain_index(
+            &capability,
+            CaptureLimits::default(),
+            std::time::Instant::now() + std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        let basis = open_rooted_canonical_read(&canonical, CaptureLimits::default())
+            .await
+            .unwrap();
+        let expected_descriptor = basis.descriptor().unwrap().clone();
+        let expected_manifest = basis.manifest().unwrap().clone();
+        assert_eq!(basis.descriptor(), Some(&published.descriptor));
+        assert!(basis.is_persisted());
+
+        let source = canonical.join("prds/PRD-001-auth.md");
+        let body = std::fs::read_to_string(&source).unwrap();
+        let changed = body.replace("Body.", "Body B.");
+        assert_ne!(body, changed);
+        std::fs::write(&source, changed).unwrap();
+
+        let error = revalidate_pending_stale_basis(
+            &basis,
+            &expected_descriptor,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            ConstellationError::SourceUnavailable { .. }
+        ));
+        assert!(
+            basis.is_persisted(),
+            "a rejected pending fallback must not disturb the old verified pin"
+        );
+        assert_eq!(basis.descriptor(), Some(&expected_descriptor));
+        assert_eq!(basis.manifest(), Some(&expected_manifest));
+        assert!(
+            basis
+                .coverage_records()
+                .unwrap()
+                .iter()
+                .any(|record| record.canonical_key == "PRD-001" && record.body.contains("Body."))
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_revalidation_rejects_persistent_edit_after_pin_verification() {
+        resume_admission();
+        let tmp = linked_workspace();
+        let canonical = tmp.path().canonicalize().unwrap();
+        let capability = bound_capability(canonical.clone());
+        let published = maintain_index(
+            &capability,
+            CaptureLimits::default(),
+            std::time::Instant::now() + std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap()
+        .0;
+        let source = canonical.join("prds/PRD-001-auth.md");
+        let body_a = std::fs::read_to_string(&source).unwrap();
+        let body_b = body_a.replace("Body.", "Body B.");
+        let body_c = body_a.replace("Body.", "Body C.");
+        assert_ne!(body_a, body_b);
+        assert_ne!(body_b, body_c);
+
+        std::fs::write(&source, &body_b).unwrap();
+        let basis = open_rooted_canonical_read(&canonical, CaptureLimits::default())
+            .await
+            .unwrap();
+        let descriptor = basis.descriptor().unwrap().clone();
+        assert_eq!(basis.descriptor(), Some(&published.descriptor));
+        let current_path = canonical.join("lance").join(storage::CURRENT_FILE_NAME);
+        let current_before = std::fs::read(&current_path).unwrap();
+
+        revalidate_pending_stale_basis_with_hook(
+            &basis,
+            &descriptor,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            || {},
+            || {},
+        )
+        .await
+        .unwrap();
+
+        let pointer_error = revalidate_pending_stale_basis_with_hook(
+            &basis,
+            &descriptor,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            || {},
+            || std::fs::write(&current_path, b"pointer changed after final census").unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            pointer_error,
+            ConstellationError::IndexGenerationUnavailable { .. }
+                | ConstellationError::IndexProtocolMismatch { .. }
+        ));
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), body_b);
+        std::fs::write(&current_path, &current_before).unwrap();
+
+        let error = revalidate_pending_stale_basis_with_hook(
+            &basis,
+            &descriptor,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            || std::fs::write(&source, &body_c).unwrap(),
+            || {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ConstellationError::SourceUnavailable { .. }
+        ));
+        assert_eq!(
+            std::fs::read(&current_path).unwrap(),
+            current_before,
+            "a rejected pending fallback must not change CURRENT"
+        );
+        std::fs::write(&source, &body_b).unwrap();
+        fn copy_tree(source: &std::path::Path, destination: &std::path::Path) {
+            std::fs::create_dir_all(destination).unwrap();
+            for entry in std::fs::read_dir(source).unwrap() {
+                let entry = entry.unwrap();
+                let target = destination.join(entry.file_name());
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    copy_tree(&entry.path(), &target);
+                } else if kind.is_file() {
+                    std::fs::copy(entry.path(), target).unwrap();
+                } else {
+                    panic!("unexpected special file in Lance directory");
+                }
+            }
+        }
+
+        let live_index = canonical.join("lance");
+        let copied_index = canonical.join("lance-copy");
+        let retired_index = canonical.join("lance-replaced");
+        copy_tree(&live_index, &copied_index);
+        std::fs::rename(&live_index, &retired_index).unwrap();
+        std::fs::rename(&copied_index, &live_index).unwrap();
+        let replacement_error = revalidate_pending_stale_basis_with_hook(
+            &basis,
+            &descriptor,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            || {},
+            || {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            replacement_error,
+            ConstellationError::IndexGenerationUnavailable { ref detail }
+                if detail == "index directory changed before pending revalidation"
+        ));
+    }
+
+    #[tokio::test]
+    async fn confirmed_source_change_is_refused_even_after_source_is_restored() {
+        let cache = TempDir::new().unwrap();
+        let snapshot = cache
+            .path()
+            .join(format!(
+                "models--{}",
+                crate::constellation::jobs::DEFAULT_MODEL_REPO.replace('/', "--")
+            ))
+            .join("snapshots/rev-fixture");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        crate::embed::tokenizer::testing::write_snapshot(
+            &snapshot,
+            crate::embed::tokenizer::MAX_TOKENS_CEILING,
+        )
+        .unwrap();
+
+        crate::embed::tokenizer::with_test_layout_cache(cache.path().to_path_buf(), async {
+            resume_admission();
+            let tmp = linked_workspace();
+            let canonical = tmp.path().canonicalize().unwrap();
+            let capability = bound_capability(canonical.clone());
+            let (published, _) = maintain_index(
+                &capability,
+                CaptureLimits::default(),
+                std::time::Instant::now() + std::time::Duration::from_secs(120),
+            )
+            .await
+            .unwrap();
+            let old_pin = open_rooted_canonical_read(&canonical, CaptureLimits::default())
+                .await
+                .unwrap();
+            assert!(old_pin.is_persisted());
+
+            let source = canonical.join("prds/PRD-001-auth.md");
+            let original = std::fs::read_to_string(&source).unwrap();
+            let basis_body = original.replace("Body.", "Body B.");
+            let changed_body = original.replace("Body.", "Body C.");
+            std::fs::write(&source, &basis_body).unwrap();
+            let stale = open_rooted_canonical_read(&canonical, CaptureLimits::default())
+                .await
+                .unwrap();
+            assert_eq!(stale.descriptor(), Some(&published.descriptor));
+            assert_ne!(
+                stale.census().source_set_digest(),
+                published.manifest.source_set_digest
+            );
+
+            // The pre-bootstrap config admission confirms C against two
+            // source passes. Its expected B witness must reject C before the
+            // later semantic capture can return a pending B view.
+            std::fs::write(&source, &changed_body).unwrap();
+            let Err(error) = refresh_stale_managed_read_with_derived_deadline(
+                stale,
+                std::time::Instant::now() + std::time::Duration::from_secs(120),
+                std::time::Instant::now(),
+            )
+            .await
+            else {
+                panic!("a confirmed C witness must not fall back to selected B");
+            };
+
+            assert!(
+                matches!(
+                    &error,
+                    ConstellationError::SourceUnavailable { detail }
+                        if detail.as_str()
+                            == "confirmed source census differs from the selected canonical basis"
+                ),
+                "the pre-bootstrap admission census must reject confirmed C without entering a later capture: {error}"
+            );
+            std::fs::write(&source, &basis_body).unwrap();
+
+            // B is the verified basis again. Its admission census must pass,
+            // and an independent derived timeout may then serve only pending B.
+            let restored_basis =
+                open_rooted_canonical_read(&canonical, CaptureLimits::default())
+                    .await
+                    .unwrap();
+            let (pending, reconciled) = refresh_stale_managed_read_with_derived_deadline(
+                restored_basis,
+                std::time::Instant::now() + std::time::Duration::from_secs(120),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reconciled, 0);
+            assert!(pending.is_maintenance_pending());
+            assert!(
+                pending.coverage_records().unwrap().iter().any(|record| {
+                    record.canonical_key == "PRD-001" && record.body.contains("Body B.")
+                }),
+                "restored B must be accepted as the selected canonical basis"
+            );
+
+            assert!(old_pin.is_persisted());
+            assert!(
+                old_pin.coverage_records().unwrap().iter().any(|record| {
+                    record.canonical_key == "PRD-001" && record.body.contains("Body.")
+                }),
+                "rejecting C and serving pending B must leave the previous A pin intact"
+            );
+        })
+        .await;
+    }
+
+    async fn assert_pending_refresh_with_config(config: Option<&str>) {
+        resume_admission();
+        let tmp = linked_workspace();
+        let canonical = tmp.path().canonicalize().unwrap();
+        if let Some(config) = config {
+            std::fs::write(canonical.join("config.yaml"), config).unwrap();
+        }
+        let capability = bound_capability(canonical.clone());
+        let (published, _) = maintain_index(
+            &capability,
+            CaptureLimits::default(),
+            std::time::Instant::now() + std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !published.manifest.section_bindings.is_empty(),
+            "the fixture must publish real tokenizer-derived section pins"
+        );
+        let old_pin = open_rooted_canonical_read(&canonical, CaptureLimits::default())
+            .await
+            .unwrap();
+        assert!(old_pin.is_persisted());
+
+        let source = canonical.join("prds/PRD-001-auth.md");
+        let old_body = std::fs::read_to_string(&source).unwrap();
+        let new_body = old_body.replace("Body.", "Body B.");
+        assert_ne!(old_body, new_body);
+        std::fs::write(&source, new_body).unwrap();
+
+        let stale = open_rooted_canonical_read(&canonical, CaptureLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(stale.descriptor(), Some(&published.descriptor));
+        assert_ne!(
+            stale.census().source_set_digest(),
+            published.manifest.source_set_digest
+        );
+        assert!(
+            stale.stale_managed_manifest().is_some(),
+            "the read must carry canonical B beside the still-published A"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let (pending, reconciled) = refresh_stale_managed_read_with_derived_deadline(
+            stale,
+            deadline,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reconciled, 0, "a pending refresh did not reconcile rows");
+        assert!(pending.is_maintenance_pending());
+        assert!(!pending.is_persisted());
+        assert!(pending.manifest().is_none());
+        assert!(
+            pending.coverage_records().unwrap().iter().any(|record| {
+                record.canonical_key == "PRD-001" && record.body.contains("Body B.")
+            }),
+            "the fallback must serve the fresh canonical capture, not pinned A"
+        );
+        assert!(old_pin.is_persisted());
+        old_pin
+            .semantic_states(
+                &["PRD-001"],
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+        assert!(
+            old_pin.coverage_records().unwrap().iter().any(|record| {
+                record.canonical_key == "PRD-001" && record.body.contains("Body.")
+            }),
+            "the previous verified table pin remains readable and unchanged"
+        );
+        assert_eq!(
+            storage::read_current(&canonical.join("lance")).unwrap(),
+            Some(published.descriptor)
+        );
+    }
+
+    async fn independently_published_basis_during_timeout_stays_pending() {
+        resume_admission();
+        let tmp = linked_workspace();
+        let canonical = tmp.path().canonicalize().unwrap();
+        let capability = bound_capability(canonical.clone());
+
+        let (published_a, _) = maintain_index(
+            &capability,
+            CaptureLimits::default(),
+            std::time::Instant::now() + std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        let old_pin = open_rooted_canonical_read(&canonical, CaptureLimits::default())
+            .await
+            .unwrap();
+        assert!(old_pin.is_persisted());
+
+        let source = canonical.join("prds/PRD-001-auth.md");
+        let body_a = std::fs::read_to_string(&source).unwrap();
+        let body_b = body_a.replace("Body.", "Body B.");
+        assert_ne!(body_a, body_b);
+        std::fs::write(&source, body_b).unwrap();
+
+        // Capture B against the still-published A pin, then independently publish B
+        // before the bounded stale-read fallback revalidates the CURRENT pointer.
+        let stale = open_rooted_canonical_read(&canonical, CaptureLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(stale.descriptor(), Some(&published_a.descriptor));
+        assert!(stale.stale_managed_manifest().is_some());
+        assert_ne!(
+            stale.census().source_set_digest(),
+            published_a.manifest.source_set_digest
+        );
+
+        let (published_b, _) = maintain_index(
+            &capability,
+            CaptureLimits::default(),
+            std::time::Instant::now() + std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert_ne!(published_b.descriptor, published_a.descriptor);
+        let layout =
+            crate::embed::tokenizer::resolve_layout(crate::constellation::jobs::DEFAULT_MODEL_REPO);
+        let (config_digest, source_set_digest) =
+            stale.census().managed_digests(&layout.fingerprint());
+        assert_eq!(
+            (
+                published_b.manifest.config_digest.as_str(),
+                published_b.manifest.source_set_digest.as_str(),
+            ),
+            (config_digest.as_str(), source_set_digest.as_str()),
+            "independent publication B must match the census's managed identity"
+        );
+
+        let (pending, reconciled) = refresh_stale_managed_read_with_derived_deadline(
+            stale,
+            std::time::Instant::now() + std::time::Duration::from_secs(120),
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reconciled, 0, "a pending refresh did not reconcile rows");
+        assert!(pending.is_maintenance_pending());
+        assert!(!pending.is_persisted());
+        assert!(pending.manifest().is_none());
+        assert!(
+            pending.coverage_records().unwrap().iter().any(|record| {
+                record.canonical_key == "PRD-001" && record.body.contains("Body B.")
+            }),
+            "the timeout must return pending canonical B, not stale pin A"
+        );
+
+        assert!(old_pin.is_persisted());
+        old_pin
+            .semantic_states(
+                &["PRD-001"],
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+        assert!(
+            old_pin.coverage_records().unwrap().iter().any(|record| {
+                record.canonical_key == "PRD-001" && record.body.contains("Body.")
+            }),
+            "competing publication and pending fallback must preserve the old verified A pin"
+        );
+        assert_eq!(
+            storage::read_current(&canonical.join("lance")).unwrap(),
+            Some(published_b.descriptor)
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmed_derived_timeout_returns_only_fresh_canonical_pending_data() {
+        let cache = TempDir::new().unwrap();
+        let snapshot = cache
+            .path()
+            .join(format!(
+                "models--{}",
+                crate::constellation::jobs::DEFAULT_MODEL_REPO.replace('/', "--")
+            ))
+            .join("snapshots/rev-fixture");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        crate::embed::tokenizer::testing::write_snapshot(
+            &snapshot,
+            crate::embed::tokenizer::MAX_TOKENS_CEILING,
+        )
+        .unwrap();
+
+        crate::embed::tokenizer::with_test_layout_cache(cache.path().to_path_buf(), async {
+            for config in [None, Some("{}\n")] {
+                assert_pending_refresh_with_config(config).await;
+            }
+            independently_published_basis_during_timeout_stays_pending().await;
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn a_first_publish_writes_the_rows_the_manifest_claims() {
         resume_admission();
@@ -10588,8 +11470,8 @@ mod tests {
 
         assert_eq!(view.manifest.source_entries.len(), 2);
         // A first pass publishes exactly one generation — the bootstrap's;
-        // the reconcile pass on an unchanged source commits nothing and the
-        // early return above keeps the same pointer.
+        // the returned capture binds the lexical index before the early
+        // return, without a second source capture.
         assert!(
             matches!(
                 outcome.progress,
@@ -10604,7 +11486,19 @@ mod tests {
         );
 
         // The pinned artifacts version must hold exactly the claimed rows —
-        // read through an independent pinned reader, never latest.
+        assert!(outcome.commits.is_empty());
+        assert!(outcome.verification.is_none());
+        assert_eq!(outcome.head_versions, view.manifest.table_versions);
+        assert!(
+            matches!(
+                outcome.lexical_index,
+                Some(crate::constellation::lexical_index::LexicalRebind::Bound { .. })
+            ),
+            "the first publish should bind its lexical index: {:?}",
+            outcome.lexical_index
+        );
+
+        // Read through an independent pinned reader, never latest.
         let marker = marker_for(&view.manifest);
         let artifacts = super::super::lance_tables::open_table_at_version(
             capability.index_root(),
@@ -10643,6 +11537,19 @@ mod tests {
             .sum();
         assert_eq!(edges, 1, "PRD-001 -> ADR-002 refines must be written");
 
+        // The trigram side-index must be bound to this generation, and the
+        // lexical search must answer through it before any second maintenance
+        // call could repair the index.
+        let found = search_pinned_lexical(capability.index_root(), "storage", 10, &NO_FILTER)
+            .await
+            .unwrap();
+        assert!(
+            found.via_trigram,
+            "the bound trigram index must serve the query"
+        );
+        assert_eq!(found.hits.len(), 1);
+        assert_eq!(found.hits[0].canonical_key, "ADR-002");
+
         // A second pass over an unchanged source commits nothing new.
         let (second_view, second) = maintain_index(
             &capability,
@@ -10660,27 +11567,6 @@ mod tests {
             "an unchanged source must not produce commits: {:?}",
             second.commits
         );
-
-        // The trigram side-index must be bound to this generation, and the
-        // lexical search must answer through it — `via_trigram: false` would
-        // mean the fast path silently fell back to the row scan.
-        assert!(
-            matches!(
-                outcome.lexical_index,
-                Some(crate::constellation::lexical_index::LexicalRebind::Bound { .. })
-            ),
-            "the lexical index should be bound after publish: {:?}",
-            outcome.lexical_index
-        );
-        let found = search_pinned_lexical(capability.index_root(), "storage", 10, &NO_FILTER)
-            .await
-            .unwrap();
-        assert!(
-            found.via_trigram,
-            "the bound trigram index must serve the query"
-        );
-        assert_eq!(found.hits.len(), 1);
-        assert_eq!(found.hits[0].canonical_key, "ADR-002");
     }
 
     #[tokio::test]
@@ -11618,9 +12504,20 @@ mod tests {
             deadline.saturating_duration_since(std::time::Instant::now()),
         )
         .unwrap();
-        maintain_index_owned(CaptureLimits::default(), deadline, &publisher, None, false)
-            .await
-            .unwrap();
+        maintain_index_owned(
+            CaptureLimits::default(),
+            deadline,
+            DerivedCapturePolicy {
+                deadline,
+                allowance: None,
+                expected_raw_source_set_digest: None,
+            },
+            &publisher,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         let profile = test_profile(2000);
         prepare_embedding_batch_owned(&profile, deadline, &publisher, None, true)
             .await

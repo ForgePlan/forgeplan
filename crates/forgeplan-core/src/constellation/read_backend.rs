@@ -28,6 +28,19 @@ use super::{ConstellationError, storage};
 const STORE: &str = "confined-lance-reader";
 const READ_CHUNK: usize = 64 * 1024;
 
+#[derive(Debug)]
+struct SourceDeadlineMarker {
+    elapsed_ms: u64,
+}
+
+impl fmt::Display for SourceDeadlineMarker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("source selection deadline expired")
+    }
+}
+
+impl std::error::Error for SourceDeadlineMarker {}
+
 fn io_error(error: io::Error) -> object_store::Error {
     object_store::Error::Generic {
         store: STORE,
@@ -55,19 +68,49 @@ fn unsupported() -> object_store::Error {
 #[derive(Debug)]
 pub(crate) struct ReadStage {
     deadline: RwLock<Option<Instant>>,
+    started_at: Instant,
 }
 
 impl ReadStage {
     pub(crate) fn new(deadline: Instant) -> Self {
         Self {
             deadline: RwLock::new(Some(deadline)),
+            started_at: Instant::now(),
         }
+    }
+
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64
     }
 
     pub(crate) fn finish_selection(&self) {
         if let Ok(mut deadline) = self.deadline.write() {
             *deadline = None;
         }
+    }
+
+    pub(crate) fn map_error(
+        &self,
+        error: &(dyn std::error::Error + 'static),
+        stage: &'static str,
+    ) -> Option<ConstellationError> {
+        let mut source = Some(error);
+        while let Some(error) = source {
+            let marker = error.downcast_ref::<SourceDeadlineMarker>().or_else(|| {
+                error
+                    .downcast_ref::<io::Error>()
+                    .and_then(|io_error| io_error.get_ref())
+                    .and_then(|cause| cause.downcast_ref::<SourceDeadlineMarker>())
+            });
+            if let Some(marker) = marker {
+                return Some(ConstellationError::SourceDeadline {
+                    stage,
+                    elapsed_ms: marker.elapsed_ms,
+                });
+            }
+            source = error.source();
+        }
+        None
     }
 
     pub(crate) fn check(&self) -> io::Result<()> {
@@ -78,7 +121,9 @@ impl ReadStage {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "source selection deadline expired",
+                SourceDeadlineMarker {
+                    elapsed_ms: self.elapsed_ms(),
+                },
             ))
         } else {
             Ok(())
@@ -314,6 +359,10 @@ impl ConfinedReadBackend {
                     detail: format!("invalid legacy repair path: {error}"),
                 })?;
         Ok(backend)
+    }
+
+    pub(crate) fn stage(&self) -> Arc<ReadStage> {
+        Arc::clone(&self.stage)
     }
 
     pub(crate) fn session(self: &Arc<Self>) -> Arc<lance::session::Session> {
@@ -770,6 +819,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
+    }
+    #[tokio::test]
+    async fn confined_read_io_preserves_typed_source_deadline() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("source");
+        let dataset = root.join("lance/constellation_artifacts_v1.lance/data");
+        std::fs::create_dir_all(&dataset).unwrap();
+        std::fs::write(dataset.join("part"), b"payload").unwrap();
+        let root = root.canonicalize().unwrap();
+        let opened =
+            OpenedSourceRoot::open_registered(&root, &mut CaptureBudget::default()).unwrap();
+        let index = opened.dir().open_dir(OsStr::new("lance")).unwrap().unwrap();
+        let stage = Arc::new(ReadStage::new(
+            Instant::now() - std::time::Duration::from_millis(1),
+        ));
+        let backend =
+            ConfinedReadBackend::from_index(&opened, &root, &index, stage.clone()).unwrap();
+        let path = ObjectPath::from_absolute_path(
+            root.join("lance/constellation_artifacts_v1.lance/data/part"),
+        )
+        .unwrap();
+
+        let error = backend
+            .get_range(&path, 0..7)
+            .await
+            .expect_err("the expired stage must stop this confined read");
+        assert!(matches!(
+            stage.map_error(&error, "confined_table_stream"),
+            Some(ConstellationError::SourceDeadline {
+                stage: "confined_table_stream",
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

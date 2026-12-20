@@ -37,6 +37,7 @@
 //! layout, so a swap landing inside another test's capture would change its
 //! layout identity mid-capture.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -191,6 +192,121 @@ fn canonical_prose(path: &Path) -> String {
     parse_frontmatter(&raw)
         .expect("canonical document has valid YAML frontmatter")
         .1
+}
+fn markdown_snapshot(workspace: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn collect(workspace: &Path, directory: &Path, snapshot: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        if !directory.exists() {
+            return;
+        }
+        for entry in std::fs::read_dir(directory).expect("read canonical artifact directory") {
+            let path = entry.expect("read canonical artifact entry").path();
+            if path.is_dir() {
+                collect(workspace, &path, snapshot);
+            } else if path.extension().is_some_and(|extension| extension == "md") {
+                snapshot.insert(
+                    path.strip_prefix(workspace)
+                        .expect("artifact path belongs to workspace")
+                        .to_path_buf(),
+                    std::fs::read(&path).expect("read canonical Markdown bytes"),
+                );
+            }
+        }
+    }
+
+    let mut snapshot = BTreeMap::new();
+    for name in forgeplan_core::workspace::ARTIFACT_DIRS {
+        collect(workspace, &workspace.join(*name), &mut snapshot);
+    }
+    snapshot
+}
+
+#[test]
+fn markdown_snapshot_tracks_discovery_add_change_and_remove() {
+    let tmp = TempDir::new().expect("isolated discovery snapshot oracle");
+    let workspace = tmp.path().join(".forgeplan");
+    let baseline = markdown_snapshot(&workspace);
+    assert!(
+        baseline.is_empty(),
+        "fresh oracle workspace has no artifacts"
+    );
+
+    let relative_path = Path::new("discovery/snapshot-control.md");
+    let path = workspace.join(relative_path);
+    let initial = b"---\nid: DISCOVERY-001\nkind: discovery\ntitle: Snapshot control\n---\n\nInitial bytes.\n";
+    std::fs::create_dir_all(workspace.join("discovery")).expect("create isolated discovery dir");
+    std::fs::write(&path, initial).expect("add isolated discovery Markdown");
+
+    let added = markdown_snapshot(&workspace);
+    assert_eq!(
+        added.get(relative_path).map(Vec::as_slice),
+        Some(initial.as_slice()),
+        "snapshot includes added discovery Markdown bytes"
+    );
+    assert_ne!(
+        added, baseline,
+        "adding discovery Markdown changes the snapshot"
+    );
+
+    let changed_bytes =
+        b"---\nid: DISCOVERY-001\nkind: discovery\ntitle: Snapshot control\n---\n\nChanged bytes.\n";
+    std::fs::write(&path, changed_bytes).expect("change isolated discovery Markdown");
+    let changed = markdown_snapshot(&workspace);
+    assert_eq!(
+        changed.get(relative_path).map(Vec::as_slice),
+        Some(changed_bytes.as_slice()),
+        "snapshot includes changed discovery Markdown bytes"
+    );
+    assert_ne!(
+        changed, added,
+        "changing discovery Markdown changes the snapshot"
+    );
+
+    std::fs::remove_file(&path).expect("remove isolated discovery Markdown");
+    let removed = markdown_snapshot(&workspace);
+    assert_eq!(
+        removed, baseline,
+        "removing discovery Markdown restores the baseline snapshot"
+    );
+}
+
+async fn assert_legacy_write_unchanged(
+    workspace: &Path,
+    markdown_before: &BTreeMap<PathBuf, Vec<u8>>,
+    table_versions_before: &BTreeMap<String, u64>,
+    evidence_ledger_before: &Option<Vec<u8>>,
+) {
+    assert_eq!(
+        &markdown_snapshot(workspace),
+        markdown_before,
+        "a refused migration must not change or add canonical Markdown"
+    );
+    let table_versions_after =
+        forgeplan_core::db::migrate::legacy_table_versions_for_test(&workspace.join("lance"))
+            .await
+            .expect("read legacy table names and versions");
+    assert_eq!(
+        &table_versions_after, table_versions_before,
+        "a refused migration must not change legacy tables or stage v5 tables"
+    );
+    let evidence_ledger = forgeplan_core::artifact::id_alloc::id_ledger_path(
+        workspace,
+        &forgeplan_core::artifact::types::ArtifactKind::EvidencePack,
+    );
+    let evidence_ledger_after = std::fs::read(evidence_ledger).ok();
+    assert_eq!(
+        evidence_ledger_after.as_ref(),
+        evidence_ledger_before.as_ref(),
+        "a refused forgeplan_new must not reserve an evidence id"
+    );
+    assert!(
+        forgeplan_core::db::migrate::read_identity_v5_marker(&workspace.join("lance"))
+            .expect("inspect identity-v5 marker")
+            .is_none()
+    );
+    assert!(
+        !workspace.join("lance/CURRENT.json").exists(),
+        "a refused migration must not publish CURRENT.json"
+    );
 }
 
 fn atomic_save(path: &Path, contents: &str) {
@@ -374,30 +490,24 @@ impl McpProcess {
         }
     }
 
-    async fn call(&self, name: &'static str, arguments: Value) -> Value {
+    async fn call_raw(&self, name: &'static str, arguments: Value) -> rmcp::model::CallToolResult {
         let arguments = arguments
             .as_object()
             .expect("object tool arguments")
             .clone();
-        let result = timeout(
+        timeout(
             RPC_TIMEOUT,
             self.client
                 .peer()
                 .call_tool(CallToolRequestParams::new(name).with_arguments(arguments)),
         )
         .await
-        .unwrap_or_else(|error| {
-            panic!(
-                "{name} deadline: {error}; stderr={}",
-                stderr_text(&self.stderr)
-            )
-        })
-        .unwrap_or_else(|error| {
-            panic!(
-                "{name} RPC failed: {error}; stderr={}",
-                stderr_text(&self.stderr)
-            )
-        });
+        .expect("tool call deadline")
+        .expect("tool RPC")
+    }
+
+    async fn call(&self, name: &'static str, arguments: Value) -> Value {
+        let result = self.call_raw(name, arguments).await;
         let texts: Vec<&str> = result
             .content
             .iter()
@@ -443,6 +553,11 @@ impl McpProcess {
         let (_, expected_body) = forgeplan_core::artifact::frontmatter::parse_frontmatter(&raw)
             .expect("parse the canonical document body");
         assert_eq!(payload["id"], ARTIFACT_ID);
+        assert_eq!(
+            payload.get("maintenance_pending"),
+            None,
+            "a normal persisted read must not claim maintenance is pending: {payload}"
+        );
         assert_eq!(
             payload["body"].as_str(),
             Some(expected_body.as_str()),
@@ -668,6 +783,111 @@ async fn migrated_update_get_crosses_real_stdio_and_survives_orderly_process_res
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(model_cache_layout)]
+async fn update_assignment_conflict_with_title_is_atomic_over_real_stdio() {
+    let tmp = TempDir::new().expect("isolated assignment update fixture");
+    let home = isolated_home(tmp.path());
+    let _layout = LayoutOverride::install(home.join("models"));
+    let fixture = migrated_workspace(&tmp.path().join("project"), "Original body.\n").await;
+    let process = McpProcess::start(&fixture.root, None, None, &home, "assignment-conflict").await;
+
+    let document_with_inner_assignment = prd(
+        "---\nassigned_number: 901\npredicted_number: 901\n---\n\nOriginal body.\n",
+        "",
+    );
+    atomic_save(&fixture.artifact, &document_with_inner_assignment);
+    let bytes_before = std::fs::read(&fixture.artifact).expect("read assigned canonical document");
+    let markdown_before = markdown_snapshot(&fixture.workspace);
+    let incoming = "---\nassigned_number: 902\npredicted_number: 902\n---\n\nRejected body.\n";
+
+    let result = process
+        .call_raw(
+            "forgeplan_update",
+            json!({
+                "id": ARTIFACT_ID,
+                "title": "Must not be committed",
+                "body": incoming,
+            }),
+        )
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let response = result
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .expect("assignment refusal text");
+    assert!(response.contains("assigned_number"), "{response}");
+    assert!(!response.contains("Rejected body."), "{response}");
+    assert!(
+        !response.contains(&fixture.workspace.display().to_string()),
+        "{response}"
+    );
+    assert_eq!(
+        std::fs::read(&fixture.artifact).expect("canonical bytes after refusal"),
+        bytes_before,
+        "combined title/body refusal must leave the canonical file unchanged"
+    );
+    assert_eq!(
+        markdown_snapshot(&fixture.workspace),
+        markdown_before,
+        "combined title/body refusal must not rename or otherwise change Markdown files"
+    );
+
+    let exact_prose = "Exact owned prose survives both full-document updates.\n";
+    let null_inner_block = format!(
+        "---\ncontext: assignment-roundtrip\nassigned_number: null\npredicted_number: null\n---\n\n{exact_prose}"
+    );
+    let mut full_document = prd(
+        &null_inner_block,
+        "assigned_number: 74\npredicted_number: 74\n",
+    );
+    atomic_save(&fixture.artifact, &full_document);
+    for round in 1..=2 {
+        let updated = process
+            .call(
+                "forgeplan_update",
+                json!({
+                    "id": ARTIFACT_ID,
+                    "body": full_document.as_str(),
+                }),
+            )
+            .await;
+        assert_eq!(updated["id"], ARTIFACT_ID, "roundtrip {round}: {updated}");
+
+        let persisted =
+            std::fs::read_to_string(&fixture.artifact).expect("read roundtripped canonical file");
+        let (outer, body) = parse_frontmatter(&persisted).expect("parse outer metadata block");
+        let (inner, prose) = parse_frontmatter(&body).expect("parse physical inner metadata block");
+        for field in ["assigned_number", "predicted_number"] {
+            assert_eq!(
+                outer.get(field).and_then(|value| value.as_i64()),
+                Some(74),
+                "roundtrip {round}: outer-owned {field} must stay concrete"
+            );
+            assert!(
+                inner.get(field).is_some_and(|value| value.is_null()),
+                "roundtrip {round}: inner-owned {field} must remain an explicit null"
+            );
+        }
+        assert_eq!(
+            inner.get("context").and_then(|value| value.as_str()),
+            Some("assignment-roundtrip"),
+            "roundtrip {round}: the inner block's context must stay with its owner"
+        );
+        assert_eq!(
+            prose, exact_prose,
+            "roundtrip {round} must preserve exact prose and contain no third metadata block"
+        );
+        full_document = persisted;
+    }
+    assert_no_legacy_tables(&fixture.workspace);
+    process.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(model_cache_layout)]
 async fn standalone_workspace_flag_routes_from_other_cwd_and_request_workspace_still_overrides() {
     let tmp = TempDir::new().expect("isolated routing fixture");
     let home = isolated_home(tmp.path());
@@ -873,6 +1093,623 @@ async fn migrated_host_outlives_startup_publishes_editor_saves_and_reconciles_af
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(model_cache_layout)]
+async fn legacy_write_preparation_body_mismatch_surfaces_safe_diagnostic_over_stdio() {
+    let tmp = TempDir::new().expect("isolated v4 legacy fixture");
+    let home = isolated_home(tmp.path());
+    let _layout = LayoutOverride::install(home.join("models"));
+    let workspace =
+        forgeplan_core::db::migrate::populated_identity_v4_workspace_for_test(tmp.path())
+            .await
+            .expect("populate real v4 tables");
+    let root = workspace.parent().expect("project root");
+    let rfc = workspace.join("rfcs/RFC-001-design.md");
+    let changed = std::fs::read_to_string(&rfc)
+        .expect("read seeded UTF-8 RFC")
+        .replace("Design body.", "Canonical body secret marker.");
+    std::fs::write(&rfc, changed.as_bytes()).expect("introduce source/index mismatch");
+    let before_prd =
+        std::fs::read(workspace.join("prds/PRD-001-auth.md")).expect("read unchanged PRD");
+    let markdown_before = markdown_snapshot(&workspace);
+    let table_versions_before =
+        forgeplan_core::db::migrate::legacy_table_versions_for_test(&workspace.join("lance"))
+            .await
+            .expect("snapshot v4 table names and versions");
+    assert_eq!(
+        table_versions_before
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["artifacts", "evidence", "relations"]
+    );
+    let evidence_ledger = forgeplan_core::artifact::id_alloc::id_ledger_path(
+        &workspace,
+        &forgeplan_core::artifact::types::ArtifactKind::EvidencePack,
+    );
+    let ledger_before = std::fs::read(&evidence_ledger).ok();
+    let process = McpProcess::start(root, None, None, &home, "legacy-mismatch").await;
+
+    let listed = process
+        .call("forgeplan_list", json!({ "kind": "rfc" }))
+        .await;
+    assert_eq!(listed["artifacts"][0]["id"], "RFC-001");
+    let result = process
+        .call_raw(
+            "forgeplan_new",
+            json!({
+                "kind": "evidence",
+                "title": "Diagnostic regression",
+                "parent_id": "RFC-001",
+                "workspace": root,
+            }),
+        )
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let texts: Vec<_> = result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts.len(), 1);
+    let response = texts[0];
+    assert!(response.contains("legacy_markdown_mismatch"), "{response}");
+    assert!(response.contains("RFC-001"), "{response}");
+    assert!(response.contains("body"), "{response}");
+    assert!(response.contains("do not overwrite"), "{response}");
+    assert!(
+        !response.contains("Canonical body secret marker"),
+        "{response}"
+    );
+    assert!(!response.contains("Design body."), "{response}");
+    assert!(!response.contains(": :"), "{response}");
+    assert_legacy_write_unchanged(
+        &workspace,
+        &markdown_before,
+        &table_versions_before,
+        &ledger_before,
+    )
+    .await;
+
+    let score = process
+        .call_raw(
+            "forgeplan_score",
+            json!({ "id": "PRD-001", "workspace": root }),
+        )
+        .await;
+    assert_eq!(score.is_error, Some(true));
+    let score_text = score
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .expect("score error text");
+    assert!(score_text.contains("RFC-001"), "{score_text}");
+    assert!(score_text.contains("body"), "{score_text}");
+    assert!(!score_text.contains("PRD-001"), "{score_text}");
+    assert_legacy_write_unchanged(
+        &workspace,
+        &markdown_before,
+        &table_versions_before,
+        &ledger_before,
+    )
+    .await;
+
+    let import_data = json!({
+        "artifacts": [{
+            "id": "NOTE-002",
+            "canonical_key": "note-import-diagnostic",
+            "kind": "note",
+            "title": "Import diagnostic",
+            "body": "Must not import."
+        }],
+        "relations": []
+    })
+    .to_string();
+    let import = process
+        .call_raw(
+            "forgeplan_import",
+            json!({
+                "data": import_data,
+                "force": false,
+                "workspace": root
+            }),
+        )
+        .await;
+    assert_eq!(import.is_error, Some(true));
+    let import_text = import
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .expect("import error text");
+    assert!(import_text.contains("RFC-001"), "{import_text}");
+    assert!(import_text.contains("body"), "{import_text}");
+    assert!(!import_text.contains("NOTE-002"), "{import_text}");
+    assert_legacy_write_unchanged(
+        &workspace,
+        &markdown_before,
+        &table_versions_before,
+        &ledger_before,
+    )
+    .await;
+
+    assert_eq!(
+        std::fs::read(&rfc).expect("RFC remains unchanged after refusal"),
+        changed.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(workspace.join("prds/PRD-001-auth.md")).expect("PRD remains unchanged"),
+        before_prd
+    );
+    assert!(
+        forgeplan_core::db::migrate::read_identity_v5_marker(&workspace.join("lance"))
+            .expect("inspect marker")
+            .is_none()
+    );
+    assert!(!workspace.join("lance/CURRENT.json").exists());
+    assert_eq!(std::fs::read(&evidence_ledger).ok(), ledger_before);
+    assert!(!workspace.join("notes/note-import-diagnostic.md").exists());
+    process.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(model_cache_layout)]
+async fn legacy_write_preparation_untyped_relation_failure_hides_canonical_keys() {
+    let tmp = TempDir::new().expect("isolated untyped-failure fixture");
+    let home = isolated_home(tmp.path());
+    let _layout = LayoutOverride::install(home.join("models"));
+    let workspace =
+        forgeplan_core::db::migrate::populated_identity_v4_workspace_for_test(tmp.path())
+            .await
+            .expect("populate real v4 tables");
+    let root = workspace.parent().expect("project root");
+    let prd = workspace.join("prds/PRD-001-auth.md");
+    let original = std::fs::read_to_string(&prd).expect("read source PRD");
+    let hostile_key = "prd-unique-secret-marker";
+    let changed = original
+        .replace("slug: prd-auth-system", &format!("slug: {hostile_key}"))
+        .replace("links:\n  - target: RFC-001\n    relation: informs\n", "");
+    assert_ne!(changed, original, "fixture edits must take effect");
+    std::fs::write(&prd, &changed).expect("leave indexed relation absent from Markdown");
+    let markdown_before = markdown_snapshot(&workspace);
+    let table_versions_before =
+        forgeplan_core::db::migrate::legacy_table_versions_for_test(&workspace.join("lance"))
+            .await
+            .expect("snapshot v4 table names and versions");
+    let evidence_ledger = forgeplan_core::artifact::id_alloc::id_ledger_path(
+        &workspace,
+        &forgeplan_core::artifact::types::ArtifactKind::EvidencePack,
+    );
+    let ledger_before = std::fs::read(evidence_ledger).ok();
+    let process = McpProcess::start(root, None, None, &home, "legacy-untyped-failure").await;
+    let result = process
+        .call_raw(
+            "forgeplan_new",
+            json!({
+                "kind": "evidence",
+                "title": "Untyped failure diagnostic",
+                "parent_id": "RFC-001",
+                "workspace": root,
+            }),
+        )
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let text = result
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .expect("tool error text");
+    assert!(
+        text.contains("Legacy index write preparation failed"),
+        "{text}"
+    );
+    assert!(!text.contains("legacy_markdown_mismatch"), "{text}");
+    assert!(!text.contains(hostile_key), "{text}");
+    assert!(!text.contains("RFC-001"), "{text}");
+    assert!(!text.contains("legacy relation"), "{text}");
+    assert!(!text.contains(&workspace.display().to_string()), "{text}");
+    assert_legacy_write_unchanged(
+        &workspace,
+        &markdown_before,
+        &table_versions_before,
+        &ledger_before,
+    )
+    .await;
+    process.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(model_cache_layout)]
+async fn legacy_write_preparation_mixed_malformed_body_and_title_is_generic_and_non_mutating() {
+    let tmp = TempDir::new().expect("isolated malformed-schema fixture");
+    let home = isolated_home(tmp.path());
+    let _layout = LayoutOverride::install(home.join("models"));
+    let workspace =
+        forgeplan_core::db::migrate::populated_identity_v4_workspace_for_test(tmp.path())
+            .await
+            .expect("populate real v4 tables");
+    forgeplan_core::db::migrate::corrupt_identity_v4_body_type_for_test(&workspace)
+        .await
+        .expect("replace LargeUtf8 body with incompatible Utf8 schema");
+
+    let rfc = workspace.join("rfcs/RFC-001-design.md");
+    let original = std::fs::read_to_string(&rfc).expect("read source RFC");
+    let changed = original.replace("title: Design\n", "title: Mixed title secret marker\n");
+    assert_ne!(
+        changed, original,
+        "fixture title mismatch must be introduced"
+    );
+    std::fs::write(&rfc, &changed).expect("change Markdown title beside malformed body schema");
+
+    let markdown_before = markdown_snapshot(&workspace);
+    let table_versions_before =
+        forgeplan_core::db::migrate::legacy_table_versions_for_test(&workspace.join("lance"))
+            .await
+            .expect("snapshot malformed legacy table names and versions");
+    assert_eq!(
+        table_versions_before
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["artifacts", "evidence", "relations"]
+    );
+    let evidence_ledger = forgeplan_core::artifact::id_alloc::id_ledger_path(
+        &workspace,
+        &forgeplan_core::artifact::types::ArtifactKind::EvidencePack,
+    );
+    let ledger_before = std::fs::read(evidence_ledger).ok();
+    let root = workspace.parent().expect("project root");
+    let process = McpProcess::start(root, None, None, &home, "malformed-legacy-schema").await;
+    let result = process
+        .call_raw(
+            "forgeplan_new",
+            json!({
+                "kind": "evidence",
+                "title": "Malformed schema diagnostic",
+                "parent_id": "RFC-001",
+                "workspace": root,
+            }),
+        )
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let text = result
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .expect("tool error text");
+    assert!(
+        text.contains("Legacy index write preparation failed"),
+        "{text}"
+    );
+    assert!(!text.contains("legacy_markdown_mismatch"), "{text}");
+    assert!(!text.contains("RFC-001"), "{text}");
+    assert!(!text.contains("title"), "{text}");
+    assert!(!text.contains("Mixed title secret marker"), "{text}");
+    assert!(!text.contains(&workspace.display().to_string()), "{text}");
+    assert_legacy_write_unchanged(
+        &workspace,
+        &markdown_before,
+        &table_versions_before,
+        &ledger_before,
+    )
+    .await;
+    process.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(model_cache_layout)]
+async fn legacy_write_preparation_missing_transfer_column_precedes_title_mismatch() {
+    let tmp = TempDir::new().expect("isolated missing-column fixture");
+    let home = isolated_home(tmp.path());
+    let _layout = LayoutOverride::install(home.join("models"));
+    let workspace =
+        forgeplan_core::db::migrate::populated_identity_v4_workspace_for_test(tmp.path())
+            .await
+            .expect("populate real v4 tables");
+    forgeplan_core::db::migrate::remove_identity_v4_r_eff_score_for_test(&workspace)
+        .await
+        .expect("remove required transfer column from v4 artifacts table");
+
+    let rfc = workspace.join("rfcs/RFC-001-design.md");
+    let original = std::fs::read_to_string(&rfc).expect("read source RFC");
+    assert!(original.contains("title: Design\n"));
+    let changed = original.replace("title: Design\n", "title: Missing score title mismatch\n");
+    assert_ne!(
+        changed, original,
+        "fixture title mismatch must be introduced"
+    );
+    std::fs::write(&rfc, &changed).expect("change source title beside missing transfer column");
+
+    let markdown_before = markdown_snapshot(&workspace);
+    let table_versions_before =
+        forgeplan_core::db::migrate::legacy_table_versions_for_test(&workspace.join("lance"))
+            .await
+            .expect("snapshot incomplete legacy table versions");
+    let evidence_ledger = forgeplan_core::artifact::id_alloc::id_ledger_path(
+        &workspace,
+        &forgeplan_core::artifact::types::ArtifactKind::EvidencePack,
+    );
+    let ledger_before = std::fs::read(&evidence_ledger).ok();
+    let root = workspace.parent().expect("project root");
+    let process = McpProcess::start(root, None, None, &home, "missing-transfer-column").await;
+    let result = process
+        .call_raw(
+            "forgeplan_new",
+            json!({
+                "kind": "evidence",
+                "title": "Missing transfer column diagnostic",
+                "parent_id": "RFC-001",
+                "workspace": root,
+            }),
+        )
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let text = result
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .expect("tool error text");
+    assert!(
+        text.contains("Legacy index write preparation failed"),
+        "{text}"
+    );
+    assert!(!text.contains("legacy_markdown_mismatch"), "{text}");
+    assert!(!text.contains("RFC-001"), "{text}");
+    assert!(!text.contains("title"), "{text}");
+    assert!(!text.contains("Missing score title mismatch"), "{text}");
+    assert!(!text.contains(&workspace.display().to_string()), "{text}");
+    assert_legacy_write_unchanged(
+        &workspace,
+        &markdown_before,
+        &table_versions_before,
+        &ledger_before,
+    )
+    .await;
+    process.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(model_cache_layout)]
+async fn legacy_write_preparation_conflicting_key_precedes_title_mismatch() {
+    let tmp = TempDir::new().expect("isolated conflicting-key fixture");
+    let home = isolated_home(tmp.path());
+    let _layout = LayoutOverride::install(home.join("models"));
+    let workspace =
+        forgeplan_core::db::migrate::populated_identity_v4_workspace_for_test(tmp.path())
+            .await
+            .expect("populate real v4 tables");
+    forgeplan_core::db::migrate::conflict_identity_v4_canonical_key_for_test(&workspace)
+        .await
+        .expect("conflict the indexed RFC key with its uniquely matched Markdown identity");
+
+    let rfc = workspace.join("rfcs/RFC-001-design.md");
+    let original = std::fs::read_to_string(&rfc).expect("read source RFC");
+    let changed = original.replace("title: Design\n", "title: Conflicting identity title\n");
+    assert_ne!(
+        changed, original,
+        "fixture title mismatch must be introduced"
+    );
+    std::fs::write(&rfc, &changed).expect("create a concurrent title mismatch");
+    let markdown_before = markdown_snapshot(&workspace);
+    let table_versions_before =
+        forgeplan_core::db::migrate::legacy_table_versions_for_test(&workspace.join("lance"))
+            .await
+            .expect("snapshot conflicting legacy table versions");
+    let evidence_ledger = forgeplan_core::artifact::id_alloc::id_ledger_path(
+        &workspace,
+        &forgeplan_core::artifact::types::ArtifactKind::EvidencePack,
+    );
+    let ledger_before = std::fs::read(&evidence_ledger).ok();
+    let root = workspace.parent().expect("project root");
+    let process = McpProcess::start(root, None, None, &home, "conflicting-legacy-key").await;
+    let result = process
+        .call_raw(
+            "forgeplan_new",
+            json!({
+                "kind": "evidence",
+                "title": "Conflicting key diagnostic",
+                "parent_id": "RFC-001",
+                "workspace": root,
+            }),
+        )
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let text = result
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .expect("tool error text");
+    assert!(
+        text.contains("Legacy index write preparation failed"),
+        "{text}"
+    );
+    assert!(!text.contains("legacy_markdown_mismatch"), "{text}");
+    assert!(!text.contains("RFC-001"), "{text}");
+    assert!(!text.contains("title"), "{text}");
+    assert!(!text.contains("Conflicting identity title"), "{text}");
+    assert!(!text.contains("rfc-conflicting-key"), "{text}");
+    assert!(!text.contains(&workspace.display().to_string()), "{text}");
+    assert_legacy_write_unchanged(
+        &workspace,
+        &markdown_before,
+        &table_versions_before,
+        &ledger_before,
+    )
+    .await;
+    process.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(model_cache_layout)]
+async fn duplicate_legacy_rows_never_disclose_a_preceding_title_mismatch_over_stdio() {
+    let tmp = TempDir::new().expect("isolated duplicate-row fixtures");
+    let _layout = LayoutOverride::install(isolated_home(tmp.path()).join("models"));
+
+    for conflicting_key_first in [false, true] {
+        let case_root = tmp.path().join(if conflicting_key_first {
+            "conflicting-key-first"
+        } else {
+            "missing-key-first"
+        });
+        std::fs::create_dir_all(&case_root).expect("create isolated case root");
+        let home = isolated_home(&case_root);
+        let workspace =
+            forgeplan_core::db::migrate::populated_identity_v4_workspace_for_test(&case_root)
+                .await
+                .expect("populate real v4 tables");
+        forgeplan_core::db::migrate::conflict_identity_v4_canonical_key_for_test(&workspace)
+            .await
+            .expect("install the conflicting canonical key");
+        forgeplan_core::db::migrate::duplicate_identity_v4_rows_for_test(
+            &workspace,
+            conflicting_key_first,
+        )
+        .await
+        .expect("install duplicate RFC rows in the selected order");
+        std::fs::create_dir_all(workspace.join("notes")).expect("create notes directory");
+        std::fs::write(
+            workspace.join("notes/NOTE-999-unindexed.md"),
+            "---\nid: NOTE-999\nkind: note\nstatus: draft\ntitle: Unindexed note\n---\n\nNo legacy row.\n",
+        )
+        .expect("add a unique Markdown document without a legacy row");
+        let rfc = workspace.join("rfcs/RFC-001-design.md");
+        let original = std::fs::read_to_string(&rfc).expect("read source RFC");
+        let changed = original.replace("title: Design\n", "title: Conflicting identity title\n");
+        assert_ne!(
+            changed, original,
+            "fixture title mismatch must be introduced"
+        );
+        std::fs::write(&rfc, &changed).expect("create a concurrent title mismatch");
+        let markdown_before = markdown_snapshot(&workspace);
+        assert!(
+            markdown_before.contains_key(Path::new("notes/NOTE-999-unindexed.md")),
+            "the valid third Markdown note must be included in the production artifact snapshot"
+        );
+        let table_versions_before =
+            forgeplan_core::db::migrate::legacy_table_versions_for_test(&workspace.join("lance"))
+                .await
+                .expect("snapshot duplicate legacy table versions");
+        let evidence_ledger = forgeplan_core::artifact::id_alloc::id_ledger_path(
+            &workspace,
+            &forgeplan_core::artifact::types::ArtifactKind::EvidencePack,
+        );
+        let ledger_before = std::fs::read(&evidence_ledger).ok();
+        let root = workspace.parent().expect("project root");
+        let process =
+            McpProcess::start(root, None, None, &home, "duplicate-legacy-identities").await;
+        let result = process
+            .call_raw(
+                "forgeplan_new",
+                json!({
+                "kind": "evidence",
+                "title": "Duplicate identity diagnostic",
+                "workspace": root,
+                }),
+            )
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        let text = result
+            .content
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .expect("tool error text");
+        assert!(
+            text.contains("Legacy index write preparation failed"),
+            "{text}"
+        );
+        assert!(!text.contains("legacy_markdown_mismatch"), "{text}");
+        assert!(!text.contains("RFC-001"), "{text}");
+        assert!(!text.contains("title"), "{text}");
+        assert!(!text.contains("Conflicting identity title"), "{text}");
+        assert!(!text.contains("rfc-conflicting-key"), "{text}");
+        assert!(!text.contains(&workspace.display().to_string()), "{text}");
+        assert_legacy_write_unchanged(
+            &workspace,
+            &markdown_before,
+            &table_versions_before,
+            &ledger_before,
+        )
+        .await;
+        process.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(model_cache_layout)]
+async fn legacy_write_preparation_clean_v4_control_creates_linked_evidence() {
+    let tmp = TempDir::new().expect("isolated clean v4 fixture");
+    let home = isolated_home(tmp.path());
+    let _layout = LayoutOverride::install(home.join("models"));
+    let workspace =
+        forgeplan_core::db::migrate::populated_identity_v4_workspace_for_test(tmp.path())
+            .await
+            .expect("populate real v4 tables");
+    let root = workspace.parent().expect("project root");
+    let process = McpProcess::start(root, None, None, &home, "legacy-clean-control").await;
+    let created = process
+        .call(
+            "forgeplan_new",
+            json!({
+                "kind": "evidence",
+                "title": "Clean migration control",
+                "parent_id": "RFC-001",
+                "workspace": root,
+            }),
+        )
+        .await;
+    let id = created["id"].as_str().expect("created evidence id");
+    let fetched = process
+        .call("forgeplan_get", json!({ "id": id, "workspace": root }))
+        .await;
+    assert_eq!(fetched["id"], id);
+    let links = &fetched["links"]["outbound"];
+    assert!(
+        links.as_array().is_some_and(|items| items
+            .iter()
+            .any(|item| { item["target"] == "RFC-001" && item["relation"] == "informs" })),
+        "evidence must be linked to its RFC parent: {fetched}"
+    );
+    let canonical_key = created["id_canonical"]
+        .as_str()
+        .expect("canonical key in creation response");
+    let markdown = workspace
+        .join("evidence")
+        .join(format!("{canonical_key}.md"));
+    let raw = std::fs::read_to_string(&markdown).expect("canonical-key evidence Markdown file");
+    let (frontmatter, _) = parse_frontmatter(&raw).expect("parse created evidence frontmatter");
+    assert_eq!(frontmatter["id"].as_str(), Some(id));
+    let markdown_links = frontmatter["links"]
+        .as_sequence()
+        .expect("created evidence frontmatter links");
+    assert_eq!(markdown_links.len(), 1);
+    assert_eq!(markdown_links[0]["target"].as_str(), Some("RFC-001"));
+    assert_eq!(markdown_links[0]["relation"].as_str(), Some("informs"));
+    process.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(model_cache_layout)]
 async fn environment_workspace_routes_requests_and_maintenance_to_the_same_source() {
     let tmp = TempDir::new().expect("isolated environment-routing fixture");
     let home = isolated_home(tmp.path());
@@ -932,4 +1769,38 @@ async fn environment_workspace_routes_requests_and_maintenance_to_the_same_sourc
         "startup must not open or migrate the legacy store in X"
     );
     assert_no_legacy_tables(&y.workspace);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(model_cache_layout)]
+async fn persisted_stdio_reads_do_not_claim_maintenance_is_pending() {
+    let tmp = TempDir::new().expect("isolated persisted-read fixture");
+    let home = isolated_home(tmp.path());
+    let _layout = LayoutOverride::install(home.join("models"));
+    let fixture =
+        migrated_workspace(&tmp.path().join("project"), "Persisted canonical body.\n").await;
+    let process =
+        McpProcess::start(&fixture.root, None, None, &home, "persisted-read-control").await;
+
+    let get = process
+        .assert_get_matches_file(&fixture.artifact, None)
+        .await;
+    assert_eq!(get.get("maintenance_pending"), None);
+
+    let constellation_get = process
+        .call("forgeplan_constellation_get", json!({ "key": ARTIFACT_ID }))
+        .await;
+    assert_eq!(constellation_get["found"], true);
+    assert_eq!(constellation_get.get("maintenance_pending"), None);
+
+    let status = process
+        .call("forgeplan_constellation_status", json!({}))
+        .await;
+    assert_eq!(status["present"], true);
+    assert_eq!(status.get("maintenance_pending"), None);
+
+    let health = process.call("forgeplan_health", json!({})).await;
+    assert_eq!(health.get("maintenance_pending"), None);
+    process.close().await;
+    assert_no_legacy_tables(&fixture.workspace);
 }

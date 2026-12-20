@@ -255,21 +255,40 @@ pub(crate) struct RootedIndexPublisher {
     store: Arc<super::durability::DurabilityTrackingStore>,
 }
 
+pub(super) struct ReboundPublication<'a> {
+    pub(super) prior: &'a CurrentDescriptor,
+    pub(super) held_marker: &'a ProtocolMarker,
+    pub(super) next_marker: &'a mut ProtocolMarker,
+    pub(super) manifest: &'a GenerationManifest,
+    pub(super) boundary: &'a mut (dyn FnMut(&'static str) -> Result<(), ConstellationError> + 'a),
+    pub(super) deadline: std::time::Instant,
+}
+
 impl RootedIndexPublisher {
     pub(crate) fn acquire(
         root: &super::source_root::OpenedSourceRoot,
         workspace: &Path,
         budget: Duration,
     ) -> Result<Self, ConstellationError> {
-        Self::acquire_inner(root, workspace, budget, false)
+        Self::acquire_inner(root, workspace, budget, false, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn acquire_for_bootstrap(
         root: &super::source_root::OpenedSourceRoot,
         workspace: &Path,
         budget: Duration,
     ) -> Result<Self, ConstellationError> {
-        Self::acquire_inner(root, workspace, budget, true)
+        Self::acquire_inner(root, workspace, budget, true, None)
+    }
+
+    pub(crate) fn acquire_for_bootstrap_with_check(
+        root: &super::source_root::OpenedSourceRoot,
+        workspace: &Path,
+        budget: Duration,
+        check: &dyn Fn() -> Result<(), ConstellationError>,
+    ) -> Result<Self, ConstellationError> {
+        Self::acquire_inner(root, workspace, budget, true, Some(check))
     }
 
     fn acquire_inner(
@@ -277,6 +296,7 @@ impl RootedIndexPublisher {
         workspace: &Path,
         budget: Duration,
         create: bool,
+        after_owner_check: Option<&dyn Fn() -> Result<(), ConstellationError>>,
     ) -> Result<Self, ConstellationError> {
         root.write_dir()
             .and_then(|directory| directory.ensure_durable_namespace())
@@ -285,8 +305,17 @@ impl RootedIndexPublisher {
             })?;
         let owner = super::owner::acquire_owner_rooted(root, workspace, budget)?;
         super::fault_barrier_if_selected("owner_acquired");
+        if let Some(check) = after_owner_check {
+            check()?;
+        }
         let backend = if create {
-            super::durability::rooted::RootedWriteBackend::open_or_create(root, workspace)?
+            if let Some(check) = after_owner_check {
+                super::durability::rooted::RootedWriteBackend::open_or_create_with_check(
+                    root, workspace, check,
+                )?
+            } else {
+                super::durability::rooted::RootedWriteBackend::open_or_create(root, workspace)?
+            }
         } else {
             super::durability::rooted::RootedWriteBackend::open(root, workspace)?
         };
@@ -466,6 +495,7 @@ impl RootedIndexPublisher {
         checkout_id: &str,
         index_epoch: u64,
         attempt: u32,
+        deadline: std::time::Instant,
     ) -> Result<ProtocolMarker, ConstellationError> {
         guard
             .validate_for(self)
@@ -495,9 +525,19 @@ impl RootedIndexPublisher {
             _ => {}
         }
         validate_rooted_legacy_archive(&self.metadata)?;
+        super::facade::maintenance_budget(deadline)?;
         let marker = ProtocolMarker::initializing(index_epoch, checkout_id, attempt);
-        self.metadata.write_marker(&marker)?;
-        backup_rooted_legacy_tables(&self.metadata)?;
+        let check = || {
+            guard
+                .validate_for(self)
+                .map_err(|error| ConstellationError::Io {
+                    detail: error.to_string(),
+                })?;
+            super::facade::maintenance_budget(deadline).map(|_| ())
+        };
+        check()?;
+        self.metadata.write_marker_with_check(&marker, &check)?;
+        backup_rooted_legacy_tables_with_check(&self.metadata, &check)?;
         Ok(marker)
     }
 
@@ -505,6 +545,15 @@ impl RootedIndexPublisher {
         &self,
         guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
         marker: &mut ProtocolMarker,
+    ) -> Result<(), ConstellationError> {
+        self.mark_active_with_check(guard, marker, &|| Ok(()))
+    }
+
+    fn mark_active_with_check(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        marker: &mut ProtocolMarker,
+        check: &dyn Fn() -> Result<(), ConstellationError>,
     ) -> Result<(), ConstellationError> {
         guard
             .validate_for(self)
@@ -525,7 +574,8 @@ impl RootedIndexPublisher {
         active.state = BootstrapState::Active;
         active.bootstrap_attempt =
             super::CheckedCounter::u32_inc("bootstrap_attempt", active.bootstrap_attempt)?;
-        self.metadata.write_marker(&active)?;
+        check()?;
+        self.metadata.write_marker_with_check(&active, check)?;
         *marker = active;
         Ok(())
     }
@@ -570,6 +620,48 @@ impl RootedIndexPublisher {
         manifest: &GenerationManifest,
         profile_id: Option<&str>,
     ) -> Result<CurrentDescriptor, ConstellationError> {
+        let descriptor = self.prepare_publication(guard, manifest, profile_id)?;
+        self.switch_current(&descriptor)?;
+        Ok(descriptor)
+    }
+
+    pub(super) fn publish_before(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        manifest: &GenerationManifest,
+        profile_id: Option<&str>,
+        deadline: std::time::Instant,
+    ) -> Result<CurrentDescriptor, ConstellationError> {
+        let check = || {
+            guard
+                .validate_for(self)
+                .map_err(|error| ConstellationError::Io {
+                    detail: format!("invalid rooted workspace guard: {error}"),
+                })?;
+            super::facade::maintenance_budget(deadline).map(|_| ())
+        };
+        let descriptor =
+            self.prepare_publication_with_check(guard, manifest, profile_id, &check)?;
+        self.switch_current_before(&descriptor, check, check)?;
+        Ok(descriptor)
+    }
+
+    fn prepare_publication(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        manifest: &GenerationManifest,
+        profile_id: Option<&str>,
+    ) -> Result<CurrentDescriptor, ConstellationError> {
+        self.prepare_publication_with_check(guard, manifest, profile_id, &|| Ok(()))
+    }
+
+    fn prepare_publication_with_check(
+        &self,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        manifest: &GenerationManifest,
+        profile_id: Option<&str>,
+        check: &dyn Fn() -> Result<(), ConstellationError>,
+    ) -> Result<CurrentDescriptor, ConstellationError> {
         guard
             .validate_for(self)
             .map_err(|error| ConstellationError::Io {
@@ -579,20 +671,22 @@ impl RootedIndexPublisher {
         if let Some((_, previous)) = self.current()? {
             manifest.validate_repair_continuity(&previous)?;
         }
-        let descriptor = self.stage_publication(manifest, profile_id)?;
-        self.switch_current(&descriptor)?;
-        Ok(descriptor)
+        check()?;
+        self.stage_publication_with_check(manifest, profile_id, check)
     }
 
-    fn stage_publication(
+    fn stage_publication_with_check(
         &self,
         manifest: &GenerationManifest,
         profile_id: Option<&str>,
+        check: &dyn Fn() -> Result<(), ConstellationError>,
     ) -> Result<CurrentDescriptor, ConstellationError> {
         let write_set = self.tracker.finish_writes()?;
-        self.backend.sync_written_set(&self.tracker, &write_set)?;
+        self.backend
+            .sync_written_set_with_check(&self.tracker, &write_set, check)?;
         super::fault_barrier_if_selected("after_storage_sync");
-        let hash = self.metadata.write_manifest(manifest)?;
+        check()?;
+        let hash = self.metadata.write_manifest_with_check(manifest, check)?;
         super::fault_barrier_if_selected("after_manifest_sync");
         Ok(storage::descriptor_for(
             manifest,
@@ -604,6 +698,19 @@ impl RootedIndexPublisher {
 
     fn switch_current(&self, descriptor: &CurrentDescriptor) -> Result<(), ConstellationError> {
         self.metadata.publish_current(descriptor)?;
+        super::fault_barrier_if_selected("after_current_ack");
+        self.tracker.begin_stage(self.owner.epoch());
+        Ok(())
+    }
+
+    fn switch_current_before(
+        &self,
+        descriptor: &CurrentDescriptor,
+        before_stage: impl Fn() -> Result<(), ConstellationError>,
+        before_replace: impl FnOnce() -> Result<(), ConstellationError>,
+    ) -> Result<(), ConstellationError> {
+        self.metadata
+            .publish_current_with_checks(descriptor, before_stage, before_replace)?;
         super::fault_barrier_if_selected("after_current_ack");
         self.tracker.begin_stage(self.owner.epoch());
         Ok(())
@@ -689,12 +796,16 @@ impl RootedIndexPublisher {
     pub(super) fn publish_rebound(
         &self,
         guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
-        prior: &CurrentDescriptor,
-        held_marker: &ProtocolMarker,
-        next_marker: &mut ProtocolMarker,
-        manifest: &GenerationManifest,
-        boundary: &mut impl FnMut(&'static str) -> Result<(), ConstellationError>,
+        publication: ReboundPublication<'_>,
     ) -> Result<(), ConstellationError> {
+        let ReboundPublication {
+            prior,
+            held_marker,
+            next_marker,
+            manifest,
+            boundary,
+            deadline,
+        } = publication;
         guard.validate_for(self).map_err(rebind_namespace_error)?;
         if self.metadata.read_current()?.as_ref() != Some(prior)
             || self.marker()?.marker() != Some(held_marker)
@@ -710,26 +821,49 @@ impl RootedIndexPublisher {
                 detail: "staged rebind generation has no transition witness".into(),
             }
         })?;
-        let descriptor = self.stage_publication(manifest, prior.profile_id.as_deref())?;
-        if held_marker != &*next_marker {
-            let index = guard.index_dir().map_err(rebind_namespace_error)?;
-            let name = format!(".rebind-{witness}");
-            if !self.has_rebind_witness(guard, witness)? {
+        let check = || {
+            guard.validate_for(self).map_err(rebind_namespace_error)?;
+            super::facade::maintenance_budget(deadline).map(|_| ())
+        };
+        check()?;
+        let descriptor =
+            self.stage_publication_with_check(manifest, prior.profile_id.as_deref(), &check)?;
+        check()?;
+        let index = guard.index_dir().map_err(rebind_namespace_error)?;
+        let name = format!(".rebind-{witness}");
+        let witness_file = match index
+            .open_file(std::ffi::OsStr::new(&name), true)
+            .map_err(rebind_namespace_error)?
+        {
+            Some(file) => {
+                if file.metadata().map_err(rebind_namespace_error)?.len() != 0 {
+                    return Err(ConstellationError::IndexProtocolMismatch {
+                        detail: "invalid index rebind witness".into(),
+                    });
+                }
+                file
+            }
+            None if held_marker != &*next_marker => {
+                check()?;
                 index
                     .create_file_new(std::ffi::OsStr::new(&name))
-                    .and_then(|file| file.sync_all())
-                    .map_err(rebind_namespace_error)?;
+                    .map_err(rebind_namespace_error)?
             }
-            index.sync().map_err(rebind_namespace_error)?;
-            boundary("before_rebind_marker")?;
-            self.metadata.write_marker(next_marker)?;
-        } else if !self.has_rebind_witness(guard, witness)? {
-            return Err(ConstellationError::IndexIdentityMismatch {
-                detail: "index rebind lost its transition witness".into(),
-            });
-        }
+            None => {
+                return Err(ConstellationError::IndexIdentityMismatch {
+                    detail: "index rebind lost its transition witness".into(),
+                });
+            }
+        };
+        check()?;
+        witness_file.sync_all().map_err(rebind_namespace_error)?;
+        check()?;
+        index.sync().map_err(rebind_namespace_error)?;
+        boundary("before_rebind_marker")?;
+        check()?;
+        self.metadata.write_marker_with_check(next_marker, &check)?;
         boundary("after_rebind_marker")?;
-        self.switch_current(&descriptor)?;
+        self.switch_current_before(&descriptor, check, check)?;
         boundary("after_rebind_current")?;
         self.activate_rebound(guard, next_marker, witness)
     }
@@ -1266,6 +1400,16 @@ pub fn unavailable_detail(detail: impl Into<String>) -> (DiagnosticCode, String)
     (DiagnosticCode::IndexGenerationUnavailable, detail.into())
 }
 
+fn report_bootstrap_timing(stage: &str, started: std::time::Instant, count: usize) {
+    if std::env::var_os("FORGEPLAN_RECONCILE_TIMING").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        eprintln!(
+            "forgeplan_reconcile_timing stage={stage} elapsed_ns={} count={count}",
+            started.elapsed().as_nanos()
+        );
+    }
+}
+
 /// Bootstrap or resume an index through the existing rooted owner and guard.
 pub(crate) async fn bootstrap_or_recover_rooted(
     publisher: &RootedIndexPublisher,
@@ -1273,7 +1417,9 @@ pub(crate) async fn bootstrap_or_recover_rooted(
     limits: super::capture::CaptureLimits,
     deadline: std::time::Instant,
 ) -> Result<BootstrapProgress, ConstellationError> {
-    bootstrap_or_recover_rooted_using(publisher, guard, limits, deadline, None).await
+    bootstrap_or_recover_rooted_using(publisher, guard, limits, deadline, None)
+        .await
+        .map(|(progress, _)| progress)
 }
 
 pub(super) async fn bootstrap_repair_rooted(
@@ -1308,6 +1454,7 @@ pub(super) async fn bootstrap_repair_rooted(
         Some((repair, status)),
     )
     .await
+    .map(|(progress, _)| progress)
 }
 
 pub(super) async fn bootstrap_or_recover_rooted_using(
@@ -1316,7 +1463,7 @@ pub(super) async fn bootstrap_or_recover_rooted_using(
     limits: super::capture::CaptureLimits,
     deadline: std::time::Instant,
     shared_capture: Option<&mut (super::capture::CaptureBudget, std::time::Instant)>,
-) -> Result<BootstrapProgress, ConstellationError> {
+) -> Result<(BootstrapProgress, Option<CapturedSourceView>), ConstellationError> {
     bootstrap_or_recover_rooted_impl(publisher, guard, limits, deadline, shared_capture, None).await
 }
 
@@ -1330,12 +1477,15 @@ async fn bootstrap_or_recover_rooted_impl(
         &crate::workspace::lock::RootedRepairIndexAdmission<'_>,
         crate::artifact::identity_repair::JournalStatus,
     )>,
-) -> Result<BootstrapProgress, ConstellationError> {
+) -> Result<(BootstrapProgress, Option<CapturedSourceView>), ConstellationError> {
     use super::capture::{
-        CaptureBudget, CaptureRequest, FilesystemSupport, capture_source_at_with_budget,
+        CaptureBudget, CaptureMode, CaptureRequest, FilesystemSupport, RootedCaptureOptions,
+        canonical_capture_matches, capture_source_at_with_budget,
+        capture_source_at_with_mode_and_budget,
     };
     use super::lance_tables::{
-        ConfinedReadTables, open_table_at_version_confined, resume_bootstrap_tables_rooted,
+        ConfinedReadTables, open_table_at_version_confined,
+        resume_bootstrap_tables_rooted_with_deadline,
     };
     use super::read_backend::{ConfinedReadBackend, ReadStage};
     let expired = || ConstellationError::IndexBusy {
@@ -1374,17 +1524,31 @@ async fn bootstrap_or_recover_rooted_impl(
     // Decode the full root-bound captured config before recovery, marker
     // writes, or table creation. `current` was parsed above, preserving its
     // corruption as the primary recovery error.
-    let budget = shared_capture.as_deref_mut().map(|(budget, paused_at)| {
+    let expected_raw_source_set_digest = shared_capture
+        .as_deref()
+        .and_then(|(budget, _)| budget.expected_raw_source_set_digest())
+        .map(str::to_owned);
+    if let Some((budget, paused_at)) = shared_capture.as_deref_mut() {
         budget.resume_after_non_capture(*paused_at, deadline);
-        budget
-    });
-    super::facade::ensure_workspace_config_valid_at_using(
-        publisher.workspace(),
-        publisher.opened_root(),
-        budget,
-    )?;
-    if let Some((_, paused_at)) = shared_capture.as_deref_mut() {
+        if let Some(expected) = expected_raw_source_set_digest.as_deref() {
+            budget.set_expected_raw_source_set_digest(expected);
+        }
+        super::facade::ensure_workspace_config_valid_at_using(
+            publisher.workspace(),
+            publisher.opened_root(),
+            Some(budget),
+        )?;
         *paused_at = std::time::Instant::now();
+    } else {
+        let mut config_budget = CaptureBudget::for_source_admission_until(
+            deadline,
+            expected_raw_source_set_digest.as_deref(),
+        );
+        super::facade::ensure_workspace_config_valid_at_using(
+            publisher.workspace(),
+            publisher.opened_root(),
+            Some(&mut config_budget),
+        )?;
     }
     let reader = {
         let index = guard.index_dir().map_err(|error| ConstellationError::Io {
@@ -1407,6 +1571,7 @@ async fn bootstrap_or_recover_rooted_impl(
             current?.ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
                 detail: "CURRENT vanished during rooted activation".into(),
             })?;
+        super::facade::maintenance_budget(deadline)?;
         let mut marker = state.marker().cloned().ok_or_else(|| {
             ConstellationError::IndexGenerationUnavailable {
                 detail: "activation marker is absent".into(),
@@ -1421,33 +1586,40 @@ async fn bootstrap_or_recover_rooted_impl(
             });
         }
         let versions = manifest.table_versions;
+        super::facade::maintenance_budget(deadline)?;
+        let artifacts = open_table_at_version_confined(
+            &publisher.index_root,
+            &marker,
+            "artifacts",
+            versions.artifacts,
+            &reader,
+        )
+        .await?;
+        super::facade::maintenance_budget(deadline)?;
+        let relations = open_table_at_version_confined(
+            &publisher.index_root,
+            &marker,
+            "relations",
+            versions.relations,
+            &reader,
+        )
+        .await?;
+        super::facade::maintenance_budget(deadline)?;
+        let sections = open_table_at_version_confined(
+            &publisher.index_root,
+            &marker,
+            "sections",
+            versions.sections,
+            &reader,
+        )
+        .await?;
         let pinned = ConfinedReadTables {
-            artifacts: open_table_at_version_confined(
-                &publisher.index_root,
-                &marker,
-                "artifacts",
-                versions.artifacts,
-                &reader,
-            )
-            .await?,
-            relations: open_table_at_version_confined(
-                &publisher.index_root,
-                &marker,
-                "relations",
-                versions.relations,
-                &reader,
-            )
-            .await?,
-            sections: open_table_at_version_confined(
-                &publisher.index_root,
-                &marker,
-                "sections",
-                versions.sections,
-                &reader,
-            )
-            .await?,
+            artifacts,
+            relations,
+            sections,
         };
-        verify_confined_generation(&publisher.index_root, &marker, &manifest, &pinned).await?;
+        verify_confined_generation(&publisher.index_root, &marker, &manifest, &pinned, deadline)
+            .await?;
         if std::time::Instant::now() >= deadline {
             return Err(expired());
         }
@@ -1457,11 +1629,22 @@ async fn bootstrap_or_recover_rooted_impl(
                 // It has no authority over the legacy namespace.
                 publisher.activate_rebound(guard, &mut marker, witness)?;
             } else {
-                backup_rooted_legacy_tables(&publisher.metadata)?;
-                publisher.mark_active(guard, &mut marker)?;
+                let check = || {
+                    guard
+                        .validate_for(publisher)
+                        .map_err(|error| ConstellationError::Io {
+                            detail: error.to_string(),
+                        })?;
+                    super::facade::maintenance_budget(deadline).map(|_| ())
+                };
+                backup_rooted_legacy_tables_with_check(&publisher.metadata, &check)?;
+                publisher.mark_active_with_check(guard, &mut marker, &check)?;
             }
         }
-        return Ok(BootstrapProgress::FinishedActivation { generation_id });
+        return Ok((
+            BootstrapProgress::FinishedActivation { generation_id },
+            None,
+        ));
     }
     if guard.is_repair_admission() && repair.is_none() {
         return Err(ConstellationError::IndexGenerationUnavailable {
@@ -1477,8 +1660,13 @@ async fn bootstrap_or_recover_rooted_impl(
             });
         }
     };
-    let mut marker = publisher.announce_bootstrap(guard, &expected_checkout, epoch, attempt)?;
-    let (tables, created) = resume_bootstrap_tables_rooted(publisher, guard, &marker).await?;
+    super::facade::maintenance_budget(deadline)?;
+    let mut marker =
+        publisher.announce_bootstrap(guard, &expected_checkout, epoch, attempt, deadline)?;
+    super::facade::maintenance_budget(deadline)?;
+    let (tables, created) =
+        resume_bootstrap_tables_rooted_with_deadline(publisher, guard, &marker, deadline).await?;
+    super::facade::maintenance_budget(deadline)?;
     let request = CaptureRequest::new(publisher.workspace());
     let mut local_budget;
     let (budget, shared_pause) = match shared_capture {
@@ -1487,13 +1675,11 @@ async fn bootstrap_or_recover_rooted_impl(
             (budget, Some(paused_at))
         }
         None => {
-            let capture_deadline = std::time::Instant::now()
-                .checked_add(limits.budget)
-                .map_or(deadline, |limit| deadline.min(limit));
-            local_budget = CaptureBudget::until(capture_deadline);
+            local_budget = CaptureBudget::until(deadline);
             (&mut local_budget, None)
         }
     };
+    budget.set_derived_deadline(deadline);
     let captured = capture_source_at_with_budget(
         &request,
         limits,
@@ -1513,35 +1699,45 @@ async fn bootstrap_or_recover_rooted_impl(
         })
         .and_then(|_| captured.diagnostic_inventory());
     if diagnostic.is_none() {
-        first_generation(&captured, &generation_id, tables.head_versions().await?)?;
+        super::facade::maintenance_budget(deadline)?;
+        let baseline = tables.head_versions().await?;
+        super::facade::maintenance_budget(deadline)?;
+        first_generation(&captured, &generation_id, baseline)?;
     }
-    let (artifacts, sections) = stage_complete_replacement(&tables, &captured).await?;
+    let (artifacts, sections) = stage_complete_replacement(&tables, &captured, deadline).await?;
+    super::facade::maintenance_budget(deadline)?;
     let versions = tables.head_versions().await?;
+    super::facade::maintenance_budget(deadline)?;
+    let artifacts_reader = open_table_at_version_confined(
+        &publisher.index_root,
+        &marker,
+        "artifacts",
+        versions.artifacts,
+        &reader,
+    )
+    .await?;
+    super::facade::maintenance_budget(deadline)?;
+    let relations_reader = open_table_at_version_confined(
+        &publisher.index_root,
+        &marker,
+        "relations",
+        versions.relations,
+        &reader,
+    )
+    .await?;
+    super::facade::maintenance_budget(deadline)?;
+    let sections_reader = open_table_at_version_confined(
+        &publisher.index_root,
+        &marker,
+        "sections",
+        versions.sections,
+        &reader,
+    )
+    .await?;
     let pinned = ConfinedReadTables {
-        artifacts: open_table_at_version_confined(
-            &publisher.index_root,
-            &marker,
-            "artifacts",
-            versions.artifacts,
-            &reader,
-        )
-        .await?,
-        relations: open_table_at_version_confined(
-            &publisher.index_root,
-            &marker,
-            "relations",
-            versions.relations,
-            &reader,
-        )
-        .await?,
-        sections: open_table_at_version_confined(
-            &publisher.index_root,
-            &marker,
-            "sections",
-            versions.sections,
-            &reader,
-        )
-        .await?,
+        artifacts: artifacts_reader,
+        relations: relations_reader,
+        sections: sections_reader,
     };
     let expected: BTreeMap<_, _> = captured
         .entries
@@ -1557,6 +1753,10 @@ async fn bootstrap_or_recover_rooted_impl(
         })?;
         section_digests.insert(section.canonical_key.clone(), digest.clone());
     }
+    if std::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    let verification_started = std::time::Instant::now();
     let section_expectation = SectionsExpectation {
         version: versions.sections,
         digests: section_digests,
@@ -1577,42 +1777,83 @@ async fn bootstrap_or_recover_rooted_impl(
             expected_sections: &section_expectation,
         },
         &pinned,
+        deadline,
     )
     .await
-    .map_err(|error| ConstellationError::IndexGenerationUnavailable {
-        detail: format!("bootstrap pin verification failed: {error}"),
+    .map_err(|error| match error {
+        VerifyFailure::Deadline(error) => error,
+        error => ConstellationError::IndexGenerationUnavailable {
+            detail: format!("bootstrap pin verification failed: {error}"),
+        },
     })?;
+    if std::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    let check = || super::facade::maintenance_budget(deadline).map(|_| ());
     for (role, reader, expected) in [
         ("artifacts", &pinned.artifacts, artifacts.as_ref()),
         ("sections", &pinned.sections, sections.as_ref()),
     ] {
+        check()?;
         let schema = reader.schema().await?;
+        check()?;
         let batches = reader.query_batches().await?;
-        verify_payload_batches(role, expected, &schema, &batches, true, true)?;
+        check()?;
+        verify_payload_batches_with_check(role, expected, &schema, &batches, true, true, &check)?;
+    }
+    report_bootstrap_timing(
+        "rooted_bootstrap_generation_verification",
+        verification_started,
+        captured.artifacts.len(),
+    );
+    if std::time::Instant::now() >= deadline {
+        return Err(expired());
     }
     budget.resume_after_non_capture(capture_paused_at, deadline);
-    let recheck = capture_source_at_with_budget(
-        &request,
-        limits,
-        budget,
-        publisher.opened_root(),
-        &expected_checkout,
-        epoch,
-        FilesystemSupport::Supported,
-    )
-    .await?;
+    let recheck_matches = if diagnostic.is_none() {
+        let canonical = capture_source_at_with_mode_and_budget(
+            &request,
+            limits,
+            budget,
+            RootedCaptureOptions::new(
+                publisher.opened_root(),
+                &expected_checkout,
+                epoch,
+                FilesystemSupport::Supported,
+                CaptureMode::CanonicalRead,
+            ),
+        )
+        .await?;
+        canonical_capture_matches(&captured, &canonical)
+    } else {
+        let recheck = capture_source_at_with_budget(
+            &request,
+            limits,
+            budget,
+            publisher.opened_root(),
+            &expected_checkout,
+            epoch,
+            FilesystemSupport::Supported,
+        )
+        .await?;
+        recheck.diagnostic_inventory() == diagnostic
+            && recheck.enumerated_paths == captured.enumerated_paths
+            && recheck.source_set_digest == captured.source_set_digest
+            && recheck.config_digest == captured.config_digest
+    };
     if let Some(paused_at) = shared_pause {
         *paused_at = std::time::Instant::now();
     }
-    if (diagnostic.is_none() && !recheck.is_complete())
-        || (diagnostic.is_some()
-            && (recheck.diagnostic_inventory() != diagnostic
-                || recheck.enumerated_paths != captured.enumerated_paths))
-        || recheck.source_set_digest != captured.source_set_digest
-        || recheck.config_digest != captured.config_digest
-        || publisher.current()?.is_some()
-        || publisher.marker()?.marker() != Some(&marker)
-    {
+    super::facade::maintenance_budget(deadline)?;
+    if std::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    let publication_base_unchanged =
+        publisher.current()?.is_none() && publisher.marker()?.marker() == Some(&marker);
+    if std::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    if !recheck_matches || !publication_base_unchanged {
         return Err(ConstellationError::SourceUnavailable {
             detail: "bootstrap baseline moved before CURRENT".into(),
         });
@@ -1625,6 +1866,7 @@ async fn bootstrap_or_recover_rooted_impl(
             .map_err(|error| ConstellationError::Io {
                 detail: error.to_string(),
             })?;
+        super::facade::maintenance_budget(deadline)?;
         if current_status != status {
             return Err(ConstellationError::SourceUnavailable {
                 detail: "repair journal changed before first publication".into(),
@@ -1638,13 +1880,23 @@ async fn bootstrap_or_recover_rooted_impl(
     } else {
         first_generation(&captured, &generation_id, versions)?
     };
-    publisher.publish(guard, &manifest, None)?;
+    if std::time::Instant::now() >= deadline {
+        return Err(expired());
+    }
+    let publication_started = std::time::Instant::now();
+    publisher.publish_before(guard, &manifest, None, deadline)?;
+    report_bootstrap_timing(
+        "rooted_bootstrap_publication",
+        publication_started,
+        manifest.source_entries.len(),
+    );
     publisher.mark_active(guard, &mut marker)?;
-    Ok(if created {
+    let progress = if created {
         BootstrapProgress::CreatedTables { generation_id }
     } else {
         BootstrapProgress::RestartedExistingTables { generation_id }
-    })
+    };
+    Ok((progress, Some(captured)))
 }
 
 /// Verify all three rooted pins of an already-published generation.
@@ -1653,6 +1905,7 @@ pub(super) async fn verify_confined_generation(
     marker: &ProtocolMarker,
     manifest: &GenerationManifest,
     pinned: &super::lance_tables::ConfinedReadTables,
+    deadline: std::time::Instant,
 ) -> Result<(), ConstellationError> {
     let versions = manifest.table_versions;
     let expected: BTreeMap<_, _> = manifest
@@ -1685,7 +1938,9 @@ pub(super) async fn verify_confined_generation(
         version: versions.sections,
         digests: section_digests,
     };
+    super::facade::maintenance_budget(deadline)?;
     let edges = pinned.relations.count_rows_where("true").await?;
+    super::facade::maintenance_budget(deadline)?;
     verify_confined_pins(
         &VerificationRequest {
             index_root,
@@ -1698,10 +1953,14 @@ pub(super) async fn verify_confined_generation(
             expected_sections: &sections,
         },
         pinned,
+        deadline,
     )
     .await
-    .map_err(|error| ConstellationError::IndexGenerationUnavailable {
-        detail: format!("rooted generation pin verification failed: {error}"),
+    .map_err(|error| match error {
+        VerifyFailure::Deadline(error) => error,
+        error => ConstellationError::IndexGenerationUnavailable {
+            detail: format!("rooted generation pin verification failed: {error}"),
+        },
     })?;
     Ok(())
 }
@@ -1711,32 +1970,59 @@ pub(super) async fn verify_confined_generation(
 pub(super) async fn stage_complete_replacement(
     tables: &super::lance_tables::IndexTables,
     captured: &CapturedSourceView,
+    deadline: std::time::Instant,
 ) -> Result<(Arc<arrow_array::RecordBatch>, Arc<arrow_array::RecordBatch>), ConstellationError> {
-    let artifacts = artifacts_batch(
+    let check = || super::facade::maintenance_budget(deadline).map(|_| ());
+    let mut boundary = |_: &'static str| Ok(());
+    stage_complete_replacement_with_check(tables, captured, &check, &mut boundary).await
+}
+
+async fn stage_complete_replacement_with_check(
+    tables: &super::lance_tables::IndexTables,
+    captured: &CapturedSourceView,
+    check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+    boundary: &mut (dyn FnMut(&'static str) -> Result<(), ConstellationError> + Send),
+) -> Result<(Arc<arrow_array::RecordBatch>, Arc<arrow_array::RecordBatch>), ConstellationError> {
+    let artifacts = artifacts_batch_with_check(
         &captured.artifacts,
         captured.index_epoch,
         &captured.checkout_id,
         &BTreeMap::new(),
+        check,
     )?;
-    let relations = relations_batch(&captured.artifacts)?;
-    let sections = sections_batch(captured, &BTreeMap::new())?;
+    let relations = relations_batch_with_check(&captured.artifacts, check)?;
+    let sections = sections_batch_with_check(captured, &BTreeMap::new(), check)?;
+    check()?;
+    boundary("before_artifacts")?;
     if artifacts.num_rows() == 0 {
-        tables.clear_empty_bootstrap_dataset("artifacts").await?;
+        tables
+            .clear_empty_bootstrap_dataset_with_check("artifacts", check)
+            .await?;
     } else {
         tables
-            .merge_into_artifacts(Arc::clone(&artifacts), true)
+            .merge_into_artifacts_with_check(Arc::clone(&artifacts), true, check)
             .await?;
     }
+    check()?;
+    boundary("before_relations")?;
     if relations.num_rows() == 0 {
-        tables.clear_empty_bootstrap_dataset("relations").await?;
-    } else {
-        tables.merge_into_relations(relations, true).await?;
-    }
-    if sections.num_rows() == 0 {
-        tables.clear_empty_bootstrap_dataset("sections").await?;
+        tables
+            .clear_empty_bootstrap_dataset_with_check("relations", check)
+            .await?;
     } else {
         tables
-            .merge_into_sections(Arc::clone(&sections), true)
+            .merge_into_relations_with_check(relations, true, check)
+            .await?;
+    }
+    check()?;
+    boundary("before_sections")?;
+    if sections.num_rows() == 0 {
+        tables
+            .clear_empty_bootstrap_dataset_with_check("sections", check)
+            .await?;
+    } else {
+        tables
+            .merge_into_sections_with_check(Arc::clone(&sections), true, check)
             .await?;
     }
     Ok((artifacts, sections))
@@ -2099,6 +2385,29 @@ pub(super) fn verify_payload_batches(
     strict_bootstrap: bool,
     compare_source_diagnostics: bool,
 ) -> Result<(), ConstellationError> {
+    verify_payload_batches_with_check(
+        role,
+        expected,
+        schema,
+        batches,
+        strict_bootstrap,
+        compare_source_diagnostics,
+        &|| Ok(()),
+    )
+}
+
+pub(super) fn verify_payload_batches_with_check<F>(
+    role: &str,
+    expected: &arrow_array::RecordBatch,
+    schema: &arrow_schema::Schema,
+    batches: &[arrow_array::RecordBatch],
+    strict_bootstrap: bool,
+    compare_source_diagnostics: bool,
+    check: &F,
+) -> Result<(), ConstellationError>
+where
+    F: Fn() -> Result<(), ConstellationError>,
+{
     use arrow_array::{Array, StringArray};
 
     let error = |detail: String| ConstellationError::Io {
@@ -2110,6 +2419,7 @@ pub(super) fn verify_payload_batches(
         .ok_or_else(|| error("expected canonical_key is missing or not UTF-8".into()))?;
     let mut expected_rows = BTreeMap::new();
     for row in 0..expected.num_rows() {
+        check()?;
         if keys.is_null(row) || expected_rows.insert(keys.value(row), row).is_some() {
             return Err(error(
                 "expected canonical keys are null or duplicated".into(),
@@ -2132,11 +2442,13 @@ pub(super) fn verify_payload_batches(
     }
     let mut seen = BTreeSet::new();
     for batch in batches {
+        check()?;
         let found_keys = batch
             .column_by_name("canonical_key")
             .and_then(|column| column.as_any().downcast_ref::<StringArray>())
             .ok_or_else(|| error("pinned canonical_key is missing or not UTF-8".into()))?;
         for row in 0..batch.num_rows() {
+            check()?;
             if found_keys.is_null(row) {
                 return Err(error("pinned canonical_key is null".into()));
             }
@@ -2148,6 +2460,7 @@ pub(super) fn verify_payload_batches(
                 return Err(error(format!("duplicate row {key}")));
             }
             for (index, field) in expected.schema().fields().iter().enumerate() {
+                check()?;
                 // Reconciliation may preserve these non-source values from
                 // the published baseline. Bootstrap verifies even these.
                 if !strict_bootstrap
@@ -2186,6 +2499,7 @@ pub(super) fn verify_payload_batches(
             }
         }
     }
+    check()?;
     if seen.len() != expected_rows.len() {
         return Err(error("one or more expected rows are absent".into()));
     }
@@ -2380,15 +2694,27 @@ fn validate_rooted_legacy_archive(
     Ok(())
 }
 
-fn backup_rooted_legacy_tables(
+fn backup_rooted_legacy_tables_with_check(
     storage: &storage::RootedIndexStorage,
+    check: &dyn Fn() -> Result<(), ConstellationError>,
 ) -> Result<(), ConstellationError> {
+    check()?;
     validate_rooted_legacy_archive(storage)?;
     for (source, destination, directory) in legacy_archive_paths(Path::new("")) {
+        check()?;
         if storage.legacy_exists(source.as_os_str(), directory)? {
-            storage.archive_legacy(source.as_os_str(), destination.as_os_str(), directory)?;
+            check()?;
+            storage.archive_legacy_with_check(
+                source.as_os_str(),
+                destination.as_os_str(),
+                directory,
+                check,
+            )?;
+            check()?;
+            storage.sync_index()?;
         }
     }
+    check()?;
     storage.sync_index()
 }
 
@@ -2941,7 +3267,7 @@ pub fn section_set_changed(
 /// `canonical_key`, new `relative_path`) and livelocks the publish.
 ///
 /// The one case the merge cannot serve is **delete-all**: an empty capture
-/// produces an empty batch, and [`execute_merge`] refuses empty batches.
+/// produces an empty batch, and [`execute_merge_with_check`] refuses empty batches.
 /// That is the only time [`CommitOp::DeleteByPredicate`] is emitted, and it
 /// is safe there — an empty capture contains no renamed row that could
 /// collide.
@@ -3142,6 +3468,17 @@ pub fn artifacts_batch(
     checkout_id: &str,
     preserved: &BTreeMap<String, SemanticColumns>,
 ) -> Result<Arc<arrow_array::RecordBatch>, ConstellationError> {
+    artifacts_batch_with_check(captured, index_epoch, checkout_id, preserved, &|| Ok(()))
+}
+
+pub(super) fn artifacts_batch_with_check(
+    captured: &[Arc<super::capture::ParsedArtifact>],
+    index_epoch: u64,
+    checkout_id: &str,
+    preserved: &BTreeMap<String, SemanticColumns>,
+    check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+) -> Result<Arc<arrow_array::RecordBatch>, ConstellationError> {
+    check()?;
     let schema = super::lance_tables::artifacts_v1_schema();
 
     // Builders live in `arrow_array::builder`, not at the crate root
@@ -3178,8 +3515,11 @@ pub fn artifacts_batch(
         arrow_array::builder::Float32Builder::new(),
         super::lance_tables::EMBEDDING_DIM,
     );
+    let mut tags_builder =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::StringBuilder::new());
 
     for artifact in captured {
+        check()?;
         // The stored semantic tuple is a unit: a row whose identity and input
         // the table still proves keeps all of it, a row it cannot prove keeps
         // none of it. Note what is *not* compared — `source_digest` and
@@ -3206,6 +3546,11 @@ pub fn artifacts_batch(
         // Rule 1: absence is null, never a fabricated timestamp.
         created_at.append_option(artifact.created_at.as_deref());
         updated_at.append_option(artifact.updated_at.as_deref());
+        for tag in &artifact.tags {
+            check()?;
+            tags_builder.values().append_value(tag);
+        }
+        tags_builder.append(true);
         // No legacy body hash is published by capture; the column exists for
         // compatibility and stays null rather than carrying a value this
         // protocol did not compute.
@@ -3274,6 +3619,7 @@ pub fn artifacts_batch(
     // an iterator yielding `Result` cannot be collected into `Vec<ArrayRef>`.
     let mut columns: Vec<arrow_array::ArrayRef> = Vec::with_capacity(schema.fields().len());
     for field in schema.fields() {
+        check()?;
         let column: arrow_array::ArrayRef = match field.name().as_str() {
             "id" => Arc::new(id.finish()),
             "kind" => Arc::new(kind.finish()),
@@ -3289,9 +3635,7 @@ pub fn artifacts_batch(
             "updated_at" => Arc::new(updated_at.finish()),
             "body_hash" => Arc::new(body_hash.finish()),
             "embedding" => embedding.clone(),
-            "tags" => Arc::new(crate::db::convert::build_tags_list_array(
-                captured.iter().map(|artifact| artifact.tags.as_slice()),
-            )),
+            "tags" => Arc::new(tags_builder.finish()),
             "canonical_key" => Arc::new(canonical_key.finish()),
             "relative_path" => Arc::new(relative_path.finish()),
             "source_digest" => Arc::new(source_digest.finish()),
@@ -3309,11 +3653,13 @@ pub fn artifacts_batch(
         columns.push(column);
     }
 
-    arrow_array::RecordBatch::try_new(schema, columns)
+    let batch = arrow_array::RecordBatch::try_new(schema, columns)
         .map(Arc::new)
         .map_err(|e| ConstellationError::IndexProtocolMismatch {
             detail: format!("the artifacts batch does not match artifacts_v1_schema: {e}"),
-        })
+        })?;
+    check()?;
+    Ok(batch)
 }
 
 fn unknown_column(name: &str, source: impl std::fmt::Display) -> ConstellationError {
@@ -3336,6 +3682,14 @@ fn unknown_column(name: &str, source: impl std::fmt::Display) -> ConstellationEr
 pub fn relations_batch(
     captured: &[Arc<super::capture::ParsedArtifact>],
 ) -> Result<Arc<arrow_array::RecordBatch>, ConstellationError> {
+    relations_batch_with_check(captured, &|| Ok(()))
+}
+
+pub(super) fn relations_batch_with_check(
+    captured: &[Arc<super::capture::ParsedArtifact>],
+    check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+) -> Result<Arc<arrow_array::RecordBatch>, ConstellationError> {
+    check()?;
     let schema = super::lance_tables::relations_v1_schema();
 
     let mut canonical_key = arrow_array::builder::StringBuilder::new();
@@ -3346,7 +3700,9 @@ pub fn relations_batch(
     let mut incarnation = arrow_array::builder::UInt64Builder::new();
 
     for artifact in captured {
+        check()?;
         for edge in &artifact.outgoing {
+            check()?;
             canonical_key.append_value(artifact.canonical_key.as_str());
             target.append_value(edge.target.as_str());
             relation.append_value(edge.relation.as_str());
@@ -3358,6 +3714,7 @@ pub fn relations_batch(
 
     let mut columns: Vec<arrow_array::ArrayRef> = Vec::with_capacity(schema.fields().len());
     for field in schema.fields() {
+        check()?;
         let column: arrow_array::ArrayRef = match field.name().as_str() {
             "canonical_key" => Arc::new(canonical_key.finish()),
             "target" => Arc::new(target.finish()),
@@ -3370,6 +3727,7 @@ pub fn relations_batch(
         columns.push(column);
     }
 
+    check()?;
     arrow_array::RecordBatch::try_new(schema, columns)
         .map(Arc::new)
         .map_err(|e| ConstellationError::IndexProtocolMismatch {
@@ -3405,20 +3763,53 @@ pub fn sections_batch(
     captured: &super::capture::CapturedSourceView,
     preserved: &BTreeMap<String, SemanticColumns>,
 ) -> Result<Arc<arrow_array::RecordBatch>, ConstellationError> {
-    sections_batch_from_parts(
+    sections_batch_with_check(captured, preserved, &|| Ok(()))
+}
+
+pub(super) fn sections_batch_with_check(
+    captured: &super::capture::CapturedSourceView,
+    preserved: &BTreeMap<String, SemanticColumns>,
+    check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+) -> Result<Arc<arrow_array::RecordBatch>, ConstellationError> {
+    sections_batch_from_parts_with_check(
         &captured.sections,
         &captured.artifacts,
         &captured.entries,
         preserved,
+        check,
     )
 }
 
-pub(super) fn sections_batch_from_parts(
+pub(super) fn sections_batch_from_parts_with_check<F>(
     sections: &[super::capture::CapturedSection],
     artifacts: &[Arc<super::capture::ParsedArtifact>],
     entries: &[super::capture::SourceEntry],
     preserved: &BTreeMap<String, SemanticColumns>,
-) -> Result<Arc<arrow_array::RecordBatch>, ConstellationError> {
+    check: &F,
+) -> Result<Arc<arrow_array::RecordBatch>, ConstellationError>
+where
+    F: Fn() -> Result<(), ConstellationError> + ?Sized,
+{
+    let mut artifacts_by_key = BTreeMap::new();
+    for artifact in artifacts {
+        check()?;
+        artifacts_by_key.insert(artifact.canonical_key.as_str(), artifact);
+    }
+    if artifacts_by_key.len() != artifacts.len() {
+        return Err(ConstellationError::IndexProtocolMismatch {
+            detail: "sections batch has duplicate parsed artifact keys".into(),
+        });
+    }
+    let mut entries_by_key = BTreeMap::new();
+    for entry in entries {
+        check()?;
+        entries_by_key.insert(entry.canonical_key.as_str(), entry);
+    }
+    if entries_by_key.len() != entries.len() {
+        return Err(ConstellationError::IndexProtocolMismatch {
+            detail: "sections batch has duplicate source entry keys".into(),
+        });
+    }
     let schema = super::lance_tables::sections_v1_schema();
     let mut canonical_key = arrow_array::builder::StringBuilder::new();
     let mut parent_key = arrow_array::builder::StringBuilder::new();
@@ -3445,24 +3836,23 @@ pub(super) fn sections_batch_from_parts(
     );
 
     for section in sections {
+        check()?;
         // The display half comes from the parsed parent (title, kind,
         // display_id); the binding half from its SourceEntry. Both are in the
         // same view by construction — `sections_for` only mints sections from
         // artifacts the capture parsed — but the lookups are checked rather
         // than assumed: a hand-built view is possible in a test, and a
         // section with no parent is an integrity error, not a skipped row.
-        let artifact = artifacts
-            .iter()
-            .find(|artifact| artifact.canonical_key == section.parent_key)
+        let artifact = artifacts_by_key
+            .get(section.parent_key.as_str())
             .ok_or_else(|| ConstellationError::IndexProtocolMismatch {
                 detail: format!(
                     "section `{}` names parent `{}`, which has no parsed artifact",
                     section.canonical_key, section.parent_key
                 ),
             })?;
-        let entry = entries
-            .iter()
-            .find(|entry| entry.canonical_key == section.parent_key)
+        let entry = entries_by_key
+            .get(section.parent_key.as_str())
             .ok_or_else(|| ConstellationError::IndexProtocolMismatch {
                 detail: format!(
                     "section `{}` names parent `{}`, which has no source entry",
@@ -3537,8 +3927,10 @@ pub(super) fn sections_batch_from_parts(
 
     let embedding: arrow_array::ArrayRef = Arc::new(embedding_builder.finish());
 
+    check()?;
     let mut columns: Vec<arrow_array::ArrayRef> = Vec::with_capacity(schema.fields().len());
     for field in schema.fields() {
+        check()?;
         let column: arrow_array::ArrayRef = match field.name().as_str() {
             "canonical_key" => Arc::new(canonical_key.finish()),
             "parent_key" => Arc::new(parent_key.finish()),
@@ -3565,11 +3957,13 @@ pub(super) fn sections_batch_from_parts(
         columns.push(column);
     }
 
-    arrow_array::RecordBatch::try_new(schema, columns)
+    let batch = arrow_array::RecordBatch::try_new(schema, columns)
         .map(Arc::new)
         .map_err(|e| ConstellationError::IndexProtocolMismatch {
             detail: format!("the sections batch does not match sections_v1_schema: {e}"),
-        })
+        })?;
+    check()?;
+    Ok(batch)
 }
 
 /// Comma-separated diagnostic codes, so a reader can see them without parsing.
@@ -3641,13 +4035,14 @@ pub struct UpdateOutcome {
 /// (`table/update.rs:14-21`); a reported `0` means the backend returned none
 /// (`table/update.rs:18-20`), so it is replaced by a `Table::version()` read,
 /// and a read of `0` is an error rather than a recorded value.
-/// `pub(crate)`, not `pub`, for the same reason as [`execute_merge`]: the
+/// `pub(crate)`, not `pub`, for the same reason as [`execute_merge_with_check`]: the
 /// table it writes to belongs to a sealed owning type.
-pub(crate) async fn execute_column_update(
+pub(crate) async fn execute_column_update_with_check(
     table: &lancedb::Table,
     role: &str,
     canonical_keys: &[String],
     assignments: &[ColumnAssignment],
+    check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
 ) -> Result<UpdateOutcome, ConstellationError> {
     let predicate = update_predicate_for(canonical_keys)?;
     if assignments.is_empty() {
@@ -3671,6 +4066,7 @@ pub(crate) async fn execute_column_update(
         builder = builder.column(assignment.column.clone(), assignment.expression.clone());
     }
 
+    check()?;
     let result = builder
         .execute()
         .await
@@ -3879,7 +4275,9 @@ pub async fn verify_staged(
             detail: "staged verification requires a captured source view".to_string(),
         }));
     }
-    verify_staged_impl(request, true, None).await
+    verify_staged_impl(request, true, None, &|| Ok(()))
+        .await
+        .map(|verified| verified.report)
 }
 
 /// Verify a published or untouched row whose diagnostics may contain an
@@ -3893,7 +4291,9 @@ pub(super) async fn verify_staged_with_operational_diagnostics(
             detail: "staged verification requires a captured source view".to_string(),
         }));
     }
-    verify_staged_impl(request, false, None).await
+    verify_staged_impl(request, false, None, &|| Ok(()))
+        .await
+        .map(|verified| verified.report)
 }
 
 /// Check only the physical pins of a historical generation whose original
@@ -3901,22 +4301,541 @@ pub(super) async fn verify_staged_with_operational_diagnostics(
 pub(super) async fn verify_historical_pins(
     request: &VerificationRequest<'_>,
 ) -> Result<(), VerifyFailure> {
-    verify_staged_impl(request, false, None).await.map(|_| ())
+    verify_staged_impl(request, false, None, &|| Ok(()))
+        .await
+        .map(|_| ())
 }
 
 /// Verify the same invariants using readers already bound to a source root.
 pub(super) async fn verify_confined_pins(
     request: &VerificationRequest<'_>,
     tables: &super::lance_tables::ConfinedReadTables,
+    deadline: std::time::Instant,
 ) -> Result<VerificationReport, VerifyFailure> {
-    verify_staged_impl(request, false, Some(tables)).await
+    let check = || super::facade::maintenance_budget(deadline).map(|_| ());
+    check().map_err(VerifyFailure::Deadline)?;
+    let verified = verify_staged_impl(request, false, Some(tables), &check).await?;
+    check().map_err(VerifyFailure::Deadline)?;
+    Ok(verified.report)
+}
+
+/// Verify confined pins and return the exact batches checked, so matching
+/// reads can compare them without issuing a second full table scan.
+pub(super) async fn verify_confined_pins_with_rows(
+    request: &VerificationRequest<'_>,
+    tables: &super::lance_tables::ConfinedReadTables,
+    manifest: &super::manifest::GenerationManifest,
+    check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+) -> Result<VerifiedPinnedRows, VerifyFailure> {
+    let verified = verify_staged_impl(request, false, Some(tables), check).await?;
+    verify_published_section_content(
+        &verified.rows.sections,
+        &verified.rows.artifacts,
+        manifest,
+        check,
+    )?;
+    Ok(verified.rows)
+}
+
+pub(super) struct VerifiedPinnedRows {
+    pub(super) artifacts: Vec<arrow_array::RecordBatch>,
+    pub(super) relations: Vec<arrow_array::RecordBatch>,
+    pub(super) sections: Vec<arrow_array::RecordBatch>,
+}
+
+struct VerifiedPinnedGeneration {
+    report: VerificationReport,
+    rows: VerifiedPinnedRows,
+}
+
+/// Compare published section rows to their manifest bindings and the exact
+/// pinned artifact bodies without invoking the tokenizer or consulting live
+/// canonical files. This is mandatory even when the source has moved and a
+/// caller may later return a canonical-only pending read.
+pub(super) fn verify_published_section_content(
+    section_batches: &[arrow_array::RecordBatch],
+    artifact_batches: &[arrow_array::RecordBatch],
+    manifest: &GenerationManifest,
+    check: &dyn Fn() -> Result<(), ConstellationError>,
+) -> Result<(), VerifyFailure> {
+    use arrow_array::{Array, LargeStringArray, StringArray, UInt64Array};
+
+    struct PinnedArtifact<'a> {
+        body: &'a str,
+        title: &'a str,
+        display_id: &'a str,
+        relative_path: &'a str,
+        source_digest: &'a str,
+        input_digest: &'a str,
+        incarnation: u64,
+        row_revision: u64,
+        index_epoch: u64,
+        checkout_id: &'a str,
+        section_spans: Vec<crate::artifact::sections::SectionSpan>,
+        preamble_end: Option<usize>,
+    }
+
+    fn section_metadata_at(
+        spans: &[crate::artifact::sections::SectionSpan],
+        preamble_end: Option<usize>,
+        body_len: usize,
+        start: usize,
+    ) -> (Option<&str>, Option<u64>, usize) {
+        let Some(first) = spans.first() else {
+            return (None, None, body_len);
+        };
+        if preamble_end.is_some_and(|end| start < end) {
+            return (None, None, first.raw_range.start);
+        }
+        let index = spans
+            .partition_point(|span| span.raw_range.start <= start)
+            .saturating_sub(1);
+        let section = &spans[index];
+        (
+            (!section.heading.is_empty()).then_some(section.heading.as_str()),
+            Some(u64::from(section.level)),
+            section.raw_range.end,
+        )
+    }
+
+    fn section_metadata_before_boundary(
+        spans: &[crate::artifact::sections::SectionSpan],
+        preamble_end: Option<usize>,
+        start: usize,
+    ) -> Option<(Option<&str>, Option<u64>, usize)> {
+        if preamble_end == Some(start) {
+            return Some((None, None, start));
+        }
+        let index = spans.partition_point(|span| span.raw_range.start < start);
+        if index == 0
+            || spans
+                .get(index)
+                .is_none_or(|span| span.raw_range.start != start)
+        {
+            return None;
+        }
+        let section = &spans[index - 1];
+        (section.raw_range.end == start).then_some((
+            (!section.heading.is_empty()).then_some(section.heading.as_str()),
+            Some(u64::from(section.level)),
+            section.raw_range.end,
+        ))
+    }
+
+    let mismatch = |detail: String| {
+        VerifyFailure::Invariant(VerificationError::Query {
+            detail: format!("pinned section content/binding verification failed: {detail}"),
+        })
+    };
+    let is_sha256 =
+        |digest: &str| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let mut section_parents = BTreeSet::new();
+    for binding in &manifest.section_bindings {
+        check().map_err(VerifyFailure::Deadline)?;
+        section_parents.insert(binding.parent_key.as_str());
+    }
+    let mut artifacts = BTreeMap::new();
+    for batch in artifact_batches {
+        check().map_err(VerifyFailure::Deadline)?;
+        let column = |name: &str| {
+            batch
+                .column_by_name(name)
+                .ok_or_else(|| mismatch(format!("pinned artifact row lacks `{name}`")))
+        };
+        let keys = column("canonical_key")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("pinned artifact canonical_key is not UTF-8".into()))?;
+        let bodies = column("body")?
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .ok_or_else(|| mismatch("pinned artifact body is not LargeUtf8".into()))?;
+        let titles = column("title")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("pinned artifact title is not UTF-8".into()))?;
+        let displays = column("id")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("pinned artifact id is not UTF-8".into()))?;
+        let relative_paths = column("relative_path")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("pinned artifact relative_path is not UTF-8".into()))?;
+        let digests = column("source_digest")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("pinned artifact source_digest is not UTF-8".into()))?;
+        let inputs = column("input_digest")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("pinned artifact input_digest is not UTF-8".into()))?;
+        let incarnations = column("incarnation")?
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| mismatch("pinned artifact incarnation is not UInt64".into()))?;
+        let revisions = column("row_revision")?
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| mismatch("pinned artifact row_revision is not UInt64".into()))?;
+        let epochs = column("index_epoch")?
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| mismatch("pinned artifact index_epoch is not UInt64".into()))?;
+        let checkouts = column("checkout_id")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("pinned artifact checkout_id is not UTF-8".into()))?;
+        for row in 0..batch.num_rows() {
+            check().map_err(VerifyFailure::Deadline)?;
+            if keys.is_null(row)
+                || bodies.is_null(row)
+                || titles.is_null(row)
+                || displays.is_null(row)
+                || relative_paths.is_null(row)
+                || digests.is_null(row)
+                || inputs.is_null(row)
+                || incarnations.is_null(row)
+                || revisions.is_null(row)
+                || epochs.is_null(row)
+                || checkouts.is_null(row)
+            {
+                return Err(mismatch("pinned artifact has a null required field".into()));
+            }
+            let key = keys.value(row);
+            let body = bodies.value(row);
+            let section_spans = if section_parents.contains(key) {
+                crate::artifact::sections::list_section_spans(body)
+            } else {
+                Vec::new()
+            };
+            let preamble_end = section_spans.first().and_then(|first| {
+                body.get(..first.raw_range.start)
+                    .filter(|prefix| !prefix.trim().is_empty())
+                    .map(|_| first.raw_range.start)
+            });
+            check().map_err(VerifyFailure::Deadline)?;
+            let artifact = PinnedArtifact {
+                body,
+                title: titles.value(row),
+                display_id: displays.value(row),
+                relative_path: relative_paths.value(row),
+                source_digest: digests.value(row),
+                input_digest: inputs.value(row),
+                incarnation: incarnations.value(row),
+                row_revision: revisions.value(row),
+                index_epoch: epochs.value(row),
+                checkout_id: checkouts.value(row),
+                section_spans,
+                preamble_end,
+            };
+            if artifacts.insert(key, artifact).is_some() {
+                return Err(mismatch(format!("duplicate pinned artifact `{key}`")));
+            }
+        }
+    }
+
+    let mut entries = BTreeMap::new();
+    for entry in &manifest.source_entries {
+        check().map_err(VerifyFailure::Deadline)?;
+        if entries
+            .insert(entry.canonical_key.as_str(), entry)
+            .is_some()
+        {
+            return Err(mismatch("manifest has duplicate source entries".into()));
+        }
+    }
+    if artifacts.len() != entries.len() {
+        return Err(mismatch(
+            "pinned artifacts differ from manifest source membership".into(),
+        ));
+    }
+    for entry in &manifest.source_entries {
+        check().map_err(VerifyFailure::Deadline)?;
+        let artifact = artifacts.get(entry.canonical_key.as_str()).ok_or_else(|| {
+            mismatch(format!(
+                "pinned artifact `{}` has no source entry",
+                entry.canonical_key
+            ))
+        })?;
+        if entry.incarnation == 0
+            || entry.row_revision == 0
+            || entry.index_epoch != manifest.index_epoch
+            || entry.checkout_id != manifest.checkout_id
+            || entry.relative_path != artifact.relative_path
+            || entry.input_digest.as_deref() != Some(artifact.input_digest)
+            || entry.source_digest != artifact.source_digest
+            || entry.incarnation != artifact.incarnation
+            || entry.row_revision != artifact.row_revision
+            || entry.index_epoch != artifact.index_epoch
+            || entry.checkout_id != artifact.checkout_id
+        {
+            return Err(mismatch(format!(
+                "pinned artifact `{}` identity disagrees with its source entry",
+                entry.canonical_key
+            )));
+        }
+    }
+
+    let mut bindings = BTreeMap::new();
+    for binding in &manifest.section_bindings {
+        check().map_err(VerifyFailure::Deadline)?;
+        let artifact = artifacts.get(binding.parent_key.as_str()).ok_or_else(|| {
+            mismatch(format!(
+                "section `{}` has no pinned parent",
+                binding.section_key
+            ))
+        })?;
+        let entry = entries.get(binding.parent_key.as_str()).ok_or_else(|| {
+            mismatch(format!(
+                "section `{}` has no source entry",
+                binding.section_key
+            ))
+        })?;
+        if !is_sha256(&binding.section_input_digest)
+            || !is_sha256(&binding.parent_input_digest)
+            || !is_sha256(artifact.input_digest)
+            || entry.input_digest.as_deref() != Some(artifact.input_digest)
+            || binding.parent_input_digest != artifact.input_digest
+            || entry.source_digest != artifact.source_digest
+            || entry.incarnation != artifact.incarnation
+            || entry.row_revision != artifact.row_revision
+            || entry.index_epoch != artifact.index_epoch
+            || entry.checkout_id != artifact.checkout_id
+            || binding.section_key != format!("{}#s{}", binding.parent_key, binding.ordinal)
+            || binding.byte_start > binding.byte_end
+            || binding.byte_end > artifact.body.len()
+        {
+            return Err(mismatch(format!(
+                "section `{}` binding disagrees with its pinned parent",
+                binding.section_key
+            )));
+        }
+        if bindings
+            .insert(binding.section_key.as_str(), binding)
+            .is_some()
+        {
+            return Err(mismatch("manifest has duplicate section bindings".into()));
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut ranges: BTreeMap<&str, Vec<(u32, usize, usize)>> = BTreeMap::new();
+    for batch in section_batches {
+        check().map_err(VerifyFailure::Deadline)?;
+        let column = |name: &str| {
+            batch
+                .column_by_name(name)
+                .ok_or_else(|| mismatch(format!("section row lacks `{name}`")))
+        };
+        let keys = column("canonical_key")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("section canonical_key is not UTF-8".into()))?;
+        let parents = column("parent_key")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("section parent_key is not UTF-8".into()))?;
+        let ordinals = column("ordinal")?
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| mismatch("section ordinal is not UInt64".into()))?;
+        let starts = column("byte_start")?
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| mismatch("section byte_start is not UInt64".into()))?;
+        let ends = column("byte_end")?
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| mismatch("section byte_end is not UInt64".into()))?;
+        let content = column("content")?
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .ok_or_else(|| mismatch("section content is not LargeUtf8".into()))?;
+        let digests = column("source_digest")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("section source_digest is not UTF-8".into()))?;
+        let inputs = column("input_digest")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("section input_digest is not UTF-8".into()))?;
+        let headings = column("heading")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("section heading is not UTF-8".into()))?;
+        let levels = column("level")?
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| mismatch("section level is not UInt64".into()))?;
+        let titles = column("title")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("section title is not UTF-8".into()))?;
+        let displays = column("parent_display_id")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("section parent_display_id is not UTF-8".into()))?;
+        let incarnations = column("incarnation")?
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| mismatch("section incarnation is not UInt64".into()))?;
+        let revisions = column("row_revision")?
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| mismatch("section row_revision is not UInt64".into()))?;
+        let epochs = column("index_epoch")?
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| mismatch("section index_epoch is not UInt64".into()))?;
+        let checkouts = column("checkout_id")?
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| mismatch("section checkout_id is not UTF-8".into()))?;
+        for row in 0..batch.num_rows() {
+            check().map_err(VerifyFailure::Deadline)?;
+            if keys.is_null(row)
+                || parents.is_null(row)
+                || ordinals.is_null(row)
+                || starts.is_null(row)
+                || ends.is_null(row)
+                || content.is_null(row)
+                || digests.is_null(row)
+                || inputs.is_null(row)
+                || titles.is_null(row)
+                || incarnations.is_null(row)
+                || revisions.is_null(row)
+                || epochs.is_null(row)
+                || checkouts.is_null(row)
+            {
+                return Err(mismatch("section row has a null required field".into()));
+            }
+            let key = keys.value(row);
+            let binding = bindings
+                .get(key)
+                .ok_or_else(|| mismatch(format!("unexpected section key `{key}`")))?;
+            let parent = parents.value(row);
+            let artifact = artifacts
+                .get(parent)
+                .ok_or_else(|| mismatch(format!("section `{key}` has no pinned parent")))?;
+            let entry = entries
+                .get(parent)
+                .ok_or_else(|| mismatch(format!("section `{key}` has no source entry")))?;
+            let ordinal = u32::try_from(ordinals.value(row))
+                .map_err(|_| mismatch(format!("section `{key}` ordinal overflows")))?;
+            let start = usize::try_from(starts.value(row))
+                .map_err(|_| mismatch(format!("section `{key}` start overflows")))?;
+            let end = usize::try_from(ends.value(row))
+                .map_err(|_| mismatch(format!("section `{key}` end overflows")))?;
+            let source_slice = artifact
+                .body
+                .get(start..end)
+                .ok_or_else(|| mismatch(format!("section `{key}` range is not a UTF-8 slice")))?;
+            let (expected_heading, expected_level, section_end) = section_metadata_at(
+                &artifact.section_spans,
+                artifact.preamble_end,
+                artifact.body.len(),
+                start,
+            );
+            let metadata_matches = |heading: Option<&str>, level: Option<u64>| {
+                headings.is_null(row) == heading.is_none()
+                    && (headings.is_null(row) || Some(headings.value(row)) == heading)
+                    && levels.is_null(row) == level.is_none()
+                    && (levels.is_null(row) || Some(levels.value(row)) == level)
+            };
+            let current_owner_matches =
+                end <= section_end && metadata_matches(expected_heading, expected_level);
+            let previous_owner_matches = start == end
+                && section_metadata_before_boundary(
+                    &artifact.section_spans,
+                    artifact.preamble_end,
+                    start,
+                )
+                .is_some_and(|(heading, level, owner_end)| {
+                    end <= owner_end && metadata_matches(heading, level)
+                });
+
+            if !seen.insert(key)
+                || binding.parent_key != parent
+                || binding.ordinal != ordinal
+                || binding.section_key != format!("{parent}#s{ordinal}")
+                || binding.byte_start != start
+                || binding.byte_end != end
+                || !(current_owner_matches || previous_owner_matches)
+                || source_slice != content.value(row)
+                || digests.value(row) != artifact.source_digest
+                || digests.value(row) != entry.source_digest
+                || inputs.value(row) != binding.section_input_digest
+                || !is_sha256(inputs.value(row))
+                || titles.value(row) != artifact.title
+                || displays.is_null(row)
+                || displays.value(row) != artifact.display_id
+                || artifact.incarnation != incarnations.value(row)
+                || artifact.row_revision != revisions.value(row)
+                || artifact.index_epoch != epochs.value(row)
+                || artifact.checkout_id != checkouts.value(row)
+            {
+                return Err(mismatch(format!(
+                    "section `{key}` disagrees with its pinned source"
+                )));
+            }
+            ranges
+                .entry(parent)
+                .or_default()
+                .push((ordinal, start, end));
+        }
+    }
+
+    check().map_err(VerifyFailure::Deadline)?;
+    if seen.len() != manifest.section_bindings.len() {
+        return Err(mismatch("pinned section rows are incomplete".into()));
+    }
+    // Empty historical section tables remain valid for tokenizer-free layouts.
+    // Once any section is present, every parent, including an empty body, must
+    // have at least one pinned row.
+    if !manifest.section_bindings.is_empty() {
+        for (parent, artifact) in &artifacts {
+            check().map_err(VerifyFailure::Deadline)?;
+            let mut parent_ranges = ranges.remove(*parent).unwrap_or_default();
+            if parent_ranges.is_empty() {
+                return Err(mismatch(format!(
+                    "section rows are missing for pinned artifact `{parent}`"
+                )));
+            }
+            if artifact.body.is_empty() && parent_ranges.len() != 1 {
+                return Err(mismatch(format!(
+                    "empty pinned artifact `{parent}` must have exactly one section window"
+                )));
+            }
+            parent_ranges.sort_unstable_by_key(|(ordinal, _, _)| *ordinal);
+            check().map_err(VerifyFailure::Deadline)?;
+            let mut cursor = 0usize;
+            for (expected_ordinal, (ordinal, start, end)) in parent_ranges.into_iter().enumerate() {
+                check().map_err(VerifyFailure::Deadline)?;
+                if usize::try_from(ordinal).ok() != Some(expected_ordinal) || start != cursor {
+                    return Err(mismatch(format!(
+                        "section ranges for `{parent}` do not tile in ordinal order"
+                    )));
+                }
+                cursor = end;
+            }
+            if cursor != artifact.body.len() {
+                return Err(mismatch(format!(
+                    "section rows do not cover pinned artifact body `{parent}`"
+                )));
+            }
+        }
+    }
+    check().map_err(VerifyFailure::Deadline)?;
+    Ok(())
 }
 
 async fn verify_staged_impl(
     request: &VerificationRequest<'_>,
     compare_source_diagnostics: bool,
     tables: Option<&super::lance_tables::ConfinedReadTables>,
-) -> Result<VerificationReport, VerifyFailure> {
+    check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+) -> Result<VerifiedPinnedGeneration, VerifyFailure> {
     let VerificationRequest {
         index_root,
         marker,
@@ -3951,11 +4870,10 @@ async fn verify_staged_impl(
     // a literal, so a schema change surfaces here instead of as an obscure
     // merge failure later.
     let wanted = super::lance_tables::artifacts_v1_schema();
-    let reader_schema = reader.schema().await.map_err(|e| {
-        VerifyFailure::Invariant(VerificationError::Query {
-            detail: format!("cannot read the reader schema: {e}"),
-        })
-    })?;
+    let reader_schema = reader
+        .schema()
+        .await
+        .map_err(|error| verify_query_error(error, "cannot read the reader schema"))?;
     let found_fields: Vec<(String, String)> = reader_schema
         .fields()
         .iter()
@@ -3976,11 +4894,10 @@ async fn verify_staged_impl(
         ));
     }
 
-    let reader_version = reader.version().await.map_err(|e| {
-        VerifyFailure::Invariant(VerificationError::Query {
-            detail: format!("cannot read the reader version: {e}"),
-        })
-    })?;
+    let reader_version = reader
+        .version()
+        .await
+        .map_err(|error| verify_query_error(error, "cannot read the reader version"))?;
     if reader_version != expected_version {
         return Err(VerifyFailure::Invariant(
             VerificationError::VersionMismatch {
@@ -3993,13 +4910,14 @@ async fn verify_staged_impl(
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut digests_compared = 0usize;
 
-    let batches = reader.query_batches().await.map_err(|e| {
-        VerifyFailure::Invariant(VerificationError::Query {
-            detail: format!("reading the pinned reader failed: {e}"),
-        })
-    })?;
+    check().map_err(VerifyFailure::Deadline)?;
+    let batches = reader
+        .query_batches()
+        .await
+        .map_err(|error| verify_query_error(error, "reading the pinned reader failed"))?;
 
     for batch in &batches {
+        check().map_err(VerifyFailure::Deadline)?;
         let keys = batch
             .column_by_name("canonical_key")
             .ok_or_else(|| {
@@ -4030,6 +4948,7 @@ async fn verify_staged_impl(
             })?;
 
         for row in 0..batch.num_rows() {
+            check().map_err(VerifyFailure::Deadline)?;
             if keys.is_null(row) || digests.is_null(row) {
                 return Err(VerifyFailure::Invariant(
                     VerificationError::SchemaMismatch {
@@ -4073,6 +4992,7 @@ async fn verify_staged_impl(
     // passes here, which is why the report carries both counts: a caller can
     // see that nothing was verified rather than inferring success.
     for key in expected.keys() {
+        check().map_err(VerifyFailure::Deadline)?;
         if !seen.contains(key.as_str()) {
             return Err(VerifyFailure::Invariant(VerificationError::RowMissing {
                 canonical_key: key.clone(),
@@ -4080,29 +5000,37 @@ async fn verify_staged_impl(
         }
     }
     if let Some(captured) = expected_capture {
-        let batch = artifacts_batch(
+        check().map_err(VerifyFailure::Deadline)?;
+        let batch = artifacts_batch_with_check(
             &captured.artifacts,
             captured.index_epoch,
             &captured.checkout_id,
             &BTreeMap::new(),
+            check,
         )
-        .map_err(|error| {
-            VerifyFailure::Invariant(VerificationError::Query {
+        .map_err(|error| match error {
+            error @ ConstellationError::IndexBusy { .. }
+            | error @ ConstellationError::SourceDeadline { .. } => VerifyFailure::Deadline(error),
+            error => VerifyFailure::Invariant(VerificationError::Query {
                 detail: format!("cannot build expected artifact payload: {error}"),
-            })
+            }),
         })?;
-        verify_payload_batches(
+        check().map_err(VerifyFailure::Deadline)?;
+        verify_payload_batches_with_check(
             "artifacts",
             &batch,
             &reader_schema,
             &batches,
             false,
             compare_source_diagnostics,
+            &check,
         )
-        .map_err(|error| {
-            VerifyFailure::Invariant(VerificationError::Query {
+        .map_err(|error| match error {
+            error @ ConstellationError::IndexBusy { .. }
+            | error @ ConstellationError::SourceDeadline { .. } => VerifyFailure::Deadline(error),
+            error => VerifyFailure::Invariant(VerificationError::Query {
                 detail: error.to_string(),
-            })
+            }),
         })?;
     }
 
@@ -4126,11 +5054,10 @@ async fn verify_staged_impl(
         }
     };
 
-    let relations_version = relations_reader.version().await.map_err(|e| {
-        VerifyFailure::Invariant(VerificationError::Query {
-            detail: format!("cannot read the relations reader version: {e}"),
-        })
-    })?;
+    let relations_version = relations_reader
+        .version()
+        .await
+        .map_err(|error| verify_query_error(error, "cannot read the relations reader version"))?;
     if relations_version != expected_relations_version {
         return Err(VerifyFailure::Invariant(
             VerificationError::RelationsVersionMismatch {
@@ -4140,12 +5067,16 @@ async fn verify_staged_impl(
         ));
     }
 
-    let relation_batches = relations_reader.query_batches().await.map_err(|e| {
-        VerifyFailure::Invariant(VerificationError::Query {
-            detail: format!("reading the pinned relations reader failed: {e}"),
-        })
-    })?;
-    let verified_edges: usize = relation_batches.iter().map(|b| b.num_rows()).sum();
+    check().map_err(VerifyFailure::Deadline)?;
+    let relation_batches = relations_reader
+        .query_batches()
+        .await
+        .map_err(|error| verify_query_error(error, "reading the pinned relations reader failed"))?;
+    let mut verified_edges = 0usize;
+    for batch in &relation_batches {
+        check().map_err(VerifyFailure::Deadline)?;
+        verified_edges += batch.num_rows();
+    }
     if verified_edges != expected_edges {
         return Err(VerifyFailure::Invariant(
             VerificationError::EdgeCountDisagreement {
@@ -4155,13 +5086,18 @@ async fn verify_staged_impl(
         ));
     }
     if let Some(captured) = expected_capture {
-        super::facade::verify_captured_edge_batches(&relation_batches, captured).map_err(
-            |error| {
-                VerifyFailure::Invariant(VerificationError::Query {
-                    detail: format!("pinned relation membership differs from capture: {error}"),
-                })
-            },
-        )?;
+        super::facade::verify_artifact_edge_batches_with_check(
+            &relation_batches,
+            &captured.artifacts,
+            check,
+        )
+        .map_err(|error| match error {
+            error @ ConstellationError::IndexBusy { .. }
+            | error @ ConstellationError::SourceDeadline { .. } => VerifyFailure::Deadline(error),
+            error => VerifyFailure::Invariant(VerificationError::Query {
+                detail: format!("pinned relation membership differs from capture: {error}"),
+            }),
+        })?;
     }
 
     // The sections half — **always** run. It used to be skipped when the
@@ -4188,11 +5124,10 @@ async fn verify_staged_impl(
         }
     };
 
-    let sections_version = sections_reader.version().await.map_err(|e| {
-        VerifyFailure::Invariant(VerificationError::Query {
-            detail: format!("cannot read the sections reader version: {e}"),
-        })
-    })?;
+    let sections_version = sections_reader
+        .version()
+        .await
+        .map_err(|error| verify_query_error(error, "cannot read the sections reader version"))?;
     if sections_version != expectation.version {
         return Err(VerifyFailure::Invariant(
             VerificationError::SectionsVersionMismatch {
@@ -4203,15 +5138,15 @@ async fn verify_staged_impl(
     }
     let expected_section_count = expectation.digests.len();
     let mut verified_section_count = 0usize;
-
+    check().map_err(VerifyFailure::Deadline)?;
+    let section_batches = sections_reader
+        .query_batches()
+        .await
+        .map_err(|error| verify_query_error(error, "reading the pinned sections reader failed"))?;
     {
         let mut seen_sections: BTreeSet<&str> = BTreeSet::new();
-        let section_batches = sections_reader.query_batches().await.map_err(|e| {
-            VerifyFailure::Invariant(VerificationError::Query {
-                detail: format!("reading the pinned sections reader failed: {e}"),
-            })
-        })?;
         for batch in &section_batches {
+            check().map_err(VerifyFailure::Deadline)?;
             let keys = batch
                 .column_by_name("canonical_key")
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>())
@@ -4231,6 +5166,7 @@ async fn verify_staged_impl(
                     })
                 })?;
             for row in 0..batch.num_rows() {
+                check().map_err(VerifyFailure::Deadline)?;
                 if keys.is_null(row) || digests.is_null(row) {
                     return Err(VerifyFailure::Invariant(
                         VerificationError::SchemaMismatch {
@@ -4269,6 +5205,7 @@ async fn verify_staged_impl(
             ));
         }
         for key in expectation.digests.keys() {
+            check().map_err(VerifyFailure::Deadline)?;
             if !seen_sections.contains(key.as_str()) {
                 return Err(VerifyFailure::Invariant(VerificationError::RowMissing {
                     canonical_key: key.clone(),
@@ -4276,43 +5213,64 @@ async fn verify_staged_impl(
             }
         }
         if let Some(captured) = expected_capture {
-            let batch = sections_batch(captured, &BTreeMap::new()).map_err(|error| {
-                VerifyFailure::Invariant(VerificationError::Query {
-                    detail: format!("cannot build expected section payload: {error}"),
-                })
-            })?;
-            let schema = sections_reader.schema().await.map_err(|error| {
-                VerifyFailure::Invariant(VerificationError::Query {
-                    detail: format!("cannot read section schema: {error}"),
-                })
-            })?;
-            verify_payload_batches(
+            check().map_err(VerifyFailure::Deadline)?;
+            let batch =
+                sections_batch_with_check(captured, &BTreeMap::new(), check).map_err(|error| {
+                    match error {
+                        error @ ConstellationError::IndexBusy { .. }
+                        | error @ ConstellationError::SourceDeadline { .. } => {
+                            VerifyFailure::Deadline(error)
+                        }
+                        error => VerifyFailure::Invariant(VerificationError::Query {
+                            detail: format!("cannot build expected section payload: {error}"),
+                        }),
+                    }
+                })?;
+            check().map_err(VerifyFailure::Deadline)?;
+            let schema = sections_reader
+                .schema()
+                .await
+                .map_err(|error| verify_query_error(error, "cannot read section schema"))?;
+            check().map_err(VerifyFailure::Deadline)?;
+            verify_payload_batches_with_check(
                 "sections",
                 &batch,
                 &schema,
                 &section_batches,
                 false,
                 compare_source_diagnostics,
+                &check,
             )
-            .map_err(|error| {
-                VerifyFailure::Invariant(VerificationError::Query {
+            .map_err(|error| match error {
+                error @ ConstellationError::IndexBusy { .. }
+                | error @ ConstellationError::SourceDeadline { .. } => {
+                    VerifyFailure::Deadline(error)
+                }
+                error => VerifyFailure::Invariant(VerificationError::Query {
                     detail: error.to_string(),
-                })
+                }),
             })?;
         }
     }
 
-    Ok(VerificationReport {
-        reader_version,
-        expected_keys: expected.len(),
-        verified_keys: seen.len(),
-        digests_compared,
-        relations_version,
-        expected_edges,
-        verified_edges,
-        sections_version,
-        expected_sections: expected_section_count,
-        verified_sections: verified_section_count,
+    Ok(VerifiedPinnedGeneration {
+        report: VerificationReport {
+            reader_version,
+            expected_keys: expected.len(),
+            verified_keys: seen.len(),
+            digests_compared,
+            relations_version,
+            expected_edges,
+            verified_edges,
+            sections_version,
+            expected_sections: expected_section_count,
+            verified_sections: verified_section_count,
+        },
+        rows: VerifiedPinnedRows {
+            artifacts: batches,
+            relations: relation_batches,
+            sections: section_batches,
+        },
     })
 }
 
@@ -4327,6 +5285,8 @@ pub enum VerifyFailure {
     Unavailable(String),
     /// A named invariant broke.
     Invariant(VerificationError),
+    /// A caller's bounded read-stage guard expired during verification.
+    Deadline(ConstellationError),
 }
 
 impl std::fmt::Display for VerifyFailure {
@@ -4336,11 +5296,21 @@ impl std::fmt::Display for VerifyFailure {
                 write!(f, "index_generation_unavailable: {detail}")
             }
             Self::Invariant(e) => write!(f, "{e}"),
+            Self::Deadline(error) => write!(f, "{error}"),
         }
     }
 }
 
 impl std::error::Error for VerifyFailure {}
+
+fn verify_query_error(error: ConstellationError, context: &str) -> VerifyFailure {
+    match error {
+        error @ ConstellationError::SourceDeadline { .. } => VerifyFailure::Deadline(error),
+        error => VerifyFailure::Invariant(VerificationError::Query {
+            detail: format!("{context}: {error}"),
+        }),
+    }
+}
 
 /// The column `merge_insert` keys on.
 ///
@@ -4416,12 +5386,13 @@ impl VersionSource {
 ///
 /// The **result** type stays `pub`: a caller legitimately reads what a commit
 /// produced. The handle that performed it is not theirs to hold.
-pub(crate) async fn execute_merge(
+pub(crate) async fn execute_merge_with_check(
     table: &lancedb::Table,
     role: &str,
     batch: Arc<arrow_array::RecordBatch>,
     full_source_batch: bool,
     merge_key: &[&str],
+    check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
 ) -> Result<MergeOutcome, ConstellationError> {
     if batch.num_rows() == 0 {
         return Err(ConstellationError::StorageIo {
@@ -4451,6 +5422,7 @@ pub(crate) async fn execute_merge(
         arrow_array::RecordBatchIterator::new(vec![Ok(batch.as_ref().clone())], batch.schema());
     let reader: Box<dyn arrow_array::RecordBatchReader + Send> = Box::new(iterator);
 
+    check()?;
     let result = builder
         .execute(reader)
         .await
@@ -4514,11 +5486,12 @@ pub(crate) async fn execute_merge(
 /// legitimate outcomes of a complete capture, and conflating them is how a
 /// delete that silently matched nothing gets reported as a successful
 /// reconciliation.
-/// `pub(crate)`, not `pub`, for the same reason as [`execute_merge`]: the
+/// `pub(crate)`, not `pub`, for the same reason as [`execute_merge_with_check`]: the
 /// table it writes to belongs to a sealed owning type.
-pub(crate) async fn execute_delete(
+pub(crate) async fn execute_delete_with_check(
     table: &lancedb::Table,
     op: &CommitOp,
+    check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
 ) -> Result<DeleteOutcome, ConstellationError> {
     // `let ... else` rather than a `todo!()` arm. Handing a merge or a column
     // update to the delete executor is a programming error, not a runtime
@@ -4556,6 +5529,7 @@ pub(crate) async fn execute_delete(
         }
     };
 
+    check()?;
     let result = table
         .delete(&predicate)
         .await
@@ -4841,12 +5815,12 @@ mod tests {
         let paths = legacy_archive_paths(Path::new(""));
         let (source, backup, _) = &paths[0];
         std::fs::create_dir(index.join(source)).unwrap();
-        backup_rooted_legacy_tables(&metadata).unwrap();
+        backup_rooted_legacy_tables_with_check(&metadata, &|| Ok(())).unwrap();
         assert!(!index.join(source).exists());
         assert!(index.join(backup).is_dir());
-        backup_rooted_legacy_tables(&metadata).unwrap();
+        backup_rooted_legacy_tables_with_check(&metadata, &|| Ok(())).unwrap();
         std::fs::create_dir(index.join(source)).unwrap();
-        assert!(backup_rooted_legacy_tables(&metadata).is_err());
+        assert!(backup_rooted_legacy_tables_with_check(&metadata, &|| Ok(())).is_err());
         assert!(index.join(source).is_dir());
         assert!(index.join(backup).is_dir());
     }
@@ -4897,11 +5871,36 @@ mod tests {
             IndexProtocolState::Active(marker) => marker,
             _ => unreachable!(),
         };
+        let pointer = workspace.join("lance").join(storage::CURRENT_FILE_NAME);
+        let current_bytes = std::fs::read(&pointer).unwrap();
+        let marker_before_expired_attempt = marker.clone();
+        let expired_attempt = bootstrap_or_recover_rooted(
+            &owner,
+            &guard,
+            CaptureLimits::default(),
+            std::time::Instant::now(),
+        )
+        .await;
+        assert!(matches!(
+            expired_attempt,
+            Err(ConstellationError::IndexBusy { .. })
+        ));
+        assert_eq!(std::fs::read(&pointer).unwrap(), current_bytes);
+        assert_eq!(
+            owner.marker().unwrap().marker(),
+            Some(&marker_before_expired_attempt)
+        );
         let tables = owner.open_tables(&guard, &marker).await.unwrap();
         let before = tables.head_versions().await.unwrap();
         assert!(
             tables
-                .restore_rooted_role("artifacts", before.artifacts + 1, &owner, &guard)
+                .restore_rooted_role_with_deadline(
+                    "artifacts",
+                    before.artifacts + 1,
+                    &owner,
+                    &guard,
+                    deadline,
+                )
                 .await
                 .is_err()
         );
@@ -4914,6 +5913,70 @@ mod tests {
                 .is_err()
         );
         assert_eq!(std::fs::read(&pointer).unwrap(), b"corrupt");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rooted_recovery_config_admission_uses_the_shared_operation_quota() {
+        use super::super::capture::{
+            CaptureBudget, CaptureLimits, CaptureRequest, capture_canonical_census_at_with_budget,
+        };
+        use super::super::source_root::OpenedSourceRoot;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir_all(workspace.join("notes")).unwrap();
+        std::fs::write(
+            workspace.join("notes/note.md"),
+            "---\nid: NOTE-001\nkind: note\ntitle: Note\n---\n\nBody.\n",
+        )
+        .unwrap();
+        let mut budget = CaptureBudget::default();
+        let root = OpenedSourceRoot::open_registered(&workspace, &mut budget).unwrap();
+        let seeded = capture_canonical_census_at_with_budget(
+            &CaptureRequest::new(&workspace),
+            CaptureLimits::default(),
+            &mut budget,
+            &root,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seeded.coverage().expected, 1);
+        budget.set_operation_candidate_limit_for_test(1);
+
+        let owner =
+            RootedIndexPublisher::acquire_for_bootstrap(&root, &workspace, Duration::from_secs(2))
+                .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
+            .await
+            .unwrap();
+        let mut shared_capture = (budget, std::time::Instant::now());
+        let result = bootstrap_or_recover_rooted_using(
+            &owner,
+            &guard,
+            CaptureLimits::default(),
+            deadline,
+            Some(&mut shared_capture),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(ConstellationError::SourceUnavailable { ref detail })
+                if detail.contains("operation candidate limit")
+        ));
+        assert!(owner.current().unwrap().is_none());
+        assert!(matches!(
+            owner.marker().unwrap(),
+            IndexProtocolState::Uninitialized
+        ));
+        let index_root = workspace.join("lance");
+        for table in super::super::manifest::ProtocolMarker::active_table_names() {
+            assert!(
+                !super::active_dataset_path(&index_root, &table).exists(),
+                "shared-budget admission failure must precede table creation"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4956,12 +6019,13 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        let restored = super::super::lance_tables::restore_rooted_head(
+        let restored = super::super::lance_tables::restore_rooted_head_with_check(
             &table,
             "artifacts",
             original_version,
             &owner,
             &guard,
+            &|| Ok(()),
         )
         .await
         .unwrap();
@@ -5052,7 +6116,13 @@ mod tests {
             publisher.index_identity().unwrap()
         );
         let mut marker = publisher
-            .announce_bootstrap(&guard, "local-x", 1, 1)
+            .announce_bootstrap(
+                &guard,
+                "local-x",
+                1,
+                1,
+                std::time::Instant::now() + Duration::from_secs(30),
+            )
             .unwrap();
         assert!(publisher.mark_active(&guard, &mut marker).is_err());
         assert_eq!(marker.state, BootstrapState::Initializing);
@@ -5084,7 +6154,13 @@ mod tests {
         ));
         assert!(
             publisher
-                .announce_bootstrap(&guard, "local-x", 1, 2)
+                .announce_bootstrap(
+                    &guard,
+                    "local-x",
+                    1,
+                    2,
+                    std::time::Instant::now() + Duration::from_secs(30),
+                )
                 .is_err()
         );
         assert_eq!(
@@ -5096,6 +6172,31 @@ mod tests {
         assert_eq!(observed, descriptor);
         assert_eq!(actual.generation_id, manifest.generation_id);
         assert_eq!(observed.profile_id.as_deref(), Some("profile-1"));
+        let mut expired_manifest = manifest.clone();
+        expired_manifest.generation_id = "gen-expired".into();
+        let expired_publication = publisher.publish_before(
+            &guard,
+            &expired_manifest,
+            Some("profile-2"),
+            std::time::Instant::now(),
+        );
+        assert!(matches!(
+            expired_publication,
+            Err(ConstellationError::IndexBusy { .. })
+        ));
+        assert_eq!(
+            publisher.current().unwrap().unwrap().0,
+            observed,
+            "an expired publication must preserve the previous CURRENT"
+        );
+        assert!(
+            !workspace
+                .join("lance")
+                .join(storage::GENERATIONS_DIR)
+                .join("gen-expired.json")
+                .exists(),
+            "an already-expired publication must not stage a manifest"
+        );
         let mut changed = descriptor;
         changed.config_digest = "not-the-manifest".into();
         publisher.metadata.publish_current(&changed).unwrap();
@@ -5508,6 +6609,110 @@ mod tests {
     #[cfg(unix)]
     fn bootstrap_test_publisher(root: &Path) -> IndexPublisher {
         IndexPublisher::acquire(root, Arc::new(object_store::memory::InMemory::new())).unwrap()
+    }
+
+    #[test]
+    fn checked_payload_comparison_stops_when_its_deadline_expires_mid_batch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "canonical_key",
+            arrow_schema::DataType::Utf8,
+            false,
+        )]));
+        let expected = arrow_array::RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(arrow_array::StringArray::from(vec!["k1", "k2"]))],
+        )
+        .unwrap();
+        let actual = expected.clone();
+        let checks = AtomicUsize::new(0);
+        let check = || {
+            if checks.fetch_add(1, Ordering::SeqCst) == 5 {
+                Err(ConstellationError::SourceDeadline {
+                    stage: "payload-comparison",
+                    elapsed_ms: 1,
+                })
+            } else {
+                Ok(())
+            }
+        };
+
+        assert!(matches!(
+            verify_payload_batches_with_check(
+                "artifacts",
+                &expected,
+                &schema,
+                std::slice::from_ref(&actual),
+                true,
+                true,
+                &check,
+            ),
+            Err(ConstellationError::SourceDeadline {
+                stage: "payload-comparison",
+                elapsed_ms: 1,
+            })
+        ));
+        assert_eq!(checks.load(Ordering::SeqCst), 6);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_bootstrap_pre_relations_stage_keeps_only_the_completed_artifact_head() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().canonicalize().unwrap();
+        for dir in ARTIFACT_DIRS {
+            std::fs::create_dir_all(workspace.join(dir)).unwrap();
+        }
+        std::fs::write(
+            workspace.join("prds/PRD-001-auth.md"),
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Auth\n---\n\nBody.\n",
+        )
+        .unwrap();
+
+        let root = workspace.join("lance");
+        let publisher = bootstrap_test_publisher(&root);
+        let checkout = IndexIdentity::path_bound_checkout_id(&IndexLocation::new(&root));
+        let marker = publisher.announce_bootstrap(&checkout, 1, 1).unwrap();
+        let (tables, _) = super::super::lance_tables::resume_bootstrap_tables(
+            &root,
+            &marker,
+            publisher.tracking_store().clone(),
+            &workspace,
+        )
+        .await
+        .unwrap();
+        let captured = capture_under_workspace_lock(&workspace, CaptureLimits::default(), None)
+            .await
+            .unwrap();
+        let before = tables.head_versions().await.unwrap();
+        let expired = std::sync::atomic::AtomicBool::new(false);
+        let check = || {
+            if expired.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(ConstellationError::IndexBusy {
+                    detail: "bootstrap deadline expired at the pre-relations stage".into(),
+                })
+            } else {
+                Ok(())
+            }
+        };
+        let mut boundary = |stage| {
+            if stage == "before_relations" {
+                expired.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        };
+
+        assert!(matches!(
+            stage_complete_replacement_with_check(&tables, &captured, &check, &mut boundary).await,
+            Err(ConstellationError::IndexBusy { ref detail })
+                if detail == "bootstrap deadline expired at the pre-relations stage"
+        ));
+        let after = tables.head_versions().await.unwrap();
+        assert!(after.artifacts > before.artifacts);
+        assert_eq!(after.relations, before.relations);
+        assert_eq!(after.sections, before.sections);
+        assert!(storage::read_current(&root).unwrap().is_none());
     }
 
     #[cfg(unix)]

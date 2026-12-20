@@ -248,6 +248,14 @@ impl SelectedWorkspaceRead {
     pub fn is_persisted(&self) -> bool {
         self.read.is_persisted()
     }
+
+    /// Whether canonical reads are available while index maintenance remains pending.
+    pub fn is_maintenance_pending(&self) -> bool {
+        self.read
+            .rooted_basis()
+            .is_some_and(|basis| basis.is_maintenance_pending())
+    }
+
     pub fn generation_id(&self) -> Option<&str> {
         self.read.generation_id()
     }
@@ -1568,6 +1576,14 @@ mod tests {
         assert_eq!(
             read.source_set_digest(),
             read.captured().unwrap().source_set_digest
+        );
+        assert!(
+            !read
+                .select_artifact("PRD-001")
+                .unwrap()
+                .unwrap()
+                .is_maintenance_pending(),
+            "a standalone canonical capture has no pending managed-index maintenance"
         );
     }
 

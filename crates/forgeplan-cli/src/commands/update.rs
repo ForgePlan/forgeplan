@@ -25,7 +25,16 @@ pub async fn run(
 
     let (ws, _lock) = common::open_workspace_locked().await?;
     if common::index_migrated(&ws) {
-        return run_file_first(ws, _lock, id, status, title, depth, body).await;
+        return run_file_first(
+            ws,
+            _lock,
+            id,
+            status,
+            title,
+            depth,
+            FileFirstBody::Input(body),
+        )
+        .await;
     }
 
     let resolution = common::resolve_against_workspace(&ws, id).await?;
@@ -91,11 +100,33 @@ pub async fn run(
         })?;
     }
 
-    let body_content = prepare_body_update(body, id).await?;
+    let prepared_body = if let Some(body) = body {
+        let path = forgeplan_core::artifact::documents::resolve_in_workspace(&ws, id)
+            .await?
+            .map(|document| ws.join(document.relative_path))
+            .ok_or_else(|| anyhow::anyhow!("Artifact '{id}' not found\nFix: forgeplan list"))?;
+        let current_document = tokio::fs::read_to_string(path).await?;
+        let prepared = prepare_body_update(Some(body), id, &current_document).await?;
+        let prepared = prepared.expect("body input produces a prepared update");
+        projection::validate_body_assignment(&current_document, &prepared.raw_content)?;
+        Some(prepared)
+    } else {
+        None
+    };
     let Some(store) = common::prepare_store_locked_checked(&ws, &_lock, &[(id, true)]).await?
     else {
-        return run_file_first(ws, _lock, id, status, title, depth, body).await;
+        return run_file_first(
+            ws,
+            _lock,
+            id,
+            status,
+            title,
+            depth,
+            FileFirstBody::Prepared(prepared_body),
+        )
+        .await;
     };
+    let body_content = prepared_body.as_ref().map(PreparedBodyUpdate::content);
     // Keep the original row for old projection cleanup and audit history.
     let original = store
         .get_record(&_lock, id)
@@ -117,7 +148,7 @@ pub async fn run(
     }
 
     // Update body
-    if let Some(body_content) = body_content.as_deref() {
+    if let Some(body_content) = body_content {
         // Safety check: warn if new body is significantly shorter than existing.
         // Re-read after the metadata mutation above may have synced file→DB.
         let current = store
@@ -227,9 +258,10 @@ async fn run_file_first(
     status: Option<&str>,
     title: Option<&str>,
     depth: Option<&str>,
-    body: Option<&str>,
+    body: FileFirstBody<'_>,
 ) -> anyhow::Result<()> {
     let mut status = status;
+    let body_was_supplied = body.is_some();
     let resolution = common::resolve_against_workspace(&ws, id).await?;
     let (canonical_key, _) = common::require_found_identity(id, &resolution)?;
     let artifact_path =
@@ -251,7 +283,7 @@ async fn run_file_first(
     let current_key =
         forgeplan_core::artifact::canonical_key::canonical_key_from_document(id, &content);
 
-    if status.is_none() && title.is_none() && depth.is_none() && body.is_none() {
+    if status.is_none() && title.is_none() && depth.is_none() && !body_was_supplied {
         anyhow::bail!(
             "Nothing to update. Use --status, --title, --depth, or --body.\nFix: forgeplan get {}",
             canonical_key
@@ -297,7 +329,14 @@ async fn run_file_first(
         })?;
     }
 
-    let body_content = prepare_body_update(body, &current_key).await?;
+    let prepared = match body {
+        FileFirstBody::Input(body) => prepare_body_update(body, &current_key, &content).await?,
+        FileFirstBody::Prepared(prepared) => prepared,
+    };
+    if let Some(prepared) = &prepared {
+        projection::validate_body_assignment(&content, &prepared.raw_content)?;
+    }
+    let body_content = prepared.as_ref().map(PreparedBodyUpdate::content);
 
     // Metadata first (renames the file on --title), then body against the
     // possibly-renamed path — mirrors the store path's ordering.
@@ -311,7 +350,7 @@ async fn run_file_first(
             )?;
     }
 
-    if let Some(body_content) = body_content.as_deref() {
+    if let Some(body_content) = body_content {
         // Same short-body warning as the store path, measured on the file's
         // own body portion.
         let old_len = old_body.len();
@@ -359,7 +398,7 @@ async fn run_file_first(
         )
         .await;
     }
-    if body.is_some() {
+    if body_was_supplied {
         common::log_change_field(
             &ws,
             &lock,
@@ -379,7 +418,7 @@ async fn run_file_first(
     if let Some(t) = title {
         println!("  Title:   {}", sanitize_for_hint(t));
     }
-    if body.is_some() {
+    if body_was_supplied {
         println!("  Body:    updated");
     }
 
@@ -425,10 +464,38 @@ fn validate_status_update(current: &str, target: &str) -> anyhow::Result<&'stati
     Ok(target)
 }
 
+enum FileFirstBody<'a> {
+    Input(Option<&'a str>),
+    Prepared(Option<PreparedBodyUpdate>),
+}
+
+impl FileFirstBody<'_> {
+    fn is_some(&self) -> bool {
+        match self {
+            Self::Input(body) => body.is_some(),
+            Self::Prepared(body) => body.is_some(),
+        }
+    }
+}
+
+struct PreparedBodyUpdate {
+    raw_content: String,
+    forwarded_content: Option<String>,
+}
+
+impl PreparedBodyUpdate {
+    fn content(&self) -> &str {
+        self.forwarded_content
+            .as_deref()
+            .unwrap_or(&self.raw_content)
+    }
+}
+
 async fn prepare_body_update(
     body: Option<&str>,
     current_key: &str,
-) -> anyhow::Result<Option<String>> {
+    current_document: &str,
+) -> anyhow::Result<Option<PreparedBodyUpdate>> {
     let Some(body) = body else {
         return Ok(None);
     };
@@ -440,13 +507,50 @@ async fn prepare_body_update(
         body.to_string()
     };
     forgeplan_core::artifact::frontmatter::refuse_canonical_key_change(current_key, &raw_content)?;
-    let content = if raw_content.starts_with("---") {
-        match forgeplan_core::artifact::frontmatter::parse_frontmatter(&raw_content) {
-            Ok((_frontmatter, body)) => body.to_string(),
-            Err(_) => raw_content,
-        }
-    } else {
-        raw_content
-    };
-    Ok(Some(content))
+    let forwarded_content =
+        if projection::is_matching_full_document_copy(current_document, &raw_content) {
+            None
+        } else if raw_content.starts_with("---") {
+            match forgeplan_core::artifact::frontmatter::parse_frontmatter(&raw_content) {
+                Ok((frontmatter, body)) => {
+                    let mut forwarded = forgeplan_core::artifact::frontmatter::Frontmatter::new();
+                    for key in ["context", "assigned_number", "predicted_number"] {
+                        if let Some(value) = frontmatter.get(key) {
+                            forwarded.insert(key.to_string(), value.clone());
+                        }
+                    }
+                    if forwarded.is_empty() {
+                        Some(body)
+                    } else {
+                        let leading_whitespace = &body[..body.len() - body.trim_start().len()];
+                        let remaining = body.trim_start();
+                        match forgeplan_core::artifact::frontmatter::parse_frontmatter(remaining) {
+                            Ok((mut inner, inner_body)) => {
+                                for (key, value) in forwarded {
+                                    inner.insert(key, value);
+                                }
+                                let merged =
+                                    forgeplan_core::artifact::frontmatter::render_frontmatter(
+                                        &inner,
+                                        &inner_body,
+                                    )?;
+                                Some(format!("{leading_whitespace}{merged}"))
+                            }
+                            Err(_) => {
+                                Some(forgeplan_core::artifact::frontmatter::render_frontmatter(
+                                    &forwarded, &body,
+                                )?)
+                            }
+                        }
+                    }
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+    Ok(Some(PreparedBodyUpdate {
+        raw_content,
+        forwarded_content,
+    }))
 }

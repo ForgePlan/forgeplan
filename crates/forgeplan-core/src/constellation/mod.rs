@@ -321,6 +321,14 @@ impl fmt::Display for SourceDiagnostic {
 pub enum ConstellationError {
     /// Capture exhausted its attempts or budget while the source was moving.
     SourceBusy { attempts: u32, elapsed_ms: u64 },
+    /// A bounded capture or derived stage ran out of its operation deadline.
+    ///
+    /// The stable machine code remains `source_busy` for existing CLI/MCP
+    /// consumers; `stage` distinguishes elapsed work from observed movement.
+    SourceDeadline {
+        stage: &'static str,
+        elapsed_ms: u64,
+    },
     /// The physical owner is held by another live process.
     ///
     /// Never resolved by stealing: the OS lock is the only authority, and a
@@ -412,7 +420,7 @@ impl ConstellationError {
     /// The SPEC-008 machine code for this error.
     pub fn code(&self) -> DiagnosticCode {
         match self {
-            Self::SourceBusy { .. } => DiagnosticCode::SourceBusy,
+            Self::SourceBusy { .. } | Self::SourceDeadline { .. } => DiagnosticCode::SourceBusy,
             Self::IndexBusy { .. } => DiagnosticCode::IndexBusy,
             Self::Resolve(error) | Self::ResolveRead { error, .. } => match error {
                 crate::artifact::canonical_key::ResolveError::Ambiguous { .. } => {
@@ -461,6 +469,10 @@ impl fmt::Display for ConstellationError {
             } => write!(
                 f,
                 "source_busy: source still moving after {attempts} capture attempts in {elapsed_ms}ms"
+            ),
+            Self::SourceDeadline { stage, elapsed_ms } => write!(
+                f,
+                "source_busy: deadline expired during {stage} after {elapsed_ms}ms"
             ),
             Self::IndexBusy { detail } => write!(f, "index_busy: {detail}"),
             Self::Resolve(error) | Self::ResolveRead { error, .. } => {
