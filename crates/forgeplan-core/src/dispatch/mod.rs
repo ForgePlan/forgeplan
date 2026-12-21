@@ -175,6 +175,44 @@ impl std::fmt::Display for SerialEntry {
     }
 }
 
+/// Borrowed structural prerequisites whose targets are not resolved.
+pub struct UnresolvedPrerequisites<'a> {
+    parents_by_source: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+impl<'a> UnresolvedPrerequisites<'a> {
+    pub fn new(relations: &'a [(String, String, String)], resolved_ids: &HashSet<&str>) -> Self {
+        let mut parents_by_source: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (source, target, relation) in relations {
+            if crate::graph::topological::is_structural_relation(relation)
+                && !resolved_ids.contains(target.as_str())
+            {
+                parents_by_source
+                    .entry(source.as_str())
+                    .or_default()
+                    .insert(target.as_str());
+            }
+        }
+        Self { parents_by_source }
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.parents_by_source.contains_key(id)
+    }
+
+    pub fn serial_entry(&self, id: &str) -> Option<SerialEntry> {
+        let parents = self.parents_by_source.get(id)?;
+        let mut reason = String::from("blocked by dependencies: ");
+        for (index, parent) in parents.iter().enumerate() {
+            if index != 0 {
+                reason.push_str(", ");
+            }
+            reason.push_str(parent);
+        }
+        Some(SerialEntry::new(id, reason))
+    }
+}
+
 /// CR-H4 — extracted helper. Given a relation list (typically from
 /// `LanceStore::get_all_relations`) and the set of artifacts that the
 /// dispatcher marked blocked, return a `SerialEntry` for each blocked id
@@ -744,6 +782,90 @@ mod tests {
         claimed.insert("PRD-010".to_string());
         let plan = compute_dispatch_plan(&candidates, 2, &[], &claimed, DEFAULT_OVERLAP_THRESHOLD);
         assert_eq!(plan.total_assigned(), 0);
+    }
+
+    fn prerequisite_relations(edges: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+        edges
+            .iter()
+            .map(|(source, target, relation)| {
+                (source.to_string(), target.to_string(), relation.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unresolved_prerequisites_sort_deduplicate_and_filter_resolved_targets() {
+        let relations = prerequisite_relations(&[
+            ("RFC-A", "PRD-003", "based_on"),
+            ("RFC-A", "PRD-001", "refines"),
+            ("RFC-A", "PRD-003", "based_on"),
+            ("RFC-A", "PRD-002", "supersedes"),
+            ("RFC-A", "PRD-DONE", "contradicts"),
+            ("RFC-A", "PRD-INFO", "informs"),
+        ]);
+        let resolved = ["PRD-DONE"].into_iter().collect();
+        let index = UnresolvedPrerequisites::new(&relations, &resolved);
+        assert!(index.contains("RFC-A"));
+        assert_eq!(
+            index.serial_entry("RFC-A").unwrap().reason,
+            "blocked by dependencies: PRD-001, PRD-002, PRD-003"
+        );
+        assert!(!index.contains("RFC-CONTROL"));
+        assert_eq!(index.serial_entry("RFC-CONTROL"), None);
+    }
+
+    #[test]
+    fn unresolved_prerequisites_block_cycles_and_self_loops() {
+        let relations = prerequisite_relations(&[
+            ("RFC-A", "RFC-B", "based_on"),
+            ("RFC-B", "RFC-A", "based_on"),
+            ("RFC-SELF", "RFC-SELF", "refines"),
+        ]);
+        let index = UnresolvedPrerequisites::new(&relations, &HashSet::new());
+        for (id, parent) in [
+            ("RFC-A", "RFC-B"),
+            ("RFC-B", "RFC-A"),
+            ("RFC-SELF", "RFC-SELF"),
+        ] {
+            assert!(index.contains(id));
+            assert_eq!(
+                index.serial_entry(id).unwrap().reason,
+                format!("blocked by dependencies: {parent}")
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_prerequisites_include_every_structural_relation() {
+        for relation in ["based_on", "refines", "supersedes", "contradicts"] {
+            let relations = prerequisite_relations(&[("RFC-A", "PRD-1", relation)]);
+            let index = UnresolvedPrerequisites::new(&relations, &HashSet::new());
+            assert!(index.contains("RFC-A"));
+            assert_eq!(
+                index.serial_entry("RFC-A").unwrap().reason,
+                "blocked by dependencies: PRD-1"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_prerequisites_preserve_caller_order() {
+        let relations = prerequisite_relations(&[
+            ("RFC-A", "PRD-Z", "based_on"),
+            ("RFC-B", "PRD-Y", "based_on"),
+        ]);
+        let index = UnresolvedPrerequisites::new(&relations, &HashSet::new());
+        let entries: Vec<_> = ["RFC-B", "ABSENT", "RFC-A"]
+            .into_iter()
+            .filter_map(|id| index.serial_entry(id))
+            .collect();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["RFC-B", "RFC-A"]
+        );
     }
 
     #[test]
