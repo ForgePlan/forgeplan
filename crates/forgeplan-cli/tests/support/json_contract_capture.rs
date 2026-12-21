@@ -108,10 +108,10 @@ fn create_capture_directory(path: &std::path::Path) {
     if path.is_dir() {
         return;
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            create_capture_directory(parent);
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_capture_directory(parent);
     }
 
     #[cfg(unix)]
