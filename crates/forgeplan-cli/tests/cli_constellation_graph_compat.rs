@@ -738,6 +738,35 @@ fn dispatch_blocks_cycles_and_only_names_unresolved_parents_on_both_layouts() {
 }
 
 #[test]
+fn dispatch_defers_shared_files_across_two_agents() {
+    let roots = paired(seed_dispatch);
+    for root in &roots {
+        success(
+            root.path(),
+            &["claim", "RFC-004", "--agent", "overlap-regression"],
+        );
+        let result = document(
+            root.path(),
+            &[
+                "dispatch", "--agents", "2", "--kind", "rfc", "--epic", "EPIC-001", "--json",
+            ],
+        );
+        assert_eq!(result["buckets"][0], json!(["RFC-001", "RFC-009"]));
+        assert_eq!(result["buckets"][1], json!(["RFC-008"]));
+        assert!(
+            result["serial_queue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry["id"] == "RFC-002"
+                        && entry["reason"] == "file overlap >=0.30 with bucket 0"
+                })
+        );
+    }
+}
+
+#[test]
 fn dispatch_preserves_filters_claims_blockers_and_source_metadata() {
     let roots = paired(seed_dispatch);
     for root in &roots {
