@@ -11,7 +11,16 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
 
 ## [Unreleased]
 
+## [0.39.3] - 2026-12-21
+
+Чтение актуальных артефактов больше не зависит от готовности семантического индекса, а обновление текста через MCP не меняет статус артефакта.
+
 ### Fixed
+
+- `forgeplan_update` сохраняет статус при замене текста, даже если текст
+  начинается с YAML со своим `status`. Отдельная команда продвижения гипотезы
+  по-прежнему сохраняет статус, рассчитанный по правилам перехода.
+  ([#510](https://github.com/ForgePlan/forgeplan/issues/510))
 
 - Updating an artifact body now honors an explicit `context` and preserves
   the existing one when omitted. Ordinary body updates cannot assign or
@@ -21,11 +30,11 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
   semantic section work is pending. A deadline no longer implies that
   files changed. Explicit `index` can finish building sections beyond the
   source stability window, within `--deadline-secs`.
-  ([#615](https://github.com/ForgePlan/forgeplan/issues/615))
+  (PROB-112, [#615](https://github.com/ForgePlan/forgeplan/issues/615))
 - MCP write preparation identifies a verified legacy Markdown mismatch
   by artifact and field without returning document contents. The write
   still stops before overwriting divergent data.
-  ([#614](https://github.com/ForgePlan/forgeplan/issues/614))
+  (PROB-113, [#614](https://github.com/ForgePlan/forgeplan/issues/614))
 - `forgeplan health --ci` applies the configured limits with text, compact
   and both JSON formats. JSON stdout remains available to CI consumers even
   when the limits fail. ([#545](https://github.com/ForgePlan/forgeplan/issues/545))
@@ -34,6 +43,12 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
   edits. ([#550](https://github.com/ForgePlan/forgeplan/issues/550))
 - `forgeplan renew` requires a stored `stale` status. Use `forgeplan activate`
   to activate a draft. ([#547](https://github.com/ForgePlan/forgeplan/issues/547))
+
+### Security
+
+- Dependabot: #3 (`lru`, low) и #142–#144 (`css-what`, medium, только сайт)
+  не исправлены в этом патче. Цель для 0.40.0 — обновить совместимые цепочки
+  зависимостей; условия указаны в [сверке Dependabot](docs/operations/dependabot-triage-2026-12-12.md).
 
 ### Internal
 
