@@ -8,7 +8,7 @@
 //! migration** below, which rebuilds the index from the Markdown and
 //! publishes it behind a readiness marker.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -307,6 +307,109 @@ impl Default for LegacyTableNames {
     }
 }
 
+/// A safe, field-level description of a legacy row that disagrees with its
+/// uniquely matched canonical Markdown document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyMarkdownField {
+    Kind,
+    Status,
+    Title,
+    Depth,
+    Body,
+    Author,
+    ValidUntil,
+    Tags,
+    ParentEpic,
+}
+
+impl LegacyMarkdownField {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Kind => "kind",
+            Self::Status => "status",
+            Self::Title => "title",
+            Self::Depth => "depth",
+            Self::Body => "body",
+            Self::Author => "author",
+            Self::ValidUntil => "valid_until",
+            Self::Tags => "tags",
+            Self::ParentEpic => "parent_epic",
+        }
+    }
+}
+
+/// A migration mismatch whose identity was established from a uniquely
+/// matched source document, rather than from untrusted legacy row text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyMarkdownMismatch {
+    canonical_key: String,
+    field: LegacyMarkdownField,
+}
+
+impl LegacyMarkdownMismatch {
+    pub fn canonical_key(&self) -> &str {
+        &self.canonical_key
+    }
+
+    pub fn field(&self) -> LegacyMarkdownField {
+        self.field
+    }
+}
+
+impl std::fmt::Display for LegacyMarkdownMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "legacy artifact '{}' differs from Markdown in {}",
+            self.canonical_key,
+            self.field.as_str()
+        )
+    }
+}
+
+impl std::error::Error for LegacyMarkdownMismatch {}
+
+fn safe_mismatch_key(document: &IdentityV5Document) -> Option<String> {
+    let key = document.canonical_key.as_str();
+    if key.len() > crate::artifact::types::MAX_SLUG_LEN {
+        return None;
+    }
+    if crate::artifact::types::is_canonical_key(key) {
+        return Some(key.to_owned());
+    }
+    let (prefix, number) = key.split_once('-')?;
+    if prefix.is_empty()
+        || !prefix.bytes().all(|byte| byte.is_ascii_uppercase())
+        || number.len() < 3
+        || !number.bytes().all(|byte| byte.is_ascii_digit())
+        || number.parse::<u32>().is_err()
+    {
+        return None;
+    }
+    let kind = crate::artifact::types::ArtifactKind::from_display_id(key)?;
+    if !kind
+        .prefix()
+        .trim_end_matches('-')
+        .eq_ignore_ascii_case(prefix)
+    {
+        return None;
+    }
+    Some(key.to_owned())
+}
+
+fn legacy_markdown_mismatch(
+    document: &IdentityV5Document,
+    field: LegacyMarkdownField,
+) -> anyhow::Error {
+    match safe_mismatch_key(document) {
+        Some(canonical_key) => LegacyMarkdownMismatch {
+            canonical_key,
+            field,
+        }
+        .into(),
+        None => anyhow::anyhow!("legacy Markdown mismatch"),
+    }
+}
 /// One document the staged migration read from the Markdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityV5Document {
@@ -2942,6 +3045,160 @@ pub(crate) fn required_string(batch: &RecordBatch, column: &str) -> anyhow::Resu
         .ok_or_else(|| anyhow::anyhow!("legacy row has missing or invalid {column}"))
 }
 
+fn validate_identity_v4_row_schema(
+    schema: &arrow_schema::Schema,
+    target: &arrow_schema::Schema,
+) -> anyhow::Result<()> {
+    for actual in schema.fields() {
+        let expected = target
+            .field_with_name(actual.name())
+            .map_err(|_| anyhow::anyhow!("legacy artifact schema has an unsupported column"))?;
+        if actual.data_type() != expected.data_type()
+            || actual.is_nullable() != expected.is_nullable()
+        {
+            anyhow::bail!("legacy artifact schema has an incompatible column");
+        }
+    }
+
+    for expected in target.fields() {
+        let generated =
+            expected.name() == "canonical_key" || expected.name().starts_with("semantic_");
+        if !generated && schema.field_with_name(expected.name()).is_err() {
+            anyhow::bail!("legacy artifact schema is missing a required column");
+        }
+    }
+    Ok(())
+}
+
+/// Validate the stored identity before any field mismatch can be exposed.
+/// Older v4 layouts may omit this column, and a present nullable column may
+/// contain null; a non-null value must exactly match a safe parsed identity.
+fn validate_identity_v4_canonical_key(
+    row: &RecordBatch,
+    document: &IdentityV5Document,
+) -> anyhow::Result<()> {
+    // Older v4 schemas may omit the column; a present nullable column may
+    // contain null. Whole-row validation checks any present column's shape.
+    if row.column_by_name("canonical_key").is_none() {
+        return Ok(());
+    }
+
+    if let Some(existing_key) = crate::db::store::record_string(row, "canonical_key", 0)
+        && safe_mismatch_key(document).as_deref() != Some(existing_key.as_str())
+    {
+        anyhow::bail!("legacy artifact has a conflicting canonical key");
+    }
+    Ok(())
+}
+/// A legacy row whose identity and all comparison values have been validated.
+#[derive(Debug)]
+struct ResolvedLegacyArtifactRow<'a> {
+    row: RecordBatch,
+    document: &'a IdentityV5Document,
+    kind: String,
+    status: String,
+    title: String,
+    depth: String,
+    body: String,
+    author: Option<String>,
+    valid_until: Option<String>,
+    tags: Vec<String>,
+    old_parent: Option<String>,
+    source_parent: Option<String>,
+}
+
+/// Resolve and validate every legacy artifact identity and comparison value
+/// before comparing any row payload with Markdown. Hash maps keep the complete
+/// row and document passes linear.
+fn resolve_legacy_artifact_rows<'a>(
+    rows: Vec<RecordBatch>,
+    documents: &'a [IdentityV5Document],
+    candidates: &[crate::artifact::canonical_key::ArtifactCandidate],
+    target: &arrow_schema::Schema,
+    allow_vectors_for_recompute: bool,
+) -> anyhow::Result<(Vec<ResolvedLegacyArtifactRow<'a>>, HashSet<String>)> {
+    let mut documents_by_display_id = HashMap::with_capacity(documents.len());
+    let mut document_keys = HashSet::with_capacity(documents.len());
+    for document in documents {
+        if let Some(existing) = documents_by_display_id.get_mut(document.display_id.as_str()) {
+            *existing = None;
+        } else {
+            documents_by_display_id.insert(document.display_id.as_str(), Some(document));
+        }
+        if !document_keys.insert(document.canonical_key.as_str()) {
+            anyhow::bail!("legacy Markdown canonical keys are not unique");
+        }
+    }
+
+    let mut row_ids = HashSet::with_capacity(rows.len());
+    let mut row_keys = HashSet::with_capacity(rows.len());
+    let mut resolved = Vec::with_capacity(rows.len());
+    for row in rows {
+        let row_schema = row.schema();
+        validate_identity_v4_row_schema(row_schema.as_ref(), target)?;
+        let id = required_string(&row, "id")?;
+        if !row_ids.insert(id.clone()) {
+            anyhow::bail!("legacy artifact cannot be mapped uniquely to Markdown");
+        }
+        let document = documents_by_display_id
+            .get(id.as_str())
+            .copied()
+            .flatten()
+            .ok_or_else(|| {
+                anyhow::anyhow!("legacy artifact cannot be mapped uniquely to Markdown")
+            })?;
+        validate_identity_v4_canonical_key(&row, document)?;
+        if !row_keys.insert(document.canonical_key.as_str()) {
+            anyhow::bail!("legacy artifact canonical keys are not unique");
+        }
+
+        let kind = required_string(&row, "kind")?;
+        let status = required_string(&row, "status")?;
+        let title = required_string(&row, "title")?;
+        let depth = required_string(&row, "depth")?;
+        let body = crate::db::store::record_large_string(&row, "body", 0)
+            .ok_or_else(|| anyhow::anyhow!("legacy artifact has no valid body"))?;
+        let author = crate::db::store::record_string(&row, "author", 0);
+        let valid_until = crate::db::store::record_string(&row, "valid_until", 0);
+        let parent_epic = crate::db::store::record_string(&row, "parent_epic", 0);
+        let tags = crate::db::convert::extract_tags(&row, 0);
+        let old_parent = parent_epic
+            .as_deref()
+            .map(|parent| resolve_reference(candidates, parent))
+            .transpose()?;
+        let source_parent = document
+            .parent_epic
+            .as_deref()
+            .map(|parent| resolve_reference(candidates, parent))
+            .transpose()?;
+
+        let embedding = row
+            .column_by_name("embedding")
+            .ok_or_else(|| anyhow::anyhow!("legacy artifact has no embedding column"))?;
+        if !embedding.is_null(0) && !allow_vectors_for_recompute {
+            anyhow::bail!(
+                "legacy artifact has an embedding without verifiable input, model profile, and dimension provenance; migration cannot publish until it is reconciled"
+            );
+        }
+
+        resolved.push(ResolvedLegacyArtifactRow {
+            row,
+            document,
+            kind,
+            status,
+            title,
+            depth,
+            body,
+            author,
+            valid_until,
+            tags,
+            old_parent,
+            source_parent,
+        });
+    }
+    Ok((resolved, row_ids))
+}
+
 pub(crate) fn replace_string(
     batch: &RecordBatch,
     column: &str,
@@ -2999,109 +3256,119 @@ async fn prepare_identity_v5_rows(
             "legacy index is missing; non-empty Markdown cannot be reconciled with its evidence and embeddings"
         );
     }
+    let target = super::schema::artifacts_schema();
     let mut artifacts = Vec::new();
-    let mut mapped = std::collections::BTreeSet::new();
-    if present != 0 {
-        for row in table_rows(db, "artifacts").await? {
-            let id = required_string(&row, "id")?;
-            let document = source
-                .documents
-                .iter()
-                .filter(|doc| doc.display_id == id)
-                .collect::<Vec<_>>();
-            if document.len() != 1 || !mapped.insert(id.clone()) {
-                anyhow::bail!("legacy artifact '{id}' cannot be mapped uniquely to Markdown");
+    let (resolved_legacy_rows, mapped) = if present != 0 {
+        resolve_legacy_artifact_rows(
+            table_rows(db, "artifacts").await?,
+            &source.documents,
+            &candidates,
+            target.as_ref(),
+            allow_vectors_for_recompute,
+        )?
+    } else {
+        (Vec::new(), HashSet::new())
+    };
+    for resolved in resolved_legacy_rows {
+        let ResolvedLegacyArtifactRow {
+            row,
+            document,
+            kind,
+            status,
+            title,
+            depth,
+            body: old_body,
+            author,
+            valid_until,
+            tags,
+            old_parent,
+            source_parent,
+        } = resolved;
+
+        for (field, actual, expected) in [
+            (
+                LegacyMarkdownField::Kind,
+                kind.as_str(),
+                document.kind.as_str(),
+            ),
+            (
+                LegacyMarkdownField::Status,
+                status.as_str(),
+                document.status.as_str(),
+            ),
+            (
+                LegacyMarkdownField::Title,
+                title.as_str(),
+                document.title.as_str(),
+            ),
+            (
+                LegacyMarkdownField::Depth,
+                depth.as_str(),
+                document.depth.as_str(),
+            ),
+        ] {
+            if actual != expected {
+                return Err(legacy_markdown_mismatch(document, field));
             }
-            let document = document[0];
-            for (name, expected) in [
-                ("kind", document.kind.as_str()),
-                ("status", document.status.as_str()),
-                ("title", document.title.as_str()),
-                ("depth", document.depth.as_str()),
-            ] {
-                if required_string(&row, name)? != expected {
-                    anyhow::bail!("legacy artifact '{id}' differs from Markdown in {name}");
-                }
-            }
-            let old_body = crate::db::store::record_large_string(&row, "body", 0)
-                .ok_or_else(|| anyhow::anyhow!("legacy artifact '{id}' has no valid body"))?;
-            if old_body != document.body && old_body != document.full_text {
-                anyhow::bail!("legacy artifact '{id}' differs from Markdown in body");
-            }
-            for (name, expected) in [
-                ("author", document.author.as_deref()),
-                ("valid_until", document.valid_until.as_deref()),
-            ] {
-                if crate::db::store::record_string(&row, name, 0).as_deref() != expected {
-                    anyhow::bail!("legacy artifact '{id}' differs from Markdown in {name}");
-                }
-            }
-            if crate::db::convert::extract_tags(&row, 0) != document.tags {
-                anyhow::bail!("legacy artifact '{id}' differs from Markdown in tags");
-            }
-            let embedding = row
-                .column_by_name("embedding")
-                .ok_or_else(|| anyhow::anyhow!("legacy artifact '{id}' has no embedding column"))?;
-            if !embedding.is_null(0) && !allow_vectors_for_recompute {
-                anyhow::bail!(
-                    "legacy artifact '{id}' has an embedding without verifiable input, model profile, and dimension provenance; migration cannot publish until it is reconciled"
-                );
-            }
-            let target = super::schema::artifacts_schema();
-            for field in row.schema().fields() {
-                if target.field_with_name(field.name()).is_err() {
-                    anyhow::bail!(
-                        "legacy artifact '{id}' has unsupported column {}",
-                        field.name()
-                    );
-                }
-            }
-            if let Some(existing_key) = crate::db::store::record_string(&row, "canonical_key", 0)
-                && existing_key != document.canonical_key
-            {
-                anyhow::bail!(
-                    "legacy artifact '{id}' has conflicting canonical key '{existing_key}'"
-                );
-            }
-            let mut columns = Vec::with_capacity(target.fields().len());
-            for field in target.fields() {
-                if field.name() == "canonical_key" {
-                    columns.push(
-                        Arc::new(StringArray::from(vec![document.canonical_key.as_str()]))
-                            as Arc<dyn arrow_array::Array>,
-                    );
-                } else if field.name().starts_with("semantic_") {
-                    columns.push(Arc::new(StringArray::from(vec![None::<&str>]))
-                        as Arc<dyn arrow_array::Array>);
-                } else {
-                    let column = row.column_by_name(field.name()).ok_or_else(|| {
-                        anyhow::anyhow!("legacy artifacts missing {}", field.name())
-                    })?;
-                    if column.data_type() != field.data_type() {
-                        anyhow::bail!("legacy artifacts has incompatible {}", field.name());
-                    }
-                    columns.push(column.clone());
-                }
-            }
-            let old_parent = crate::db::store::record_string(&row, "parent_epic", 0)
-                .as_deref()
-                .map(|parent| resolve_reference(&candidates, parent))
-                .transpose()?;
-            let source_parent = document
-                .parent_epic
-                .as_deref()
-                .map(|parent| resolve_reference(&candidates, parent))
-                .transpose()?;
-            if old_parent != source_parent {
-                anyhow::bail!("legacy artifact '{id}' differs from Markdown in parent_epic");
-            }
-            let mut migrated = RecordBatch::try_new(target, columns)?;
-            migrated = replace_large_string(&migrated, "body", &document.body)?;
-            if let Some(parent) = old_parent {
-                migrated = replace_string(&migrated, "parent_epic", &parent)?;
-            }
-            artifacts.push(migrated);
         }
+        if old_body != document.body && old_body != document.full_text {
+            return Err(legacy_markdown_mismatch(
+                document,
+                LegacyMarkdownField::Body,
+            ));
+        }
+        for (field, actual, expected) in [
+            (
+                LegacyMarkdownField::Author,
+                author.as_deref(),
+                document.author.as_deref(),
+            ),
+            (
+                LegacyMarkdownField::ValidUntil,
+                valid_until.as_deref(),
+                document.valid_until.as_deref(),
+            ),
+        ] {
+            if actual != expected {
+                return Err(legacy_markdown_mismatch(document, field));
+            }
+        }
+        if tags != document.tags {
+            return Err(legacy_markdown_mismatch(
+                document,
+                LegacyMarkdownField::Tags,
+            ));
+        }
+        let mut columns = Vec::with_capacity(target.fields().len());
+        for field in target.fields() {
+            if field.name() == "canonical_key" {
+                columns.push(
+                    Arc::new(StringArray::from(vec![document.canonical_key.as_str()]))
+                        as Arc<dyn arrow_array::Array>,
+                );
+            } else if field.name().starts_with("semantic_") {
+                columns
+                    .push(Arc::new(StringArray::from(vec![None::<&str>]))
+                        as Arc<dyn arrow_array::Array>);
+            } else {
+                let column = row
+                    .column_by_name(field.name())
+                    .ok_or_else(|| anyhow::anyhow!("legacy artifacts missing {}", field.name()))?;
+                columns.push(column.clone());
+            }
+        }
+        if old_parent != source_parent {
+            return Err(legacy_markdown_mismatch(
+                document,
+                LegacyMarkdownField::ParentEpic,
+            ));
+        }
+        let mut migrated = RecordBatch::try_new(Arc::clone(&target), columns)?;
+        migrated = replace_large_string(&migrated, "body", &document.body)?;
+        if let Some(parent) = old_parent {
+            migrated = replace_string(&migrated, "parent_epic", &parent)?;
+        }
+        artifacts.push(migrated);
     }
     for document in &source.documents {
         if !mapped.contains(&document.display_id) {
@@ -6693,6 +6960,221 @@ async fn populated_identity_v4_with_vector_for_test(
     Ok(workspace)
 }
 
+#[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
+pub async fn corrupt_identity_v4_body_type_for_test(workspace: &Path) -> anyhow::Result<()> {
+    let lance_dir = workspace.join("lance");
+    let db = lancedb::connect(
+        lance_dir
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 test path"))?,
+    )
+    .execute()
+    .await?;
+    let rows = table_rows(&db, "artifacts").await?;
+    let mut malformed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let body_index = row.schema().index_of("body")?;
+        let body = crate::db::store::record_large_string(&row, "body", 0)
+            .ok_or_else(|| anyhow::anyhow!("test fixture body is missing"))?;
+        let mut fields = row.schema().fields().to_vec();
+        let old_field = &fields[body_index];
+        fields[body_index] = Arc::new(arrow_schema::Field::new(
+            old_field.name().clone(),
+            arrow_schema::DataType::Utf8,
+            old_field.is_nullable(),
+        ));
+        let schema = Arc::new(arrow_schema::Schema::new(fields));
+        let mut columns = row.columns().to_vec();
+        columns[body_index] = Arc::new(StringArray::from(vec![body]));
+        malformed.push(RecordBatch::try_new(schema, columns)?);
+    }
+    db.drop_table("artifacts", &[]).await?;
+    db.create_table("artifacts", malformed).execute().await?;
+    Ok(())
+}
+#[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
+pub async fn conflict_identity_v4_canonical_key_for_test(workspace: &Path) -> anyhow::Result<()> {
+    let lance_dir = workspace.join("lance");
+    let db = lancedb::connect(
+        lance_dir
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 test path"))?,
+    )
+    .execute()
+    .await?;
+    let rows = table_rows(&db, "artifacts").await?;
+    let mut changed = Vec::with_capacity(rows.len());
+    let mut found_rfc = false;
+    for row in rows {
+        let is_rfc = required_string(&row, "id")? == "RFC-001";
+        found_rfc |= is_rfc;
+        if row.schema().index_of("canonical_key").is_ok() {
+            if is_rfc {
+                changed.push(replace_string(
+                    &row,
+                    "canonical_key",
+                    "rfc-conflicting-key",
+                )?);
+            } else {
+                changed.push(row);
+            }
+        } else {
+            let mut fields = row.schema().fields().to_vec();
+            fields.push(Arc::new(arrow_schema::Field::new(
+                "canonical_key",
+                arrow_schema::DataType::Utf8,
+                true,
+            )));
+            let mut columns = row.columns().to_vec();
+            columns.push(Arc::new(StringArray::from(vec![
+                is_rfc.then_some("rfc-conflicting-key"),
+            ])));
+            changed.push(RecordBatch::try_new(
+                Arc::new(arrow_schema::Schema::new(fields)),
+                columns,
+            )?);
+        }
+    }
+    if !found_rfc {
+        anyhow::bail!("test fixture is missing RFC-001");
+    }
+    db.drop_table("artifacts", &[]).await?;
+    db.create_table("artifacts", changed).execute().await?;
+
+    let verified = table_rows(&db, "artifacts").await?;
+    let matching = verified
+        .iter()
+        .filter(|row| required_string(row, "id").is_ok_and(|id| id == "RFC-001"))
+        .collect::<Vec<_>>();
+    if matching.len() != 1
+        || crate::db::store::record_string(matching[0], "canonical_key", 0).as_deref()
+            != Some("rfc-conflicting-key")
+    {
+        anyhow::bail!("test fixture canonical key conflict was not installed");
+    }
+    Ok(())
+}
+
+#[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
+pub async fn duplicate_identity_v4_rows_for_test(
+    workspace: &Path,
+    conflicting_key_first: bool,
+) -> anyhow::Result<()> {
+    let lance_dir = workspace.join("lance");
+    let db = lancedb::connect(
+        lance_dir
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 test path"))?,
+    )
+    .execute()
+    .await?;
+    let rows = table_rows(&db, "artifacts").await?;
+    let mut changed = Vec::with_capacity(rows.len() + 1);
+    let mut conflict = None;
+    for row in rows {
+        if required_string(&row, "id")? == "RFC-001" {
+            conflict = Some(row);
+        } else {
+            changed.push(row);
+        }
+    }
+    let conflict = conflict.ok_or_else(|| anyhow::anyhow!("test fixture is missing RFC-001"))?;
+    let canonical_key_index = conflict.schema().index_of("canonical_key")?;
+    let mut columns = conflict.columns().to_vec();
+    columns[canonical_key_index] = Arc::new(StringArray::from(vec![None::<&str>]));
+    let missing_key = RecordBatch::try_new(conflict.schema(), columns)?;
+    if conflicting_key_first {
+        changed.extend([conflict, missing_key]);
+    } else {
+        changed.extend([missing_key, conflict]);
+    }
+    db.drop_table("artifacts", &[]).await?;
+    db.create_table("artifacts", changed).execute().await?;
+
+    let verified = table_rows(&db, "artifacts").await?;
+    let matching = verified
+        .iter()
+        .filter(|row| required_string(row, "id").is_ok_and(|id| id == "RFC-001"))
+        .collect::<Vec<_>>();
+    let actual_keys = matching
+        .iter()
+        .map(|row| crate::db::store::record_string(row, "canonical_key", 0))
+        .collect::<Vec<_>>();
+    let expected_keys = if conflicting_key_first {
+        vec![Some("rfc-conflicting-key".to_string()), None]
+    } else {
+        vec![None, Some("rfc-conflicting-key".to_string())]
+    };
+    if actual_keys != expected_keys {
+        anyhow::bail!("test fixture duplicate row ordering was not preserved by Lance");
+    }
+    Ok(())
+}
+
+#[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
+pub async fn remove_identity_v4_r_eff_score_for_test(workspace: &Path) -> anyhow::Result<()> {
+    let lance_dir = workspace.join("lance");
+    let db = lancedb::connect(
+        lance_dir
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 test path"))?,
+    )
+    .execute()
+    .await?;
+    let rows = table_rows(&db, "artifacts").await?;
+    let mut changed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let index = row.schema().index_of("r_eff_score")?;
+        let fields = row
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(field_index, field)| (field_index != index).then_some(field.clone()))
+            .collect::<Vec<_>>();
+        let columns = row
+            .columns()
+            .iter()
+            .enumerate()
+            .filter_map(|(column_index, column)| (column_index != index).then_some(column.clone()))
+            .collect::<Vec<_>>();
+        changed.push(RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(fields)),
+            columns,
+        )?);
+    }
+    db.drop_table("artifacts", &[]).await?;
+    db.create_table("artifacts", changed).execute().await?;
+
+    if table_rows(&db, "artifacts")
+        .await?
+        .iter()
+        .any(|row| row.schema().index_of("r_eff_score").is_ok())
+    {
+        anyhow::bail!("test fixture still contains r_eff_score");
+    }
+    Ok(())
+}
+
+#[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
+pub async fn legacy_table_versions_for_test(
+    lance_dir: &Path,
+) -> anyhow::Result<std::collections::BTreeMap<String, u64>> {
+    let db = lancedb::connect(
+        lance_dir
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 test path"))?,
+    )
+    .execute()
+    .await?;
+    let mut versions = std::collections::BTreeMap::new();
+    for name in db.table_names().execute().await? {
+        let table = db.open_table(&name).execute().await?;
+        versions.insert(name, table.version().await?);
+    }
+    Ok(versions)
+}
+
 /// Construct an isolated historical index fixture for downstream tests.
 ///
 /// The fixture contains real pre-identity-v5 table manifests and one
@@ -7524,6 +8006,270 @@ mod tests {
         assert_eq!(rooted.source_digest, legacy.source_digest);
         assert_eq!(rooted.documents[0].display_id, "NOTE-001");
         assert!(rooted.documents[0].links.is_empty());
+    }
+
+    fn mismatch_document(key: &str) -> IdentityV5Document {
+        IdentityV5Document {
+            canonical_key: key.to_string(),
+            display_id: "PRD-001".to_string(),
+            kind: "prd".to_string(),
+            status: "draft".to_string(),
+            title: "title".to_string(),
+            body: "body".to_string(),
+            full_text: String::new(),
+            depth: "standard".to_string(),
+            author: None,
+            parent_epic: None,
+            valid_until: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            updated_at_is_explicit: false,
+            body_hash: None,
+            tags: Vec::new(),
+            links: Vec::new(),
+            relative_path: "prds/PRD-001.md".to_string(),
+        }
+    }
+
+    #[test]
+    fn legacy_row_schema_requires_transfer_columns_and_rejects_unsupported_shape() {
+        let schema = crate::db::schema::artifacts_schema();
+        validate_identity_v4_row_schema(schema.as_ref(), schema.as_ref()).unwrap();
+
+        for expected in schema.fields() {
+            let name = expected.name();
+            let field_index = schema.index_of(name).unwrap();
+            let missing_fields = schema
+                .fields()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, field)| (index != field_index).then_some(field.clone()))
+                .collect::<Vec<_>>();
+            let missing_schema = Schema::new(missing_fields);
+            let missing_result = validate_identity_v4_row_schema(&missing_schema, schema.as_ref());
+            if name == "canonical_key" || name.starts_with("semantic_") {
+                missing_result.unwrap();
+            } else {
+                assert!(
+                    missing_result.is_err(),
+                    "required column {name} was omitted"
+                );
+            }
+
+            let incompatible_type = if name == "tags" {
+                DataType::List(Arc::new(Field::new("item", DataType::Int32, true)))
+            } else {
+                DataType::Int32
+            };
+            let mut fields = schema.fields().to_vec();
+            fields[field_index] = Arc::new(Field::new(
+                name.clone(),
+                incompatible_type,
+                expected.is_nullable(),
+            ));
+            let incompatible_schema = Schema::new(fields);
+            assert!(
+                validate_identity_v4_row_schema(&incompatible_schema, schema.as_ref()).is_err(),
+                "incompatible column {name} was accepted"
+            );
+        }
+
+        let mut unexpected_fields = schema.fields().to_vec();
+        unexpected_fields.push(Arc::new(Field::new("unsupported", DataType::Utf8, true)));
+        let unexpected_schema = Schema::new(unexpected_fields);
+        assert!(validate_identity_v4_row_schema(&unexpected_schema, schema.as_ref()).is_err());
+
+        let mut wrong_nullability = schema.fields().to_vec();
+        let score_index = schema.index_of("r_eff_score").unwrap();
+        wrong_nullability[score_index] =
+            Arc::new(Field::new("r_eff_score", DataType::Float64, true));
+        let wrong_nullability_schema = Schema::new(wrong_nullability);
+        assert!(
+            validate_identity_v4_row_schema(&wrong_nullability_schema, schema.as_ref()).is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_nullable_required_column_with_null_is_rejected_generically() {
+        let target = crate::db::schema::artifacts_schema();
+        let artifact = crate::db::store::NewArtifact {
+            canonical_key: "prd-auth-system".to_string(),
+            id: "PRD-001".to_string(),
+            kind: "prd".to_string(),
+            status: "draft".to_string(),
+            title: "title".to_string(),
+            body: "body".to_string(),
+            depth: "standard".to_string(),
+            ..Default::default()
+        };
+        let row = crate::db::convert::artifact_to_batch(&artifact, "2026-01-01T00:00:00Z").unwrap();
+        let score_index = target.index_of("r_eff_score").unwrap();
+        let mut fields = target.fields().to_vec();
+        fields[score_index] = Arc::new(Field::new("r_eff_score", DataType::Float64, true));
+        let schema = Arc::new(Schema::new(fields));
+        let mut columns = row.columns().to_vec();
+        columns[score_index] = Arc::new(arrow_array::Float64Array::from(vec![None::<f64>]));
+        let row = RecordBatch::try_new(schema, columns).unwrap();
+
+        let error =
+            validate_identity_v4_row_schema(row.schema().as_ref(), target.as_ref()).unwrap_err();
+        assert!(error.downcast_ref::<LegacyMarkdownMismatch>().is_none());
+        let message = format!("{error:#}");
+        assert!(!message.contains("PRD-001"), "{message}");
+        assert!(!message.contains("prd-auth-system"), "{message}");
+        assert!(!message.contains("title"), "{message}");
+        assert!(!message.contains("r_eff_score"), "{message}");
+    }
+
+    #[test]
+    fn duplicate_legacy_rows_precede_any_payload_comparison_in_both_orders() {
+        fn replace_optional_string(
+            batch: &RecordBatch,
+            column: &str,
+            value: Option<&str>,
+        ) -> RecordBatch {
+            let index = batch.schema().index_of(column).unwrap();
+            let mut columns = batch.columns().to_vec();
+            columns[index] = Arc::new(StringArray::from(vec![value]));
+            RecordBatch::try_new(batch.schema(), columns).unwrap()
+        }
+
+        let target = crate::db::schema::artifacts_schema();
+        let artifact = crate::db::store::NewArtifact {
+            canonical_key: "rfc-design".to_string(),
+            id: "RFC-001".to_string(),
+            kind: "rfc".to_string(),
+            status: "draft".to_string(),
+            title: "Old title".to_string(),
+            body: "body".to_string(),
+            depth: "standard".to_string(),
+            ..Default::default()
+        };
+        let row = crate::db::convert::artifact_to_batch(&artifact, "2026-01-01T00:00:00Z").unwrap();
+        let missing_key = replace_optional_string(&row, "canonical_key", None);
+        let conflicting_key = replace_string(&row, "canonical_key", "rfc-conflicting-key").unwrap();
+        let mut document = mismatch_document("rfc-design");
+        document.display_id = "RFC-001".to_string();
+        document.kind = "rfc".to_string();
+        document.title = "Changed title".to_string();
+        document.relative_path = "rfcs/RFC-001-design.md".to_string();
+        let source = IdentityV5Source {
+            documents: vec![document],
+            source_digest: String::new(),
+        };
+        let candidates = identity_v5_candidates(&source);
+
+        for rows in [
+            vec![missing_key.clone(), conflicting_key.clone()],
+            vec![conflicting_key, missing_key],
+        ] {
+            let error = resolve_legacy_artifact_rows(
+                rows,
+                &source.documents,
+                &candidates,
+                target.as_ref(),
+                false,
+            )
+            .unwrap_err();
+            assert!(error.downcast_ref::<LegacyMarkdownMismatch>().is_none());
+            let message = format!("{error:#}");
+            assert!(!message.contains("RFC-001"), "{message}");
+            assert!(!message.contains("rfc-design"), "{message}");
+            assert!(!message.contains("conflicting-key"), "{message}");
+            assert!(!message.contains("title"), "{message}");
+            assert!(!message.contains("Old title"), "{message}");
+            assert!(!message.contains("Changed title"), "{message}");
+        }
+    }
+
+    #[test]
+    fn legacy_canonical_key_is_validated_before_comparison() {
+        let document = mismatch_document("prd-auth-system");
+
+        let valid_schema = Arc::new(Schema::new(vec![Field::new(
+            "canonical_key",
+            DataType::Utf8,
+            true,
+        )]));
+        let valid_row = RecordBatch::try_new(
+            Arc::clone(&valid_schema),
+            vec![Arc::new(StringArray::from(vec![Some("prd-auth-system")]))],
+        )
+        .unwrap();
+        validate_identity_v4_canonical_key(&valid_row, &document).unwrap();
+
+        let null_row = RecordBatch::try_new(
+            Arc::clone(&valid_schema),
+            vec![Arc::new(StringArray::from(vec![None::<&str>]))],
+        )
+        .unwrap();
+        validate_identity_v4_canonical_key(&null_row, &document).unwrap();
+
+        let missing_column = RecordBatch::new_empty(Arc::new(Schema::empty()));
+        validate_identity_v4_canonical_key(&missing_column, &document).unwrap();
+
+        for key in ["prd-conflicting-key", "Bad Key"] {
+            let row = RecordBatch::try_new(
+                Arc::clone(&valid_schema),
+                vec![Arc::new(StringArray::from(vec![Some(key)]))],
+            )
+            .unwrap();
+            let error = validate_identity_v4_canonical_key(&row, &document).unwrap_err();
+            assert!(error.downcast_ref::<LegacyMarkdownMismatch>().is_none());
+        }
+    }
+    #[test]
+    fn legacy_markdown_mismatch_accepts_only_safe_canonical_keys_or_known_ids() {
+        for key in [
+            "prd-auth-system",
+            "ADR-001",
+            "PRD-4294967295",
+            "PROB-001",
+            "EVID-007",
+            "REF-003",
+        ] {
+            assert_eq!(
+                safe_mismatch_key(&mismatch_document(key)).as_deref(),
+                Some(key)
+            );
+        }
+        let unsafe_error = legacy_markdown_mismatch(
+            &mismatch_document("ADR-001\ninjected"),
+            LegacyMarkdownField::Body,
+        );
+        assert!(
+            unsafe_error
+                .downcast_ref::<LegacyMarkdownMismatch>()
+                .is_none()
+        );
+        for key in [
+            "ADR-001\ninjected",
+            "ADR-4294967296",
+            "UNKNOWN-001",
+            "PROBLEM-001",
+            "EVIDENCE-001",
+            "REFRESH-001",
+            "prd-001",
+            "PRD-01",
+            &"x".repeat(crate::artifact::types::MAX_SLUG_LEN + 1),
+        ] {
+            assert!(
+                safe_mismatch_key(&mismatch_document(key)).is_none(),
+                "unsafe identity must not be disclosed: {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_markdown_mismatch_is_typed_and_does_not_include_source_values() {
+        let error = legacy_markdown_mismatch(
+            &mismatch_document("prd-auth-system"),
+            LegacyMarkdownField::Body,
+        );
+        let mismatch = error.downcast_ref::<LegacyMarkdownMismatch>().unwrap();
+        assert_eq!(mismatch.canonical_key(), "prd-auth-system");
+        assert_eq!(mismatch.field(), LegacyMarkdownField::Body);
+        assert!(!format!("{error:#}").contains("secret"));
     }
 
     #[test]
@@ -8634,6 +9380,9 @@ mod tests {
 
         let error = run_identity_v5_migration(&ws, &lock).await.unwrap_err();
         assert!(error.to_string().contains("cannot be mapped uniquely"));
+        assert!(error.downcast_ref::<LegacyMarkdownMismatch>().is_none());
+        assert!(!error.to_string().contains("PRD-001"));
+        assert!(!error.to_string().contains("Second"));
         assert!(read_identity_v5_marker(&lance_dir).unwrap().is_none());
         let names = db_table_names(&lance_dir).await;
         assert!(names.iter().any(|name| name == "artifacts"));
@@ -8653,6 +9402,57 @@ mod tests {
                     .all(|(left, right)| left.to_data() == right.to_data())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn repeated_display_aliases_without_legacy_rows_migrate_by_canonical_key() {
+        let tmp = TempDir::new().unwrap();
+        let ws = populated_v4_workspace(tmp.path(), false).await;
+        tokio::fs::create_dir_all(ws.join("notes")).await.unwrap();
+        tokio::fs::write(
+            ws.join("notes/NOTE-999-first.md"),
+            "---\nid: NOTE-999\nkind: note\nstatus: draft\ntitle: First\nslug: note-collision-first\n---\n\nFirst note.\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            ws.join("notes/NOTE-999-second.md"),
+            "---\nid: NOTE-999\nkind: note\nstatus: draft\ntitle: Second\nslug: note-collision-second\n---\n\nSecond note.\n",
+        )
+        .await
+        .unwrap();
+
+        let lock = crate::workspace::lock::acquire_workspace_lock(&ws)
+            .await
+            .unwrap();
+        let report = run_identity_v5_migration(&ws, &lock).await.unwrap();
+        assert!(report.published);
+        assert_eq!(report.document_count, 4);
+        assert!(
+            report
+                .ambiguous_aliases
+                .iter()
+                .any(|(alias, paths)| { alias == "NOTE-999" && paths.len() == 2 })
+        );
+
+        let db = lancedb::connect(ws.join("lance").to_str().unwrap())
+            .execute()
+            .await
+            .unwrap();
+        let staged = table_rows(&db, IDENTITY_V5_ARTIFACTS_TABLE).await.unwrap();
+        let mut note_keys = staged
+            .iter()
+            .filter(|row| required_string(row, "id").unwrap() == "NOTE-999")
+            .map(|row| required_string(row, "canonical_key").unwrap())
+            .collect::<Vec<_>>();
+        note_keys.sort();
+        assert_eq!(
+            note_keys,
+            vec![
+                "note-collision-first".to_string(),
+                "note-collision-second".to_string()
+            ]
+        );
     }
 
     /// The migration is idempotent: a second run finds the published marker
@@ -10752,6 +11552,8 @@ mod tests {
             .unwrap();
         let error = run_identity_v5_migration(&ws, &lock).await.unwrap_err();
         assert!(error.to_string().contains("cannot be mapped uniquely"));
+        assert!(error.downcast_ref::<LegacyMarkdownMismatch>().is_none());
+        assert!(!error.to_string().contains("PRD-999"));
         assert!(
             read_identity_v5_marker(&ws.join("lance"))
                 .unwrap()

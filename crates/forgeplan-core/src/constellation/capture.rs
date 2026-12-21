@@ -330,6 +330,9 @@ pub struct CaptureBudget {
     operation_candidate_limit: usize,
     read_byte_limit: u64,
     duration: Duration,
+    derived_deadline: Option<Instant>,
+    derived_allowance: Option<Duration>,
+    expected_raw_source_set_digest: Option<String>,
     // Parse hint within this operation only; each pass reselects and hashes the live metadata.
     prepared_tokenizer: Option<Arc<MetadataTokenizer>>,
 }
@@ -349,6 +352,9 @@ impl Default for CaptureBudget {
             operation_candidate_limit: MAX_OPERATION_CANDIDATES,
             read_byte_limit: MAX_CAPTURE_READ_BYTES,
             duration: Duration::from_millis(DEFAULT_CAPTURE_BUDGET_MS),
+            derived_deadline: None,
+            derived_allowance: None,
+            expected_raw_source_set_digest: None,
             prepared_tokenizer: None,
         }
     }
@@ -374,6 +380,21 @@ impl CaptureBudget {
         // from later stages — that silent five-second cap is the bug.
         budget.deadline = Some(deadline);
         budget
+    }
+
+    pub(crate) fn for_source_admission_until(
+        deadline: Instant,
+        expected_raw_source_set_digest: Option<&str>,
+    ) -> Self {
+        let mut budget = Self::until(deadline);
+        if let Some(expected) = expected_raw_source_set_digest {
+            budget.set_expected_raw_source_set_digest(expected);
+        }
+        budget
+    }
+
+    pub(crate) fn expected_raw_source_set_digest(&self) -> Option<&str> {
+        self.expected_raw_source_set_digest.as_deref()
     }
 
     /// Opt-in operation budget for live federated reads: one aggregate
@@ -424,6 +445,33 @@ impl CaptureBudget {
         })
     }
 
+    pub(crate) fn set_derived_deadline(&mut self, deadline: Instant) {
+        self.derived_deadline = Some(
+            self.derived_deadline
+                .map_or(deadline, |current| current.min(deadline)),
+        );
+    }
+
+    pub(crate) fn set_derived_allowance(&mut self, allowance: Duration) {
+        self.derived_allowance = Some(
+            self.derived_allowance
+                .map_or(allowance, |current| current.min(allowance)),
+        );
+    }
+
+    pub(crate) fn set_expected_raw_source_set_digest(&mut self, digest: &str) {
+        self.expected_raw_source_set_digest = Some(digest.to_owned());
+    }
+    #[cfg(test)]
+    pub(crate) fn set_operation_candidate_limit_for_test(&mut self, limit: usize) {
+        self.operation_candidate_limit = limit;
+    }
+
+    fn derived_deadline(&self, source_deadline: Instant) -> Instant {
+        self.derived_deadline
+            .map_or(source_deadline, |deadline| deadline.min(self.deadline()))
+    }
+
     /// Start accounting for one pinned source.
     pub fn snapshot_source(&mut self) -> SnapshotSourceBudget<'_> {
         SnapshotSourceBudget {
@@ -446,7 +494,10 @@ impl SnapshotSourceBudget<'_> {
             });
         }
         if Instant::now() >= self.operation.deadline() {
-            return Err(busy(1, self.operation.started));
+            return Err(source_deadline(
+                "federated_snapshot",
+                self.operation.started,
+            ));
         }
         if self.operation.read_bytes > self.operation.read_byte_limit {
             return Err(ConstellationError::SourceUnavailable {
@@ -535,7 +586,10 @@ impl SnapshotSourceBudget<'_> {
         let mut length = 0u64;
         loop {
             if Instant::now() >= self.operation.deadline() {
-                return Err(busy(1, self.operation.started));
+                return Err(source_deadline(
+                    "federated_snapshot",
+                    self.operation.started,
+                ));
             }
             let count = std::io::Read::read(&mut reader, &mut chunk).map_err(|error| {
                 ConstellationError::Io {
@@ -556,7 +610,10 @@ impl SnapshotSourceBudget<'_> {
             extend_retained(&mut bytes, &mut reservation, &chunk[..count], limit)?;
         }
         if Instant::now() >= self.operation.deadline() {
-            return Err(busy(1, self.operation.started));
+            return Err(source_deadline(
+                "federated_snapshot",
+                self.operation.started,
+            ));
         }
         if length > limit {
             return Err(ConstellationError::SourceUnavailable {
@@ -585,7 +642,10 @@ impl SnapshotSourceBudget<'_> {
             });
         }
         if Instant::now() >= self.operation.deadline() {
-            return Err(busy(1, self.operation.started));
+            return Err(source_deadline(
+                "federated_snapshot",
+                self.operation.started,
+            ));
         }
         Ok(())
     }
@@ -697,7 +757,7 @@ fn auxiliary_bytes_read_before_deadline_expiry_are_never_refunded() {
     source.operation.duration = Duration::ZERO;
     assert!(matches!(
         source.charge_auxiliary_io(count),
-        Err(ConstellationError::SourceBusy { .. })
+        Err(ConstellationError::SourceDeadline { .. })
     ));
     assert!(source.finish().is_err());
     assert_eq!(operation.read_bytes, 4);
@@ -859,6 +919,38 @@ fn external_deadline_bounds_capture_without_resetting_standard_limits() {
 
 #[cfg(test)]
 #[test]
+fn derived_work_uses_source_deadline_unless_maintenance_overrides_it() {
+    let operation_deadline = Instant::now() + Duration::from_secs(60);
+    let capture_started = Instant::now();
+    let source_deadline = capture_started + Duration::from_secs(5);
+    let mut budget = CaptureBudget::until(operation_deadline);
+    assert_eq!(
+        budget.derived_deadline(source_deadline),
+        source_deadline,
+        "ordinary/federated capture keeps its per-source window"
+    );
+
+    let stricter_deadline = Instant::now() + Duration::from_secs(3);
+    budget.set_derived_deadline(stricter_deadline);
+    budget.set_derived_deadline(operation_deadline);
+    assert_eq!(
+        budget.derived_deadline(source_deadline),
+        stricter_deadline,
+        "later callers must not extend an existing derived-stage limit"
+    );
+    budget.set_derived_deadline(operation_deadline);
+    assert_eq!(
+        budget.derived_deadline(source_deadline),
+        stricter_deadline,
+        "maintenance may not replace an earlier stricter deadline"
+    );
+    budget.set_derived_allowance(Duration::from_secs(3));
+    budget.set_derived_allowance(Duration::from_secs(1));
+    assert_eq!(budget.derived_allowance, Some(Duration::from_secs(1)));
+}
+
+#[cfg(test)]
+#[test]
 fn capture_wait_excludes_settlement_without_refunding_quotas_or_deadline() {
     let now = Instant::now();
     let mut budget = CaptureBudget {
@@ -870,7 +962,10 @@ fn capture_wait_excludes_settlement_without_refunding_quotas_or_deadline() {
     };
     let paused_at = budget.started + Duration::from_secs(1);
     let before = budget.snapshot_source().check_read_admission();
-    assert!(matches!(before, Err(ConstellationError::SourceBusy { .. })));
+    assert!(matches!(
+        before,
+        Err(ConstellationError::SourceDeadline { .. })
+    ));
     budget.resume_after_non_capture(paused_at, now + Duration::from_secs(120));
     assert_eq!(
         budget.duration,
@@ -883,7 +978,7 @@ fn capture_wait_excludes_settlement_without_refunding_quotas_or_deadline() {
     budget.resume_after_non_capture(budget.started, now);
     assert!(matches!(
         budget.snapshot_source().check_read_admission(),
-        Err(ConstellationError::SourceBusy { .. })
+        Err(ConstellationError::SourceDeadline { .. })
     ));
 }
 
@@ -898,7 +993,6 @@ struct PassBudget<'a> {
     candidates: usize,
     started: Instant,
     duration: Duration,
-    attempt: u32,
 }
 
 impl PassBudget<'_> {
@@ -961,7 +1055,7 @@ impl PassBudget<'_> {
     }
     fn check_deadline(&self) -> Result<(), ConstellationError> {
         if self.started.elapsed() >= self.duration {
-            return Err(busy(self.attempt, self.started));
+            return Err(source_deadline("capture_pass", self.started));
         }
         Ok(())
     }
@@ -1488,7 +1582,7 @@ pub fn sections_for(
     sections_for_with_check(artifact, tokenizer, budgets, &|| Ok(()))
 }
 
-fn sections_for_with_check<F: Fn() -> Result<(), ConstellationError>>(
+pub(crate) fn sections_for_with_check<F: Fn() -> Result<(), ConstellationError>>(
     artifact: &ParsedArtifact,
     tokenizer: &crate::embed::tokenizer::MetadataTokenizer,
     budgets: &crate::embed::tokenizer::TokenBudgets,
@@ -1591,19 +1685,42 @@ pub fn body_is_fully_covered(
     artifact: &ParsedArtifact,
     sections: &[CapturedSection],
 ) -> Result<(), super::ConstellationError> {
-    let mut rows: Vec<&CapturedSection> = sections
-        .iter()
-        .filter(|row| row.parent_key == artifact.canonical_key)
-        .collect();
+    body_is_fully_covered_with_check(artifact, sections, || Ok(()))
+}
+
+/// Verify whole-body section coverage while cooperatively checking a deadline
+/// or cancellation token between bounded units of work.
+pub(super) fn body_is_fully_covered_with_check(
+    artifact: &ParsedArtifact,
+    sections: &[CapturedSection],
+    check: impl Fn() -> Result<(), super::ConstellationError>,
+) -> Result<(), super::ConstellationError> {
+    check()?;
+    let mut rows: Vec<&CapturedSection> = Vec::new();
+    for row in sections {
+        check()?;
+        if row.parent_key == artifact.canonical_key {
+            rows.push(row);
+        }
+    }
+    body_rows_are_fully_covered_with_check(artifact, &mut rows, &check)
+}
+
+fn body_rows_are_fully_covered_with_check(
+    artifact: &ParsedArtifact,
+    rows: &mut Vec<&CapturedSection>,
+    check: &impl Fn() -> Result<(), super::ConstellationError>,
+) -> Result<(), super::ConstellationError> {
     rows.sort_by_key(|row| row.ordinal);
+    check()?;
 
     let mut cursor = 0usize;
     for row in rows {
+        check()?;
         if row.byte_start != cursor {
             return Err(super::ConstellationError::Io {
                 detail: format!(
-                    "section {} starts at body byte {} but the previous window ended at {cursor}; \
-                     the windows do not tile the body",
+                    "section {} starts at body byte {} but the previous window ended at {cursor}; the windows do not tile the body",
                     row.canonical_key, row.byte_start
                 ),
             });
@@ -1613,8 +1730,7 @@ pub fn body_is_fully_covered(
             .get(row.byte_start..row.byte_end)
             .ok_or_else(|| super::ConstellationError::Io {
                 detail: format!(
-                    "section {} claims body bytes {}..{}, which are not a UTF-8 boundary of the \
-                     captured body",
+                    "section {} claims body bytes {}..{}, which are not a UTF-8 boundary of the captured body",
                     row.canonical_key, row.byte_start, row.byte_end
                 ),
             })?;
@@ -1629,11 +1745,11 @@ pub fn body_is_fully_covered(
         cursor = row.byte_end;
     }
 
+    check()?;
     if cursor != artifact.body.len() {
         return Err(super::ConstellationError::Io {
             detail: format!(
-                "the section windows of `{}` cover {cursor} of the body's {} bytes and do not \
-                 reproduce it exactly; a tail would be unsearchable",
+                "the section windows of `{}` cover {cursor} of the body's {} bytes and do not reproduce it exactly; a tail would be unsearchable",
                 artifact.canonical_key,
                 artifact.body.len()
             ),
@@ -1647,14 +1763,34 @@ pub fn body_is_fully_covered(
 /// Run once over the whole set before the view is returned, so a tokenizer
 /// reporting a bad offset fails the capture instead of publishing a generation
 /// whose section membership silently drops content.
-pub(crate) fn verify_bodies_are_fully_covered(
+pub(crate) fn verify_bodies_are_fully_covered_with_check(
     artifacts: &[Arc<ParsedArtifact>],
     sections: &[CapturedSection],
+    check: impl Fn() -> Result<(), super::ConstellationError>,
 ) -> Result<(), super::ConstellationError> {
-    for artifact in artifacts {
-        body_is_fully_covered(artifact, sections)?;
+    let mut rows_by_parent: BTreeMap<&str, Vec<&CapturedSection>> = BTreeMap::new();
+    for section in sections {
+        check()?;
+        rows_by_parent
+            .entry(section.parent_key.as_str())
+            .or_default()
+            .push(section);
     }
-    Ok(())
+
+    for artifact in artifacts {
+        check()?;
+        let mut rows = rows_by_parent
+            .remove(artifact.canonical_key.as_str())
+            .unwrap_or_default();
+        body_rows_are_fully_covered_with_check(artifact, &mut rows, &check)?;
+    }
+
+    if let Some((parent, _)) = rows_by_parent.first_key_value() {
+        return Err(super::ConstellationError::Io {
+            detail: format!("sections name unknown parent `{parent}`"),
+        });
+    }
+    check()
 }
 
 /// The raw body bytes before the first markdown heading, if non-whitespace,
@@ -1950,7 +2086,8 @@ fn anchored_io(error: std::io::Error) -> ConstellationError {
 
 fn anchored_config_error(error: ConstellationError) -> ConstellationError {
     match error {
-        busy @ ConstellationError::SourceBusy { .. } => busy,
+        busy @ ConstellationError::SourceBusy { .. }
+        | busy @ ConstellationError::SourceDeadline { .. } => busy,
         other => ConstellationError::SourceUnavailable {
             detail: format!("config.yaml: {other}"),
         },
@@ -2025,19 +2162,7 @@ fn anchored_pass_with_pool(
     let body_prefix_chars = 0;
     budget.check_deadline()?;
     let layout_probe = SectionLayoutProbe::not_requested();
-    let mut digest = DigestBuilder::new("forgeplan.constellation.raw-config.v1");
-    digest
-        .field(b"canonical-config-v1")
-        .field(if config_bytes.is_some() {
-            b"present"
-        } else {
-            b"absent"
-        })
-        .field(config_bytes.as_deref().unwrap_or_default())
-        .field(ARTIFACT_DIRS.join("\u{1}").as_bytes())
-        .field(b"metadata_parser")
-        .field(METADATA_PARSER_REVISION.as_bytes());
-    let config_digest = digest.finish_hex();
+    let config_digest = raw_config_digest(config_bytes.as_deref());
     let mut files = Vec::new();
     for kind in ARTIFACT_DIRS {
         budget.check_deadline()?;
@@ -2303,7 +2428,9 @@ fn anchored_semantic_pass(
         }
     };
     budget.check_deadline()?;
+    let layout_started = Instant::now();
     pass.layout_probe = SectionLayoutProbe::resolve(prepared);
+    report_reconcile_timing("layout_resolution", layout_started, 1);
     budget.check_deadline()?;
     pass.config_digest = managed_config_digest(
         pass.config_bytes.as_deref(),
@@ -2384,16 +2511,28 @@ async fn capture_census_at_with_scan(
             candidates: 0,
             started,
             duration,
-            attempt,
         };
         let first = anchored_pass(root, true, scan, &mut budget)?;
+        let first_observation = verify_pass_raw_source_witness(
+            operation.expected_raw_source_set_digest.as_deref(),
+            &first,
+            &|| budget.check_deadline(),
+        )?;
         let logical_bytes = budget.source_bytes;
         let logical_candidates = budget.candidates;
         budget.source_bytes = 0;
         budget.candidates = 0;
         let second = anchored_pass(root, false, scan, &mut budget)?;
+        verify_pass_observation_matches(first_observation.as_deref(), &second, &|| {
+            budget.check_deadline()
+        })?;
         if confirmed_passes(&first, &second, &budget)? {
             let result = assemble_canonical(root, request, first, scan, attempt, &budget)?;
+            verify_raw_source_witness(
+                operation.expected_raw_source_set_digest.as_deref(),
+                result.source_set_digest(),
+                || budget.check_deadline(),
+            )?;
             budget.check_deadline()?;
             operation.logical_bytes += logical_bytes;
             operation.candidates += logical_candidates;
@@ -2401,6 +2540,120 @@ async fn capture_census_at_with_scan(
         }
     }
     Err(busy(limits.max_attempts, started))
+}
+
+fn compute_raw_source_set_digest(
+    pass: &Pass,
+    config_digest: &str,
+    is_unique: impl Fn(&str) -> bool,
+    check: impl Fn() -> Result<(), ConstellationError>,
+) -> Result<String, ConstellationError> {
+    check()?;
+    let mut digest = DigestBuilder::new("forgeplan.constellation.raw-source-set.v1");
+    digest.field(b"source-set").field(config_digest.as_bytes());
+    for file in &pass.files {
+        check()?;
+        digest
+            .field(b"path")
+            .field(file.relative_path.as_bytes())
+            .field(file.source_digest.as_deref().unwrap_or("").as_bytes());
+    }
+    for unusable in &pass.unusable {
+        check()?;
+        digest
+            .field(b"unusable")
+            .field(unusable.relative_path.as_bytes())
+            .field(unusable.code.as_str().as_bytes());
+    }
+    for file in &pass.files {
+        check()?;
+        if let Some(artifact) = &file.parsed
+            && is_unique(&artifact.canonical_key)
+        {
+            digest
+                .field(b"key")
+                .field(artifact.canonical_key.as_bytes())
+                .field(artifact.source_digest.as_bytes());
+        }
+    }
+    let source_set_digest = digest.finish_hex();
+    check()?;
+    Ok(source_set_digest)
+}
+
+fn verify_raw_source_witness(
+    expected: Option<&str>,
+    observed: &str,
+    check_capture_deadline: impl Fn() -> Result<(), ConstellationError>,
+) -> Result<(), ConstellationError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    check_capture_deadline()?;
+    if expected != observed {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "confirmed source census differs from the selected canonical basis".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn raw_source_set_digest_for_pass(
+    pass: &Pass,
+    check: &dyn Fn() -> Result<(), ConstellationError>,
+) -> Result<String, ConstellationError> {
+    let mut keys = BTreeMap::<&str, usize>::new();
+    for file in &pass.files {
+        check()?;
+        if let Some(artifact) = &file.parsed {
+            *keys.entry(&artifact.canonical_key).or_default() += 1;
+        }
+    }
+    let raw_config_digest = raw_config_digest(pass.config_bytes.as_deref());
+    compute_raw_source_set_digest(
+        pass,
+        &raw_config_digest,
+        |key| keys.get(key) == Some(&1),
+        check,
+    )
+}
+
+fn source_observation_digest(
+    pass: &Pass,
+    check: &dyn Fn() -> Result<(), ConstellationError>,
+) -> Result<String, ConstellationError> {
+    let raw_config_digest = raw_config_digest(pass.config_bytes.as_deref());
+    compute_raw_source_set_digest(pass, &raw_config_digest, |_| false, check)
+}
+
+fn verify_pass_raw_source_witness(
+    expected: Option<&str>,
+    pass: &Pass,
+    check: &dyn Fn() -> Result<(), ConstellationError>,
+) -> Result<Option<String>, ConstellationError> {
+    let Some(expected) = expected else {
+        return Ok(None);
+    };
+    let observed = raw_source_set_digest_for_pass(pass, check)?;
+    verify_raw_source_witness(Some(expected), &observed, check)?;
+    source_observation_digest(pass, check).map(Some)
+}
+
+fn verify_pass_observation_matches(
+    expected_observation: Option<&str>,
+    pass: &Pass,
+    check: &dyn Fn() -> Result<(), ConstellationError>,
+) -> Result<(), ConstellationError> {
+    let Some(expected_observation) = expected_observation else {
+        return Ok(());
+    };
+    let observed = source_observation_digest(pass, check)?;
+    if observed != expected_observation {
+        return Err(ConstellationError::SourceUnavailable {
+            detail: "confirmed source census differs from the selected canonical basis".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn assemble_canonical(
@@ -2421,39 +2674,13 @@ fn assemble_canonical(
                 .push(file.relative_path.clone());
         }
     }
-    let mut digest = DigestBuilder::new("forgeplan.constellation.raw-source-set.v1");
-    digest
-        .field(b"source-set")
-        .field(pass.config_digest.as_bytes());
-    for file in &pass.files {
-        budget.check_deadline()?;
-        digest
-            .field(b"path")
-            .field(file.relative_path.as_bytes())
-            .field(file.source_digest.as_deref().unwrap_or("").as_bytes());
-    }
-    for unusable in &pass.unusable {
-        budget.check_deadline()?;
-        digest
-            .field(b"unusable")
-            .field(unusable.relative_path.as_bytes())
-            .field(unusable.code.as_str().as_bytes());
-    }
-    for file in &pass.files {
-        budget.check_deadline()?;
-        if let Some(artifact) = &file.parsed
-            && keys
-                .get(&artifact.canonical_key)
-                .is_some_and(|paths| paths.len() == 1)
-        {
-            digest
-                .field(b"key")
-                .field(artifact.canonical_key.as_bytes())
-                .field(artifact.source_digest.as_bytes());
-        }
-    }
-    let source_set_digest = digest.finish_hex();
-    budget.check_deadline()?;
+    let raw_config_digest = raw_config_digest(pass.config_bytes.as_deref());
+    let source_set_digest = compute_raw_source_set_digest(
+        &pass,
+        &raw_config_digest,
+        |key| keys.get(key).is_some_and(|paths| paths.len() == 1),
+        || budget.check_deadline(),
+    )?;
     let enumerated_paths = pass
         .files
         .iter()
@@ -2632,7 +2859,74 @@ pub struct CapturedSourceView {
     pub attempts: u32,
 }
 
+pub(crate) fn canonical_capture_matches(
+    semantic: &CapturedSourceView,
+    canonical: &CapturedSourceView,
+) -> bool {
+    semantic.confirmed
+        && canonical.confirmed
+        && semantic.workspace == canonical.workspace
+        && semantic.checkout_id == canonical.checkout_id
+        && semantic.index_epoch == canonical.index_epoch
+        && semantic.source_set_digest == canonical.source_set_digest
+        && semantic.config_digest == canonical.config_digest
+        && semantic.config_disposition == canonical.config_disposition
+        && semantic.layout.fingerprint() == canonical.layout.fingerprint()
+        && semantic.body_prefix_chars == canonical.body_prefix_chars
+        && semantic.enumerated_paths == canonical.enumerated_paths
+        && semantic.coverage == canonical.coverage
+        && semantic.unusable == canonical.unusable
+        && semantic.diagnostics == canonical.diagnostics
+        && semantic.entries.len() == canonical.entries.len()
+        && semantic
+            .entries
+            .iter()
+            .zip(&canonical.entries)
+            .all(|(left, right)| {
+                left.canonical_key == right.canonical_key
+                    && left.relative_path == right.relative_path
+                    && left.checkout_id == right.checkout_id
+                    && left.index_epoch == right.index_epoch
+                    && left.incarnation == right.incarnation
+                    && left.row_revision == right.row_revision
+                    && left.source_digest == right.source_digest
+                    && left.input_digest == right.input_digest
+                    && left.profile_id == right.profile_id
+                    && left.semantic_state == right.semantic_state
+                    && left.diagnostic_codes == right.diagnostic_codes
+            })
+        && semantic.artifact_inventory_matches(canonical)
+}
+
 impl CapturedSourceView {
+    fn artifact_inventory_matches(&self, other: &Self) -> bool {
+        self.artifacts.len() == other.artifacts.len()
+            && self.conflict_artifacts.len() == other.conflict_artifacts.len()
+            && self
+                .artifacts
+                .iter()
+                .zip(&other.artifacts)
+                .all(|(left, right)| {
+                    left.canonical_key == right.canonical_key
+                        && left.relative_path == right.relative_path
+                        && left.source_digest == right.source_digest
+                        && left.input_digest == right.input_digest
+                        && left.identity == right.identity
+                        && left.diagnostics == right.diagnostics
+                })
+            && self
+                .conflict_artifacts
+                .iter()
+                .zip(&other.conflict_artifacts)
+                .all(|(left, right)| {
+                    left.canonical_key == right.canonical_key
+                        && left.relative_path == right.relative_path
+                        && left.source_digest == right.source_digest
+                        && left.identity == right.identity
+                        && left.diagnostics == right.diagnostics
+                })
+    }
+
     /// Look up one parsed artifact by canonical key.
     pub fn artifact(&self, canonical_key: &str) -> Option<&ParsedArtifact> {
         // `artifacts` holds `Arc<ParsedArtifact>`; the public accessor hands
@@ -3362,6 +3656,36 @@ pub(crate) async fn capture_source_at_with_budget(
     index_epoch: u64,
     filesystem_support: FilesystemSupport,
 ) -> Result<CapturedSourceView, ConstellationError> {
+    capture_source_at_with_mode_and_budget(
+        request,
+        limits,
+        budget,
+        RootedCaptureOptions::new(
+            root,
+            checkout_id,
+            index_epoch,
+            filesystem_support,
+            CaptureMode::Semantic,
+        ),
+    )
+    .await
+}
+
+/// Capture a rooted view without deriving semantic sections when the caller
+/// only needs to revalidate the canonical source and its resolved layout.
+pub(crate) async fn capture_source_at_with_mode_and_budget(
+    request: &CaptureRequest,
+    limits: CaptureLimits,
+    budget: &mut CaptureBudget,
+    rooted: RootedCaptureOptions<'_>,
+) -> Result<CapturedSourceView, ConstellationError> {
+    let RootedCaptureOptions {
+        root,
+        checkout_id,
+        index_epoch,
+        filesystem_support,
+        mode,
+    } = rooted;
     if !root.matches_request(&request.workspace) || checkout_id.is_empty() || index_epoch == 0 {
         return Err(ConstellationError::SourceUnavailable {
             detail: "root or verified index identity does not match capture".to_string(),
@@ -3381,7 +3705,7 @@ pub(crate) async fn capture_source_at_with_budget(
     capture_with_mode_at(
         request,
         limits,
-        CaptureMode::Semantic,
+        mode,
         budget,
         Some((root, checkout_id, index_epoch, filesystem_support)),
     )
@@ -3469,6 +3793,91 @@ fn section_window_keeps_artifact_backing_after_artifact_drop() {
     assert!(weak.upgrade().is_some());
     drop(retained);
     assert!(weak.upgrade().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn coverage_verification_stops_on_injected_derived_deadline() {
+    let (_tmp, tokenizer, budgets) =
+        crate::embed::tokenizer::testing::fixture_tokenizer(160).unwrap();
+    let source = "---\nid: NOTE-001\nkind: note\ntitle: Test\n---\n\nA complete body.\n";
+    let bytes = CapturedBytes::try_copy_from(source.as_bytes()).unwrap();
+    let artifact = parse_captured_artifact("notes/a.md", bytes, 2000).unwrap();
+    let sections = sections_for(&artifact, &tokenizer, &budgets).unwrap();
+    let checks = std::cell::Cell::new(0);
+
+    let result = body_is_fully_covered_with_check(&artifact, &sections, || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 4 {
+            Err(ConstellationError::SourceDeadline {
+                stage: "derived_sections",
+                elapsed_ms: 10,
+            })
+        } else {
+            Ok(())
+        }
+    });
+
+    assert!(matches!(
+        result,
+        Err(ConstellationError::SourceDeadline {
+            stage: "derived_sections",
+            elapsed_ms: 10
+        })
+    ));
+    assert_eq!(
+        checks.get(),
+        4,
+        "coverage must stop when the bounded check expires, not finish and report success"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn capture_deadline_precedes_raw_witness_mismatch() {
+    let result = verify_raw_source_witness(Some("source-B"), "source-C", || {
+        Err(ConstellationError::SourceDeadline {
+            stage: "capture_pass",
+            elapsed_ms: 5,
+        })
+    });
+
+    assert!(matches!(
+        result,
+        Err(ConstellationError::SourceDeadline {
+            stage: "capture_pass",
+            elapsed_ms: 5
+        })
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn corpus_coverage_rejects_a_section_with_no_captured_parent() {
+    let (_tmp, tokenizer, budgets) =
+        crate::embed::tokenizer::testing::fixture_tokenizer(160).unwrap();
+    let source = "---\nid: NOTE-001\nkind: note\ntitle: Test\n---\n\nA complete body.\n";
+    let artifact = Arc::new(
+        parse_captured_artifact(
+            "notes/a.md",
+            CapturedBytes::try_copy_from(source.as_bytes()).unwrap(),
+            2000,
+        )
+        .unwrap(),
+    );
+    let sections = sections_for(&artifact, &tokenizer, &budgets).unwrap();
+    let mut misplaced = sections.clone();
+    let mut extra = sections[0].clone();
+    extra.parent_key = "NOTE-999".to_string();
+    extra.canonical_key = "NOTE-999#s1".to_string();
+    misplaced.push(extra);
+
+    let result = verify_bodies_are_fully_covered_with_check(&[artifact], &misplaced, || Ok(()));
+
+    assert!(matches!(
+        result,
+        Err(ConstellationError::Io { detail }) if detail.contains("unknown parent `NOTE-999`")
+    ));
 }
 
 #[cfg(test)]
@@ -3579,9 +3988,102 @@ async fn shared_capture_budget_accounts_confirmed_source_once() {
     )
     .await
     .unwrap();
+
     assert_eq!(budget.logical_bytes, bytes.len() as u64);
     assert_eq!(budget.read_bytes, 2 * bytes.len() as u64);
     assert_eq!(budget.candidates, 1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rooted_admission_census_spends_the_shared_operation_quota() {
+    const SOURCE_COUNT: usize = 8;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let workspace = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(workspace.join("notes")).unwrap();
+    for index in 0..SOURCE_COUNT {
+        let body =
+            format!("---\nid: NOTE-{index:03}\nkind: note\ntitle: Note {index}\n---\n\nBody.\n");
+        std::fs::write(workspace.join(format!("notes/note-{index:03}.md")), body).unwrap();
+    }
+
+    let request = CaptureRequest::new(&workspace);
+    let mut setup_budget = CaptureBudget::default();
+    let root = crate::constellation::source_root::OpenedSourceRoot::open_registered(
+        &workspace,
+        &mut setup_budget,
+    )
+    .unwrap();
+    let before_edit = capture_canonical_census_at_with_budget(
+        &request,
+        CaptureLimits::default(),
+        &mut setup_budget,
+        &root,
+    )
+    .await
+    .unwrap();
+    std::fs::write(
+        workspace.join("notes/note-000.md"),
+        "---\nid: NOTE-000\nkind: note\ntitle: Note 0\n---\n\nEdited body.\n",
+    )
+    .unwrap();
+    let basis = capture_canonical_census_at_with_budget(
+        &request,
+        CaptureLimits::default(),
+        &mut setup_budget,
+        &root,
+    )
+    .await
+    .unwrap();
+    assert_eq!(basis.coverage().expected, SOURCE_COUNT);
+    assert_ne!(before_edit.source_set_digest(), basis.source_set_digest());
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut admission_budget =
+        CaptureBudget::for_source_admission_until(deadline, Some(basis.source_set_digest()));
+    let admission = capture_canonical_census_at_with_budget(
+        &request,
+        CaptureLimits::default(),
+        &mut admission_budget,
+        &root,
+    )
+    .await
+    .unwrap();
+    assert_eq!(admission.source_set_digest(), basis.source_set_digest());
+    assert_eq!(admission_budget.candidates, SOURCE_COUNT);
+
+    let mut maintenance_budget = CaptureBudget::until(deadline);
+    maintenance_budget.operation_candidate_limit = SOURCE_COUNT * 2;
+    maintenance_budget.set_expected_raw_source_set_digest(basis.source_set_digest());
+    capture_source_with_budget(&request, CaptureLimits::default(), &mut maintenance_budget)
+        .await
+        .unwrap();
+    let recheck = capture_canonical_census_at_with_budget(
+        &request,
+        CaptureLimits::default(),
+        &mut maintenance_budget,
+        &root,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recheck.source_set_digest(), basis.source_set_digest());
+    assert_eq!(maintenance_budget.candidates, SOURCE_COUNT * 2);
+    assert_eq!(
+        maintenance_budget.operation_candidate_limit,
+        SOURCE_COUNT * 2,
+        "the test must preserve the configured cap, not raise it"
+    );
+    assert!(
+        capture_canonical_census_at_with_budget(
+            &request,
+            CaptureLimits::default(),
+            &mut maintenance_budget,
+            &root,
+        )
+        .await
+        .is_err(),
+        "a third census charged to the shared budget must still hit its cap"
+    );
 }
 
 #[cfg(test)]
@@ -3598,7 +4100,10 @@ async fn expired_operation_does_not_read_or_publish_capture() {
         &mut budget,
     )
     .await;
-    assert!(matches!(result, Err(ConstellationError::SourceBusy { .. })));
+    assert!(matches!(
+        result,
+        Err(ConstellationError::SourceDeadline { .. })
+    ));
     assert_eq!(budget.read_bytes, 0);
     assert_eq!(budget.logical_bytes, 0);
 }
@@ -3736,7 +4241,7 @@ async fn exhausted_federation_operation_still_fails_the_census_closed() {
     )
     .await
     .expect_err("an exhausted aggregate must not capture");
-    assert!(matches!(error, ConstellationError::SourceBusy { .. }));
+    assert!(matches!(error, ConstellationError::SourceDeadline { .. }));
     assert_eq!(
         (budget.read_bytes, budget.logical_bytes, budget.candidates),
         before
@@ -3792,12 +4297,37 @@ pub(super) async fn capture_mutation_census_with_budget(
 }
 
 #[derive(Clone, Copy)]
-enum CaptureMode {
+pub(crate) enum CaptureMode {
     Semantic,
-    #[cfg(test)]
     CanonicalRead,
     #[cfg(test)]
     MutationAdmission,
+}
+
+pub(crate) struct RootedCaptureOptions<'a> {
+    root: &'a super::source_root::OpenedSourceRoot,
+    checkout_id: &'a str,
+    index_epoch: u64,
+    filesystem_support: FilesystemSupport,
+    mode: CaptureMode,
+}
+
+impl<'a> RootedCaptureOptions<'a> {
+    pub(crate) fn new(
+        root: &'a super::source_root::OpenedSourceRoot,
+        checkout_id: &'a str,
+        index_epoch: u64,
+        filesystem_support: FilesystemSupport,
+        mode: CaptureMode,
+    ) -> Self {
+        Self {
+            root,
+            checkout_id,
+            index_epoch,
+            filesystem_support,
+            mode,
+        }
+    }
 }
 
 async fn capture_with_mode(
@@ -3838,7 +4368,9 @@ async fn capture_with_mode_at(
     let duration = limits
         .budget
         .min(operation.deadline().saturating_duration_since(started));
+    let capture_deadline = started.checked_add(duration).unwrap_or(started);
     for attempt in 1..=limits.max_attempts {
+        let derived_deadline = operation.derived_deadline(capture_deadline);
         let mut budget = PassBudget {
             read_bytes: &mut operation.read_bytes,
             source_bytes: 0,
@@ -3854,15 +4386,26 @@ async fn capture_with_mode_at(
             candidates: 0,
             started,
             duration,
-            attempt,
         };
         let prepared = operation.prepared_tokenizer.as_ref();
-        let first = match rooted {
-            Some((root, ..)) => anchored_semantic_pass(root, true, prepared, &mut budget)?,
-            None => run_pass(workspace, true, resolve_layout, prepared, &mut budget).await?,
+        let pass_started = Instant::now();
+        let first_result = match rooted {
+            Some((root, ..)) => anchored_semantic_pass(root, true, prepared, &mut budget),
+            None => run_pass(workspace, true, resolve_layout, prepared, &mut budget).await,
         };
+        report_reconcile_timing(
+            "canonical_pass",
+            pass_started,
+            first_result.as_ref().map_or(0, |pass| pass.files.len()),
+        );
+        let first = first_result?;
+        let first_observation = verify_pass_raw_source_witness(
+            operation.expected_raw_source_set_digest.as_deref(),
+            &first,
+            &|| budget.check_deadline(),
+        )?;
         if started.elapsed() >= duration {
-            return Err(busy(attempt, started));
+            return Err(source_deadline("capture_pass", started));
         }
         let logical_bytes = budget.source_bytes;
         let logical_candidates = budget.candidates;
@@ -3872,29 +4415,51 @@ async fn capture_with_mode_at(
         budget.source_bytes = 0;
         budget.candidates = 0;
         let prepared = first.layout_probe.0.tokenizer();
-        let second = match rooted {
-            Some((root, ..)) => anchored_semantic_pass(root, false, prepared, &mut budget)?,
-            None => run_pass(workspace, false, resolve_layout, prepared, &mut budget).await?,
+        let pass_started = Instant::now();
+        let second_result = match rooted {
+            Some((root, ..)) => anchored_semantic_pass(root, false, prepared, &mut budget),
+            None => run_pass(workspace, false, resolve_layout, prepared, &mut budget).await,
         };
+        report_reconcile_timing(
+            "canonical_pass",
+            pass_started,
+            second_result.as_ref().map_or(0, |pass| pass.files.len()),
+        );
+        let second = second_result?;
+        verify_pass_observation_matches(first_observation.as_deref(), &second, &|| {
+            budget.check_deadline()
+        })?;
         if confirmed_passes(&first, &second, &budget)? {
             let result = build_view(
-                workspace,
-                request,
                 first,
-                attempt,
-                matches!(mode, CaptureMode::Semantic),
-                &budget,
-                rooted.map(|(_, checkout_id, epoch, support)| (checkout_id, epoch, support)),
+                BuildViewContext {
+                    workspace,
+                    request,
+                    attempts: attempt,
+                    include_sections: matches!(mode, CaptureMode::Semantic),
+                    budget: &budget,
+                    derived_deadline,
+                    derived_allowance: operation.derived_allowance,
+                    expected_raw_source_set_digest: operation
+                        .expected_raw_source_set_digest
+                        .as_deref(),
+                    rooted_identity: rooted
+                        .map(|(_, checkout_id, epoch, support)| (checkout_id, epoch, support)),
+                },
             )
             .await?;
-            budget.check_deadline()?;
+            if matches!(mode, CaptureMode::Semantic) && result.tokenizer.is_some() {
+                check_derived_deadline(derived_deadline, started)?;
+            } else {
+                budget.check_deadline()?;
+            }
             operation.logical_bytes += logical_bytes;
             operation.candidates += logical_candidates;
             operation.prepared_tokenizer.clone_from(&result.tokenizer);
             return Ok(result);
         }
         if started.elapsed() >= duration {
-            return Err(busy(attempt, started));
+            return Err(source_deadline("capture_pass", started));
         }
     }
 
@@ -3917,6 +4482,116 @@ fn busy(attempts: u32, started: Instant) -> ConstellationError {
         attempts,
         elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
     }
+}
+
+fn source_deadline(stage: &'static str, started: Instant) -> ConstellationError {
+    ConstellationError::SourceDeadline {
+        stage,
+        elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+    }
+}
+fn check_derived_deadline(deadline: Instant, started: Instant) -> Result<(), ConstellationError> {
+    if Instant::now() >= deadline {
+        return Err(source_deadline("derived_sections", started));
+    }
+    Ok(())
+}
+
+fn report_reconcile_timing(stage: &str, started: Instant, count: usize) {
+    if std::env::var_os("FORGEPLAN_RECONCILE_TIMING").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        eprintln!(
+            "forgeplan_reconcile_timing stage={stage} elapsed_ns={} count={count}",
+            started.elapsed().as_nanos()
+        );
+    }
+}
+#[cfg(test)]
+#[test]
+fn injected_derived_expiry_uses_source_busy_wire_code_without_claiming_movement() {
+    let started = Instant::now() - Duration::from_secs(2);
+    let expired = check_derived_deadline(Instant::now(), started).unwrap_err();
+    assert!(matches!(
+        &expired,
+        ConstellationError::SourceDeadline {
+            stage: "derived_sections",
+            elapsed_ms: 1..,
+        }
+    ));
+    assert_eq!(expired.code(), DiagnosticCode::SourceBusy);
+    assert!(expired.to_string().contains("derived_sections"));
+
+    let moving = busy(2, started);
+    assert!(matches!(
+        moving,
+        ConstellationError::SourceBusy { attempts: 2, .. }
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn injected_capture_expiry_after_agreeing_passes_differs_from_source_movement() {
+    fn observation(config_disposition: ConfigDisposition) -> Pass {
+        Pass {
+            files: Vec::new(),
+            unusable: Vec::new(),
+            config_digest: "same".to_string(),
+            config_disposition,
+            config_bytes: None,
+            body_prefix_chars: DEFAULT_BODY_PREFIX_CHARS,
+            layout_probe: SectionLayoutProbe::not_requested(),
+        }
+    }
+
+    let first = observation(ConfigDisposition::Present);
+    let same = observation(ConfigDisposition::Present);
+    let mut read_bytes = 0;
+    let expired = PassBudget {
+        read_bytes: &mut read_bytes,
+        source_bytes: 0,
+        source_byte_limit: 10,
+        read_byte_limit: 10,
+        source_candidate_limit: 10,
+        operation_bytes_available: 10,
+        operation_candidates_available: 10,
+        candidates: 0,
+        started: Instant::now(),
+        duration: Duration::ZERO,
+    };
+    assert!(matches!(
+        confirmed_passes(&first, &same, &expired),
+        Err(ConstellationError::SourceDeadline {
+            stage: "capture_pass",
+            ..
+        })
+    ));
+
+    let started = Instant::now();
+    let mut read_bytes = 0;
+    let within_budget = PassBudget {
+        read_bytes: &mut read_bytes,
+        source_bytes: 0,
+        source_byte_limit: 10,
+        read_byte_limit: 10,
+        source_candidate_limit: 10,
+        operation_bytes_available: 10,
+        operation_candidates_available: 10,
+        candidates: 0,
+        started,
+        duration: Duration::from_secs(5),
+    };
+    assert!(
+        !confirmed_passes(
+            &first,
+            &observation(ConfigDisposition::Absent),
+            &within_budget
+        )
+        .unwrap()
+    );
+    assert!(matches!(
+        busy(1, started),
+        ConstellationError::SourceBusy { attempts: 1, .. }
+    ));
 }
 
 async fn guarded_async_stage<C, F, Fut, T>(check: C, stage: F) -> Result<T, ConstellationError>
@@ -4244,11 +4919,15 @@ async fn read_config(
     };
     budget.check_deadline()?;
 
+    let layout_started = Instant::now();
     let probe = if resolve_layout {
         SectionLayoutProbe::resolve(prepared)
     } else {
         SectionLayoutProbe::not_requested()
     };
+    if resolve_layout {
+        report_reconcile_timing("layout_resolution", layout_started, 1);
+    }
     budget.check_deadline()?;
     let layout_fingerprint = probe.layout().fingerprint();
 
@@ -4256,6 +4935,22 @@ async fn read_config(
     let config_digest = managed_config_digest(bytes.as_deref(), &layout_fingerprint);
 
     Ok((config_digest, disposition, bytes, body_prefix_chars, probe))
+}
+
+fn raw_config_digest(bytes: Option<&[u8]>) -> String {
+    let mut digest = DigestBuilder::new("forgeplan.constellation.raw-config.v1");
+    digest
+        .field(b"canonical-config-v1")
+        .field(if bytes.is_some() {
+            b"present"
+        } else {
+            b"absent"
+        })
+        .field(bytes.unwrap_or_default())
+        .field(ARTIFACT_DIRS.join("\u{1}").as_bytes())
+        .field(b"metadata_parser")
+        .field(METADATA_PARSER_REVISION.as_bytes());
+    digest.finish_hex()
 }
 
 fn managed_config_digest(bytes: Option<&[u8]>, layout_fingerprint: &str) -> String {
@@ -4329,16 +5024,35 @@ impl SectionLayoutProbe {
     }
 }
 
-/// Assemble the confirmed capture from the first pass.
-async fn build_view(
-    workspace: &Path,
-    request: &CaptureRequest,
-    pass: Pass,
+/// Inputs shared by the confirmed capture assembly stages.
+struct BuildViewContext<'context, 'budget> {
+    workspace: &'context Path,
+    request: &'context CaptureRequest,
     attempts: u32,
     include_sections: bool,
-    budget: &PassBudget<'_>,
-    rooted_identity: Option<(&str, u64, FilesystemSupport)>,
+    budget: &'context PassBudget<'budget>,
+    derived_deadline: Instant,
+    derived_allowance: Option<Duration>,
+    expected_raw_source_set_digest: Option<&'context str>,
+    rooted_identity: Option<(&'context str, u64, FilesystemSupport)>,
+}
+
+/// Assemble the confirmed capture from the first pass.
+async fn build_view(
+    pass: Pass,
+    context: BuildViewContext<'_, '_>,
 ) -> Result<CapturedSourceView, ConstellationError> {
+    let BuildViewContext {
+        workspace,
+        request,
+        attempts,
+        include_sections,
+        budget,
+        derived_deadline,
+        derived_allowance,
+        expected_raw_source_set_digest,
+        rooted_identity,
+    } = context;
     budget.check_deadline()?;
     let evaluated_at = rfc3339_now();
 
@@ -4479,31 +5193,6 @@ async fn build_view(
     }
 
     artifacts.sort_by(|a, b| a.canonical_key.cmp(&b.canonical_key));
-    // Sections derive from the confirmed immutable set, never from a second
-    // read. Parent-key order is the artifacts order (already sorted); the
-    // ordinal keeps each parent's rows in document order.
-    //
-    // With no usable metadata the set is **exactly empty**, and that emptiness
-    // is the whole signal: the capture publishes zero semantic sections rather
-    // than character windows carrying the previous layout's `#sN` keys. Old
-    // vectors may remain as inert cache rows; nothing here makes them current.
-    let mut sections = Vec::new();
-    if let Some(tokenizer) = pass.layout_probe.0.tokenizer().filter(|_| include_sections) {
-        let budgets = pass.layout_probe.budgets()?;
-        for artifact in &artifacts {
-            budget.check_deadline()?;
-            let mut rows = sections_for_with_check(artifact, tokenizer, &budgets, &|| {
-                budget.check_deadline()
-            })?;
-            sections.append(&mut rows);
-            budget.check_deadline()?;
-        }
-        // The invariant that makes "the whole body is covered" a checked fact
-        // rather than a claim about the windowing algorithm: every row's stored
-        // text is exactly the body slice it names, and the ranges tile the
-        // body with no gap.
-        verify_bodies_are_fully_covered(&artifacts, &sections)?;
-    }
     entries.sort_by(|a, b| a.relative_path.as_bytes().cmp(b.relative_path.as_bytes()));
     conflict_artifacts.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     unusable.sort_by(|a, b| a.relative_path.as_bytes().cmp(b.relative_path.as_bytes()));
@@ -4515,15 +5204,9 @@ async fn build_view(
 
     let enumerated_paths: Vec<String> =
         pass.files.iter().map(|f| f.relative_path.clone()).collect();
-
     let coverage = Coverage {
         expected: enumerated_paths.len(),
         read: entries.len(),
-        // A file that could not be read at all and a file whose `links:`
-        // block cannot be read as an edge set are the same outcome: the path
-        // was seen, but it cannot become a current row. Both keep the capture
-        // incomplete, so a read reports a named error instead of an empty
-        // success, and a reconcile refuses to publish.
         invalid: unusable
             .iter()
             .filter(|u| {
@@ -4542,9 +5225,65 @@ async fn build_view(
             .filter(|u| u.code == DiagnosticCode::IdentityCollision)
             .count(),
     };
-
-    budget.check_deadline()?;
     let source_set_digest = compute_source_set_digest(&pass, &entries);
+    if let Some(expected) = expected_raw_source_set_digest {
+        let raw_config_digest = raw_config_digest(pass.config_bytes.as_deref());
+        let raw_source_set_digest = compute_raw_source_set_digest(
+            &pass,
+            &raw_config_digest,
+            |key| !collisions.contains_key(key),
+            || budget.check_deadline(),
+        )?;
+        verify_raw_source_witness(Some(expected), &raw_source_set_digest, || {
+            budget.check_deadline()
+        })?;
+    } else {
+        budget.check_deadline()?;
+    }
+
+    // Sections derive from the confirmed immutable set, never from a second
+    // read. Parent-key order is the artifacts order (already sorted); the
+    // ordinal keeps each parent's rows in document order.
+    //
+    // With no usable metadata the set is **exactly empty**, and that emptiness
+    // is the whole signal: the capture publishes zero semantic sections rather
+    // than character windows carrying the previous layout's `#sN` keys. Old
+    // vectors may remain as inert cache rows; nothing here makes them current.
+    let mut sections = Vec::new();
+    let section_tokenizer = pass.layout_probe.0.tokenizer().filter(|_| include_sections);
+    let section_generation_ran = section_tokenizer.is_some();
+    if let Some(tokenizer) = section_tokenizer {
+        let budgets = pass.layout_probe.budgets()?;
+        let section_started = Instant::now();
+        let section_deadline = derived_allowance
+            .and_then(|allowance| section_started.checked_add(allowance))
+            .map_or(derived_deadline, |allowance_deadline| {
+                allowance_deadline.min(derived_deadline)
+            });
+        let section_result = (|| {
+            for artifact in &artifacts {
+                check_derived_deadline(section_deadline, section_started)?;
+                let mut rows = sections_for_with_check(artifact, tokenizer, &budgets, &|| {
+                    check_derived_deadline(section_deadline, section_started)
+                })?;
+                sections.append(&mut rows);
+                check_derived_deadline(section_deadline, section_started)?;
+            }
+            check_derived_deadline(section_deadline, section_started)?;
+            verify_bodies_are_fully_covered_with_check(&artifacts, &sections, || {
+                check_derived_deadline(section_deadline, section_started)
+            })?;
+            check_derived_deadline(section_deadline, section_started)
+        })();
+        report_reconcile_timing("section_generation", section_started, artifacts.len());
+        section_result?;
+    }
+
+    if section_generation_ran {
+        check_derived_deadline(derived_deadline, budget.started)?;
+    } else {
+        budget.check_deadline()?;
+    }
 
     let (checkout_id, index_epoch, filesystem_support) =
         if let Some((checkout_id, index_epoch, support)) = rooted_identity {
@@ -4734,7 +5473,10 @@ mod tests {
         let source = operation.snapshot_source();
         assert!(matches!(
             source.check_read_admission(),
-            Err(ConstellationError::SourceBusy { .. })
+            Err(ConstellationError::SourceDeadline {
+                stage: "federated_snapshot",
+                ..
+            })
         ));
         assert_eq!(operation.read_bytes, 0);
         assert_eq!(operation.logical_bytes, 0);
@@ -4768,7 +5510,6 @@ mod tests {
                 candidates: 0,
                 started: Instant::now(),
                 duration: Duration::from_secs(5),
-                attempt: 1,
             };
             let result = budget.read_open_with_pool(&file, 4, &RETAINED_PAYLOAD_POOL);
             assert_eq!(result.is_ok(), size <= 4);
@@ -4956,7 +5697,6 @@ mod tests {
             candidates: 0,
             started: Instant::now(),
             duration: Duration::from_secs(30),
-            attempt: 1,
         };
         let first =
             anchored_pass_with_pool(&root, true, SourceSetScan::Canonical, &mut budget, &POOL)
@@ -5149,18 +5889,18 @@ mod tests {
                 &root
             )
             .await,
-            Err(ConstellationError::SourceBusy { .. })
+            Err(ConstellationError::SourceDeadline { .. })
         ));
     }
 
     #[test]
-    fn changed_config_between_root_passes_requires_retry_without_refunding_reads() {
+    fn witness_bound_capture_refuses_b_to_c_to_b_while_unbound_capture_recovers() {
         let temp = TempDir::new().unwrap();
         let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
         std::fs::create_dir(&workspace).unwrap();
         let path = workspace.join("config.yaml");
         let first_bytes = b"{}\n";
-        let next_bytes = b"embedding:\n  chunk_size: 37\n";
+        let changed_bytes = b"embedding:\n  chunk_size: 37\n";
         std::fs::write(&path, first_bytes).unwrap();
         let root = super::super::source_root::OpenedSourceRoot::open_registered(
             &workspace,
@@ -5179,27 +5919,57 @@ mod tests {
             candidates: 0,
             started: Instant::now(),
             duration: Duration::from_secs(30),
-            attempt: 1,
         };
         let first = anchored_pass(&root, true, SourceSetScan::Canonical, &mut budget).unwrap();
-        std::fs::write(&path, next_bytes).unwrap();
+        let expected = raw_source_set_digest_for_pass(&first, &|| budget.check_deadline()).unwrap();
+        let first_observation =
+            verify_pass_raw_source_witness(Some(&expected), &first, &|| budget.check_deadline())
+                .unwrap()
+                .unwrap();
+
+        std::fs::write(&path, changed_bytes).unwrap();
         budget.source_bytes = 0;
         let control = anchored_pass(&root, false, SourceSetScan::Canonical, &mut budget).unwrap();
         assert!(!first.agrees_with(&control));
         assert_eq!(first.config_bytes.as_deref(), Some(first_bytes.as_slice()));
+        assert!(matches!(
+            verify_pass_observation_matches(
+                Some(&first_observation),
+                &control,
+                &|| budget.check_deadline(),
+            ),
+            Err(ConstellationError::SourceUnavailable { detail })
+                if detail == "confirmed source census differs from the selected canonical basis"
+        ));
+
+        // Unbound ordinary capture keeps its existing retry behavior: restore
+        // B before the next attempt and a stable B/B pair is accepted.
+        assert!(!confirmed_passes(&first, &control, &budget).unwrap());
+        std::fs::write(&path, first_bytes).unwrap();
         budget.source_bytes = 0;
         let retry = anchored_pass(&root, true, SourceSetScan::Canonical, &mut budget).unwrap();
         budget.source_bytes = 0;
         let confirmed = anchored_pass(&root, false, SourceSetScan::Canonical, &mut budget).unwrap();
         assert!(retry.agrees_with(&confirmed));
+        let retry_observation =
+            verify_pass_raw_source_witness(Some(&expected), &retry, &|| budget.check_deadline())
+                .unwrap()
+                .unwrap();
+        verify_pass_observation_matches(Some(&retry_observation), &confirmed, &|| {
+            budget.check_deadline()
+        })
+        .unwrap();
         assert_eq!(
             *budget.read_bytes,
-            (first_bytes.len() + 3 * next_bytes.len()) as u64
+            (3 * first_bytes.len() + changed_bytes.len()) as u64
         );
         budget.duration = Duration::ZERO;
         assert!(matches!(
             confirmed_passes(&retry, &confirmed, &budget),
-            Err(ConstellationError::SourceBusy { .. })
+            Err(ConstellationError::SourceDeadline {
+                stage: "capture_pass",
+                ..
+            })
         ));
     }
 
@@ -5752,15 +6522,21 @@ mod tests {
         let result = sections_for_with_check(&artifact, &tokenizer, &budgets, &|| {
             checks.set(checks.get() + 1);
             if checks.get() == 4 {
-                Err(ConstellationError::SourceBusy {
-                    attempts: 1,
+                Err(ConstellationError::SourceDeadline {
+                    stage: "derived_sections",
                     elapsed_ms: 1,
                 })
             } else {
                 Ok(())
             }
         });
-        assert!(matches!(result, Err(ConstellationError::SourceBusy { .. })));
+        assert!(matches!(
+            result,
+            Err(ConstellationError::SourceDeadline {
+                stage: "derived_sections",
+                ..
+            })
+        ));
         assert_eq!(checks.get(), 4);
     }
 
@@ -5781,7 +6557,6 @@ mod tests {
             candidates: 0,
             started: Instant::now(),
             duration: Duration::from_secs(30),
-            attempt: 1,
         };
         let first = run_pass(tmp.path(), true, false, None, &mut budget)
             .await
@@ -5813,7 +6588,10 @@ mod tests {
         budget.duration = Duration::ZERO;
         assert!(matches!(
             confirmed_passes(&retry, &control, &budget),
-            Err(ConstellationError::SourceBusy { .. })
+            Err(ConstellationError::SourceDeadline {
+                stage: "capture_pass",
+                ..
+            })
         ));
     }
 
@@ -5868,7 +6646,6 @@ mod tests {
                 candidates: 0,
                 started: Instant::now(),
                 duration: Duration::from_secs(30),
-                attempt: 1,
             };
             let result = budget.read(&path, 8).await;
             if length <= 8 {
@@ -5901,7 +6678,6 @@ mod tests {
                 candidates: 0,
                 started: Instant::now(),
                 duration: Duration::from_secs(30),
-                attempt: 1,
             };
             let error = budget.read(&path, 8).await.unwrap_err();
             assert!(error.to_string().contains(expected));
@@ -6117,6 +6893,44 @@ mod tests {
         capture_source(&CaptureRequest::new(root), CaptureLimits::default())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn canonical_capture_match_ignores_observation_time_only() {
+        let tmp = workspace();
+        write_artifact(tmp.path(), "prds", "PRD-001-auth.md", PRD);
+        let semantic = capture(tmp.path()).await;
+
+        let mut canonical = semantic.clone();
+        let recheck_time = "2030-01-02T03:04:05.000Z".to_string();
+        assert_ne!(semantic.evaluated_at, recheck_time);
+        canonical.evaluated_at = recheck_time.clone();
+        canonical.entries[0].observed_at = recheck_time;
+        assert_eq!(
+            semantic.entries[0].row_revision, canonical.entries[0].row_revision,
+            "identical source input retains its row identity"
+        );
+        assert!(
+            canonical_capture_matches(&semantic, &canonical),
+            "an independent capture timestamp is not source identity"
+        );
+
+        canonical.entries[0].source_digest.push_str("-changed");
+        assert!(
+            !canonical_capture_matches(&semantic, &canonical),
+            "a changed source digest must fail even when the source-set digest field is unchanged"
+        );
+
+        let mut changed_revision = semantic.clone();
+        changed_revision.entries[0].row_revision += 1;
+        assert_eq!(
+            semantic.entries[0].input_digest, changed_revision.entries[0].input_digest,
+            "the revision-only check must keep identical tokenizer input"
+        );
+        assert!(
+            !canonical_capture_matches(&semantic, &changed_revision),
+            "row revision is part of identity even when tokenizer input is unchanged"
+        );
     }
 
     // -----------------------------------------------------------------------

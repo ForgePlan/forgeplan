@@ -642,10 +642,11 @@ impl SelectedSourceFailure {
         }
     }
 
-    /// The strict-mode answer: a timed-out required source keeps its
-    /// `SourceBusy`; every other failure keeps the stable unavailable shape.
+    /// The strict-mode answer: a required source failure with the retryable
+    /// `SourceBusy` diagnostic keeps its typed error (including deadline
+    /// exhaustion); every other failure keeps the stable unavailable shape.
     fn into_strict_error(self) -> ConstellationError {
-        if matches!(self.error, ConstellationError::SourceBusy { .. }) {
+        if self.error.code() == DiagnosticCode::SourceBusy {
             self.error
         } else {
             source_unavailable(&self.failure)
@@ -883,7 +884,7 @@ pub async fn search_registered(
                     return Err(failed.into_strict_error());
                 }
                 let source_id = source_id_for(Path::new(&failed.failure.path));
-                let busy = matches!(failed.error, ConstellationError::SourceBusy { .. });
+                let busy = failed.error.code() == DiagnosticCode::SourceBusy;
                 diagnostics.push(if busy {
                     SearchSourceDiagnostics::busy(source_id)
                 } else {
@@ -1086,9 +1087,9 @@ pub async fn search_registered(
 ///
 /// `mode` draws the line between "partial" and "refused": under
 /// [`QueryMode::Strict`] a failed `required` source aborts the whole
-/// search with [`ConstellationError::SourceUnavailable`] — or with
-/// [`ConstellationError::SourceBusy`] when that source simply ran out of
-/// time; under [`QueryMode::AllowPartial`] — or for an `optional` source
+/// search with [`ConstellationError::SourceUnavailable`] — or with a
+/// `source_busy` diagnostic when that source ran out of time; under
+/// [`QueryMode::AllowPartial`] — or for an `optional` source
 /// in any mode — the failure is a named `failures` entry (busy sources
 /// additionally carry the typed `source_busy` diagnostic) and the answer
 /// is `partial`.
@@ -1123,13 +1124,13 @@ pub async fn get_registered(
     let mut failures = Vec::new();
     let mut errors = Vec::new();
     for binding in &selected.bindings {
-        let basis = match select_registered_source(binding, budget).await {
+        let basis = match select_registered_source_typed(binding, budget).await {
             Ok(basis) => basis,
-            Err(failure) => {
+            Err(failed) => {
                 if failure_is_fatal(&binding.spec, mode) {
-                    return Err(source_unavailable(&failure));
+                    return Err(failed.into_strict_error());
                 }
-                failures.push(failure);
+                failures.push(failed.failure);
                 continue;
             }
         };
@@ -1579,9 +1580,37 @@ mod tests {
         let strict =
             search_registered(&selected, "needle", 10, QueryMode::Strict, &mut exhausted).await;
         assert!(
-            matches!(strict, Err(ConstellationError::SourceBusy { .. })),
-            "{strict:?}"
+            matches!(
+                &strict,
+                Err(error) if error.code() == DiagnosticCode::SourceBusy
+            ),
+            "deadline exhaustion must retain the typed busy diagnostic: {strict:?}"
         );
+
+        let mut exhausted = CaptureBudget::until(std::time::Instant::now());
+        let strict_get =
+            get_registered(&selected, "ADR-001", QueryMode::Strict, &mut exhausted).await;
+        assert!(
+            matches!(
+                &strict_get,
+                Err(error) if error.code() == DiagnosticCode::SourceBusy
+            ),
+            "strict get must preserve busy/deadline classification: {strict_get:?}"
+        );
+
+        let mut exhausted = CaptureBudget::until(std::time::Instant::now());
+        let partial_get = get_registered(
+            &selected,
+            "ADR-001",
+            QueryMode::AllowPartial,
+            &mut exhausted,
+        )
+        .await
+        .unwrap();
+        assert!(partial_get.read.partial);
+        assert!(partial_get.read.failures.iter().any(|failure| {
+            failure.path == source_path && failure.reason.starts_with("source_busy")
+        }));
 
         // Permissive: the same exhaustion is a named failure carrying the
         // typed `source_busy` class, with no path or raw I/O in the detail.

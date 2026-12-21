@@ -8,6 +8,20 @@ Claude Code plugins and portable skills. Other clients need their own supported
 adapters; portable text does not make Claude commands, hooks and permissions
 automatically equivalent in Cursor, Windsurf or Codex.
 
+## Choose by task
+
+| If you need to… | Start with… |
+|---|---|
+| Pick a plugin for a workflow | [Generated plugin catalog](/docs/marketplace/catalog/) |
+| Install or update a plugin | [Installation guide](/docs/getting-started/installation/) |
+| Look up a slash command | [Commands reference](/docs/marketplace/commands/) |
+| Build a plugin | [Plugin development guide](/docs/marketplace/development/) |
+| Find historical Dev Toolkit details | [Deprecated Dev Toolkit page](/docs/marketplace/dev-toolkit/) |
+
+Guides explain how to complete a task; the catalog and command pages are
+reference material. Use the generated catalog for release-pinned plugin
+versions and client support rather than inferring them from this overview.
+
 ## What's Inside
 
 The marketplace ships plugins covering methodology, development tooling, reasoning, orchestration, and UX. Exact counts vary between releases -- browse the [GitHub repository](https://github.com/ForgePlan/marketplace) for the current catalog.
@@ -62,8 +76,14 @@ For details on building your own plugin, see [Plugin Development](/docs/marketpl
 
 ## Learn More
 
+- [Generated plugin catalog](/docs/marketplace/catalog/) -- release-pinned plugin versions and supported clients
+- [Installation guide](/docs/getting-started/installation/) -- task-first Claude Code and OMP setup, updates and troubleshooting
 - [Forgeplan Workflow](/docs/marketplace/forgeplan-workflow/) -- methodology integration and `/forge` command
-- [Dev Toolkit](/docs/marketplace/dev-toolkit/) -- code auditing, sprints, research
+- [Dev Toolkit](/docs/marketplace/dev-toolkit/) -- historical package, replaced by `fpl-skills`
 - [Commands Reference](/docs/marketplace/commands/) -- every slash command documented
 - [Plugin Development](/docs/marketplace/development/) -- build your own plugin
 - [GitHub Repository](https://github.com/ForgePlan/marketplace)
+
+[Full Marketplace overview (Markdown)](https://github.com/ForgePlan/forgeplan/blob/dev/website/src/content/docs/docs/marketplace/overview.md).
+[Original plugin definitions and versions](https://github.com/ForgePlan/marketplace).
+

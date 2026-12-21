@@ -324,8 +324,7 @@
         <span class="item"><span class="sw" style="background: var(--warn); border-radius: 0; width: 14px; height: 0; border-top: 1.5px dashed var(--warn);"></span>явная запись stale, не авто-переход</span>
       </div>
     </div>
-    <p>Схема не исчерпывающая: общий guard для <code>renew</code> допускает записанные
-      <code>draft → active</code> и <code>stale → active</code>, но не <code>active → active</code>.
+    <p><code>renew</code> возвращает артефакт с сохранённым статусом <code>stale</code> в <code>active</code>.
       <code>reopen</code> принимает active или stale, создаёт новый draft и переводит старый в deprecated.
       Обнаружение истёкшего <code>valid_until</code> не является ни одной из этих записей.</p>
 
@@ -374,8 +373,8 @@
       </div>
       <div class="tree-row">
         <span class="tr-cmd">renew</span>
-        <span class="tr-when">Пересмотр обосновал продление; записан draft или stale, не active</span>
-        <span class="tr-flow">draft/stale → active</span>
+        <span class="tr-when">Пересмотр обосновал продление; сохранён статус stale</span>
+        <span class="tr-flow">stale → active</span>
         <span class="tr-example">Учебный ADR про LanceDB: выбор подтверждён; evidence обновляется отдельно</span>
       </div>
       <div class="tree-row">
@@ -449,10 +448,8 @@ reopen PRD-001 --reason <span style="color: #ff8a5b">"Needs major revision"</spa
       у которых <code>valid_until</code> уже в прошлом. Поле <code>status:</code> не переписывается:
       active остаётся active, а не автоматически становится stale. Без даты такого срока нет;
       универсального TTL для артефактов или evidence здесь нет.
-      <code>renew</code> использует общий guard: записанные <code>draft → active</code> и
-      <code>stale → active</code> допустимы, <code>active → active</code> — нет.
-      Для просроченной active-записи сначала нужен осмысленный выбор: отдельная явная запись stale
-      перед renew либо <code>reopen</code> для нового разбора. Reopen принимает active и stale.
+      <code>renew</code> требует сохранённый статус <code>stale</code>. Если просроченный артефакт ещё
+      <code>active</code>, явно переведите его в <code>stale</code> перед продлением либо начните новый разбор через <code>reopen</code>.
       Продление даты решения не перезамеряет и не обновляет связанные evidence.
     </p>
 
@@ -488,7 +485,7 @@ reopen PRD-001 --reason <span style="color: #ff8a5b">"Needs major revision"</spa
       <div class="st-step choice">
         <div class="stm-tag">03 · выбор</div>
         <div class="stm-title">renew или reopen</div>
-        <div class="stm-desc">Рекомендуется пересмотр. Renew допускает записанные draft/stale → active, но не active → active. Для active сначала явно записывают stale либо выбирают reopen (active/stale → новый draft + deprecated старого).</div>
+        <div class="stm-desc">Пересмотрите решение. Для продления нужен статус stale. Активную запись сначала явно переведите в stale либо используйте reopen (active/stale → новый черновик; старый артефакт становится deprecated).</div>
       </div>
       <div class="st-step terminal">
         <div class="stm-tag">04 · итог</div>
@@ -502,7 +499,7 @@ reopen PRD-001 --reason <span style="color: #ff8a5b">"Needs major revision"</spa
 <span class="cb-comment">// Найти просроченные по дате записи, не переписывая status</span>
 forgeplan stale
 
-<span class="cb-comment">// Только если записан draft/stale и продление обосновано; не для active</span>
+<span class="cb-comment">// Только если сохранён статус stale и продление обосновано</span>
 renew ADR-001 --reason <span style="color: #ff8a5b">"Re-evaluated, still best option"</span> --until 2027-06-30
 
 <span class="cb-comment">// Альтернатива для active/stale: новый разбор, не автоматический результат renew</span>
@@ -552,7 +549,7 @@ reopen ADR-001 --reason <span style="color: #ff8a5b">"New alternatives available
       <div class="step-num">М 12 · renew</div>
       <div class="step-content">
         <h4>Учебный исход: явный stale → renew до 2027-06-30</h4>
-        <p>Renew прямо из active был бы отклонён. После пересмотра оператор отдельно и явно меняет frontmatter на <code>status: stale</code>, затем <code>renew ADR-001 --reason "Re-evaluated" --until 2027-06-30</code> использует допустимый stale → active (общий guard допускает также draft → active). Команда добавляет причину и меняет статус/дату ADR, не evidence. Отдельный новый замер на новой версии LanceDB в этом вымышленном примере подтверждает выбор; его результаты и собственную дату нужно записать как новое evidence, связать с решением и пересчитать оценку. Реального замера здесь не заявлено.</p>
+        <p>После пересмотра оператор выполняет <code>forgeplan update ADR-001 --status stale</code>, затем <code>forgeplan renew ADR-001 --reason "Re-evaluated" --until 2027-06-30</code>. Команда записывает причину, меняет статус и срок действия, но не связанные доказательства. В этом примере новый замер подтверждает выбор LanceDB. Его результаты и дату нужно записать в новый EvidencePack и связать с решением.</p>
       </div>
     </div>
     <div class="worked-step">

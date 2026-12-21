@@ -3,7 +3,7 @@ title: forgeplan renew
 description: "Extend the validity of a stale artifact and bring it back to active - the 'still valid' answer to valid_until expiry."
 ---
 
-`forgeplan renew` appends a `Renewal` reason section, writes `status: active` and updates `valid_until`. The source artifact may have no `valid_until`, but this command requires `--until <YYYY-MM-DD>`. An overdue date does not itself persist `status: stale`. The stored-status guard permits stale→active and draft→active, not active→active. Review evidence before extending a date; renewal itself is not a new measurement.
+`forgeplan renew` takes an artifact with a stored `stale` status, adds a reason under `Renewal`, updates `valid_until` and returns it to `active`. It requires `--until <YYYY-MM-DD>` even if the source had no expiry date. An overdue date does not itself persist `status: stale`. Review the evidence before extending the date; renewal itself is not a new measurement.
 
 ## When to use
 
@@ -17,7 +17,7 @@ description: "Extend the validity of a stale artifact and bring it back to activ
 - The decision has actually changed - draft a successor and use [`forgeplan supersede`](/docs/cli/supersede/) instead.
 - You want to re-evaluate the problem from scratch - use [`forgeplan reopen`](/docs/cli/reopen/) to deprecate the old artifact and start a new draft.
 - The artifact is no longer relevant at all - use [`forgeplan deprecate`](/docs/cli/deprecate/).
-- Stored status is `active` - an overdue date alone does not make active→active renewal legal.
+- The artifact is a draft. Use [`forgeplan activate`](/docs/cli/activate/) to run the activation checks.
 
 ## Usage
 
@@ -61,7 +61,7 @@ forgeplan renew PRD-004 --reason "requirements unchanged, confirmed with product
 forgeplan renew RFC-006 --reason "implementation phases still on track" --until 2026-09-15
 ```
 
-Run `forgeplan stale` to see the full backlog of expired artifacts, then renew the ones that pass review.
+Run `forgeplan stale` to find expired dates. Verify both the decision and the stored status before renewing it.
 
 ### Example 3: Short-horizon renewal while a follow-up is drafted
 
@@ -79,7 +79,7 @@ Renew is part of decision maintenance. `stale` detects elapsed dates without cha
 
 | Error | Cause | Fix |
 |---|---|---|
-| Transition refused | Stored status does not permit transition to active | Inspect source status; an overdue date is not a status update |
+| Transition refused | The artifact does not have a stored `stale` status | Inspect the stored status; an overdue date is not a status update |
 | `Invalid date format` | Date cannot be parsed | Use `YYYY-MM-DD` |
 
 The selected handler validates format but does not require a future date.

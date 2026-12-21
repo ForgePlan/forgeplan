@@ -269,7 +269,7 @@
           <span class="oc-pill theory">теория</span>
         </div>
         <div class="oc-title">Lifecycle · от draft до terminal</div>
-        <div class="oc-sub">Пять хранимых состояний. У superseded/deprecated нет исходящих переходов. Reopen из active/stale создаёт новый draft с lineage и связью based_on, а старый артефакт переводит в deprecated. Renew использует общий guard draft/stale → active, не терминальные состояния. Active остаётся редактируемым; обнаружение просрочки не переписывает статус.</div>
+        <div class="oc-sub">Пять хранимых состояний. У superseded/deprecated нет исходящих переходов. Reopen из active или stale создаёт связанный черновик, а исходный артефакт переводит в deprecated. Для renew нужен сохранённый статус stale. Артефакт в active можно редактировать; истечение срока само по себе не меняет статус.</div>
       </div>
       <span class="oc-arrow">→</span>
     </a>

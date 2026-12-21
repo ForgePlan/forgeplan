@@ -203,6 +203,45 @@ class AcceptanceRunnerTests(unittest.TestCase):
             self.assertEqual(marker.read_text(encoding="utf-8"), "untouched")
             self.assertEqual(set(root.iterdir()), {package, shared, executable})
 
+    @unittest.skipIf(os.name == "nt", "POSIX child umask behavior")
+    def test_test_child_uses_private_umask_and_prepares_optional_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            executable = root / "proof"
+            executable.write_text(
+                f"#!{sys.executable}\n"
+                "import os\n"
+                "from pathlib import Path\n"
+                "Path('created').mkdir()\n"
+                "capture = os.environ.get('FORGEPLAN_JSON_CONTRACT_CAPTURE')\n"
+                "if capture is not None:\n"
+                "    (Path(capture) / 'evidence.json').write_text('{}', encoding='utf-8')\n"
+                "print('test result: ok. 1 passed; 0 failed; 0 ignored;')\n",
+                encoding="utf-8",
+            )
+            executable.chmod(0o700)
+            for capture in (None, "capture/nested"):
+                with self.subTest(capture=capture), patch.dict(os.environ):
+                    package = Path(tempfile.mkdtemp(dir=root))
+                    os.environ.pop("FORGEPLAN_JSON_CONTRACT_CAPTURE", None)
+                    if capture is not None:
+                        os.environ["FORGEPLAN_JSON_CONTRACT_CAPTURE"] = capture
+                    old_umask = os.umask(0o022)
+                    try:
+                        result = runner.execute(str(executable), 10, manifest=package / "Cargo.toml",
+                                                test_parent=root)
+                        self.assertEqual(os.umask(0o022), 0o022)
+                    finally:
+                        os.umask(old_umask)
+                    self.assertEqual(result["exit"], 0, result["stderr_tail"])
+                    self.assertEqual((package / "created").stat().st_mode & 0o777, 0o700)
+                    if capture is None:
+                        self.assertEqual(set(package.iterdir()), {package / "created"})
+                    else:
+                        evidence = package / capture / "evidence.json"
+                        self.assertEqual(evidence.read_text(encoding="utf-8"), "{}")
+                        self.assertEqual(evidence.stat().st_mode & 0o777, 0o600)
+
     def test_refuses_test_scratch_that_could_discover_an_enclosing_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary)

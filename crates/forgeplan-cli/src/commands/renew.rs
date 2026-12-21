@@ -21,6 +21,21 @@ pub async fn run(id: &str, reason: &str, until: &str) -> anyhow::Result<()> {
     let (id, display_id) = common::require_found_identity(id, &resolution)?;
     let id = id.as_str();
 
+    // Sync deliberately preserves the indexed status when YAML omits it.
+    // Renewal needs an explicit source status, not that retained value.
+    let common::Resolution::Found(found) = &resolution.outcome else {
+        unreachable!("require_found_identity accepted a non-found resolution");
+    };
+    let document = tokio::fs::read_to_string(ws.join(&found.relative_path)).await?;
+    let (frontmatter, _) = forgeplan_core::artifact::frontmatter::parse_frontmatter(&document)?;
+    if frontmatter
+        .get("status")
+        .and_then(serde_yaml::Value::as_str)
+        .is_none()
+    {
+        anyhow::bail!("Cannot renew {display_id}: renewal requires a stored 'stale' status");
+    }
+
     // Sync file→LanceDB before lifecycle call (preserve user edits)
     common::ensure_ordinary_mutation_allowed(&ws)?;
     if let Some(record) = store.get_record(&_lock, id).await? {

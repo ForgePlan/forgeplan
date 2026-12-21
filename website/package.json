@@ -8,6 +8,10 @@
   "scripts": {
     "dev": "astro dev",
     "start": "astro dev",
+    "catalog:generate": "node scripts/generate-marketplace-catalog.mjs",
+    "catalog:check": "node scripts/generate-marketplace-catalog.mjs --check",
+    "catalog:test": "node scripts/test-marketplace-catalog.mjs",
+    "docs:check": "node scripts/check-marketplace-docs.mjs",
     "prebuild": "node scripts/copy-changelog.mjs",
     "build": "astro build",
     "preview": "astro preview",

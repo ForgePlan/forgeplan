@@ -66,9 +66,10 @@ forgeplan update NOTE-042 --body @./draft.md
 
 ## Prefer lifecycle commands for status changes
 
-Direct CLI status changes to `active`, `superseded` or `deprecated` are rejected.
-Captured help lists those values but does not expose these handler refusals.
-Use the dedicated lifecycle commands so their transition and evidence gates run:
+`--status draft` is accepted only for an existing draft. For an active
+artifact, `--status stale` is the only transition `update` accepts. Direct
+changes to `active`, `superseded` and `deprecated` are rejected even though
+captured help lists them. Use the dedicated commands so their gates run:
 
 | Goal                     | Command                                                |
 |--------------------------|--------------------------------------------------------|

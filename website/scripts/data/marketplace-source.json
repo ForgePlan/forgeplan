@@ -1,0 +1,8 @@
+{
+  "repository": "ForgePlan/marketplace",
+  "revision": "36b460e1ba5b1ca5d40f317eeee3fe22922e0e05",
+  "manifest": ".claude-plugin/marketplace.json",
+  "snapshot": "marketplace-36b460e.json",
+  "marketplaceVersion": "1.194.0",
+  "snapshotSha256": "12ba6487094f0c1904eccb583d4a29e726d16f0b8102c2dc1da37bc4e40c1ca6"
+}

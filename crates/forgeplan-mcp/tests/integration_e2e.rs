@@ -1001,6 +1001,96 @@ async fn t33_forgeplan_link_without_auto_activate_flag_keeps_draft() {
     );
 }
 
+/// A terminal-to-draft update with a title must fail before either field or
+/// the canonical Markdown body changes.
+#[tokio::test]
+async fn update_refuses_terminal_to_draft_with_title_without_writing() {
+    let fx = McpFixture::new_with_seed(|store, seed_guard| async move {
+        let body = "---\n\
+id: NOTE-901\n\
+slug: note-terminal-update\n\
+title: \"Terminal source title\"\n\
+kind: note\n\
+status: draft\n\
+---\n\
+\n\
+## Deprecation\n\
+\n\
+Reason: terminal source reason\n\
+\n\
+Existing body marker.\n";
+        store
+            .create_artifact_for_test(
+                &seed_guard,
+                &NewArtifact {
+                    canonical_key: "note-terminal-update".into(),
+                    id: "NOTE-901".into(),
+                    kind: "note".into(),
+                    status: "draft".into(),
+                    title: "Terminal source title".into(),
+                    body: body.into(),
+                    depth: "tactical".into(),
+                    author: None,
+                    parent_epic: None,
+                    valid_until: None,
+                    tags: Vec::new(),
+                },
+            )
+            .await
+            .expect("seed note");
+    })
+    .await;
+
+    let note_dir = fx.workspace_path.join("notes");
+    let path = std::fs::read_dir(&note_dir)
+        .expect("read note directory")
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension().and_then(|extension| extension.to_str()) == Some("md")
+                && std::fs::read_to_string(path).is_ok_and(|body| body.contains("id: NOTE-901"))
+        })
+        .expect("find seeded canonical note");
+    let indexed_body = std::fs::read_to_string(&path).expect("read seeded canonical note");
+    assert!(indexed_body.contains("status: draft"));
+    std::fs::write(
+        &path,
+        indexed_body.replacen("status: draft", "status: deprecated", 1),
+    )
+    .expect("change canonical status without updating the derived row");
+    let canonical = std::fs::read_to_string(&path).expect("read canonical note");
+    assert!(canonical.contains("status: deprecated"));
+    assert!(canonical.contains("Terminal source title"));
+    assert!(canonical.contains("terminal source reason"));
+
+    let before = std::fs::read(&path).expect("read canonical note");
+
+    let refusal = fx
+        .call_tool_json(
+            "forgeplan_update",
+            json!({
+                "id": "NOTE-901",
+                "status": "draft",
+                "title": "Must not be written",
+            }),
+        )
+        .await;
+    assert!(
+        refusal.is_error,
+        "terminal-to-draft update must fail: {refusal:?}"
+    );
+    assert!(
+        refusal.raw_text.contains("deprecated → draft"),
+        "refusal must identify the invalid transition: {}",
+        refusal.raw_text
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read canonical note after refusal"),
+        before,
+        "a refused update must leave the canonical Markdown byte-identical"
+    );
+}
+
 /// Issue #289 — `forgeplan_anomalies` returns a structured report on an
 /// empty workspace and the wire shape matches the `AnomalyReport`
 /// contract.

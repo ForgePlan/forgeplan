@@ -138,11 +138,9 @@ forgeplan renew PRD-005 \
 Renewal appends a reason, updates `valid_until` and writes `active`, keeping
 the same ID and links. It does not perform a new measurement for you.
 
-The stored-status guard matters: an overdue artifact still stored as
-`active` cannot renew through `active → active`. The generic guard also
-admits `draft → active`; that is not a reason to use renewal as a substitute
-for the normal activation workflow. No automatic expiry-to-status repair
-is established by these commands.
+`renew` requires a stored `stale` status. An overdue date does not change a
+stored `active` status. For a `draft`, use `forgeplan activate` to run the
+activation checks.
 
 ### `reopen` - stale/active to a new draft (lineage)
 

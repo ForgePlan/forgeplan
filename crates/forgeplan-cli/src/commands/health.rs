@@ -57,6 +57,59 @@ fn strict_exit_code(report: &health::HealthReport) -> Option<i32> {
         _ => None,
     }
 }
+/// Evaluate CI limits once so every output format applies the same gate.
+fn ci_failures(report: &health::HealthReport, fail_on: Option<&str>) -> Vec<String> {
+    let thresholds = fail_on.map(parse_fail_on).unwrap_or_default();
+    let mut failures = Vec::new();
+
+    // Default thresholds: any blind spots or MUST orphans fail.
+    let max_orphans = thresholds.get("orphans").copied().unwrap_or(0);
+    let max_blind_spots = thresholds.get("blind_spots").copied().unwrap_or(0);
+    let max_stale = thresholds.get("stale").copied().unwrap_or(usize::MAX);
+    let max_at_risk = thresholds.get("at_risk").copied().unwrap_or(usize::MAX);
+
+    if report.orphans.len() > max_orphans {
+        failures.push(format!(
+            "orphans: {} (threshold: {})",
+            report.orphans.len(),
+            max_orphans
+        ));
+    }
+    if report.blind_spots.len() > max_blind_spots {
+        failures.push(format!(
+            "blind_spots: {} (threshold: {})",
+            report.blind_spots.len(),
+            max_blind_spots
+        ));
+    }
+    if report.stale_count > max_stale {
+        failures.push(format!(
+            "stale: {} (threshold: {})",
+            report.stale_count, max_stale
+        ));
+    }
+    if report.at_risk.len() > max_at_risk {
+        failures.push(format!(
+            "at_risk: {} (threshold: {})",
+            report.at_risk.len(),
+            max_at_risk
+        ));
+    }
+
+    failures
+}
+
+fn exit_on_ci_failures(failures: &[String]) {
+    if failures.is_empty() {
+        return;
+    }
+
+    eprintln!("CI FAILED — health thresholds exceeded:");
+    for failure in failures {
+        eprintln!("  - {failure}");
+    }
+    std::process::exit(1);
+}
 
 pub async fn run(
     compact: bool,
@@ -70,6 +123,11 @@ pub async fn run(
     let config = workspace::load_config(&ws)?;
     let common::ReadSource::Captured(read) = &source;
     let (report, phase_mismatches) = health::health_report_with_phase_captured(read, &ws).await?;
+    let ci_failures = if ci {
+        ci_failures(&report, fail_on.as_deref())
+    } else {
+        Vec::new()
+    };
 
     // PRD-071 contract: derive a single deterministic Next: action from the
     // report. Priority order — blind spots > stubs > orphans > stale > at risk
@@ -141,6 +199,7 @@ pub async fn run(
             }
         }
         crate::json_envelope::emit_result(&json_data)?;
+        exit_on_ci_failures(&ci_failures);
         if strict && strict_exit != 0 {
             std::process::exit(strict_exit);
         }
@@ -160,6 +219,10 @@ pub async fn run(
         match hints::primary_action(&hints_vec) {
             Some(cmd) => println!("Next: {}", cmd),
             None => println!("Done."),
+        }
+        exit_on_ci_failures(&ci_failures);
+        if strict && let Some(code) = strict_exit_code(&report) {
+            std::process::exit(code);
         }
         return Ok(());
     }
@@ -432,61 +495,15 @@ pub async fn run(
 
     println!();
 
-    // CI mode: check thresholds and exit with code 1 if exceeded
+    // CI gate is evaluated from the same result for text, JSON, and compact.
+    // CI diagnostics remain on stderr; compact and JSON stdout stay machine-readable.
+    exit_on_ci_failures(&ci_failures);
     if ci {
-        let thresholds = fail_on.as_deref().map(parse_fail_on).unwrap_or_default();
-
-        let mut failures = Vec::new();
-
-        // Default thresholds: any blind spots or MUST orphans fail
-        let max_orphans = thresholds.get("orphans").copied().unwrap_or(0);
-        let max_blind_spots = thresholds.get("blind_spots").copied().unwrap_or(0);
-        let max_stale = thresholds.get("stale").copied().unwrap_or(usize::MAX);
-        let max_at_risk = thresholds.get("at_risk").copied().unwrap_or(usize::MAX);
-
-        if report.orphans.len() > max_orphans {
-            failures.push(format!(
-                "orphans: {} (threshold: {})",
-                report.orphans.len(),
-                max_orphans
-            ));
-        }
-        if report.blind_spots.len() > max_blind_spots {
-            failures.push(format!(
-                "blind_spots: {} (threshold: {})",
-                report.blind_spots.len(),
-                max_blind_spots
-            ));
-        }
-        if report.stale_count > max_stale {
-            failures.push(format!(
-                "stale: {} (threshold: {})",
-                report.stale_count, max_stale
-            ));
-        }
-        if report.at_risk.len() > max_at_risk {
-            failures.push(format!(
-                "at_risk: {} (threshold: {})",
-                report.at_risk.len(),
-                max_at_risk
-            ));
-        }
-
-        if !failures.is_empty() {
-            eprintln!("CI FAILED — health thresholds exceeded:");
-            for f in &failures {
-                eprintln!("  - {f}");
-            }
-            std::process::exit(1);
-        } else {
-            println!("CI PASSED — health within thresholds");
-        }
+        println!("CI PASSED — health within thresholds");
     }
 
-    // `--strict` gate: exit non-zero when any critical signal trips. Runs
-    // AFTER human rendering so operators still see the dashboard before
-    // the CI failure. JSON path handles its own exit above to keep the
-    // `exit_code` field in the payload.
+    // `--strict` is independent of CI thresholds and runs after the CI gate,
+    // preserving the established precedence when both gates fail.
     if strict && let Some(code) = strict_exit_code(&report) {
         std::process::exit(code);
     }

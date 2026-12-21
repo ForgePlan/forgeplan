@@ -78,7 +78,7 @@ impl RootedWriteBackend {
         root: &OpenedSourceRoot,
         workspace: &Path,
     ) -> Result<Arc<Self>, ConstellationError> {
-        Self::open_inner(root, workspace, false, false)
+        Self::open_inner(root, workspace, false, false, None)
     }
 
     /// Create the index namespace only after the authorized owner is held.
@@ -86,14 +86,22 @@ impl RootedWriteBackend {
         root: &OpenedSourceRoot,
         workspace: &Path,
     ) -> Result<Arc<Self>, ConstellationError> {
-        Self::open_inner(root, workspace, true, false)
+        Self::open_inner(root, workspace, true, false, None)
+    }
+
+    pub(crate) fn open_or_create_with_check(
+        root: &OpenedSourceRoot,
+        workspace: &Path,
+        check: &dyn Fn() -> Result<(), ConstellationError>,
+    ) -> Result<Arc<Self>, ConstellationError> {
+        Self::open_inner(root, workspace, true, false, Some(check))
     }
 
     pub(crate) fn open_legacy(
         root: &OpenedSourceRoot,
         workspace: &Path,
     ) -> Result<Arc<Self>, ConstellationError> {
-        Self::open_inner(root, workspace, false, true)
+        Self::open_inner(root, workspace, false, true, None)
     }
 
     pub(crate) fn open_legacy_tree(
@@ -278,6 +286,7 @@ impl RootedWriteBackend {
         workspace: &Path,
         create: bool,
         legacy_v5: bool,
+        before_create: Option<&dyn Fn() -> Result<(), ConstellationError>>,
     ) -> Result<Arc<Self>, ConstellationError> {
         if !root.matches_request(workspace) {
             return Err(ConstellationError::SourceUnavailable {
@@ -297,24 +306,24 @@ impl RootedWriteBackend {
                 detail: format!("rooted workspace volume is unsupported: {error}"),
             }
         })?;
-        let index = match workspace_dir.open_dir(OsStr::new("lance")).map_err(|e| {
+        let (index, created) = match workspace_dir.open_dir(OsStr::new("lance")).map_err(|e| {
             ConstellationError::Io {
                 detail: format!("cannot open rooted index: {e}"),
             }
         })? {
-            Some(index) => index,
+            Some(index) => (index, false),
             None if create => {
-                let index = workspace_dir.create_dir(OsStr::new("lance")).map_err(|e| {
-                    ConstellationError::Io {
-                        detail: format!("cannot create rooted index: {e}"),
-                    }
-                })?;
-                workspace_dir
-                    .sync()
-                    .map_err(|e| ConstellationError::DurabilityUnavailable {
-                        detail: format!("cannot acknowledge rooted index creation: {e}"),
-                    })?;
-                index
+                if let Some(check) = before_create {
+                    check()?;
+                }
+                (
+                    workspace_dir.create_dir(OsStr::new("lance")).map_err(|e| {
+                        ConstellationError::Io {
+                            detail: format!("cannot create rooted index: {e}"),
+                        }
+                    })?,
+                    true,
+                )
             }
             None => {
                 return Err(ConstellationError::IndexGenerationUnavailable {
@@ -322,6 +331,24 @@ impl RootedWriteBackend {
                 });
             }
         };
+        if create
+            && (created
+                || index
+                    .open_file(OsStr::new(storage::CURRENT_FILE_NAME), false)
+                    .map_err(|e| ConstellationError::Io {
+                        detail: format!("cannot inspect rooted CURRENT: {e}"),
+                    })?
+                    .is_none())
+        {
+            if let Some(check) = before_create {
+                check()?;
+            }
+            workspace_dir
+                .sync()
+                .map_err(|e| ConstellationError::DurabilityUnavailable {
+                    detail: format!("cannot acknowledge rooted index creation: {e}"),
+                })?;
+        }
         index.verify_supported_volume().map_err(|error| {
             ConstellationError::UnsupportedIndexFilesystem {
                 detail: format!("rooted index volume is unsupported: {error}"),
@@ -467,6 +494,15 @@ impl RootedWriteBackend {
         tracker: &super::StageTracker,
         write_set: &super::WriteSet,
     ) -> Result<super::DurableStage, ConstellationError> {
+        self.sync_written_set_with_check(tracker, write_set, &|| Ok(()))
+    }
+
+    pub(crate) fn sync_written_set_with_check(
+        &self,
+        tracker: &super::StageTracker,
+        write_set: &super::WriteSet,
+        check: &dyn Fn() -> Result<(), ConstellationError>,
+    ) -> Result<super::DurableStage, ConstellationError> {
         let failure = |error: object_store::Error| ConstellationError::DurabilityUnavailable {
             detail: format!("rooted write closure: {error}"),
         };
@@ -481,6 +517,7 @@ impl RootedWriteBackend {
             };
             match dir.open_file(OsStr::new(&name), true) {
                 Ok(Some(file)) => {
+                    check()?;
                     file.sync_all().map_err(|error| failure(io_error(error)))?;
                     files_synced += 1;
                 }
@@ -534,9 +571,11 @@ impl RootedWriteBackend {
                     io::Error::from(io::ErrorKind::NotFound),
                 )));
             }
+            check()?;
             directory.sync().map_err(|error| failure(io_error(error)))?;
             directories_synced += 1;
         }
+        check()?;
         self.index
             .sync()
             .map_err(|error| failure(io_error(error)))?;

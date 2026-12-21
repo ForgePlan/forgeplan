@@ -584,18 +584,31 @@ impl RootedIndexStorage {
         rooted_read(&self.index, name)
     }
 
+    #[cfg(test)]
     pub(crate) fn archive_legacy(
         &self,
         from: &std::ffi::OsStr,
         to: &std::ffi::OsStr,
         directory: bool,
     ) -> Result<(), ConstellationError> {
+        self.archive_legacy_with_check(from, to, directory, &|| Ok(()))
+    }
+
+    pub(crate) fn archive_legacy_with_check(
+        &self,
+        from: &std::ffi::OsStr,
+        to: &std::ffi::OsStr,
+        directory: bool,
+        check: &dyn Fn() -> Result<(), ConstellationError>,
+    ) -> Result<(), ConstellationError> {
+        check()?;
         if directory {
             self.index.rename_dir_to(from, &self.index, to, false)
         } else {
             self.index.rename_to(from, &self.index, to, false)
         }
         .map_err(rooted_metadata_error)?;
+        check()?;
         self.index.sync().map_err(rooted_metadata_error)
     }
 
@@ -691,17 +704,37 @@ impl RootedIndexStorage {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn write_marker(&self, marker: &ProtocolMarker) -> Result<(), ConstellationError> {
+        self.write_marker_with_check(marker, &|| Ok(()))
+    }
+
+    pub(crate) fn write_marker_with_check(
+        &self,
+        marker: &ProtocolMarker,
+        check: &dyn Fn() -> Result<(), ConstellationError>,
+    ) -> Result<(), ConstellationError> {
         marker.validate()?;
         let bytes = serde_json::to_vec_pretty(marker).map_err(|error| ConstellationError::Io {
             detail: format!("cannot encode rooted PROTOCOL.json: {error}"),
         })?;
+        check()?;
         let directory = self
             .index
             .create_dir(std::ffi::OsStr::new("constellation"))
             .map_err(rooted_metadata_error)?;
+        check()?;
         self.index.sync().map_err(rooted_metadata_error)?;
-        rooted_publish(&directory, "PROTOCOL.json", &bytes, RootedMetadata::Marker)
+        check()?;
+        let metadata = match marker.state {
+            BootstrapState::Initializing | BootstrapState::StagedInitial => {
+                RootedMetadata::PreAckMarker
+            }
+            BootstrapState::Uninitialized | BootstrapState::Published | BootstrapState::Active => {
+                RootedMetadata::Marker
+            }
+        };
+        rooted_publish_with_checks(&directory, "PROTOCOL.json", &bytes, metadata, check, check)
     }
 
     pub(crate) fn read_manifest(
@@ -741,26 +774,36 @@ impl RootedIndexStorage {
         })
     }
 
-    pub(crate) fn write_manifest(
+    pub(crate) fn write_manifest_with_check(
         &self,
         manifest: &GenerationManifest,
+        check: &dyn Fn() -> Result<(), ConstellationError>,
     ) -> Result<String, ConstellationError> {
         manifest.validate_for_publication()?;
         let bytes =
             serde_json::to_vec_pretty(manifest).map_err(|error| ConstellationError::Io {
                 detail: format!("cannot encode generation manifest: {error}"),
             })?;
+        check()?;
         let dir = self
             .index
             .create_dir(std::ffi::OsStr::new(GENERATIONS_DIR))
             .map_err(rooted_metadata_error)?;
+        check()?;
         self.index.sync().map_err(rooted_metadata_error)?;
-        rooted_publish(
-            &dir,
-            &format!("{}.json", manifest.generation_id),
-            &bytes,
-            RootedMetadata::Manifest,
-        )?;
+        check()?;
+        let name = format!("{}.json", manifest.generation_id);
+        if let Some(existing) = rooted_read(&dir, &name)? {
+            if existing != bytes {
+                return Err(rooted_metadata_error(std::io::Error::from(
+                    std::io::ErrorKind::AlreadyExists,
+                )));
+            }
+            check()?;
+            dir.sync().map_err(rooted_metadata_error)?;
+            return Ok(sha256_hex(&bytes));
+        }
+        rooted_publish_with_checks(&dir, &name, &bytes, RootedMetadata::Manifest, check, check)?;
         Ok(sha256_hex(&bytes))
     }
 
@@ -768,15 +811,34 @@ impl RootedIndexStorage {
         &self,
         descriptor: &CurrentDescriptor,
     ) -> Result<(), ConstellationError> {
+        self.publish_current_before_replace(descriptor, || Ok(()))
+    }
+
+    pub(crate) fn publish_current_before_replace(
+        &self,
+        descriptor: &CurrentDescriptor,
+        before_replace: impl FnOnce() -> Result<(), ConstellationError>,
+    ) -> Result<(), ConstellationError> {
+        self.publish_current_with_checks(descriptor, || Ok(()), before_replace)
+    }
+
+    pub(crate) fn publish_current_with_checks(
+        &self,
+        descriptor: &CurrentDescriptor,
+        before_stage: impl Fn() -> Result<(), ConstellationError>,
+        before_replace: impl FnOnce() -> Result<(), ConstellationError>,
+    ) -> Result<(), ConstellationError> {
         let bytes =
             serde_json::to_vec_pretty(descriptor).map_err(|error| ConstellationError::Io {
                 detail: format!("cannot encode CURRENT.json: {error}"),
             })?;
-        rooted_publish(
+        rooted_publish_with_checks(
             &self.index,
             CURRENT_FILE_NAME,
             &bytes,
             RootedMetadata::Current,
+            &before_stage,
+            before_replace,
         )
     }
 }
@@ -806,43 +868,65 @@ fn rooted_read(
 
 enum RootedMetadata {
     Marker,
+    PreAckMarker,
     Manifest,
     Current,
 }
 
+#[cfg(test)]
 fn rooted_publish(
     dir: &super::source_root::WriteDir,
     name: &str,
     bytes: &[u8],
     metadata: RootedMetadata,
 ) -> Result<(), ConstellationError> {
+    let check = || Ok(());
+    let check = &check;
+    rooted_publish_with_checks(dir, name, bytes, metadata, check, check)
+}
+
+fn rooted_publish_with_checks(
+    dir: &super::source_root::WriteDir,
+    name: &str,
+    bytes: &[u8],
+    metadata: RootedMetadata,
+    before_stage: &dyn Fn() -> Result<(), ConstellationError>,
+    before_replace: impl FnOnce() -> Result<(), ConstellationError>,
+) -> Result<(), ConstellationError> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     let visibility_point = matches!(metadata, RootedMetadata::Current);
     let immutable = matches!(metadata, RootedMetadata::Manifest);
+    let pre_ack_marker = matches!(metadata, RootedMetadata::PreAckMarker);
     static NONCE: AtomicU64 = AtomicU64::new(0);
     let stage_name = format!(
         ".forgeplan-stage-{}-{}",
         std::process::id(),
         NONCE.fetch_add(1, Ordering::Relaxed)
     );
+    before_stage()?;
     let stage = dir
         .create_dir_new(std::ffi::OsStr::new(&stage_name))
         .map_err(rooted_metadata_error)?;
     let result = (|| {
+        before_stage()?;
         let mut file = stage
             .create_file_new(std::ffi::OsStr::new("object"))
             .map_err(rooted_metadata_error)?;
+        before_stage()?;
         file.write_all(bytes).map_err(rooted_metadata_error)?;
         if immutable {
             super::fault_barrier_if_selected("before_manifest_sync");
         }
+        before_stage()?;
         file.sync_all().map_err(rooted_metadata_error)?;
         drop(file);
+        before_stage()?;
         stage.sync().map_err(rooted_metadata_error)?;
         if visibility_point {
             super::fault_barrier_if_selected("before_current_replace");
         }
+        before_replace()?;
         stage
             .rename_to(
                 std::ffi::OsStr::new("object"),
@@ -853,6 +937,9 @@ fn rooted_publish(
             .map_err(rooted_metadata_error)?;
         if visibility_point {
             super::fault_barrier_if_selected("after_current_replace");
+        }
+        if immutable || pre_ack_marker {
+            before_stage()?;
         }
         dir.sync().map_err(|error| {
             if visibility_point {
@@ -1507,6 +1594,163 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rooted_metadata_check_prevents_the_next_file_stage() {
+        use super::super::capture::CaptureBudget;
+        use super::super::source_root::OpenedSourceRoot;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir_all(workspace.join("lance")).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let storage = RootedIndexStorage::open_existing(&root, &workspace).unwrap();
+        let checks = AtomicUsize::new(0);
+        let check = || {
+            match checks.fetch_add(1, Ordering::SeqCst) {
+                0 => {}
+                1 => {
+                    let stage = std::fs::read_dir(workspace.join("lance"))
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.path())
+                        .find(|path| {
+                            path.file_name().is_some_and(|name| {
+                                name.to_string_lossy().starts_with(".forgeplan-stage-")
+                            })
+                        })
+                        .expect("staging directory exists before file creation");
+                    assert!(!stage.join("object").exists());
+                }
+                2 => {
+                    let stage = std::fs::read_dir(workspace.join("lance"))
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.path())
+                        .find(|path| {
+                            path.file_name().is_some_and(|name| {
+                                name.to_string_lossy().starts_with(".forgeplan-stage-")
+                            })
+                        })
+                        .expect("staging directory exists before payload write");
+                    assert_eq!(
+                        std::fs::metadata(stage.join("object")).unwrap().len(),
+                        0,
+                        "the payload write must not start after the deadline check fails"
+                    );
+                    return Err(ConstellationError::IndexBusy {
+                        detail: "simulated publication deadline".into(),
+                    });
+                }
+                _ => panic!("no later stage should be checked after the deadline"),
+            }
+            Ok(())
+        };
+
+        let result = rooted_publish_with_checks(
+            &storage.index,
+            "manifest.json",
+            b"payload",
+            RootedMetadata::Manifest,
+            &check,
+            || Ok(()),
+        );
+        assert!(matches!(result, Err(ConstellationError::IndexBusy { .. })));
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn retry_syncs_parent_of_an_uninitialized_rooted_index() {
+        use super::super::capture::CaptureBudget;
+        use super::super::durability::rooted::RootedWriteBackend;
+        use super::super::source_root::OpenedSourceRoot;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let first_checks = AtomicUsize::new(0);
+        let interrupt_after_create = || {
+            if first_checks.fetch_add(1, Ordering::SeqCst) == 1 {
+                Err(ConstellationError::IndexBusy {
+                    detail: "simulated publication deadline".into(),
+                })
+            } else {
+                Ok(())
+            }
+        };
+        assert!(matches!(
+            RootedWriteBackend::open_or_create_with_check(
+                &root,
+                &workspace,
+                &interrupt_after_create
+            ),
+            Err(ConstellationError::IndexBusy { .. })
+        ));
+        assert!(workspace.join("lance").is_dir());
+
+        let retry_checks = AtomicUsize::new(0);
+        let allow_retry = || {
+            retry_checks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        RootedWriteBackend::open_or_create_with_check(&root, &workspace, &allow_retry).unwrap();
+        assert_eq!(
+            retry_checks.load(Ordering::SeqCst),
+            1,
+            "an uninitialized existing index must pass its live check before parent sync"
+        );
+    }
+
+    #[test]
+    fn pre_ack_marker_deadline_before_directory_sync_can_retry() {
+        use super::super::capture::CaptureBudget;
+        use super::super::source_root::OpenedSourceRoot;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().canonicalize().unwrap().join(".forgeplan");
+        std::fs::create_dir_all(workspace.join("lance")).unwrap();
+        let root =
+            OpenedSourceRoot::open_registered(&workspace, &mut CaptureBudget::default()).unwrap();
+        let storage = RootedIndexStorage::open_existing(&root, &workspace).unwrap();
+        let initializing = ProtocolMarker::initializing(3, "local-test", 2);
+        let checks = AtomicUsize::new(0);
+        let expire_before_directory_sync = || {
+            if checks.fetch_add(1, Ordering::SeqCst) == 9 {
+                assert!(matches!(
+                    &storage.read_marker().unwrap(),
+                    IndexProtocolState::Initializing(found) if found == &initializing
+                ));
+                Err(ConstellationError::IndexBusy {
+                    detail: "simulated publication deadline".into(),
+                })
+            } else {
+                Ok(())
+            }
+        };
+
+        assert!(matches!(
+            storage.write_marker_with_check(&initializing, &expire_before_directory_sync),
+            Err(ConstellationError::IndexBusy { .. })
+        ));
+        assert!(matches!(
+            &storage.read_marker().unwrap(),
+            IndexProtocolState::Initializing(found) if found == &initializing
+        ));
+
+        storage
+            .write_marker_with_check(&initializing, &|| Ok(()))
+            .unwrap();
+        assert!(matches!(
+            &storage.read_marker().unwrap(),
+            IndexProtocolState::Initializing(found) if found == &initializing
+        ));
     }
 
     fn marker() -> ProtocolMarker {

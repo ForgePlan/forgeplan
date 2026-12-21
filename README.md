@@ -236,9 +236,9 @@ describe the `0.39.x` interface.
 
 ## Dogfood
 
-The [0.39.1 integration CI](https://github.com/ForgePlan/forgeplan/actions/runs/47912323887)
-passed 5,590 Rust tests in 161 binaries and skipped 14. These counts are from
-the default-feature Linux run, not the semantic or Windows runs.
+The [0.39.3 integration CI](https://github.com/ForgePlan/forgeplan/actions/runs/50703236862)
+passed 5,673 Rust tests and skipped 14. These counts are from the Linux
+workspace test job, not the separate embedding oracle or Windows checks.
 
 This repository uses ForgePlan to manage itself. Every PRD, RFC, ADR, and Evidence lives in
 [`.forgeplan/`](./.forgeplan/) — browse them or run `forgeplan list` locally.

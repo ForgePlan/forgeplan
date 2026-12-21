@@ -894,6 +894,16 @@ fn get_reports_kind_from_canonical_directory_without_mutating_source() {
 
     let inferred = run_json(workspace.path(), &["get", "PRD-092", "--json"]);
     assert_eq!(inferred["kind"], "prd");
+    assert_eq!(inferred["index"], "constellation");
+    assert_eq!(inferred["persisted"], true);
+    assert!(
+        inferred["generation_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "a settled read must identify its published generation: {inferred}"
+    );
+    assert!(inferred.get("maintenance_pending").is_none());
+    assert!(inferred.get("semantic_available").is_none());
     let explicit = run_json(workspace.path(), &["get", "PRD-093", "--json"]);
     assert_eq!(explicit["kind"], "prd");
 
@@ -916,4 +926,415 @@ fn get_reports_kind_from_canonical_directory_without_mutating_source() {
     assert_eq!(std::fs::read(&missing_kind).unwrap(), before[0]);
     assert_eq!(std::fs::read(&explicit_kind).unwrap(), before[1]);
     assert_eq!(std::fs::read(&malformed_kind).unwrap(), malformed_before);
+}
+#[test]
+fn cli_body_update_forwards_only_context_and_refuses_assignment_changes() {
+    for migrated in [false, true] {
+        let workspace = init_legacy();
+        let path = artifact(
+            workspace.path(),
+            "prds/PRD-001-context-update.md",
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Update contract\nslug: prd-context-update\nauthor: original-author\ncontext: original-context\nassigned_number: 1\npredicted_number: 1\ndepth: standard\n---\n\nOriginal prose.\n",
+        );
+        if migrated {
+            run_ok(workspace.path(), &["index"]);
+        } else {
+            populate_legacy_index(workspace.path());
+        }
+
+        let assigned_body_arg = "--body=---\nassigned_number: 1\npredicted_number: 1\n---\n\nAssignment-preserving prose.\n";
+        run_ok(workspace.path(), &["update", "PRD-001", assigned_body_arg]);
+        let assigned_only = std::fs::read_to_string(&path).unwrap();
+        let (outer, body) =
+            forgeplan_core::artifact::frontmatter::parse_frontmatter(&assigned_only).unwrap();
+        assert_eq!(body, "Assignment-preserving prose.\n");
+        assert_eq!(
+            outer.get("context").and_then(|value| value.as_str()),
+            Some("original-context")
+        );
+        assert_eq!(
+            outer
+                .get("assigned_number")
+                .and_then(|value| value.as_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            outer
+                .get("predicted_number")
+                .and_then(|value| value.as_u64()),
+            Some(1)
+        );
+
+        run_ok(
+            workspace.path(),
+            &["update", "PRD-001", "--body", "Plain replacement prose.\n"],
+        );
+        let plain = std::fs::read_to_string(&path).unwrap();
+        let (outer, body) =
+            forgeplan_core::artifact::frontmatter::parse_frontmatter(&plain).unwrap();
+        assert_eq!(body, "Plain replacement prose.\n");
+        assert_eq!(
+            outer.get("context").and_then(|value| value.as_str()),
+            Some("original-context")
+        );
+        assert_eq!(
+            outer
+                .get("assigned_number")
+                .and_then(|value| value.as_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            outer
+                .get("predicted_number")
+                .and_then(|value| value.as_u64()),
+            Some(1)
+        );
+
+        let body_file = workspace.path().join("replacement.md");
+        std::fs::write(
+            &body_file,
+            "---\ncontext: explicit-cli-context\nstatus: active\ntitle: must-not-promote\nauthor: must-not-promote\nslug: prd-context-update\n---\n\nUpdated prose.\n",
+        )
+        .unwrap();
+        let body_arg = format!("@{}", body_file.display());
+        run_ok(
+            workspace.path(),
+            &["update", "PRD-001", "--body", &body_arg],
+        );
+
+        let updated = std::fs::read_to_string(&path).unwrap();
+        let (outer, body) =
+            forgeplan_core::artifact::frontmatter::parse_frontmatter(&updated).unwrap();
+        assert_eq!(
+            outer.get("context").and_then(|value| value.as_str()),
+            Some("explicit-cli-context")
+        );
+        assert_eq!(
+            outer.get("status").and_then(|value| value.as_str()),
+            Some("draft"),
+            "body YAML must not act as --status"
+        );
+        assert_eq!(
+            outer.get("title").and_then(|value| value.as_str()),
+            Some("Update contract")
+        );
+        assert_eq!(
+            outer.get("author").and_then(|value| value.as_str()),
+            Some("original-author")
+        );
+        assert_eq!(
+            outer
+                .get("assigned_number")
+                .and_then(|value| value.as_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            outer
+                .get("predicted_number")
+                .and_then(|value| value.as_u64()),
+            Some(1)
+        );
+        assert!(body.contains("Updated prose."));
+        assert!(!body.contains("must-not-promote"));
+        assert!(!body.contains("assigned_number:"));
+        assert!(!body.contains("predicted_number:"));
+
+        let literal_body_arg = "--body=---\ncontext: literal-cli-context\nstatus: active\n---\n\nLiteral body update.\n";
+        run_ok(workspace.path(), &["update", "PRD-001", literal_body_arg]);
+        let literal = std::fs::read_to_string(&path).unwrap();
+        let (outer, body) =
+            forgeplan_core::artifact::frontmatter::parse_frontmatter(&literal).unwrap();
+        assert_eq!(
+            outer.get("context").and_then(|value| value.as_str()),
+            Some("literal-cli-context")
+        );
+        assert_eq!(
+            outer.get("status").and_then(|value| value.as_str()),
+            Some("draft"),
+            "literal body YAML must not act as --status"
+        );
+        assert!(body.contains("Literal body update."));
+        assert!(!body.contains("assigned_number:"));
+        assert!(!body.contains("predicted_number:"));
+
+        run_ok(
+            workspace.path(),
+            &[
+                "update",
+                "PRD-001",
+                "--body",
+                "Replacement without context metadata.",
+            ],
+        );
+        let omitted = std::fs::read_to_string(&path).unwrap();
+        let (outer, body) =
+            forgeplan_core::artifact::frontmatter::parse_frontmatter(&omitted).unwrap();
+        assert_eq!(
+            outer.get("context").and_then(|value| value.as_str()),
+            Some("literal-cli-context"),
+            "omitting context must preserve the effective value"
+        );
+        assert!(body.contains("Replacement without context metadata."));
+        assert!(!body.contains("assigned_number:"));
+        assert!(!body.contains("predicted_number:"));
+
+        for (key, value, use_file) in [
+            ("assigned_number", 99, true),
+            ("predicted_number", 99, false),
+        ] {
+            let original = std::fs::read(&path).unwrap();
+            let tampered = format!("---\n{key}: {value}\n---\n\nBlocked replacement.\n");
+            let (ok, stdout, stderr) = if use_file {
+                std::fs::write(&body_file, &tampered).unwrap();
+                let body_arg = format!("@{}", body_file.display());
+                run(
+                    workspace.path(),
+                    &["update", "PRD-001", "--body", &body_arg],
+                )
+            } else {
+                let body_arg = format!("--body={tampered}");
+                run(workspace.path(), &["update", "PRD-001", &body_arg])
+            };
+            assert!(
+                !ok,
+                "layout migrated={migrated} accepted {key} tampering: {stdout} {stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("ordinary body update cannot change `{key}`")),
+                "layout migrated={migrated} {key} tampering did not reach assignment validation: {stderr}"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                original,
+                "layout migrated={migrated} mutated Markdown after refusing {key}"
+            );
+        }
+
+        let original = std::fs::read(&path).unwrap();
+        let slug_body_arg = "--body=---\nslug: prd-attacker\n---\n\nBlocked replacement.\n";
+        let (ok, stdout, stderr) = run(workspace.path(), &["update", "PRD-001", slug_body_arg]);
+        assert!(
+            !ok,
+            "layout migrated={migrated} accepted a slug change: {stdout} {stderr}"
+        );
+        assert!(
+            stderr.contains("canonical key change refused") && stderr.contains("prd-attacker"),
+            "layout migrated={migrated} slug change did not reach canonical-key validation: {stderr}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+}
+
+#[test]
+fn cli_full_document_body_reuses_inner_frontmatter_for_both_owners() {
+    const PROSE: &str =
+        "Replacement summary, preserved exactly.\n\nSecond paragraph stays intact.\n";
+    for migrated in [false, true] {
+        for include_inner_block in [false, true] {
+            for inner_context_only in [false, true] {
+                if inner_context_only && !include_inner_block {
+                    continue;
+                }
+                let outer_context = if inner_context_only {
+                    "original-context"
+                } else {
+                    "replacement-context"
+                };
+                let inner_context = if inner_context_only {
+                    "replacement-context"
+                } else {
+                    "original-context"
+                };
+                let workspace = init_legacy();
+                let original = r#"---
+id: PRD-001
+kind: prd
+status: active
+title: Update contract
+slug: prd-context-update
+author: original-author
+context: original-context
+assigned_number: 1
+predicted_number: 1
+depth: standard
+---
+---
+id: PRD-001
+kind: prd
+status: active
+title: Update contract
+slug: prd-context-update
+context: original-context
+assigned_number: 1
+predicted_number: 1
+depth: standard
+---
+Original prose.
+"#;
+                let path = artifact(workspace.path(), "prds/PRD-001-context-update.md", original);
+                if migrated {
+                    run_ok(workspace.path(), &["index"]);
+                } else {
+                    populate_legacy_index(workspace.path());
+                }
+
+                let replacement = if include_inner_block {
+                    format!(
+                        r#"---
+id: PRD-001
+kind: prd
+status: draft
+title: Update contract
+slug: prd-context-update
+author: original-author
+context: {outer_context}
+assigned_number: 1
+predicted_number: 1
+depth: standard
+---
+---
+id: PRD-001
+kind: prd
+status: draft
+title: Update contract
+slug: prd-context-update
+context: {inner_context}
+assigned_number: 1
+predicted_number: 1
+depth: standard
+---
+{PROSE}"#
+                    )
+                } else {
+                    format!(
+                        r#"---
+id: PRD-001
+kind: prd
+status: draft
+title: Update contract
+slug: prd-context-update
+author: original-author
+context: {outer_context}
+assigned_number: 1
+predicted_number: 1
+depth: standard
+---
+{PROSE}"#
+                    )
+                };
+                let body_file = workspace.path().join("full-document.md");
+                std::fs::write(&body_file, replacement).unwrap();
+                let body_arg = format!("@{}", body_file.display());
+                run_ok(
+                    workspace.path(),
+                    &["update", "PRD-001", "--body", &body_arg],
+                );
+
+                let updated = std::fs::read_to_string(&path).unwrap();
+                let (outer, inner_document) =
+                    forgeplan_core::artifact::frontmatter::parse_frontmatter(&updated).unwrap();
+                assert_eq!(
+                    outer.get("context").and_then(|value| value.as_str()),
+                    Some("replacement-context")
+                );
+                let (inner, prose) =
+                    forgeplan_core::artifact::frontmatter::parse_frontmatter(&inner_document)
+                        .unwrap();
+                assert_eq!(
+                    inner.get("context").and_then(|value| value.as_str()),
+                    Some("replacement-context")
+                );
+                assert_eq!(
+                    inner
+                        .get("assigned_number")
+                        .and_then(|value| value.as_u64()),
+                    Some(1)
+                );
+                assert_eq!(
+                    inner
+                        .get("predicted_number")
+                        .and_then(|value| value.as_u64()),
+                    Some(1)
+                );
+                assert_eq!(
+                    outer.get("status").and_then(|value| value.as_str()),
+                    Some("active"),
+                    "full-copy status must not replace the outer status for migrated={migrated}, inner={include_inner_block}"
+                );
+                assert_eq!(prose, PROSE);
+
+                let updated_body_arg = format!("--body={updated}");
+                run_ok(workspace.path(), &["update", "PRD-001", &updated_body_arg]);
+                assert_eq!(
+                    std::fs::read_to_string(&path).unwrap(),
+                    updated,
+                    "repeating a canonical full-document copy must be idempotent for migrated={migrated}, inner={include_inner_block}, inner_context_only={inner_context_only}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_combined_metadata_and_body_assignment_conflict_is_atomic() {
+    for migrated in [false, true] {
+        let workspace = init_legacy();
+        let path = artifact(
+            workspace.path(),
+            "prds/PRD-001-atomic-update.md",
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Before update\nslug: prd-atomic-update\nauthor: original-author\nassigned_number: 1\npredicted_number: 1\ndepth: standard\n---\n\nOriginal prose.\n",
+        );
+        if migrated {
+            run_ok(workspace.path(), &["index"]);
+        } else {
+            populate_legacy_index(workspace.path());
+        }
+        let original = std::fs::read(&path).unwrap();
+        let body_file = workspace.path().join("conflicting-body.md");
+        std::fs::write(
+            &body_file,
+            "---\nassigned_number: 999\n---\n\nReplacement prose.\n",
+        )
+        .unwrap();
+        let body_arg = format!("@{}", body_file.display());
+        let mut paths_before = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        paths_before.sort();
+
+        let (ok, stdout, stderr) = run(
+            workspace.path(),
+            &[
+                "update",
+                "PRD-001",
+                "--title",
+                "After update",
+                "--body",
+                &body_arg,
+            ],
+        );
+        assert!(
+            !ok,
+            "layout migrated={migrated} accepted a combined title/body assignment change: {stdout} {stderr}"
+        );
+        assert!(
+            stderr.contains("ordinary body update cannot change `assigned_number`"),
+            "layout migrated={migrated} combined title/body did not reach assigned_number validation: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "layout migrated={migrated} changed canonical Markdown after refusing the body assignment"
+        );
+        let mut paths_after = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        paths_after.sort();
+        assert_eq!(
+            paths_after, paths_before,
+            "layout migrated={migrated} changed the canonical file path or created another Markdown file"
+        );
+    }
 }

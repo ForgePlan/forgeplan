@@ -11,46 +11,91 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
 
 ## [Unreleased]
 
+## [0.39.3] - 2026-12-21
+
+Чтение актуальных артефактов больше не зависит от готовности семантического индекса, а обновление текста через MCP не меняет статус артефакта.
+
+### Fixed
+
+- `forgeplan_update` сохраняет статус при замене текста, даже если текст
+  начинается с YAML со своим `status`. Отдельная команда продвижения гипотезы
+  по-прежнему сохраняет статус, рассчитанный по правилам перехода.
+  ([#510](https://github.com/ForgePlan/forgeplan/issues/510))
+
+- Updating an artifact body now honors an explicit `context` and preserves
+  the existing one when omitted. Ordinary body updates cannot assign or
+  change `assigned_number` or `predicted_number`. Omit these fields when
+  replacing the body of a legacy artifact that has no numbers.
+- `forgeplan get` and `forgeplan_get` can return current Markdown while
+  semantic section work is pending. A deadline no longer implies that
+  files changed. Explicit `index` can finish building sections beyond the
+  source stability window, within `--deadline-secs`.
+  (PROB-112, [#615](https://github.com/ForgePlan/forgeplan/issues/615))
+- MCP write preparation identifies a verified legacy Markdown mismatch
+  by artifact and field without returning document contents. The write
+  still stops before overwriting divergent data.
+  (PROB-113, [#614](https://github.com/ForgePlan/forgeplan/issues/614))
+- `forgeplan health --ci` applies the configured limits with text, compact
+  and both JSON formats. JSON stdout remains available to CI consumers even
+  when the limits fail. ([#545](https://github.com/ForgePlan/forgeplan/issues/545))
+- `forgeplan update` and `forgeplan_update` reject an explicit `draft` status
+  for artifacts that are no longer drafts, before applying accompanying
+  edits. ([#550](https://github.com/ForgePlan/forgeplan/issues/550))
+- `forgeplan renew` requires a stored `stale` status. Use `forgeplan activate`
+  to activate a draft. ([#547](https://github.com/ForgePlan/forgeplan/issues/547))
+
+### Security
+
+- Dependabot: #3 (`lru`, low) и #142–#144 (`css-what`, medium, только сайт)
+  не исправлены в этом патче. Цель для 0.40.0 — обновить совместимые цепочки
+  зависимостей; условия указаны в [сверке Dependabot](docs/operations/dependabot-triage-2026-12-12.md).
+
+### Internal
+
+- The acceptance runner uses a private Unix umask for Rust test and doctest
+  subprocesses without changing the caller's umask.
+  ([#596](https://github.com/ForgePlan/forgeplan/issues/596))
+
 ## [0.39.2] - 2026-12-11
 
 ### Changed
 
-- **Привязки корней источников на macOS переживают перезагрузку.** Identity
-  источника больше не включает `st_dev` (номер тома назначается при
-  монтировании и меняется после перезагрузки, из-за чего вся федерация
-  отключалась до ручного обновления привязок) — вместо него filesystem UUID
-  тома. Формат wire id: `v2:unix-uuid:…`; прежние `v1:unix:…` привязки
-  отвергаются как устаревшие. После обновления обновите привязки один раз:
-  `forgeplan constellation rebind --skip-index-marker <path> <path>` на каждый
-  источник (гранты семантики пересоздаются через `forgeplan setup --semantic`).
-  На Linux и Windows формат не изменился.
+- **macOS source-root bindings now survive reboots.** Source identity no
+  longer embeds `st_dev` (which macOS reassigns at every mount — after a
+  reboot the whole federation went silent until bindings were refreshed by
+  hand); it keys on the volume filesystem UUID instead. Wire id format:
+  `v2:unix-uuid:…`; previous `v1:unix:…` bindings are refused as stale.
+  After upgrading, refresh bindings once:
+  `forgeplan constellation rebind --skip-index-marker <path> <path>` per
+  source (semantic grants are re-established via `forgeplan setup
+  --semantic`). Linux and Windows formats are unchanged.
 
 ### Fixed
 
-- Живой `constellation search` и открытие области чтения через MCP больше
-  не делят один пятисекундный лимит между всеми источниками. Проверка
-  каждого источника по-прежнему ограничена пятью секундами, общий предел
-  проверки — 25 секунд. Строгий поиск сообщает `source_busy`, если не
-  успел проверить обязательный источник, и не выдаёт неполный ответ.
+- Live `constellation search` and MCP scope opens no longer split one
+  five-second limit across all sources. Each source check is still bounded
+  at five seconds, with a 25-second overall verification cap. Strict search
+  reports `source_busy` when it cannot verify a required source instead of
+  returning a partial answer.
 
-- Расширенные ACL различают `deny` и `allow`: штатный `group:everyone deny
-  delete` на домашней папке macOS больше не блокирует запись служебного
-  состояния (index reconciliation завершался ошибкой «untrusted user state
-  parent», а `validate` застревал в `source still moving`). Записи `allow` для
-  других пользователей по-прежнему отвергаются с указанием конкретной записи.
+- Extended ACLs now distinguish `deny` from `allow`: the default macOS home
+  ACL (`group:everyone deny delete`) no longer blocks user-state writes
+  (index reconciliation used to fail with "untrusted user state parent", and
+  `validate` got stuck in a `source still moving` loop). `allow` entries for
+  other principals are still refused, naming the offending entry.
 
-- Отказ из-за изменившейся identity источника стал отличимым: JSON-ошибки
-  несут класс `root_binding_changed` без путей источников, а
-  человекочитаемый вывод печатает готовую команду
+- A root-binding mismatch is now attributable: JSON errors carry the
+  `root_binding_changed` class without source paths, and the human-readable
+  output prints a ready-to-run
   `Fix: forgeplan constellation rebind --skip-index-marker <path> <path>`.
 
-- Обслуживание индекса (`forgeplan index`) измеряло окно захвата от создания
-  бюджета при открытии capability: на больших workspace подготовка съедала
-  почти всё пяти-секундное окно, обслуживание стабильно падало
-  `source_busy` и оставляло managed index без CURRENT — все записи
-  блокировались ошибкой `index_generation_unavailable`. Окно теперь
-  считается от входа в захват, а `--deadline-secs` ограничивает прогон так,
-  как задокументировано.
+- `forgeplan index` measured its capture window from capability-open budget
+  creation, so setup on large workspaces (registry, root identity, index
+  generations) consumed nearly the whole barrier and maintenance runs
+  consistently failed `source_busy`, leaving the managed index without
+  CURRENT and every write refused with `index_generation_unavailable`. The
+  window is now measured from capture entry, and `--deadline-secs` bounds
+  the pass as documented.
 
 ## [0.39.1] - 2026-12-08
 

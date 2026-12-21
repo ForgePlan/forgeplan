@@ -3,6 +3,23 @@ title: Installation
 description: Install Forgeplan - CLI, AI Skill, or MCP Server
 ---
 
+## Choose your task and client
+
+Start with the task you want to complete, then choose the client setup:
+
+| I want to… | Start here |
+|---|---|
+| Install or update the Forgeplan CLI | [CLI installation and update](#cli-binary) |
+| Set up Forgeplan in Claude Code | [Claude Code plugin bundle](#full-harness-bundle-claude-code) |
+| Set up Forgeplan in OMP | [OMP setup](#omp-setup) |
+| Configure an AI client to use Forgeplan over MCP | [MCP server](#mcp-server-for-ai-agents) |
+| Diagnose a missing command or failed health check | [Verify Installation](#verify-installation) |
+| Browse plugins and supported clients | [Generated Marketplace catalog](/docs/marketplace/catalog/) |
+
+Installing the CLI, adding/updating a plugin catalog, installing a plugin, and
+configuring MCP are separate operations. Completing one does not complete the
+others.
+
 ## Read this first: three things installing the binary does not do
 
 The binary, model files, and workspace vectors are separate prerequisites.
@@ -166,7 +183,7 @@ See [Marketplace Overview](/docs/marketplace/overview/) for the full plugin cata
 brew install forgeplan/tap/forgeplan
 ```
 
-:::note[Homebrew 6.0+ requires trusting the tap]
+::::note[Homebrew 6.0+ requires trusting the tap]
 Homebrew 6.0 made third-party taps **untrusted by default**. If you see
 `Error: Refusing to load formula forgeplan/tap/forgeplan from untrusted tap`,
 trust the tap once, then re-run the install:
@@ -178,7 +195,7 @@ brew install forgeplan/tap/forgeplan
 
 This is a one-time, per-machine confirmation that you trust the ForgePlan tap.
 On Homebrew < 6.0 the plain `brew install` above works without this step.
-:::
+::::
 
 ### From source (Rust)
 
@@ -269,13 +286,109 @@ the root and use `init -y --force` only if you intend to activate defaults;
 it preserves Markdown and backs up the old local state. Then run `reindex`.
 See [Configuration](/docs/getting-started/configuration/).
 
+<a id="verify-and-troubleshoot"></a>
 ## Verify Installation
+
+Run the CLI checks from your project directory:
 
 ```bash
 forgeplan --version
 forgeplan health
 ```
 
-:::note
+In a new Claude Code session, confirm the plugin is visible and run its
+namespaced example command below. In OMP, open a fresh session and invoke the
+skill shown there. If either is missing, check client support in the
+[generated catalog](/docs/marketplace/catalog/) and confirm the install scope,
+then follow [the update steps](#update-the-cli-or-plugins).
+
+If `forgeplan health` fails, confirm the shell is in the intended project,
+initialize the workspace with `forgeplan init -y`, then rerun the health check.
+For semantic search, separately check build support with `forgeplan embed`,
+prepare weights with `forgeplan setup`, and ensure the workspace index has been
+embedded. For a missing FPF result, use `forgeplan fpf status` to distinguish a
+missing corpus from an empty one.
+
 AI agents should always use `forgeplan init -y` (non-interactive mode).
-:::
+
+## OMP setup
+
+For a read-only first result, Claude Code uses the plugin's namespaced command:
+
+```text
+/plugin marketplace add ForgePlan/marketplace
+/plugin install laws-of-ux@ForgePlan-marketplace
+/laws-of-ux:ux-law fitts
+```
+
+When Claude Code asks for an installation scope, choose **User** to make the
+plugin available across your projects. If activation is still pending, run
+`/reload-plugins` or reopen the Claude Code session before running the command.
+
+In OMP, check support in the [generated catalog](/docs/marketplace/catalog/)
+before installing; Claude Code commands, hooks and permissions do not
+automatically transfer unchanged to OMP.
+
+Run these commands in a terminal:
+
+```bash
+omp plugin marketplace add ForgePlan/marketplace
+omp plugin install --scope project structurizr-c4@forgeplan-marketplace
+```
+
+Open a new OMP session and ask the skill to explain C4 without writing:
+
+```text
+/skill:structurizr-c4 Explain the C4 levels without writing
+```
+
+To preview installation without changing the project, add `--dry-run`:
+
+```bash
+omp plugin install --scope project --dry-run structurizr-c4@forgeplan-marketplace
+```
+
+`forgeplan setup-skill` installs a Claude Code skill only; it is not an OMP
+plugin installer. For CLI-only setup, use the [CLI instructions](#cli-binary).
+
+## Update the CLI or plugins
+
+These are separate update paths.
+
+```bash
+# Homebrew-managed CLI
+brew upgrade forgeplan
+
+# Cargo-installed CLI
+cargo install forgeplan
+```
+
+For Claude Code, refresh the marketplace catalog, then use `/plugin` settings
+to update or reinstall the plugin and reload the session:
+
+```text
+/plugin marketplace update ForgePlan-marketplace
+/plugin
+/reload-plugins
+```
+
+For OMP, run these in a terminal from the project directory. Marketplace
+refresh only makes releases discoverable; it does not update installed plugins.
+
+```bash
+omp plugin marketplace update forgeplan-marketplace
+omp plugin upgrade --scope project --dry-run structurizr-c4@forgeplan-marketplace
+omp plugin upgrade --scope project structurizr-c4@forgeplan-marketplace
+omp plugin doctor
+```
+
+`--scope project` targets the project installation; use the same scope as the
+existing install. `omp plugin doctor --fix` attempts repairs, so run it only
+when you intend those changes. In a fresh Claude Code session, verify the
+installed version and run `/laws-of-ux:ux-law fitts`; in OMP, verify the
+installed version and run `/skill:structurizr-c4 Explain the C4 levels without writing`.
+
+
+
+[Full installation page (Markdown)](https://github.com/ForgePlan/forgeplan/blob/dev/website/src/content/docs/docs/getting-started/installation.md).
+[Original sources and plugin versions](https://github.com/ForgePlan/marketplace).

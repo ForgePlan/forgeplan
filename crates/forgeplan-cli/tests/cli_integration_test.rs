@@ -511,14 +511,141 @@ fn update_changes_status() {
             );
     }
 
-    // draft stays a plain metadata write — score-neutral-or-lowering, and the
-    // recovery path after an accidental status change.
+    // draft is a permitted explicit no-op for a draft artifact.
     forgeplan()
         .args(["update", "PRD-001", "--status", "draft"])
         .current_dir(tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("Updated"));
+}
+
+#[test]
+fn update_rejects_terminal_to_draft_with_title_without_writing() {
+    let tmp = TempDir::new().unwrap();
+
+    forgeplan()
+        .args(["init", "-y"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+    forgeplan()
+        .args(["new", "note", "Terminal source title"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+    forgeplan()
+        .args(["update", "NOTE-001", "--body", "terminal source reason"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+    let note_path = std::fs::read_dir(tmp.path().join(".forgeplan/notes"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension().and_then(|ext| ext.to_str()) == Some("md")
+                && std::fs::read_to_string(path).is_ok_and(|text| text.contains("id: NOTE-001"))
+        })
+        .expect("canonical note file");
+    let canonical = std::fs::read_to_string(&note_path).unwrap();
+    assert!(canonical.contains("status: draft"));
+    std::fs::write(
+        &note_path,
+        canonical.replacen("status: draft", "status: deprecated", 1),
+    )
+    .unwrap();
+
+    let before = read_projection(tmp.path(), "notes", "NOTE-001");
+    assert!(before.contains("status: deprecated"));
+    assert!(before.contains("Terminal source title"));
+    assert!(before.contains("terminal source reason"));
+
+    forgeplan()
+        .args([
+            "update",
+            "NOTE-001",
+            "--status",
+            "draft",
+            "--title",
+            "Must not be written",
+        ])
+        .current_dir(tmp.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("deprecated → draft"));
+
+    assert_eq!(
+        read_projection(tmp.path(), "notes", "NOTE-001"),
+        before,
+        "a refused lifecycle transition must leave status, title, and body unchanged"
+    );
+}
+
+#[test]
+fn update_allows_active_to_stale() {
+    let tmp = TempDir::new().unwrap();
+
+    forgeplan()
+        .args(["init", "-y"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+    forgeplan()
+        .args(["new", "note", "Stale transition control"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+    forgeplan()
+        .args(["activate", "NOTE-001"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+
+    forgeplan()
+        .args(["update", "NOTE-001", "--status", "draft"])
+        .current_dir(tmp.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("active → draft"));
+
+    forgeplan()
+        .args(["update", "NOTE-001", "--status", "STALE"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+
+    let output = forgeplan()
+        .args(["get", "NOTE-001", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    assert_eq!(value["status"], "stale");
+}
+
+#[test]
+fn update_rejects_unknown_status() {
+    let tmp = TempDir::new().unwrap();
+
+    forgeplan()
+        .args(["init", "-y"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+    forgeplan()
+        .args(["new", "note", "Unknown status control"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+
+    forgeplan()
+        .args(["update", "NOTE-001", "--status", "unknown"])
+        .current_dir(tmp.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Invalid status"));
 }
 
 #[test]
@@ -3295,6 +3422,21 @@ fn renew_writes_its_reason_into_the_markdown_file() {
         .success();
     forgeplan()
         .args(["new", "note", "Renew Test"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+    forgeplan()
+        .args(["update", "NOTE-001", "--body", "Renewable note body"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+    forgeplan()
+        .args(["activate", "NOTE-001"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+    forgeplan()
+        .args(["update", "NOTE-001", "--status", "stale"])
         .current_dir(tmp.path())
         .assert()
         .success();

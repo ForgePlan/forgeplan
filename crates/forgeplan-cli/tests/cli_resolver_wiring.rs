@@ -82,6 +82,17 @@ fn claims_json(workspace: &Path) -> Value {
     serde_json::from_slice(&out).expect("forgeplan claims --json must emit valid JSON")
 }
 
+/// Set the newly-created fixture PRD to its persisted stale state.
+fn mark_prd_stale(workspace: &Path, slug: &str) {
+    let path = workspace
+        .join(".forgeplan")
+        .join("prds")
+        .join(format!("{slug}.md"));
+    let body = std::fs::read_to_string(&path).unwrap();
+    assert!(body.contains("status: draft"));
+    std::fs::write(&path, body.replacen("status: draft", "status: stale", 1)).unwrap();
+}
+
 // ────────────────────────────────────────────────────────────────────
 // Update by display id or canonical key.
 // ────────────────────────────────────────────────────────────────────
@@ -173,9 +184,74 @@ fn delete_accepts_display_id_form() {
 // ────────────────────────────────────────────────────────────────────
 
 #[test]
+fn renew_refuses_draft_without_mutating_canonical_record() {
+    let dir = workspace_with_one_prd("Renew Draft Refusal Test");
+    let slug = slug_for(dir.path(), "PRD-001");
+    let before = get_json(dir.path(), &slug);
+
+    forgeplan()
+        .args([
+            "renew",
+            &slug,
+            "--reason",
+            "try renew draft",
+            "--until",
+            "2025-01-01",
+        ])
+        .current_dir(dir.path())
+        .assert()
+        .failure();
+
+    let after = get_json(dir.path(), &slug);
+    assert_eq!(after["status"], before["status"]);
+    assert_eq!(after["body"], before["body"]);
+    assert_eq!(after["valid_until"], before["valid_until"]);
+}
+
+#[test]
+fn renew_requires_a_status_in_the_canonical_file() {
+    let dir = workspace_with_one_prd("Renew Canonical Status Test");
+    let slug = slug_for(dir.path(), "PRD-001");
+    forgeplan()
+        .args(["activate", &slug, "--force"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    forgeplan()
+        .args(["update", &slug, "--status", "stale"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    let path = dir
+        .path()
+        .join(".forgeplan/prds")
+        .join(format!("{slug}.md"));
+    let original = std::fs::read_to_string(&path).unwrap();
+    assert!(original.contains("status: stale\n"));
+    let edited = original.replacen("status: stale\n", "", 1);
+    std::fs::write(&path, &edited).unwrap();
+
+    forgeplan()
+        .args([
+            "renew",
+            &slug,
+            "--reason",
+            "reviewed",
+            "--until",
+            "2099-12-31",
+        ])
+        .current_dir(dir.path())
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
+}
+
+#[test]
 fn renew_accepts_slug_form() {
     let dir = workspace_with_one_prd("Renew Slug Test");
     let slug = slug_for(dir.path(), "PRD-001");
+
+    mark_prd_stale(dir.path(), &slug);
 
     forgeplan()
         .args(["renew", &slug, "--reason", "test", "--until", "2099-12-31"])
@@ -200,6 +276,9 @@ fn renew_accepts_slug_form() {
 #[test]
 fn renew_accepts_display_id_form() {
     let dir = workspace_with_one_prd("Renew Display Test");
+
+    let slug = slug_for(dir.path(), "PRD-001");
+    mark_prd_stale(dir.path(), &slug);
 
     forgeplan()
         .args([

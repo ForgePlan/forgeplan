@@ -269,7 +269,7 @@
           <span class="oc-pill theory">theory</span>
         </div>
         <div class="oc-title">Lifecycle · from draft to terminal</div>
-        <div class="oc-sub">Five stored states. Superseded/deprecated have no outgoing transitions. Reopen from active/stale creates a new draft with lineage and a based_on edge, then deprecates the old artifact. Renew uses the generic draft/stale → active guard, not terminal states. Active remains editable; expiry detection does not rewrite status.</div>
+        <div class="oc-sub">Five stored states. Superseded/deprecated have no outgoing transitions. Reopen from active/stale creates a new draft with lineage and a based_on edge, then deprecates the old artifact. Renew requires stored stale status. Active remains editable; expiry detection does not rewrite status.</div>
       </div>
       <span class="oc-arrow">→</span>
     </a>

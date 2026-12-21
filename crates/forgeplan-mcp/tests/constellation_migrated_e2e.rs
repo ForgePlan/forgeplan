@@ -377,12 +377,12 @@ async fn metadata_omission_and_explicit_empty_body_have_distinct_canonical_resul
         &ws,
         "forgeplan_update",
         json!({
-            "id": SOURCE_ID, "title": "Renamed source", "status": "draft",
+            "id": SOURCE_ID, "title": "Renamed source",
         }),
     )
     .await;
     assert_eq!(updated["title"], "Renamed source");
-    assert_eq!(updated["status"], "draft");
+    assert_eq!(updated["status"], "active");
     let renamed_path = only_artifact(&ws, SOURCE_ID);
     assert_eq!(
         renamed_path, old_path,
@@ -397,7 +397,7 @@ async fn metadata_omission_and_explicit_empty_body_have_distinct_canonical_resul
         renamed.prose, original.prose,
         "omitted body must remain byte-for-byte unchanged"
     );
-    assert_metadata_preserved(&original, &renamed, &["title", "status"]);
+    assert_metadata_preserved(&original, &renamed, &["title"]);
     assert_record(&server, &ws, SOURCE_ID, &[(TARGET_ID, "based_on")]).await;
 
     changed(
@@ -415,7 +415,7 @@ async fn metadata_omission_and_explicit_empty_body_have_distinct_canonical_resul
     assert_metadata_preserved(&renamed, &emptied, &[]);
     let empty_read = assert_record(&server, &ws, SOURCE_ID, &[(TARGET_ID, "based_on")]).await;
     assert_eq!(empty_read["title"], "Renamed source");
-    assert_eq!(empty_read["status"], "draft");
+    assert_eq!(empty_read["status"], "active");
 
     // The same request must resolve the file renamed by its metadata half.
     let body = "## Summary\n\nReplacement \"quotes\", backslash \\ and Unicode λ.\n";
@@ -436,6 +436,46 @@ async fn metadata_omission_and_explicit_empty_body_have_distinct_canonical_resul
     assert_record(&server, &ws, SOURCE_ID, &[(TARGET_ID, "based_on")]).await;
     assert_eq!(document(&only_artifact(&ws, TARGET_ID)).raw, target);
     assert_eq!(document(&only_artifact(&ws, OBSERVER_ID)).raw, observer);
+}
+
+#[tokio::test]
+async fn update_refuses_terminal_to_draft_when_canonical_source_disagrees_with_generation() {
+    let (tmp, ws) = workspace(TOKEN).await;
+    let server = McpFixture::new_rooted(tmp.path().to_path_buf()).await;
+    let path = only_artifact(&ws, SOURCE_ID);
+    let indexed_generation = generation(&ws);
+    let active = std::fs::read_to_string(&path).expect("read canonical source");
+    assert!(active.contains("status: active"));
+    let terminal = active.replacen("status: active", "status: deprecated", 1);
+    assert_ne!(active, terminal, "fixture must change canonical status");
+    std::fs::write(&path, terminal).expect("change canonical source without publishing");
+    let before = std::fs::read(&path).expect("read terminal canonical bytes");
+
+    let refused = call(
+        &server,
+        &ws,
+        "forgeplan_update",
+        json!({
+            "id": SOURCE_ID,
+            "status": "draft",
+            "title": "Must not be written",
+        }),
+    )
+    .await;
+    assert!(
+        refused.is_error && refused.raw_text.contains("deprecated → draft"),
+        "the canonical terminal status must govern the refusal: {refused:?}"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("read canonical source after refusal"),
+        before,
+        "refusal must preserve canonical bytes"
+    );
+    assert_eq!(
+        generation(&ws),
+        indexed_generation,
+        "refusal must not publish the externally edited canonical status"
+    );
 }
 
 #[tokio::test]

@@ -555,6 +555,17 @@ pub(super) fn validate_date(date_str: &str) -> anyhow::Result<chrono::NaiveDate>
         .map_err(|_| anyhow::anyhow!("Invalid date format: '{}'. Expected YYYY-MM-DD", date_str))
 }
 
+/// Renewal is stricter than the general transition graph: only a persisted
+/// stale artifact can be renewed. Keep the existing transition diagnostics for
+/// every non-draft status.
+pub(super) fn validate_renew_transition(status: &str) -> anyhow::Result<()> {
+    if status == "draft" {
+        anyhow::bail!("Cannot renew a draft artifact; renewal requires stale status");
+    }
+
+    transitions::validate_transition(status, "active")
+}
+
 /// Renew a stale artifact: Stale → Active, extend valid_until (ADR-005).
 pub async fn renew(
     guard: &WorkspaceLock,
@@ -571,7 +582,7 @@ pub async fn renew(
         .await?
         .ok_or_else(|| anyhow::anyhow!("Artifact not found: {artifact_id}"))?;
 
-    transitions::validate_transition(&record.status, "active")?;
+    validate_renew_transition(&record.status)?;
 
     let old_valid_until = record.valid_until.clone();
     let safe_reason = sanitize_reason(reason);
@@ -751,6 +762,24 @@ mod tests {
         assert_eq!(record.status, "active");
         assert!(record.body.contains("## Renewal"));
         assert!(record.body.contains("still relevant"));
+    }
+
+    #[tokio::test]
+    async fn renew_draft_fails_without_mutating_record() {
+        let tmp = TempDir::new().unwrap();
+        let (store, guard) = make_store(&tmp).await;
+        let mut art = stale_prd("PRD-102");
+        art.status = "draft".to_string();
+        store.create_artifact(&guard, &art).await.unwrap();
+        let before = store.get_record(&guard, "PRD-102").await.unwrap().unwrap();
+
+        let result = renew(&guard, &store, "PRD-102", "try renew draft", "2025-01-01").await;
+
+        assert!(result.is_err(), "renewing a draft must be refused");
+        let after = store.get_record(&guard, "PRD-102").await.unwrap().unwrap();
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.body, before.body);
+        assert_eq!(after.valid_until, before.valid_until);
     }
 
     #[tokio::test]
