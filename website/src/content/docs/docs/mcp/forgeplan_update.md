@@ -18,7 +18,7 @@ Patches an existing artifact's body and/or frontmatter metadata in-place. This i
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `id` | `string` | yes | Artifact ID to update. |
-| `status` | `string` or `null` | no | The schema enum lists `draft`, `active`, `superseded`, `deprecated`, but the handler permits only a direct `draft` write. Use lifecycle tools for the other values. |
+| `status` | `string` or `null` | no | `draft` is accepted only if the artifact is already a draft. For lifecycle transitions use the dedicated tools, even though the schema also lists `active`, `superseded` and `deprecated`. |
 | `title` | `string` | no | New title. |
 | `body` | `string` | no | New body content (full markdown replacement). |
 
@@ -26,7 +26,7 @@ _Schema source: `crates/forgeplan-mcp/src/server.rs::UpdateParams`_
 
 ## Returns
 
-Returns `id`, `message`, `status`, and `title`, with workspace trace and reconciliation information. Canonical Markdown is updated first; `index_pending` reports derived-index reconciliation separately. `active`, `superseded`, and `deprecated` status writes are rejected even though the schema advertises those enum values. Omitting all update fields, or passing them all as `null`, produces “Nothing to update.”
+Returns `id`, `message`, `status`, and `title`, with workspace trace and reconciliation information. Canonical Markdown is updated first; `index_pending` reports derived-index reconciliation separately. Omitting all update fields, or passing them all as `null`, produces “Nothing to update.”
 
 Illustrative response excerpt:
 

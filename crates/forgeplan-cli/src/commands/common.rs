@@ -337,6 +337,10 @@ async fn maintain_stale_managed_read(
     Ok(selected)
 }
 
+fn note_maintenance_pending() {
+    eprintln!("note: canonical read returned; index maintenance is pending");
+}
+
 // Preflight projects identities, not bodies or relations. Collision claimants
 // are available here for refusals even though they have no production rows.
 fn read_selector_documents(census: &CanonicalSourceCapture) -> Vec<ArtifactCandidate> {
@@ -428,6 +432,9 @@ pub async fn open_read_source(
     if all_found {
         basis = maintain_stale_managed_read(basis).await?;
     }
+    if basis.is_maintenance_pending() {
+        note_maintenance_pending();
+    }
     let basis = Arc::new(basis);
     let source = ReadSource::Captured(WorkspaceRead::from_rooted_basis(basis.clone())?);
     if all_found {
@@ -494,6 +501,9 @@ pub async fn open_selected_source(
             outcome => return Err(selected_resolution_error(input, &outcome)),
         }
         basis = maintain_stale_managed_read(basis).await?;
+    }
+    if basis.is_maintenance_pending() {
+        note_maintenance_pending();
     }
     let basis = Arc::new(basis);
     let read = WorkspaceRead::from_rooted_basis(basis.clone())?;

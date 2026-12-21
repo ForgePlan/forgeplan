@@ -678,8 +678,7 @@
         Expiry detection can list an active record as overdue without rewriting its stored status.
         Supersede links an existing replacement; it does not create that replacement.
         <code>forgeplan renew adr-001 --reason "Rechecked applicability" --until 2026-12-01</code>
-        uses the stored-status transition guard. Help calls it stale → active, but being listed overdue
-        does not make an active → active renewal legal; the guard also permits draft → active.
+        requires stored <code>stale</code> status. An overdue date alone does not change it.
         <code>forgeplan reopen adr-001 --reason "Context changed"</code> accepts active or stale,
         creates a new draft with lineage, and deprecates the old record. Neither command is a captured full-profile MCP tool.
       </p>

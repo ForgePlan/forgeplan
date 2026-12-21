@@ -6998,7 +6998,7 @@
           "v1_schema": "#/$defs/stale-b2-v1",
           "v2_schema": "#/$defs/stale-b2-v2",
           "v2_outcome": "completed_result",
-          "effect": "Advice renews first stale record through December 31 of next UTC year; missing/invalid date yields zero days."
+          "effect": "Suggests renewal of the earliest expired record with stored stale status through December 31 of next UTC year; no action if none is eligible. Missing/invalid date yields zero days."
         },
         {
           "when": "Read failure",

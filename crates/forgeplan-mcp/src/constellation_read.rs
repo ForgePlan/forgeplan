@@ -383,6 +383,25 @@ fn fail_read_with_input(
     fail(e.code().as_str(), e.code().as_str())
 }
 
+/// A live get refusal with no payload needs no second source read to prove
+/// that the scope's witness still matches. Every other failure keeps the
+/// existing witness verification before it is exposed to the client.
+async fn fail_live_get(
+    scope: &ScopeHandle,
+    specs: &[federation::SourceSpec],
+    error: ConstellationError,
+    budget: &mut forgeplan_core::constellation::capture::CaptureBudget,
+    requested_input: &str,
+) -> Result<CallToolResult, McpError> {
+    if error.code() == DiagnosticCode::SourceBusy {
+        return fail_read_with_input(error, Some(requested_input));
+    }
+    match scope.verify_failed_read(specs, &error, budget).await {
+        Err(detail) => fail("snapshot_expired", detail),
+        Ok(()) => fail_read_with_input(error, Some(requested_input)),
+    }
+}
+
 impl Default for ConstellationReadServer {
     fn default() -> Self {
         Self::new()
@@ -746,7 +765,7 @@ impl ConstellationReadServer {
                         // The refusal carries no data, so it goes out
                         // without a witness check — results are never
                         // served unverified.
-                        if matches!(e, ConstellationError::SourceBusy { .. }) {
+                        if e.code() == DiagnosticCode::SourceBusy {
                             return fail_read(e);
                         }
                         match scope
@@ -916,10 +935,7 @@ impl ConstellationReadServer {
                         response["partial"] = json!(read.read.partial);
                         ok_json(response)
                     }
-                    Err(e) => match scope.verify_failed_read(&specs, &e, &mut budget).await {
-                        Err(detail) => fail("snapshot_expired", detail),
-                        Ok(()) => fail_read_with_input(e, Some(&p.id)),
-                    },
+                    Err(e) => fail_live_get(scope, &specs, e, &mut budget, &p.id).await,
                 }
             }
             Some(Handle::Snapshot(_)) => {
@@ -1618,6 +1634,74 @@ mod live_scope_interleaving_tests {
         resume.send(()).unwrap();
         let response = request.await.unwrap();
         response_json(&response)
+    }
+
+    #[tokio::test]
+    async fn exhausted_live_get_preserves_busy_but_a_changed_witness_expires() {
+        if run_in_private_registry_home(
+            "exhausted_live_get_preserves_busy_but_a_changed_witness_expires",
+        ) {
+            return;
+        }
+        let workspace = workspace(false).await;
+        let registry_path = registry::default_registry_path().unwrap();
+        let registry_identity = FederationIdentity::new(&registry_path).unwrap();
+        let registry = registry::load(&registry_path).unwrap();
+        let specs = registry::named_sources(&registry, "crew").unwrap();
+        let mut budget =
+            forgeplan_core::constellation::capture::CaptureBudget::for_live_federation(specs.len());
+        let registered = registry::bind_named_sources(&registry, "crew", &mut budget).unwrap();
+        let mut versions = Vec::with_capacity(specs.len());
+        let mut source_ids = Vec::with_capacity(specs.len());
+        for token in registered.version_tokens(&mut budget).await {
+            let (version, source_id) = token.expect("source must be readable at scope open");
+            versions.push(Some(version));
+            source_ids.push(Some(source_id));
+        }
+        let scope = ScopeHandle {
+            name: "crew".into(),
+            registry: registry_identity.as_path().to_path_buf(),
+            specs: specs.clone(),
+            registered,
+            versions,
+            source_ids,
+        };
+
+        // A typed deadline has no read payload. Even with an exhausted
+        // witness budget, report the original retryable diagnostic rather
+        // than manufacturing snapshot_expired from a second failed capture.
+        let mut exhausted =
+            forgeplan_core::constellation::capture::CaptureBudget::until(std::time::Instant::now());
+        let busy = fail_live_get(
+            &scope,
+            &specs,
+            ConstellationError::SourceDeadline {
+                stage: "test",
+                elapsed_ms: 10,
+            },
+            &mut exhausted,
+            "ADR-001",
+        )
+        .await
+        .unwrap();
+        assert_eq!(response_json(&busy)["error"], "source_busy");
+
+        // A non-busy failure still rechecks the opening witness, and a real
+        // source edit must therefore expire this scope.
+        write_auth(&workspace.fp, "Changed body.");
+        let mut witness = forgeplan_core::constellation::capture::CaptureBudget::default();
+        let changed = fail_live_get(
+            &scope,
+            &specs,
+            ConstellationError::SourceUnavailable {
+                detail: "synthetic read refusal".into(),
+            },
+            &mut witness,
+            "ADR-001",
+        )
+        .await
+        .unwrap();
+        assert_eq!(response_json(&changed)["error"], "snapshot_expired");
     }
 
     fn read_args(name: &'static str, scope: &str) -> Value {

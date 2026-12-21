@@ -678,8 +678,7 @@
         Обнаружение срока может показать активную запись просроченной без смены сохранённого статуса.
         Supersede связывает существующую замену, а не создаёт её.
         <code>forgeplan renew adr-001 --reason "Rechecked applicability" --until 2026-12-01</code>
-        использует переход по сохранённому статусу. Help описывает stale → active, но попадание в список просроченных
-        не разрешает active → active; тот же guard допускает draft → active.
+        требует сохранённый статус <code>stale</code>. Просрочка сама по себе не меняет статус.
         <code>forgeplan reopen adr-001 --reason "Context changed"</code> принимает active или stale,
         создаёт новый draft с происхождением и переводит старую запись в deprecated. В captured полном MCP этих двух команд нет.
       </p>

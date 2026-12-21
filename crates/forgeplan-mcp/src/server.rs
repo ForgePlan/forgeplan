@@ -1864,6 +1864,16 @@ async fn build_reason_artifact_context(
     })
 }
 
+fn add_maintenance_pending_metadata(payload: &mut serde_json::Value) {
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("index".into(), serde_json::Value::from("canonical"));
+        object.insert("persisted".into(), serde_json::Value::from(false));
+        object.insert("generation_id".into(), serde_json::Value::Null);
+        object.insert("maintenance_pending".into(), serde_json::Value::from(true));
+        object.insert("semantic_available".into(), serde_json::Value::from(false));
+    }
+}
+
 fn json_result<T: serde::Serialize>(data: &T) -> CallToolResult {
     match serde_json::to_string_pretty(data) {
         Ok(json) => CallToolResult::success(vec![ContentBlock::text(json)]),
@@ -2383,7 +2393,24 @@ fn incomplete_admission_error(
     }
 }
 
+fn source_deadline_message(
+    error: &forgeplan_core::constellation::ConstellationError,
+) -> Option<String> {
+    match error {
+        forgeplan_core::constellation::ConstellationError::SourceDeadline { stage, elapsed_ms } => {
+            Some(format!(
+                "{}: canonical source deadline expired during {stage} after {elapsed_ms}ms. Retry after source activity settles.",
+                error.code().as_str()
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn rooted_admission_error(error: forgeplan_core::constellation::ConstellationError) -> McpError {
+    if let Some(message) = source_deadline_message(&error) {
+        return McpError::internal_error(message, None);
+    }
     incomplete_admission_error(&error).unwrap_or_else(|| safe_mcp_error(error))
 }
 
@@ -2391,6 +2418,13 @@ fn rooted_admission_tool_error(
     prefix: &str,
     error: forgeplan_core::constellation::ConstellationError,
 ) -> Result<CallToolResult, McpError> {
+    if let Some(message) = source_deadline_message(&error) {
+        return Ok(err_result(&if prefix.is_empty() {
+            message
+        } else {
+            format!("{prefix}: {message}")
+        }));
+    }
     match incomplete_admission_error(&error) {
         Some(error) => read_source_error_result(error),
         None => Ok(safe_err_result(prefix, error)),
@@ -2545,6 +2579,65 @@ mod brownfield_census_error_tests {
                 assert_eq!(payload["candidates"][0]["canonical_key"], "uc-key");
             }
         }
+    }
+}
+
+fn legacy_write_preparation_error(error: anyhow::Error) -> CallToolResult {
+    use forgeplan_core::db::migrate::LegacyMarkdownMismatch;
+
+    if let Some(mismatch) = error.downcast_ref::<LegacyMarkdownMismatch>() {
+        return err_result(&format!(
+            "legacy_markdown_mismatch: {} differs from Markdown in {}. Compare the legacy index with canonical Markdown; do not overwrite either.",
+            mismatch.canonical_key(),
+            mismatch.field().as_str()
+        ));
+    }
+    err_result(
+        "Legacy index write preparation failed. Compare the index with canonical Markdown before taking any non-destructive recovery action.",
+    )
+}
+
+#[cfg(test)]
+mod legacy_write_preparation_error_tests {
+    use super::*;
+
+    #[test]
+    fn untyped_or_text_imitating_diagnostic_errors_are_never_rendered() {
+        for error in [
+            anyhow::anyhow!(
+                "legacy_markdown_mismatch: attacker-key differs in body at /private/secret"
+            ),
+            anyhow::anyhow!("nested credential=secret-value"),
+        ] {
+            let result = legacy_write_preparation_error(error);
+            assert_eq!(result.is_error, Some(true));
+            let text = result
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(text.len(), 1);
+            assert!(text[0].contains("Legacy index write preparation failed"));
+            assert!(!text[0].contains("attacker-key"));
+            assert!(!text[0].contains("secret"));
+            assert!(!text[0].contains("/private"));
+        }
+    }
+
+    #[test]
+    fn typed_source_deadline_keeps_bounded_source_busy_diagnostic() {
+        let error = forgeplan_core::constellation::ConstellationError::SourceDeadline {
+            stage: "derived-section-verification",
+            elapsed_ms: 1234,
+        };
+        let message = source_deadline_message(&error).expect("typed deadline diagnostic");
+        assert!(message.starts_with("source_busy:"));
+        assert!(message.contains("derived-section-verification"));
+        assert!(message.contains("1234ms"));
+        assert!(!message.contains("secret"));
     }
 }
 
@@ -4108,7 +4201,7 @@ impl ForgeplanServer {
             .await
         {
             Ok(sink) => sink,
-            Err(error) => return Ok(safe_err_result("write preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         let read = match self
             .read_source_for(&ws, _permit, legacy_sink.clone())
@@ -4655,7 +4748,7 @@ impl ForgeplanServer {
                     .await
                 {
                     Ok(sink) => sink,
-                    Err(error) => return Ok(safe_err_result("score preparation: ", error)),
+                    Err(error) => return Ok(legacy_write_preparation_error(error)),
                 };
                 match self.read_source_for(&ws, _permit, sink).await {
                     Ok(read) => read,
@@ -4981,7 +5074,7 @@ impl ForgeplanServer {
             .await
         {
             Ok(sink) => sink,
-            Err(error) => return Ok(safe_err_result("write preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         let ctx = projection::MutationContext::new(&ws, &_lock_guard, legacy_sink.as_deref());
         let upsert_outcome = if p.replace {
@@ -5377,7 +5470,7 @@ impl ForgeplanServer {
             .await
         {
             Ok(sink) => sink,
-            Err(error) => return Ok(safe_err_result("write preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         if let Err(e) = projection::delete_link_with_projection(
             &projection::MutationContext::new(&ws, &_lock_guard, legacy_sink.as_deref()),
@@ -5566,7 +5659,16 @@ impl ForgeplanServer {
         dto.id_canonical = identity.id_canonical;
         dto.id_display = identity.id_display;
         dto.links = links;
-        hinted_result(&dto, next_action)
+        if selected.is_maintenance_pending() {
+            let mut payload = match serde_json::to_value(&dto) {
+                Ok(payload) => payload,
+                Err(error) => return Ok(safe_err_result("artifact serialization: ", error)),
+            };
+            add_maintenance_pending_metadata(&mut payload);
+            hinted_result(&payload, next_action)
+        } else {
+            hinted_result(&dto, next_action)
+        }
     }
 
     #[tool(
@@ -5626,16 +5728,10 @@ impl ForgeplanServer {
             ));
         }
 
-        // ADR-020 audit BLOCKER (CLI parity + gate integrity): status writes
-        // that carry lifecycle meaning must go through the lifecycle tools.
-        // `active` would bypass the validation/R_eff/provenance gates of
-        // forgeplan_activate; `superseded`/`deprecated` are score-relevant
-        // displacement (the pack leaves the R_eff min) and previously formed a
-        // one-call score-laundering vector with no successor, edge, journal,
-        // or transition validation. Only `draft` remains a raw write — it is
-        // score-neutral-or-lowering and doubles as the recovery path for an
-        // accidental terminal write.
-        if let Some(ref s) = p.status {
+        // Lifecycle-only targets retain their established guided errors. For
+        // a raw `draft` write, validate against the canonical Markdown status;
+        // a legacy index row is not authoritative for this transition.
+        if let Some(s) = &p.status {
             match s {
                 StatusKind::Active => {
                     return Ok(err_result(&format!(
@@ -5648,7 +5744,43 @@ impl ForgeplanServer {
                         s.as_str()
                     )));
                 }
-                StatusKind::Draft => {}
+                StatusKind::Draft => {
+                    let current_status = match &read {
+                        ReadSource::Workspace(canonical_read) => canonical_read
+                            .get_record_by_key(&canonical)
+                            .map(|record| record.status.clone()),
+                        ReadSource::Legacy(_) => {
+                            let canonical_read = match self
+                                .read_source_for(&ws, _permit, None)
+                                .await
+                            {
+                                Ok(ReadSource::Workspace(read)) => read,
+                                Ok(ReadSource::Legacy(_)) => {
+                                    return Ok(err_result(
+                                        "Canonical source read did not return Markdown records.",
+                                    ));
+                                }
+                                Err(error) => return read_source_error_result(error),
+                            };
+                            canonical_read
+                                .get_record_by_key(&canonical)
+                                .map(|record| record.status.clone())
+                        }
+                    };
+                    let Some(current_status) = current_status else {
+                        return Ok(artifact_not_found(&p.id));
+                    };
+                    let current_status = current_status.to_ascii_lowercase();
+                    if current_status != "draft"
+                        && let Err(error) =
+                            forgeplan_core::lifecycle::transitions::validate_transition(
+                                &current_status,
+                                s.as_str(),
+                            )
+                    {
+                        return Ok(err_result(&error.to_string()));
+                    }
+                }
             }
         }
 
@@ -5704,6 +5836,30 @@ impl ForgeplanServer {
         }
 
         // PRD-073 audit: route metadata + body mutations through file-first
+        if let Some(ref t) = p.title {
+            forgeplan_core::artifact::validate_title(t)
+                .map_err(|e| McpError::invalid_params(format!("{e}"), None))?;
+        }
+
+        if let Some(body) = expanded_body.as_deref() {
+            let Some(document_path) =
+                forgeplan_core::artifact::store::resolve_artifact_path(&ws, &canonical).await
+            else {
+                return Ok(err_result(
+                    "Canonical artifact document could not be resolved; refusing update.",
+                ));
+            };
+            let current_document = tokio::fs::read_to_string(document_path)
+                .await
+                .map_err(safe_mcp_error)?;
+            if let Err(error) =
+                forgeplan_core::projection::validate_body_assignment(&current_document, body)
+            {
+                return Ok(safe_err_result("", error));
+            }
+        }
+
+        // PRD-073 audit: route metadata + body mutations through file-first
         // helpers. Each helper handles its own sync→mutate→render triplet.
         // PROB-049 H-6: shared `MutationContext` flows into both helpers.
         if let Some(refusal) = ordinary_mutation_refusal(&ws) {
@@ -5714,7 +5870,7 @@ impl ForgeplanServer {
             .await
         {
             Ok(sink) => sink,
-            Err(error) => return Ok(safe_err_result("write preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         let ctx = projection::MutationContext::new(&ws, &_lock_guard, legacy_sink.as_deref());
         if p.status.is_some() || p.title.is_some() {
@@ -5730,7 +5886,7 @@ impl ForgeplanServer {
         }
 
         if let Some(ref body) = expanded_body {
-            projection::update_body_with_projection(&ctx, &canonical, body)
+            projection::update_body_preserving_status_with_projection(&ctx, &canonical, body)
                 .await
                 .map_err(|e| safe_partial_mutation_error(migrated, e))?;
         }
@@ -5863,7 +6019,7 @@ impl ForgeplanServer {
             .await
         {
             Ok(sink) => sink,
-            Err(error) => return Ok(safe_err_result("write preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         let read = match self
             .read_source_for(&ws, _permit, legacy_sink.clone())
@@ -6144,7 +6300,7 @@ impl ForgeplanServer {
             .await
         {
             Ok(sink) => sink,
-            Err(error) => return Ok(safe_err_result("write preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         let read = match self
             .read_source_for(&ws, _permit, legacy_sink.clone())
@@ -6412,7 +6568,7 @@ impl ForgeplanServer {
             .await
         {
             Ok(sink) => sink,
-            Err(error) => return Ok(safe_err_result("write preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         let read = match self
             .read_source_for(&ws, _permit, legacy_sink.clone())
@@ -6657,7 +6813,7 @@ impl ForgeplanServer {
             .await
         {
             Ok(sink) => sink,
-            Err(error) => return Ok(safe_err_result("write preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         let read = match self
             .read_source_for(&ws, _permit, legacy_sink.clone())
@@ -7013,6 +7169,15 @@ impl ForgeplanServer {
         // `compute_verdict_with` call is needed here.
         let mut json_data =
             forgeplan_core::health::health_report_to_json(&report, &phase_mismatch_records);
+        let maintenance_pending = match &read {
+            ReadSource::Workspace(view) => view
+                .rooted_basis()
+                .is_some_and(|basis| basis.is_maintenance_pending()),
+            ReadSource::Legacy(_) => false,
+        };
+        if maintenance_pending {
+            add_maintenance_pending_metadata(&mut json_data);
+        }
 
         // MCP-specific keys merged on top: claim ledger surface +
         // `_next_action` hint contract. These are not in the shared shape
@@ -7646,7 +7811,7 @@ impl ForgeplanServer {
             .await
         {
             Ok(sink) => sink,
-            Err(error) => return Ok(safe_err_result("write preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         let allocated = forgeplan_core::artifact::id_alloc::create_artifact_with_minted_key(
             &ws,
@@ -9060,7 +9225,7 @@ impl ForgeplanServer {
             .await
         {
             Ok(sink) => sink,
-            Err(error) => return Ok(safe_err_result("write preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         let allocated = forgeplan_core::artifact::id_alloc::create_artifact_with_minted_key(
             &ws,
@@ -9304,10 +9469,7 @@ impl ForgeplanServer {
                         .write()
                         .await
                         .remove(&Self::canonical_ws_dir(ws.to_path_buf()));
-                    return Ok(safe_err_result(
-                        "import index preparation failed; legacy migration may be partial: ",
-                        error,
-                    ));
+                    return Ok(legacy_write_preparation_error(error));
                 }
             }
         } else {
@@ -10592,7 +10754,7 @@ impl ForgeplanServer {
             .await
         {
             Ok(sink) => sink,
-            Err(error) => return Ok(safe_err_result("write preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         let allocated = match forgeplan_core::artifact::id_alloc::create_artifact_with_minted_key(
             &ws,
@@ -11969,7 +12131,7 @@ impl ForgeplanServer {
         }
         let store = match self.prepare_legacy_sink(&ws, &guard, store).await {
             Ok(store) => store,
-            Err(error) => return Ok(safe_err_result("restore preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         if let Err(error) = forgeplan_core::undo::restore::preflight_restore_with_target(
             &ws,
@@ -12197,7 +12359,7 @@ impl ForgeplanServer {
         }
         let legacy_store = match self.prepare_legacy_sink(ws, &guard, legacy_store).await {
             Ok(store) => store,
-            Err(error) => return Ok(safe_err_result("undo preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         if let Err(error) =
             forgeplan_core::undo::restore::preflight_restore_with_target(ws, &guard, &receipt, None)
@@ -13330,11 +13492,11 @@ impl ForgeplanServer {
             .await
         {
             Ok(sink) => sink,
-            Err(error) => return Ok(safe_err_result("write preparation: ", error)),
+            Err(error) => return Ok(legacy_write_preparation_error(error)),
         };
         let ctx = projection::MutationContext::new(&ws, &_lock_guard, legacy_sink.as_deref());
         if let Err(e) =
-            projection::update_body_with_projection(&ctx, &canonical_key, &new_body).await
+            projection::update_body_with_trusted_transition(&ctx, &canonical_key, &new_body).await
         {
             let prefix = if migrated {
                 "update_body_with_projection"
@@ -13513,12 +13675,20 @@ impl ForgeplanServer {
             Err(error) => return rooted_admission_tool_error("constellation status: ", error),
         };
         let Some(manifest) = basis.manifest() else {
+            let mut payload = serde_json::json!({
+                "present": false,
+                "index_root": workspace_dir.join("lance").display().to_string(),
+            });
+            if basis.is_maintenance_pending() {
+                add_maintenance_pending_metadata(&mut payload);
+            }
             return hinted_result(
-                &serde_json::json!({
-                    "present": false,
-                    "index_root": workspace_dir.join("lance").display().to_string(),
-                }),
-                "No usable published generation was selected for this source.",
+                &payload,
+                if basis.is_maintenance_pending() {
+                    "Canonical reads are available while index maintenance is pending; retry status after maintenance."
+                } else {
+                    "No usable published generation was selected for this source."
+                },
             );
         };
 
@@ -13739,6 +13909,7 @@ impl ForgeplanServer {
             Ok(selected) => selected,
             Err(error) => return Ok(resolve_error_result(error)),
         };
+        let maintenance_pending = basis.is_maintenance_pending();
         let (generation_id, source_set_digest, pinned_artifacts_version) = if basis.is_persisted() {
             match (basis.descriptor(), basis.manifest()) {
                 (Some(descriptor), Some(manifest)) => (
@@ -13756,11 +13927,15 @@ impl ForgeplanServer {
             (None, basis.census().source_set_digest(), None)
         };
         let Some(selected) = selected else {
+            let mut payload = serde_json::json!({
+                "found": false, "key": key, "generation_id": generation_id,
+                "source_set_digest": source_set_digest, "pinned_artifacts_version": pinned_artifacts_version,
+            });
+            if maintenance_pending {
+                add_maintenance_pending_metadata(&mut payload);
+            }
             return hinted_result(
-                &serde_json::json!({
-                    "found": false, "key": key, "generation_id": generation_id,
-                    "source_set_digest": source_set_digest, "pinned_artifacts_version": pinned_artifacts_version,
-                }),
+                &payload,
                 "No artifact with that canonical key or id in the selected source.",
             );
         };
@@ -13769,24 +13944,35 @@ impl ForgeplanServer {
             .artifact(selected.canonical_key())
             .expect("selected artifact belongs to the same census");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let states = basis
-            .semantic_states(&[selected.canonical_key()], deadline)
-            .await
-            .map_err(safe_mcp_error)?;
+        let states = if maintenance_pending {
+            None
+        } else {
+            Some(
+                basis
+                    .semantic_states(&[selected.canonical_key()], deadline)
+                    .await
+                    .map_err(safe_mcp_error)?,
+            )
+        };
         let semantic_state = states
-            .get(selected.canonical_key())
+            .as_ref()
+            .and_then(|states| states.get(selected.canonical_key()))
             .map(|state| state.as_str());
+        let mut payload = serde_json::json!({
+            "found": true, "generation_id": generation_id,
+            "source_set_digest": source_set_digest, "pinned_artifacts_version": pinned_artifacts_version,
+            "artifact": {
+                "canonical_key": artifact.canonical_key, "id": artifact.display_id,
+                "title": artifact.title, "kind": artifact.kind, "status": artifact.status,
+                "source_path": artifact.relative_path, "source_digest": artifact.source_digest,
+                "semantic_state": semantic_state, "body": artifact.body.as_ref(),
+            },
+        });
+        if maintenance_pending {
+            add_maintenance_pending_metadata(&mut payload);
+        }
         hinted_result(
-            &serde_json::json!({
-                "found": true, "generation_id": generation_id,
-                "source_set_digest": source_set_digest, "pinned_artifacts_version": pinned_artifacts_version,
-                "artifact": {
-                    "canonical_key": artifact.canonical_key, "id": artifact.display_id,
-                    "title": artifact.title, "kind": artifact.kind, "status": artifact.status,
-                    "source_path": artifact.relative_path, "source_digest": artifact.source_digest,
-                    "semantic_state": semantic_state, "body": artifact.body.as_ref(),
-                },
-            }),
+            &payload,
             "Search the selected source: `forgeplan_constellation_search query=\"<text>\"`.",
         )
     }

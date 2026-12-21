@@ -556,6 +556,12 @@ fn stale_report_includes_expired_source_without_mutation() {
     let source = root.join(".forgeplan/prds/PRD-001-expired.md");
     let bytes = b"---\nid: PRD-001\nkind: prd\nstatus: active\ntitle: Expired decision\nslug: prd-expired-decision\nvalid_until: '2001-01-01'\npredicted_number: 1\nassigned_number: null\ndepth: standard\n---\n\n## Problem\n\nThe decision expired.\n";
     fs::write(&source, bytes).unwrap();
+    let text = run(&root, &home, &["stale"]);
+    assert!(text.status.success());
+    let stdout = std::str::from_utf8(&text.stdout).unwrap();
+    assert!(stdout.contains("PRD-001"));
+    assert!(stdout.lines().any(|line| line == "Done."));
+    assert!(!stdout.contains("Next: forgeplan renew "));
     for (version, flag) in [(1, "--json"), (2, "--json-version=2")] {
         let output = run(&root, &home, &["stale", flag]);
         assert_eq!(output.status.code(), Some(0));
@@ -570,12 +576,7 @@ fn stale_report_includes_expired_source_without_mutation() {
         assert_eq!(stale[0]["id"], "PRD-001");
         assert_eq!(stale[0]["valid_until"], "2001-01-01");
         assert!(stale[0]["days_expired"].as_i64().unwrap() > 0);
-        assert!(
-            result["_next_action"]
-                .as_str()
-                .unwrap()
-                .starts_with("forgeplan renew PRD-001 ")
-        );
+        assert_eq!(result["_next_action"], Value::Null);
         assert_eq!(fs::read(&source).unwrap().as_slice(), bytes.as_slice());
         json_contract_capture::record(
             "stale",
@@ -585,6 +586,36 @@ fn stale_report_includes_expired_source_without_mutation() {
             0,
             b"",
             "expired source remains unchanged",
+        );
+    }
+
+    let eligible = root.join(".forgeplan/prds/PRD-002-eligible.md");
+    let eligible_bytes = b"---\nid: PRD-002\nkind: prd\nstatus: stale\ntitle: Eligible decision\nslug: prd-eligible-decision\nvalid_until: '2002-01-01'\npredicted_number: 2\nassigned_number: null\ndepth: standard\n---\n\n## Problem\n\nReview the decision before renewal.\n";
+    fs::write(&eligible, eligible_bytes).unwrap();
+    let text = run(&root, &home, &["stale"]);
+    assert!(text.status.success());
+    let stdout = std::str::from_utf8(&text.stdout).unwrap();
+    assert!(stdout.contains("Next: forgeplan renew PRD-002 "));
+    for (version, flag) in [(1, "--json"), (2, "--json-version=2")] {
+        let output = run(&root, &home, &["stale", flag]);
+        assert!(output.status.success());
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let result = if version == 2 {
+            &document["result"]
+        } else {
+            &document
+        };
+        assert_eq!(result["stale"].as_array().unwrap().len(), 2);
+        assert!(
+            result["_next_action"]
+                .as_str()
+                .unwrap()
+                .starts_with("forgeplan renew PRD-002 ")
+        );
+        assert_eq!(fs::read(&source).unwrap().as_slice(), bytes.as_slice());
+        assert_eq!(
+            fs::read(&eligible).unwrap().as_slice(),
+            eligible_bytes.as_slice()
         );
     }
 }

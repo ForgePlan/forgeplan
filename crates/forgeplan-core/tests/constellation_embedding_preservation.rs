@@ -151,7 +151,7 @@ fn fixture_snapshot(cache: &TempDir) -> std::path::PathBuf {
 
 /// Keep all captures and writes inside one task-local tokenizer scope. Without
 /// test helpers, the same scenarios still exercise the artifact-prefix rows.
-async fn with_section_metadata<F: Future>(future: F) -> F::Output {
+async fn with_section_metadata<F: Future>(future: std::pin::Pin<Box<F>>) -> F::Output {
     #[cfg(all(feature = "test-helpers", debug_assertions))]
     {
         let cache = TempDir::new().unwrap();
@@ -396,7 +396,7 @@ async fn pinned_section_rows(index_root: &Path) -> Vec<(String, String)> {
 /// descriptor's claimed space and the pinned heads must survive too.
 #[tokio::test]
 async fn a_reconcile_with_one_edit_preserves_embeddings_on_unchanged_rows() {
-    with_section_metadata(check_reconcile_preserves_unchanged_embeddings()).await;
+    with_section_metadata(Box::pin(check_reconcile_preserves_unchanged_embeddings())).await;
 }
 
 async fn check_reconcile_preserves_unchanged_embeddings() {
@@ -856,7 +856,7 @@ async fn a_metadata_only_edit_preserves_the_vector_and_the_claimed_space() {
 /// two fired here.
 #[tokio::test]
 async fn a_document_replaced_at_the_same_path_does_not_inherit_the_old_vector() {
-    with_section_metadata(check_replacement_does_not_inherit_vector()).await;
+    with_section_metadata(Box::pin(check_replacement_does_not_inherit_vector())).await;
 }
 
 async fn check_replacement_does_not_inherit_vector() {
@@ -1097,7 +1097,7 @@ async fn a_byte_identical_recreate_does_not_inherit_the_deleted_documents_vector
 /// admission issues it a job and completion publishes onto it.
 #[tokio::test]
 async fn a_byte_identical_recreate_is_issued_as_its_own_work() {
-    with_section_metadata(check_recreate_is_issued_as_its_own_work()).await;
+    with_section_metadata(Box::pin(check_recreate_is_issued_as_its_own_work())).await;
 }
 
 async fn check_recreate_is_issued_as_its_own_work() {
@@ -1867,7 +1867,7 @@ async fn a_failed_attempt_is_recorded_with_a_retry_delay_and_an_advanced_attempt
 #[cfg(all(feature = "test-helpers", debug_assertions))]
 #[tokio::test]
 async fn one_child_failure_and_completion_preserve_sibling_jobs() {
-    with_section_metadata(check_sibling_jobs_survive_one_child_failure()).await;
+    with_section_metadata(Box::pin(check_sibling_jobs_survive_one_child_failure())).await;
 }
 
 #[cfg(all(feature = "test-helpers", debug_assertions))]
@@ -2064,7 +2064,7 @@ async fn a_completion_still_lands_after_a_recorded_failure_on_a_different_key() 
 /// A pending job for a deleted document is retired, not carried forever.
 #[tokio::test]
 async fn a_pending_job_for_a_deleted_document_is_retired() {
-    with_section_metadata(check_deleted_document_jobs_are_retired()).await;
+    with_section_metadata(Box::pin(check_deleted_document_jobs_are_retired())).await;
 }
 
 async fn check_deleted_document_jobs_are_retired() {
@@ -2225,7 +2225,7 @@ async fn restored_section_does_not_revive_a_retired_admission() {
 /// their vectors, and the newer admission's job must survive untouched.
 #[tokio::test]
 async fn a_mixed_batch_completes_the_live_keys_and_reports_the_superseded_one() {
-    with_section_metadata(check_mixed_batch_preserves_newer_jobs()).await;
+    with_section_metadata(Box::pin(check_mixed_batch_preserves_newer_jobs())).await;
 }
 
 async fn check_mixed_batch_preserves_newer_jobs() {

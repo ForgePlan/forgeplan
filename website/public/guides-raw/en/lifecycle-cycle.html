@@ -325,8 +325,7 @@
         <span class="item"><span class="sw" style="background: var(--warn); border-radius: 0; width: 14px; height: 0; border-top: 1.5px dashed var(--warn);"></span>explicit stale write, not an auto-transition</span>
       </div>
     </div>
-    <p>The diagram is not exhaustive: the generic guard used by <code>renew</code> allows stored
-      <code>draft → active</code> and <code>stale → active</code>, but not <code>active → active</code>.
+    <p><code>renew</code> returns a record with stored <code>stale</code> status to <code>active</code>.
       <code>reopen</code> accepts active or stale, creates a new draft and deprecates the old record.
       Detecting an expired <code>valid_until</code> is none of these writes.</p>
 
@@ -377,8 +376,8 @@
       </div>
       <div class="tree-row">
         <span class="tr-cmd">renew</span>
-        <span class="tr-when">Review justifies renewal; stored status is draft or stale, not active</span>
-        <span class="tr-flow">draft/stale → active</span>
+        <span class="tr-when">Review justifies renewal; stored status is stale</span>
+        <span class="tr-flow">stale → active</span>
         <span class="tr-example">Illustrative LanceDB ADR: choice reaffirmed; evidence is updated separately</span>
       </div>
       <div class="tree-row">
@@ -452,10 +451,8 @@ reopen PRD-001 --reason <span style="color: #ff8a5b">"Needs major revision"</spa
       whose <code>valid_until</code> is in the past. It does not rewrite <code>status:</code>:
       active stays active rather than automatically becoming stale. Without a date there is no
       such expiry; there is no universal artifact or evidence TTL here.
-      <code>renew</code> uses the generic guard: stored <code>draft → active</code> and
-      <code>stale → active</code> are allowed, <code>active → active</code> is not.
-      An overdue active record first needs a considered choice: an explicit separate stale write
-      before renew, or <code>reopen</code> for a fresh assessment. Reopen accepts active and stale.
+      <code>renew</code> requires a stored <code>stale</code> status. For an overdue active
+      record, explicitly mark it stale before renewal or use <code>reopen</code> for a fresh assessment.
       Extending the decision's date does not remeasure or update linked evidence.
     </p>
 
@@ -491,7 +488,7 @@ reopen PRD-001 --reason <span style="color: #ff8a5b">"Needs major revision"</spa
       <div class="st-step choice">
         <div class="stm-tag">03 · choice</div>
         <div class="stm-title">renew or reopen</div>
-        <div class="stm-desc">Review is recommended. Renew allows stored draft/stale → active, not active → active. For active, first explicitly store stale or choose reopen (active/stale → new draft + deprecated old record).</div>
+        <div class="stm-desc">Review is recommended. Renew requires stored stale status. For active, first explicitly mark the record stale or choose reopen (active/stale → new draft + deprecated old record).</div>
       </div>
       <div class="st-step terminal">
         <div class="stm-tag">04 · outcome</div>
@@ -505,7 +502,7 @@ reopen PRD-001 --reason <span style="color: #ff8a5b">"Needs major revision"</spa
 <span class="cb-comment">// Find records overdue by date without rewriting status</span>
 forgeplan stale
 
-<span class="cb-comment">// Only with stored draft/stale and justified renewal; not for active</span>
+<span class="cb-comment">// Only if the stored status is stale and renewal is justified</span>
 renew ADR-001 --reason <span style="color: #ff8a5b">"Re-evaluated, still best option"</span> --until 2027-06-30
 
 <span class="cb-comment">// Alternative for active/stale: a fresh assessment, not an automatic renew outcome</span>
@@ -555,7 +552,7 @@ reopen ADR-001 --reason <span style="color: #ff8a5b">"New alternatives available
       <div class="step-num">M 12 · renew</div>
       <div class="step-content">
         <h4>Illustrative outcome: explicit stale → renew until 2027-06-30</h4>
-        <p>Renew directly from active would be refused. After review, an operator separately and explicitly changes the frontmatter to <code>status: stale</code>, then <code>renew ADR-001 --reason "Re-evaluated" --until 2027-06-30</code> uses the allowed stale → active path (the generic guard also allows draft → active). The command appends a reason and changes the ADR status/date, not evidence. A separate new measurement on a newer LanceDB version reaffirms the choice in this fictional example; its results and own date must be recorded as new evidence, linked to the decision and rescored. No real measurement is claimed here.</p>
+        <p>After review, the operator runs <code>forgeplan update ADR-001 --status stale</code>, then <code>forgeplan renew ADR-001 --reason "Re-evaluated" --until 2027-06-30</code>. Renewal records the reason, changes the status and expiry date, and leaves evidence unchanged. In this example a new measurement reaffirms the choice of LanceDB. Its results and date belong in a new EvidencePack linked to the decision.</p>
       </div>
     </div>
     <div class="worked-step">

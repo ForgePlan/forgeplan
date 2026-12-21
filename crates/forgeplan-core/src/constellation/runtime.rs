@@ -312,7 +312,9 @@ pub(crate) async fn quarantine_vector_repair(
             detail: format!("cannot lock workspace for vector repair: {error}"),
         })?;
     let tables = owner.open_tables(&guard, &marker).await?;
-    tables.restore_rooted_heads(&owner, &guard).await?;
+    tables
+        .restore_rooted_heads_with_deadline(&owner, &guard, deadline)
+        .await?;
     let capture = capture_canonical_census_at_with_budget(
         &request,
         CaptureLimits::default(),
@@ -475,7 +477,9 @@ async fn bind_unbound_repair_members(
         });
     }
     let tables = owner.open_tables(guard, &marker).await?;
-    tables.restore_rooted_heads(owner, guard).await?;
+    tables
+        .restore_rooted_heads_with_deadline(owner, guard, deadline)
+        .await?;
     let observed = tables.observed_vector_rows().await?;
     let rows: std::collections::BTreeMap<_, _> =
         observed.iter().map(|row| (row.key.as_str(), row)).collect();
@@ -852,7 +856,9 @@ pub(crate) async fn complete_repair_attempt(
         return Err(stale());
     }
     let tables = owner.open_tables(&guard, &marker).await?;
-    tables.restore_rooted_heads(&owner, &guard).await?;
+    tables
+        .restore_rooted_heads_with_deadline(&owner, &guard, deadline)
+        .await?;
     let mut next = (*previous).clone();
     let updated = match attempt {
         RepairAttempt::Vector(vector) => {
@@ -7768,10 +7774,14 @@ async fn verify_semantic_readiness_with_control(
             expected_sections: &section_expectation,
         },
         &tables,
+        deadline,
     )
     .await
-    .map_err(|error| ConstellationError::IndexGenerationUnavailable {
-        detail: format!("semantic pinned verification failed: {error}"),
+    .map_err(|error| match error {
+        super::publisher::VerifyFailure::Deadline(error) => error,
+        error => ConstellationError::IndexGenerationUnavailable {
+            detail: format!("semantic pinned verification failed: {error}"),
+        },
     })?;
     let eligibility = tables.semantic_eligibility(&capture, &profile_id).await?;
     let (eligible, unknown) = eligibility.outstanding_counts();
@@ -8016,7 +8026,12 @@ async fn settle_managed_semantics_with_control(
         }
         .await;
         match result {
-            Err(ConstellationError::IndexBusy { .. } | ConstellationError::SourceBusy { .. }) => {
+            Err(error)
+                if matches!(
+                    error.code(),
+                    DiagnosticCode::IndexBusy | DiagnosticCode::SourceBusy
+                ) =>
+            {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     return Err(ConstellationError::IndexBusy {
                         detail: "semantic settle deadline expired".into(),

@@ -672,6 +672,16 @@ impl IndexTables {
         &self,
         role: &str,
     ) -> Result<(), ConstellationError> {
+        let check = || -> Result<(), ConstellationError> { Ok(()) };
+        self.clear_empty_bootstrap_dataset_with_check(role, &check)
+            .await
+    }
+
+    pub(super) async fn clear_empty_bootstrap_dataset_with_check(
+        &self,
+        role: &str,
+        check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+    ) -> Result<(), ConstellationError> {
         let table = match role {
             "artifacts" => &self.artifacts,
             "relations" => &self.relations,
@@ -682,8 +692,10 @@ impl IndexTables {
                 });
             }
         };
+        let predicate = "true";
+        check()?;
         table
-            .delete("true")
+            .delete(predicate)
             .await
             .map_err(|error| ConstellationError::Io {
                 detail: format!("cannot clear unpublished {role} dataset: {error}"),
@@ -703,12 +715,25 @@ impl IndexTables {
         batch: Arc<arrow_array::RecordBatch>,
         full_source_batch: bool,
     ) -> Result<super::publisher::MergeOutcome, ConstellationError> {
-        let outcome = super::publisher::execute_merge(
+        let check = || -> Result<(), ConstellationError> { Ok(()) };
+        self.merge_into_artifacts_with_check(batch, full_source_batch, &check)
+            .await
+    }
+
+    /// Check caller admission after merge preparation and immediately before commit.
+    pub async fn merge_into_artifacts_with_check(
+        &self,
+        batch: Arc<arrow_array::RecordBatch>,
+        full_source_batch: bool,
+        check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+    ) -> Result<super::publisher::MergeOutcome, ConstellationError> {
+        let outcome = super::publisher::execute_merge_with_check(
             self.artifacts_table(),
             "artifacts",
             batch,
             full_source_batch,
             &super::publisher::MERGE_KEY,
+            check,
         )
         .await?;
         // After the **real** artifacts commit returned. A pass that committed
@@ -722,10 +747,20 @@ impl IndexTables {
         &self,
         keys: &[String],
     ) -> Result<super::publisher::DeleteOutcome, ConstellationError> {
+        let check = || -> Result<(), ConstellationError> { Ok(()) };
+        self.delete_from_artifacts_with_check(keys, &check).await
+    }
+
+    /// Check caller admission after predicate preparation and immediately before commit.
+    pub async fn delete_from_artifacts_with_check(
+        &self,
+        keys: &[String],
+        check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+    ) -> Result<super::publisher::DeleteOutcome, ConstellationError> {
         let op = super::publisher::CommitOp::DeleteByPredicate {
             keys: keys.to_vec(),
         };
-        super::publisher::execute_delete(self.artifacts_table(), &op).await
+        super::publisher::execute_delete_with_check(self.artifacts_table(), &op, check).await
     }
 
     /// A bounded column update against the artifacts table.
@@ -734,11 +769,24 @@ impl IndexTables {
         keys: &[String],
         assignments: &[super::publisher::ColumnAssignment],
     ) -> Result<super::publisher::UpdateOutcome, ConstellationError> {
-        super::publisher::execute_column_update(
+        let check = || -> Result<(), ConstellationError> { Ok(()) };
+        self.update_artifacts_columns_with_check(keys, assignments, &check)
+            .await
+    }
+
+    /// Check caller admission after predicate preparation and immediately before commit.
+    pub async fn update_artifacts_columns_with_check(
+        &self,
+        keys: &[String],
+        assignments: &[super::publisher::ColumnAssignment],
+        check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+    ) -> Result<super::publisher::UpdateOutcome, ConstellationError> {
+        super::publisher::execute_column_update_with_check(
             self.artifacts_table(),
             "artifacts",
             keys,
             assignments,
+            check,
         )
         .await
     }
@@ -752,12 +800,25 @@ impl IndexTables {
         batch: Arc<arrow_array::RecordBatch>,
         full_source_batch: bool,
     ) -> Result<super::publisher::MergeOutcome, ConstellationError> {
-        let outcome = super::publisher::execute_merge(
+        let check = || -> Result<(), ConstellationError> { Ok(()) };
+        self.merge_into_relations_with_check(batch, full_source_batch, &check)
+            .await
+    }
+
+    /// Check caller admission after merge preparation and immediately before commit.
+    pub async fn merge_into_relations_with_check(
+        &self,
+        batch: Arc<arrow_array::RecordBatch>,
+        full_source_batch: bool,
+        check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+    ) -> Result<super::publisher::MergeOutcome, ConstellationError> {
+        let outcome = super::publisher::execute_merge_with_check(
             self.relations_table(),
             "relations",
             batch,
             full_source_batch,
             &super::publisher::RELATIONS_MERGE_KEY,
+            check,
         )
         .await?;
         super::fault_barrier_if_selected("after_relations_commit");
@@ -770,10 +831,20 @@ impl IndexTables {
         &self,
         keys: &[String],
     ) -> Result<super::publisher::DeleteOutcome, ConstellationError> {
+        let check = || -> Result<(), ConstellationError> { Ok(()) };
+        self.delete_from_relations_with_check(keys, &check).await
+    }
+
+    /// Check caller admission after predicate preparation and immediately before commit.
+    pub async fn delete_from_relations_with_check(
+        &self,
+        keys: &[String],
+        check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+    ) -> Result<super::publisher::DeleteOutcome, ConstellationError> {
         let op = super::publisher::CommitOp::DeleteByPredicate {
             keys: keys.to_vec(),
         };
-        super::publisher::execute_delete(self.relations_table(), &op).await
+        super::publisher::execute_delete_with_check(self.relations_table(), &op, check).await
     }
 
     /// `merge_insert` against the sections table.
@@ -788,12 +859,25 @@ impl IndexTables {
         batch: Arc<arrow_array::RecordBatch>,
         full_source_batch: bool,
     ) -> Result<super::publisher::MergeOutcome, ConstellationError> {
-        let outcome = super::publisher::execute_merge(
+        let check = || -> Result<(), ConstellationError> { Ok(()) };
+        self.merge_into_sections_with_check(batch, full_source_batch, &check)
+            .await
+    }
+
+    /// Check caller admission after merge preparation and immediately before commit.
+    pub async fn merge_into_sections_with_check(
+        &self,
+        batch: Arc<arrow_array::RecordBatch>,
+        full_source_batch: bool,
+        check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+    ) -> Result<super::publisher::MergeOutcome, ConstellationError> {
+        let outcome = super::publisher::execute_merge_with_check(
             self.sections_table(),
             "sections",
             batch,
             full_source_batch,
             &super::publisher::MERGE_KEY,
+            check,
         )
         .await?;
         // Empty replacements are handled separately by bootstrap; the merge
@@ -812,10 +896,21 @@ impl IndexTables {
         &self,
         parent_keys: &[String],
     ) -> Result<super::publisher::DeleteOutcome, ConstellationError> {
+        let check = || -> Result<(), ConstellationError> { Ok(()) };
+        self.delete_from_sections_with_check(parent_keys, &check)
+            .await
+    }
+
+    /// Check caller admission after predicate preparation and immediately before commit.
+    pub async fn delete_from_sections_with_check(
+        &self,
+        parent_keys: &[String],
+        check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+    ) -> Result<super::publisher::DeleteOutcome, ConstellationError> {
         let op = super::publisher::CommitOp::SectionsDelete {
             parent_keys: parent_keys.to_vec(),
         };
-        super::publisher::execute_delete(self.sections_table(), &op).await
+        super::publisher::execute_delete_with_check(self.sections_table(), &op, check).await
     }
 
     /// Read every artifacts row and decide its eligibility.
@@ -1617,13 +1712,16 @@ impl IndexTables {
     }
 
     /// Restore one table only after verifying the requested pin against CURRENT.
-    pub(super) async fn restore_rooted_role(
+    pub(super) async fn restore_rooted_role_with_deadline(
         &self,
         role: &str,
         pinned: u64,
         owner: &super::publisher::RootedIndexPublisher,
         guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        deadline: std::time::Instant,
     ) -> Result<u64, ConstellationError> {
+        let check = || super::facade::maintenance_budget(deadline).map(|_| ());
+        check()?;
         guard
             .validate_for(owner)
             .map_err(|error| ConstellationError::Io {
@@ -1650,15 +1748,29 @@ impl IndexTables {
                 detail: format!("{role} restore pin does not match CURRENT"),
             });
         }
-        restore_rooted_head(table, role, pinned, owner, guard).await
+        check()?;
+        restore_rooted_head_with_check(table, role, pinned, owner, guard, &check).await
     }
 
     /// Restore divergent physical heads to the generation verified by CURRENT.
-    pub(super) async fn restore_rooted_heads(
+    pub(super) async fn restore_rooted_heads_with_deadline(
         &self,
         owner: &super::publisher::RootedIndexPublisher,
         guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        deadline: std::time::Instant,
     ) -> Result<super::manifest::TableVersions, ConstellationError> {
+        let check = || super::facade::maintenance_budget(deadline).map(|_| ());
+        self.restore_rooted_heads_with_check(owner, guard, &check)
+            .await
+    }
+
+    async fn restore_rooted_heads_with_check(
+        &self,
+        owner: &super::publisher::RootedIndexPublisher,
+        guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+        check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+    ) -> Result<super::manifest::TableVersions, ConstellationError> {
+        check()?;
         guard
             .validate_for(owner)
             .map_err(|error| ConstellationError::Io {
@@ -1670,6 +1782,7 @@ impl IndexTables {
                 .ok_or_else(|| ConstellationError::IndexGenerationUnavailable {
                     detail: "cannot recover table heads without a published generation".into(),
                 })?;
+        check()?;
         let heads = self.head_versions().await?;
         for (table, role, head, pinned) in [
             (
@@ -1691,10 +1804,12 @@ impl IndexTables {
                 published.table_versions.sections,
             ),
         ] {
+            check()?;
             if head != pinned {
-                restore_rooted_head(table, role, pinned, owner, guard).await?;
+                restore_rooted_head_with_check(table, role, pinned, owner, guard, check).await?;
             }
         }
+        check()?;
         self.head_versions().await
     }
 
@@ -1862,11 +1977,23 @@ pub(super) async fn resume_bootstrap_tables(
 }
 
 /// Resume bootstrap through a held index, its tracked session and its owner.
-pub(super) async fn resume_bootstrap_tables_rooted(
+pub(super) async fn resume_bootstrap_tables_rooted_with_deadline(
     owner: &super::publisher::RootedIndexPublisher,
     guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
     marker: &super::manifest::ProtocolMarker,
+    deadline: std::time::Instant,
 ) -> Result<(IndexTables, bool), ConstellationError> {
+    let check = || super::facade::maintenance_budget(deadline).map(|_| ());
+    resume_bootstrap_tables_rooted_with_check(owner, guard, marker, &check).await
+}
+
+async fn resume_bootstrap_tables_rooted_with_check(
+    owner: &super::publisher::RootedIndexPublisher,
+    guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    marker: &super::manifest::ProtocolMarker,
+    check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
+) -> Result<(IndexTables, bool), ConstellationError> {
+    check()?;
     marker.validate()?;
     guard
         .validate_for(owner)
@@ -1889,6 +2016,7 @@ pub(super) async fn resume_bootstrap_tables_rooted(
     let mut opened = Vec::with_capacity(storage::ACTIVE_TABLES.len());
     let mut all_created = true;
     for (role, _) in storage::ACTIVE_TABLES {
+        check()?;
         let uri = storage::table_uri_for_role(marker, role, &index_root)?;
         storage::assert_not_wrapped_route(&uri)?;
         let params = lancedb::table::ReadParams {
@@ -1919,6 +2047,7 @@ pub(super) async fn resume_bootstrap_tables_rooted(
                 });
             }
         };
+        check()?;
         let native = match existing {
             Some(table) => table,
             None => {
@@ -1927,6 +2056,7 @@ pub(super) async fn resume_bootstrap_tables_rooted(
                     .map_err(|error| ConstellationError::Io {
                         detail: error.to_string(),
                     })?;
+                check()?;
                 let params = lance::dataset::WriteParams {
                     session: Some(session.clone()),
                     ..Default::default()
@@ -1948,6 +2078,7 @@ pub(super) async fn resume_bootstrap_tables_rooted(
                 })?
             }
         };
+        check()?;
         let base: Arc<dyn lancedb::table::BaseTable> = Arc::new(native);
         let table = lancedb::Table::from(base);
         let dataset = table
@@ -1970,6 +2101,7 @@ pub(super) async fn resume_bootstrap_tables_rooted(
                 .map_err(|error| ConstellationError::Io {
                     detail: error.to_string(),
                 })?;
+            check()?;
             table
                 .as_native()
                 .ok_or_else(|| ConstellationError::Io {
@@ -2456,6 +2588,7 @@ pub(crate) async fn open_existing_native_table(
 /// A table pinned to an exact version, exposing read operations only.
 pub struct OpenedTable {
     table: lancedb::Table,
+    stage: Option<Arc<super::read_backend::ReadStage>>,
 }
 
 /// Exact-version table readers sharing one rooted read capability.
@@ -2501,27 +2634,41 @@ impl std::fmt::Debug for OpenedTable {
 }
 
 impl OpenedTable {
+    fn read_error(
+        &self,
+        error: &(dyn std::error::Error + 'static),
+        stage_name: &'static str,
+        detail: String,
+    ) -> ConstellationError {
+        self.stage
+            .as_ref()
+            .and_then(|stage| stage.map_error(error, stage_name))
+            .unwrap_or(ConstellationError::Io { detail })
+    }
+
     /// The table's Arrow schema at the pinned version.
     ///
     /// **Async**: `Table::schema()` returns a future in `lancedb 0.27.2`
     /// (`table.rs:556` region), not a value.
     pub async fn schema(&self) -> Result<arrow_schema::SchemaRef, ConstellationError> {
-        self.table
-            .schema()
-            .await
-            .map_err(|e| ConstellationError::Io {
-                detail: format!("cannot read the pinned reader schema: {e}"),
-            })
+        self.table.schema().await.map_err(|e| {
+            self.read_error(
+                &e,
+                "confined_table_schema",
+                format!("cannot read the pinned reader schema: {e}"),
+            )
+        })
     }
 
     /// The version this handle is checked out at.
     pub async fn version(&self) -> Result<u64, ConstellationError> {
-        self.table
-            .version()
-            .await
-            .map_err(|e| ConstellationError::Io {
-                detail: format!("cannot read the pinned table version: {e}"),
-            })
+        self.table.version().await.map_err(|e| {
+            self.read_error(
+                &e,
+                "confined_table_version",
+                format!("cannot read the pinned table version: {e}"),
+            )
+        })
     }
 
     /// Every row at the pinned version, as Arrow batches.
@@ -2535,20 +2682,20 @@ impl OpenedTable {
         use futures::TryStreamExt;
         use lancedb::query::ExecutableQuery;
 
-        let stream = self
-            .table
-            .query()
-            .execute()
-            .await
-            .map_err(|e| ConstellationError::Io {
-                detail: format!("executing the pinned reader query failed: {e}"),
-            })?;
-        stream
-            .try_collect()
-            .await
-            .map_err(|e| ConstellationError::Io {
-                detail: format!("reading the pinned reader stream failed: {e}"),
-            })
+        let stream = self.table.query().execute().await.map_err(|e| {
+            self.read_error(
+                &e,
+                "confined_table_query",
+                format!("executing the pinned reader query failed: {e}"),
+            )
+        })?;
+        stream.try_collect().await.map_err(|e| {
+            self.read_error(
+                &e,
+                "confined_table_stream",
+                format!("reading the pinned reader stream failed: {e}"),
+            )
+        })
     }
 
     /// All rows of the named scalar columns — the cheap shape a reader
@@ -2837,8 +2984,12 @@ impl OpenedTable {
         self.table
             .count_rows(Some(predicate.to_string()))
             .await
-            .map_err(|e| ConstellationError::Io {
-                detail: format!("counting the pinned rows matching the filter failed: {e}"),
+            .map_err(|e| {
+                self.read_error(
+                    &e,
+                    "confined_table_count",
+                    format!("counting the pinned rows matching the filter failed: {e}"),
+                )
             })
     }
 
@@ -2934,7 +3085,7 @@ pub async fn open_table_at_version(
                  unavailable; there is no latest fallback."
             ),
         })?;
-    Ok(OpenedTable { table })
+    Ok(OpenedTable { table, stage: None })
 }
 
 /// Open an exact table version through the per-selection capability registry.
@@ -2974,17 +3125,28 @@ pub(crate) async fn open_table_at_version_confined(
         None,
     )
     .await
-    .map_err(|error| ConstellationError::IndexGenerationUnavailable {
-        detail: format!("cannot open confined {role} table: {error}"),
+    .map_err(|error| {
+        backend
+            .stage()
+            .map_error(&error, "confined_table_open")
+            .unwrap_or(ConstellationError::IndexGenerationUnavailable {
+                detail: format!("cannot open confined {role} table: {error}"),
+            })
     })?;
     let base: Arc<dyn lancedb::table::BaseTable> = Arc::new(native);
     let table = lancedb::Table::from(base);
     table.checkout(version).await.map_err(|error| {
-        ConstellationError::IndexGenerationUnavailable {
-            detail: format!("the confined {role} table has no version {version}: {error}"),
-        }
+        backend
+            .stage()
+            .map_error(&error, "confined_table_checkout")
+            .unwrap_or(ConstellationError::IndexGenerationUnavailable {
+                detail: format!("the confined {role} table has no version {version}: {error}"),
+            })
     })?;
-    Ok(OpenedTable { table })
+    Ok(OpenedTable {
+        table,
+        stage: Some(backend.stage()),
+    })
 }
 
 /// Rewind one writer to the published baseline: `checkout(v)` → `restore()` →
@@ -3014,13 +3176,15 @@ async fn restore_to_published(
     restore_to_published_inner(table, role, published_version, workspace, None).await
 }
 
-pub(super) async fn restore_rooted_head(
+pub(super) async fn restore_rooted_head_with_check(
     table: &lancedb::Table,
     role: &str,
     published_version: u64,
     owner: &super::publisher::RootedIndexPublisher,
     guard: &crate::workspace::lock::RootedIndexWorkspaceLock<'_>,
+    check: &(dyn Fn() -> Result<(), ConstellationError> + Sync),
 ) -> Result<u64, ConstellationError> {
+    check()?;
     guard
         .validate_for(owner)
         .map_err(|error| ConstellationError::Io {
@@ -3056,13 +3220,14 @@ pub(super) async fn restore_rooted_head(
         },
         None,
     );
+    let commit = lance::dataset::write::CommitBuilder::new(dataset).with_skip_auto_cleanup(true);
     guard
         .validate_for(owner)
         .map_err(|error| ConstellationError::Io {
             detail: error.to_string(),
         })?;
-    lance::dataset::write::CommitBuilder::new(dataset)
-        .with_skip_auto_cleanup(true)
+    check()?;
+    commit
         .execute(transaction)
         .await
         .map_err(|error| ConstellationError::Io {
@@ -3089,16 +3254,16 @@ pub(super) async fn restore_rooted_head(
         .config
         .contains_key(AUTO_CLEANUP_INTERVAL_KEY)
     {
+        let native = table.as_native().ok_or_else(|| ConstellationError::Io {
+            detail: format!("rooted {role} table is not native"),
+        })?;
         guard
             .validate_for(owner)
             .map_err(|error| ConstellationError::Io {
                 detail: error.to_string(),
             })?;
-        table
-            .as_native()
-            .ok_or_else(|| ConstellationError::Io {
-                detail: format!("rooted {role} table is not native"),
-            })?
+        check()?;
+        native
             .delete_config_keys(&[AUTO_CLEANUP_INTERVAL_KEY])
             .await
             .map_err(|error| ConstellationError::Io {
@@ -3279,18 +3444,17 @@ mod tests {
             std::time::Duration::from_secs(1),
         )
         .unwrap();
-        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(
-            &owner,
-            std::time::Instant::now() + std::time::Duration::from_secs(3),
-        )
-        .await
-        .unwrap();
-        let marker = owner
-            .announce_bootstrap(&guard, "local-test", 1, 1)
-            .unwrap();
-        let (tables, created) = resume_bootstrap_tables_rooted(&owner, &guard, &marker)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let guard = crate::workspace::lock::acquire_rooted_workspace_lock(&owner, deadline)
             .await
             .unwrap();
+        let marker = owner
+            .announce_bootstrap(&guard, "local-test", 1, 1, deadline)
+            .unwrap();
+        let (tables, created) =
+            resume_bootstrap_tables_rooted_with_deadline(&owner, &guard, &marker, deadline)
+                .await
+                .unwrap();
         assert!(created);
         assert!(tables.head_versions().await.unwrap().is_publishable());
         let before = tables.artifacts_version().await.unwrap();
@@ -3314,9 +3478,10 @@ mod tests {
         ));
         assert_eq!(tables.artifacts_version().await.unwrap(), before);
         drop(tables);
-        let (tables, created) = resume_bootstrap_tables_rooted(&owner, &guard, &marker)
-            .await
-            .unwrap();
+        let (tables, created) =
+            resume_bootstrap_tables_rooted_with_deadline(&owner, &guard, &marker, deadline)
+                .await
+                .unwrap();
         assert!(!created);
         assert!(tables.head_versions().await.unwrap().is_publishable());
     }
@@ -3384,9 +3549,18 @@ mod tests {
             .await
             .unwrap();
         let tables = ConfinedReadTables {
-            artifacts: OpenedTable { table: artifacts },
-            sections: OpenedTable { table: sections },
-            relations: OpenedTable { table: relations },
+            artifacts: OpenedTable {
+                table: artifacts,
+                stage: None,
+            },
+            sections: OpenedTable {
+                table: sections,
+                stage: None,
+            },
+            relations: OpenedTable {
+                table: relations,
+                stage: None,
+            },
         };
         let mut budget = CaptureBudget::default();
         let root = OpenedSourceRoot::open_registered(&workspace, &mut budget).unwrap();
