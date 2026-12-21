@@ -2948,6 +2948,7 @@ fn normalize_matching_full_document_copy(
     current_outer: &Frontmatter,
     current_body: &str,
     incoming: &str,
+    trusted_transition: bool,
 ) -> Option<String> {
     let (incoming_outer, incoming_body) = matching_full_document_parts(current_outer, incoming)?;
 
@@ -2976,6 +2977,9 @@ fn normalize_matching_full_document_copy(
     .cloned();
 
     body_metadata.remove("status");
+    if trusted_transition && let Some(status) = incoming_outer.get("status") {
+        body_metadata.insert("status".to_string(), status.clone());
+    }
     body_metadata.remove("context");
     if let Some(context) = context {
         body_metadata.insert("context".to_string(), context);
@@ -3125,7 +3129,16 @@ pub async fn update_body_with_projection(
     id: &str,
     body: &str,
 ) -> MutationResult<()> {
-    update_body_with_projection_inner(ctx, id, body, true).await
+    update_body_with_projection_inner(ctx, id, body, true, false).await
+}
+
+/// Apply a validated lifecycle transition whose generated outer status is trusted.
+pub async fn update_body_with_trusted_transition(
+    ctx: &MutationContext<'_>,
+    id: &str,
+    body: &str,
+) -> MutationResult<()> {
+    update_body_with_projection_inner(ctx, id, body, true, true).await
 }
 
 /// Replace an artifact body without deriving lifecycle status from body YAML.
@@ -3138,7 +3151,7 @@ pub async fn update_body_preserving_status_with_projection(
     id: &str,
     body: &str,
 ) -> MutationResult<()> {
-    update_body_with_projection_inner(ctx, id, body, false).await
+    update_body_with_projection_inner(ctx, id, body, false, false).await
 }
 
 async fn update_body_with_projection_inner(
@@ -3146,6 +3159,7 @@ async fn update_body_with_projection_inner(
     id: &str,
     body: &str,
     derive_status: bool,
+    trusted_transition: bool,
 ) -> MutationResult<()> {
     ctx.ensure_config_admitted()?;
     let workspace = ctx.workspace;
@@ -3164,7 +3178,8 @@ async fn update_body_with_projection_inner(
         let path = find_existing_projection_file(workspace, id, None)
             .await?
             .ok_or_else(|| MutationError::RowNotFound { id: id.to_string() })?;
-        update_body_file_first_with_status_policy(&path, body, derive_status).await?;
+        update_body_file_first_with_status_policy(&path, body, derive_status, trusted_transition)
+            .await?;
         return Ok(());
     };
     let record = match store.get_record(ctx.guard(), id).await? {
@@ -3214,7 +3229,12 @@ async fn update_body_with_projection_inner(
         None
     } else {
         current_document.as_deref().and_then(|_| {
-            normalize_matching_full_document_copy(&current_metadata, current_body, body)
+            normalize_matching_full_document_copy(
+                &current_metadata,
+                current_body,
+                body,
+                trusted_transition,
+            )
         })
     };
     let body = normalized_body.as_deref().unwrap_or(body);
@@ -3883,13 +3903,22 @@ pub async fn update_metadata_file_first(
 ///   projection-owned metadata other than status remains unchanged.
 /// - the write is atomic and skipped when nothing would change.
 pub async fn update_body_file_first(artifact_path: &Path, new_body: &str) -> anyhow::Result<()> {
-    update_body_file_first_with_status_policy(artifact_path, new_body, true).await
+    update_body_file_first_with_status_policy(artifact_path, new_body, true, false).await
+}
+
+/// File-first variant for a validated lifecycle transition with generated outer status.
+pub async fn update_body_file_first_with_trusted_transition(
+    artifact_path: &Path,
+    new_body: &str,
+) -> anyhow::Result<()> {
+    update_body_file_first_with_status_policy(artifact_path, new_body, true, true).await
 }
 
 async fn update_body_file_first_with_status_policy(
     artifact_path: &Path,
     new_body: &str,
     derive_status: bool,
+    trusted_transition: bool,
 ) -> anyhow::Result<()> {
     let content = tokio::fs::read_to_string(artifact_path).await?;
     let current_outer = parse_outer_frontmatter(&content)?;
@@ -3907,7 +3936,7 @@ async fn update_body_file_first_with_status_policy(
     let normalized_body = if !derive_status && is_bare_lifecycle_lookalike(new_body) {
         None
     } else {
-        normalize_matching_full_document_copy(&current_outer, &body, new_body)
+        normalize_matching_full_document_copy(&current_outer, &body, new_body, trusted_transition)
     };
     let new_body = normalized_body.as_deref().unwrap_or(new_body);
     for key in ["assigned_number", "predicted_number"] {
@@ -4988,11 +5017,13 @@ mod tests {
             )
             .unwrap();
             if legacy {
-                update_body_with_projection(&ctx, key, &updated)
+                update_body_with_trusted_transition(&ctx, key, &updated)
                     .await
                     .unwrap();
             } else {
-                update_body_file_first(&path, &updated).await.unwrap();
+                update_body_file_first_with_trusted_transition(&path, &updated)
+                    .await
+                    .unwrap();
             }
             let persisted = tokio::fs::read_to_string(&path).await.unwrap();
             let (fm, _) = frontmatter::parse_frontmatter(&persisted).unwrap();
@@ -5020,7 +5051,9 @@ mod tests {
 
             if !legacy {
                 let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-                update_body_file_first(&path, &updated).await.unwrap();
+                update_body_file_first_with_trusted_transition(&path, &updated)
+                    .await
+                    .unwrap();
                 assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), persisted);
                 assert_eq!(
                     std::fs::metadata(&path).unwrap().modified().unwrap(),
@@ -5206,7 +5239,8 @@ mod tests {
         let current_outer = parse_outer_frontmatter(current).unwrap();
         let current_body = frontmatter::parse_frontmatter(current).unwrap().1;
         let normalized =
-            normalize_matching_full_document_copy(&current_outer, &current_body, incoming).unwrap();
+            normalize_matching_full_document_copy(&current_outer, &current_body, incoming, false)
+                .unwrap();
         assert_eq!(normalized, "Replacement prose.\n");
     }
 

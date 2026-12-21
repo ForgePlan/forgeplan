@@ -13496,7 +13496,7 @@ impl ForgeplanServer {
         };
         let ctx = projection::MutationContext::new(&ws, &_lock_guard, legacy_sink.as_deref());
         if let Err(e) =
-            projection::update_body_with_projection(&ctx, &canonical_key, &new_body).await
+            projection::update_body_with_trusted_transition(&ctx, &canonical_key, &new_body).await
         {
             let prefix = if migrated {
                 "update_body_with_projection"

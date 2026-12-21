@@ -291,7 +291,7 @@ fn update_preserves_three_field_events_and_depth_only_silence() {
     for migrated in [false, true] {
         let fixture = Fixture::new(
             migrated,
-            &[("NOTE-001", "Audit seed", "draft", "seed bytes")],
+            &[("NOTE-001", "Audit seed", "active", "seed bytes")],
         );
         let before = fixture.history();
         fixture.ok(&[
@@ -313,7 +313,7 @@ fn update_preserves_three_field_events_and_depth_only_silence() {
                     "NOTE-001",
                     "update",
                     Some("status"),
-                    Some("draft"),
+                    Some("active"),
                     Some("stale"),
                     "cli",
                     None,
@@ -346,7 +346,7 @@ fn update_preserves_three_field_events_and_depth_only_silence() {
             "depth-only update has no established event"
         );
         for args in [
-            vec!["update", "NOTE-001", "--status", "active"],
+            vec!["update", "NOTE-001", "--status", "draft"],
             vec!["update", "NOTE-001", "--title", ""],
             vec!["update", "NOTE-999", "--body", "missing artifact"],
         ] {
