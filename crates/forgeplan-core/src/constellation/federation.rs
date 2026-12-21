@@ -571,10 +571,75 @@ impl RegisteredSources {
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
     }
+
+    /// The exact bound specifications held by this selection, in read order.
+    pub fn binding_specs(&self) -> impl Iterator<Item = (usize, &SourceSpec)> {
+        self.bindings
+            .iter()
+            .map(|binding| (binding.binding_id, &binding.spec))
+    }
+
+    /// Reject duplicate paths and aliases of an already-opened physical root.
+    pub fn has_unique_bound_sources(&self) -> bool {
+        for (index, binding) in self.bindings.iter().enumerate() {
+            let normalized = Self::normalized_source_path(&binding.spec.path);
+            // Registered roots have already checked this identity against the
+            // opened descriptor; reuse it instead of probing the filesystem.
+            let physical = binding
+                .root
+                .as_ref()
+                .ok()
+                .and(binding.spec.expected_root_binding.as_deref());
+            for previous in &self.bindings[..index] {
+                if normalized == Self::normalized_source_path(&previous.spec.path)
+                    || source_id_for(&binding.spec.path) == source_id_for(&previous.spec.path)
+                {
+                    return false;
+                }
+                let same_opened_root =
+                    match (binding.root.as_ref().ok(), previous.root.as_ref().ok()) {
+                        (Some(left), Some(right)) if left.same_binding(right) => true,
+                        (Some(_), Some(_)) => {
+                            physical.is_some()
+                                && physical
+                                    == previous
+                                        .spec
+                                        .expected_root_binding
+                                        .as_deref()
+                                        .filter(|_| previous.root.is_ok())
+                        }
+                        _ => false,
+                    };
+                if same_opened_root {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn normalized_source_path(path: &Path) -> PathBuf {
+        path.components().collect()
+    }
+
+    /// Capture only bindings not already attempted in this operation.
+    pub async fn witness_unvisited(&self, budget: &mut CaptureBudget) {
+        if !budget.source_witnesses_enabled() {
+            return;
+        }
+        for binding in &self.bindings {
+            if budget.source_witness_state(binding.binding_id)
+                == super::capture::SourceWitnessState::Unvisited
+            {
+                let _ = select_registered_source_typed(binding, budget).await;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct RegisteredSourceBinding {
+    pub(crate) binding_id: usize,
     pub(crate) spec: SourceSpec,
     pub(crate) root: Result<super::source_root::OpenedSourceRoot, SourceFailure>,
 }
@@ -585,9 +650,14 @@ pub(crate) fn bind_registered_sources(
 ) -> RegisteredSources {
     let bindings = specs
         .into_iter()
-        .map(|spec| {
+        .enumerate()
+        .map(|(binding_id, spec)| {
             let root = open_source_root(&spec, budget).map(|(_, root)| root);
-            RegisteredSourceBinding { spec, root }
+            RegisteredSourceBinding {
+                binding_id,
+                spec,
+                root,
+            }
         })
         .collect();
     RegisteredSources { bindings }
@@ -602,7 +672,8 @@ pub(crate) fn bind_ad_hoc_sources(
         bindings: specs
             .iter()
             .cloned()
-            .map(|mut spec| {
+            .enumerate()
+            .map(|(binding_id, mut spec)| {
                 let root = match open_ad_hoc_source_root(&spec, budget) {
                     Ok((canonical, root)) => {
                         spec.path = canonical;
@@ -610,7 +681,11 @@ pub(crate) fn bind_ad_hoc_sources(
                     }
                     Err(failure) => Err(failure),
                 };
-                RegisteredSourceBinding { spec, root }
+                RegisteredSourceBinding {
+                    binding_id,
+                    spec,
+                    root,
+                }
             })
             .collect(),
     }
@@ -665,6 +740,7 @@ pub(crate) async fn select_registered_source_typed(
     binding: &RegisteredSourceBinding,
     budget: &mut CaptureBudget,
 ) -> Result<super::read_selection::SelectedSourceBasis, SelectedSourceFailure> {
+    budget.begin_source_witness(binding.binding_id);
     let root = binding
         .root
         .as_ref()
@@ -706,6 +782,7 @@ pub(crate) async fn select_registered_source_typed(
     if let Some(error) = basis.config_error() {
         return Err(SelectedSourceFailure::new(path, error.clone()));
     }
+    budget.record_source_witness(binding.binding_id, basis.census().source_set_digest());
     Ok(basis)
 }
 
