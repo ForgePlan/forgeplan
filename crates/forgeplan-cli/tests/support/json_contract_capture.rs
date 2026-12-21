@@ -79,7 +79,11 @@ fn record_inner(
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
-    let path = PathBuf::from(directory).join(name);
+    let directory = PathBuf::from(directory);
+    let path = directory.join(name);
+    if !directory.as_os_str().is_empty() {
+        create_capture_directory(path.parent().expect("capture path has a parent"));
+    }
     let mut capture = serde_json::json!({
         "command": command, "branch": branch, "version": version,
         "exit": output.status.code().unwrap(), "expected_exit": exit,
@@ -89,10 +93,42 @@ fn record_inner(
     if let Some(stage) = stage {
         capture["stage"] = serde_json::json!(stage);
     }
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .unwrap();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path).unwrap();
     serde_json::to_writer(file, &capture).unwrap();
+}
+
+fn create_capture_directory(path: &std::path::Path) {
+    if path.is_dir() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_capture_directory(parent);
+        }
+    }
+
+    #[cfg(unix)]
+    let result = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700).create(path)
+    };
+    #[cfg(not(unix))]
+    let result = std::fs::create_dir(path);
+
+    match result {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
+        Err(error) => panic!(
+            "failed to create capture directory {}: {error}",
+            path.display()
+        ),
+    }
 }
