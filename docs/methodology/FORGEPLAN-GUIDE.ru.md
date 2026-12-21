@@ -19,14 +19,15 @@ Forgeplan заставляет **думать перед кодингом**. В�
 
 ## Установка
 
-### 1. AI Skill (для любого AI агента)
+### 1. Скилл для Claude Code
+
+Если `forgeplan` ещё не установлен, сначала установите CLI (см. шаг 2 ниже).
 
 ```bash
-# Установить /forge skill для Claude Code, Cursor, Codex, Gemini и 40+ агентов
-npx skills add ForgePlan/forgeplan --skill forge
+forgeplan setup-skill
 ```
 
-Skill установится в выбранные агенты. После этого в чате с AI:
+Команда записывает скилл в `~/.claude/skills/forge/SKILL.md`. После установки используйте `/forge` в Claude Code:
 ```
 /forge "Добавить OAuth2 аутентификацию"
 ```
