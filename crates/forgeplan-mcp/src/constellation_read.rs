@@ -86,75 +86,129 @@ struct ReadPause {
 impl ScopeHandle {
     fn verify_read(
         &self,
-        specs: &[federation::SourceSpec],
+        registered: &federation::RegisteredSources,
         sources: &[federation::SourceRef],
         failures: &[federation::SourceFailure],
+        budget: &forgeplan_core::constellation::capture::CaptureBudget,
     ) -> Result<(), String> {
-        for spec in specs {
-            let Some(index) = self
-                .specs
-                .iter()
-                .position(|candidate| candidate.path == spec.path && candidate.role == spec.role)
-            else {
-                return Err("source is not bound to this scope".into());
+        if !budget.source_witnesses_enabled() {
+            return Err("read has no operation witness; reopen the scope".into());
+        }
+        if !registered.has_unique_bound_sources() {
+            return Err("scope has duplicate bound sources; reopen it".into());
+        }
+        for source in sources {
+            if registered
+                .binding_specs()
+                .filter(|(_, spec)| spec.path.display().to_string() == source.path)
+                .count()
+                != 1
+                || sources
+                    .iter()
+                    .filter(|candidate| candidate.path == source.path)
+                    .count()
+                    != 1
+            {
+                return Err("read returned an unbound or contradictory source".into());
+            }
+        }
+        for failure in failures {
+            if registered
+                .binding_specs()
+                .all(|(_, spec)| spec.path.display().to_string() != failure.path)
+            {
+                return Err("read returned an unbound failure".into());
+            }
+        }
+
+        for (binding_id, spec) in registered.binding_specs() {
+            let Some(opened) = self.versions.get(binding_id).and_then(Option::as_deref) else {
+                if self.versions.get(binding_id).is_none() {
+                    return Err("source is not bound to this scope".into());
+                }
+                let path = spec.path.display().to_string();
+                let served = sources.iter().any(|source| source.path == path);
+                let failed = failures.iter().any(|failure| failure.path == path);
+                if budget.source_witness_state(binding_id)
+                    == forgeplan_core::constellation::capture::SourceWitnessState::AttemptedNoWitness
+                    && !served
+                    && failed
+                {
+                    continue;
+                }
+                return Err("source was not readable when this scope opened; reopen it".into());
             };
-            let version = &self.versions[index];
-            let source_id = &self.source_ids[index];
-            let served = sources
-                .iter()
-                .find(|source| source_id.as_deref() == Some(source.source_id.as_str()));
-            match (version, served) {
-                (Some(recorded), Some(source))
-                    if source.source_set_digest.as_deref() == Some(recorded.as_str()) => {}
-                (Some(_), _) => {
-                    return Err("source changed or could not be verified; reopen the scope or take a snapshot".into());
+            let witness = match budget.source_witness_state(binding_id) {
+                forgeplan_core::constellation::capture::SourceWitnessState::Captured(digest)
+                    if digest == opened =>
+                {
+                    digest
                 }
-                (None, Some(_)) => {
-                    return Err("source was not readable when this scope opened; reopen it".into());
+                _ => {
+                    return Err(
+                        "source changed or could not be verified; reopen the scope or take a snapshot"
+                            .into(),
+                    );
                 }
-                (None, None)
-                    if failures
-                        .iter()
-                        .any(|failure| failure.path == spec.path.display().to_string()) => {}
-                (None, None) => {
-                    return Err("source has no read witness for this scope; reopen it".into());
+            };
+            let path = spec.path.display().to_string();
+            let served = sources.iter().find(|source| source.path == path);
+            let failed = failures.iter().any(|failure| failure.path == path);
+            if let Some(source) = served {
+                if self.source_ids.get(binding_id).and_then(Option::as_deref)
+                    != Some(source.source_id.as_str())
+                    || source.source_set_digest.as_deref() != Some(witness)
+                {
+                    return Err("read returned a contradictory source witness".into());
                 }
+            } else if !failed {
+                return Err("source has no read witness for this scope; reopen it".into());
             }
         }
         Ok(())
     }
+
     async fn verify_failed_read(
         &self,
-        specs: &[federation::SourceSpec],
+        registered: &federation::RegisteredSources,
         error: &ConstellationError,
         budget: &mut forgeplan_core::constellation::capture::CaptureBudget,
     ) -> Result<(), String> {
+        if !budget.source_witnesses_enabled() {
+            return Err("read has no operation witness; reopen the scope".into());
+        }
         if let ConstellationError::ResolveRead {
             sources, failures, ..
         } = error
         {
-            return self.verify_read(specs, sources, failures);
+            return self.verify_read(registered, sources, failures, budget);
         }
-        let current = self.registered.version_tokens(budget).await;
-        for spec in specs {
-            let Some(index) = self
-                .specs
-                .iter()
-                .position(|opened| opened.path == spec.path && opened.role == spec.role)
-            else {
-                return Err("source is not part of this scope; reopen it".into());
-            };
-            // A failed capture maps to `None` — the same witness a source
-            // that failed at open carries, so two failures still match.
-            let observed = match &current[index] {
-                Ok((version, _)) => Some(version.as_str()),
-                Err(_) => None,
-            };
-            if observed != self.versions[index].as_deref() {
-                return Err(
-                    "source changed or could not be verified; reopen the scope or take a snapshot"
-                        .into(),
-                );
+        if !registered.has_unique_bound_sources() {
+            return Err("scope has duplicate bound sources; reopen it".into());
+        }
+
+        registered.witness_unvisited(budget).await;
+        for (binding_id, _) in registered.binding_specs() {
+            let opened = self
+                .versions
+                .get(binding_id)
+                .ok_or_else(|| "source is not bound to this scope".to_string())?
+                .as_deref();
+            match (opened, budget.source_witness_state(binding_id)) {
+                (
+                    Some(expected),
+                    forgeplan_core::constellation::capture::SourceWitnessState::Captured(current),
+                ) if expected == current => {}
+                (
+                    None,
+                    forgeplan_core::constellation::capture::SourceWitnessState::AttemptedNoWitness,
+                ) => {}
+                _ => {
+                    return Err(
+                        "source changed or could not be verified; reopen the scope or take a snapshot"
+                            .into(),
+                    );
+                }
             }
         }
         Ok(())
@@ -388,7 +442,7 @@ fn fail_read_with_input(
 /// existing witness verification before it is exposed to the client.
 async fn fail_live_get(
     scope: &ScopeHandle,
-    specs: &[federation::SourceSpec],
+    registered: &federation::RegisteredSources,
     error: ConstellationError,
     budget: &mut forgeplan_core::constellation::capture::CaptureBudget,
     requested_input: &str,
@@ -396,7 +450,7 @@ async fn fail_live_get(
     if error.code() == DiagnosticCode::SourceBusy {
         return fail_read_with_input(error, Some(requested_input));
     }
-    match scope.verify_failed_read(specs, &error, budget).await {
+    match scope.verify_failed_read(registered, &error, budget).await {
         Err(detail) => fail("snapshot_expired", detail),
         Ok(()) => fail_read_with_input(error, Some(requested_input)),
     }
@@ -527,6 +581,9 @@ impl ConstellationReadServer {
             Some(sources) => sources,
             None => return fail("no_scope", format!("no constellation named {name:?}")),
         };
+        if !registered.has_unique_bound_sources() {
+            return fail("no_scope", "scope has duplicate bound sources");
+        }
         let tokens = registered.version_tokens(&mut budget).await;
         let handle = self.issue("scope");
         let mut versions = Vec::with_capacity(specs.len());
@@ -733,6 +790,7 @@ impl ConstellationReadServer {
                     forgeplan_core::constellation::capture::CaptureBudget::for_live_federation(
                         scope.specs.len(),
                     );
+                budget.enable_source_witnesses();
                 match federation::search_registered(
                     &scope.registered,
                     &p.query,
@@ -743,9 +801,12 @@ impl ConstellationReadServer {
                 .await
                 {
                     Ok(outcome) => {
-                        if let Err(error) =
-                            scope.verify_read(&scope.specs, &outcome.sources, &outcome.failures)
-                        {
+                        if let Err(error) = scope.verify_read(
+                            &scope.registered,
+                            &outcome.sources,
+                            &outcome.failures,
+                            &budget,
+                        ) {
                             return fail("snapshot_expired", &error);
                         }
                         ok_json(json!({
@@ -769,7 +830,7 @@ impl ConstellationReadServer {
                             return fail_read(e);
                         }
                         match scope
-                            .verify_failed_read(&scope.specs, &e, &mut budget)
+                            .verify_failed_read(&scope.registered, &e, &mut budget)
                             .await
                         {
                             Err(detail) => fail("snapshot_expired", detail),
@@ -849,29 +910,23 @@ impl ConstellationReadServer {
         match handle.as_ref() {
             Some(Handle::Scope(scope)) => {
                 note_selected_federation(&scope.registry, &scope.name);
-                let mut specs = scope.specs.clone();
-                let mut registered = scope.registered.clone();
-                if let Some(q) = &qualifier {
-                    registered = registered.matching(q);
-                    specs = scope
-                        .specs
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, spec)| {
-                            spec.path.display().to_string().contains(q)
-                                || scope.source_ids[*i]
-                                    .as_deref()
-                                    .is_some_and(|id| id.starts_with(q))
-                        })
-                        .map(|(_, spec)| spec.clone())
-                        .collect();
-                    if specs.is_empty() {
+                let registered = if let Some(q) = &qualifier {
+                    let registered = scope.registered.matching(q);
+                    if registered.is_empty() {
                         return fail(
                             "no_source",
                             format!("qualifier @{q} matches nothing in scope"),
                         );
                     }
-                }
+                    registered
+                } else {
+                    scope.registered.clone()
+                };
+                #[cfg(test)]
+                let specs = registered
+                    .binding_specs()
+                    .map(|(_, spec)| spec.clone())
+                    .collect::<Vec<_>>();
                 #[cfg(test)]
                 if let Err(detail) = self.precheck_scope_for_test(scope, &specs).await {
                     return fail("snapshot_expired", detail);
@@ -879,13 +934,17 @@ impl ConstellationReadServer {
                 #[cfg(test)]
                 self.pause_before_live_query().await;
                 let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                budget.enable_source_witnesses();
                 match federation::get_registered(&registered, &bare, mode_of(p.strict), &mut budget)
                     .await
                 {
                     Ok(read) => {
-                        if let Err(error) =
-                            scope.verify_read(&specs, &read.read.sources, &read.read.failures)
-                        {
+                        if let Err(error) = scope.verify_read(
+                            &registered,
+                            &read.read.sources,
+                            &read.read.failures,
+                            &budget,
+                        ) {
                             return fail("snapshot_expired", &error);
                         }
                         let mut response = match read.result {
@@ -935,7 +994,7 @@ impl ConstellationReadServer {
                         response["partial"] = json!(read.read.partial);
                         ok_json(response)
                     }
-                    Err(e) => fail_live_get(scope, &specs, e, &mut budget, &p.id).await,
+                    Err(e) => fail_live_get(scope, &registered, e, &mut budget, &p.id).await,
                 }
             }
             Some(Handle::Snapshot(_)) => {
@@ -1019,6 +1078,7 @@ impl ConstellationReadServer {
             Some(Handle::Scope(scope)) => {
                 note_selected_federation(&scope.registry, &scope.name);
                 let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                budget.enable_source_witnesses();
                 match context_pack::pack_registered(
                     &scope.registered,
                     &p.task,
@@ -1030,15 +1090,19 @@ impl ConstellationReadServer {
                 .await
                 {
                     Ok(pack) => {
-                        if let Err(error) =
-                            scope.verify_read(&scope.specs, &pack.sources, &pack.failures)
-                        {
+                        if let Err(error) = scope.verify_read(
+                            &scope.registered,
+                            &pack.sources,
+                            &pack.failures,
+                            &budget,
+                        ) {
                             return fail("snapshot_expired", error);
                         }
                         pack_result(&pack).map_err(|e| McpError::internal_error(e, None))
                     }
+                    Err(e) if e.code() == DiagnosticCode::SourceBusy => fail_read(e),
                     Err(e) => match scope
-                        .verify_failed_read(&scope.specs, &e, &mut budget)
+                        .verify_failed_read(&scope.registered, &e, &mut budget)
                         .await
                     {
                         Err(detail) => fail("snapshot_expired", detail),
@@ -1104,6 +1168,7 @@ impl ConstellationReadServer {
                 #[cfg(test)]
                 self.pause_before_live_query().await;
                 let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                budget.enable_source_witnesses();
                 match impact::impact_registered(
                     &scope.registered,
                     &p.id,
@@ -1114,9 +1179,12 @@ impl ConstellationReadServer {
                 .await
                 {
                     Ok(report) => {
-                        if let Err(error) =
-                            scope.verify_read(&scope.specs, &report.sources, &report.failures)
-                        {
+                        if let Err(error) = scope.verify_read(
+                            &scope.registered,
+                            &report.sources,
+                            &report.failures,
+                            &budget,
+                        ) {
                             return fail("snapshot_expired", &error);
                         }
                         ok_json(
@@ -1124,8 +1192,9 @@ impl ConstellationReadServer {
                                 .unwrap_or_else(|_| json!({"error":"serialize"})),
                         )
                     }
+                    Err(e) if e.code() == DiagnosticCode::SourceBusy => fail_read(e),
                     Err(e) => match scope
-                        .verify_failed_read(&scope.specs, &e, &mut budget)
+                        .verify_failed_read(&scope.registered, &e, &mut budget)
                         .await
                     {
                         Err(detail) => fail("snapshot_expired", detail),
@@ -1190,6 +1259,7 @@ impl ConstellationReadServer {
                 #[cfg(test)]
                 self.pause_before_live_query().await;
                 let mut budget = forgeplan_core::constellation::capture::CaptureBudget::default();
+                budget.enable_source_witnesses();
                 match graph::graph_registered(
                     &scope.registered,
                     bounds,
@@ -1199,9 +1269,12 @@ impl ConstellationReadServer {
                 .await
                 {
                     Ok(outcome) => {
-                        if let Err(error) =
-                            scope.verify_read(&scope.specs, &outcome.sources, &outcome.failures)
-                        {
+                        if let Err(error) = scope.verify_read(
+                            &scope.registered,
+                            &outcome.sources,
+                            &outcome.failures,
+                            &budget,
+                        ) {
                             return fail("snapshot_expired", &error);
                         }
                         ok_json(
@@ -1209,8 +1282,9 @@ impl ConstellationReadServer {
                                 .unwrap_or_else(|_| json!({"error":"serialize"})),
                         )
                     }
+                    Err(e) if e.code() == DiagnosticCode::SourceBusy => fail_read(e),
                     Err(e) => match scope
-                        .verify_failed_read(&scope.specs, &e, &mut budget)
+                        .verify_failed_read(&scope.registered, &e, &mut budget)
                         .await
                     {
                         Err(detail) => fail("snapshot_expired", detail),
@@ -1674,7 +1748,7 @@ mod live_scope_interleaving_tests {
             forgeplan_core::constellation::capture::CaptureBudget::until(std::time::Instant::now());
         let busy = fail_live_get(
             &scope,
-            &specs,
+            &scope.registered,
             ConstellationError::SourceDeadline {
                 stage: "test",
                 elapsed_ms: 10,
@@ -1686,13 +1760,46 @@ mod live_scope_interleaving_tests {
         .unwrap();
         assert_eq!(response_json(&busy)["error"], "source_busy");
 
-        // A non-busy failure still rechecks the opening witness, and a real
-        // source edit must therefore expire this scope.
+        // Without an operation witness, even a stable source cannot authorize
+        // returning an error through a scope that opened with a digest.
+        let mut missing_witness = forgeplan_core::constellation::capture::CaptureBudget::default();
+        let refused = fail_live_get(
+            &scope,
+            &scope.registered,
+            ConstellationError::SourceUnavailable {
+                detail: "synthetic read refusal".into(),
+            },
+            &mut missing_witness,
+            "ADR-001",
+        )
+        .await
+        .unwrap();
+        assert_eq!(response_json(&refused)["error"], "snapshot_expired");
+        assert!(!missing_witness.source_witnesses_enabled());
+
+        // A real source edit also expires the scope.
         write_auth(&workspace.fp, "Changed body.");
         let mut witness = forgeplan_core::constellation::capture::CaptureBudget::default();
+        witness.enable_source_witnesses();
+        let changed_tokens = scope.registered.version_tokens(&mut witness).await;
+        let changed_digest = changed_tokens
+            .into_iter()
+            .next()
+            .expect("one bound source")
+            .expect("changed source remains readable")
+            .0;
+        assert_eq!(
+            witness.source_witness_state(0),
+            forgeplan_core::constellation::capture::SourceWitnessState::Captured(&changed_digest)
+        );
+        assert_ne!(
+            scope.versions[0].as_deref(),
+            Some(changed_digest.as_str()),
+            "the post-edit capture must differ from the opening witness"
+        );
         let changed = fail_live_get(
             &scope,
-            &specs,
+            &scope.registered,
             ConstellationError::SourceUnavailable {
                 detail: "synthetic read refusal".into(),
             },

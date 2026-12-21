@@ -333,8 +333,26 @@ pub struct CaptureBudget {
     derived_deadline: Option<Instant>,
     derived_allowance: Option<Duration>,
     expected_raw_source_set_digest: Option<String>,
+    // Enabled only by callers that must bind live results to their opening selection.
+    source_witnesses: Option<std::collections::HashMap<usize, SourceWitnessEntry>>,
     // Parse hint within this operation only; each pass reselects and hashes the live metadata.
     prepared_tokenizer: Option<Arc<MetadataTokenizer>>,
+}
+
+#[derive(Debug)]
+enum SourceWitnessEntry {
+    Attempted,
+    Captured(String),
+    Duplicate,
+}
+
+/// The witness status for one binding during a single opted-in operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceWitnessState<'a> {
+    Unvisited,
+    AttemptedNoWitness,
+    Captured(&'a str),
+    Duplicate,
 }
 
 impl Default for CaptureBudget {
@@ -355,6 +373,7 @@ impl Default for CaptureBudget {
             derived_deadline: None,
             derived_allowance: None,
             expected_raw_source_set_digest: None,
+            source_witnesses: None,
             prepared_tokenizer: None,
         }
     }
@@ -411,6 +430,57 @@ impl CaptureBudget {
         let scaled = per_source.saturating_mul(u32::try_from(source_count).unwrap_or(u32::MAX));
         budget.duration = scaled.clamp(per_source, Duration::from_secs(25));
         budget
+    }
+    /// Retain exact source digests for a caller that verifies results from this operation.
+    pub fn enable_source_witnesses(&mut self) {
+        self.source_witnesses
+            .get_or_insert_with(std::collections::HashMap::new);
+    }
+    pub fn source_witnesses_enabled(&self) -> bool {
+        self.source_witnesses.is_some()
+    }
+
+    /// The digest captured by this operation for a normalized bound source.
+    pub fn source_witness_state(&self, binding_id: usize) -> SourceWitnessState<'_> {
+        match self
+            .source_witnesses
+            .as_ref()
+            .and_then(|witnesses| witnesses.get(&binding_id))
+        {
+            None => SourceWitnessState::Unvisited,
+            Some(SourceWitnessEntry::Attempted) => SourceWitnessState::AttemptedNoWitness,
+            Some(SourceWitnessEntry::Captured(digest)) => {
+                SourceWitnessState::Captured(digest.as_str())
+            }
+            Some(SourceWitnessEntry::Duplicate) => SourceWitnessState::Duplicate,
+        }
+    }
+
+    pub(crate) fn begin_source_witness(&mut self, binding_id: usize) {
+        if let Some(witnesses) = &mut self.source_witnesses {
+            match witnesses.entry(binding_id) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(SourceWitnessEntry::Attempted);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.insert(SourceWitnessEntry::Duplicate);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_source_witness(&mut self, binding_id: usize, digest: &str) {
+        if let Some(witnesses) = &mut self.source_witnesses {
+            let entry = if matches!(
+                witnesses.get(&binding_id),
+                Some(SourceWitnessEntry::Attempted)
+            ) {
+                SourceWitnessEntry::Captured(digest.to_owned())
+            } else {
+                SourceWitnessEntry::Duplicate
+            };
+            witnesses.insert(binding_id, entry);
+        }
     }
 
     /// Resume capture accounting after waiting for work that uses its own

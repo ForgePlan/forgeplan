@@ -1107,6 +1107,10 @@ async fn assert_live_reads_expired(fixture: &ReadFixture, scope: &str) {
             "constellation_impact",
             serde_json::json!({"id": "ADR-001", "scope_handle": scope}),
         ),
+        (
+            "constellation_pack",
+            serde_json::json!({"task": "auth", "scope_handle": scope}),
+        ),
     ] {
         let env = fixture.call(tool, args).await;
         let result = env.assert_ok();
@@ -1791,7 +1795,19 @@ async fn recovered_optional_source_requires_a_new_scope_before_pack() {
     )
     .unwrap();
     let fixture = ReadFixture::new().await;
-    let old_scope = open_live_scope(&fixture).await;
+    let opened_env = fixture
+        .call("constellation_open", serde_json::json!({}))
+        .await;
+    let opened = opened_env.assert_ok();
+    assert!(
+        opened["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| { source["role"] == "optional" && source["version"].is_null() }),
+        "recovery source must open without a content witness"
+    );
+    let old_scope = opened["scope_handle"].as_str().unwrap();
     let restored = recovering_fp;
     std::fs::write(restored.join("config.yaml"), config).unwrap();
     std::fs::write(
@@ -2158,6 +2174,310 @@ async fn five_required_markdown_roots_open_stable_and_search_hits_every_root() {
         "{}",
         env.raw_text
     );
+}
+
+#[tokio::test]
+#[serial(env_home)]
+async fn stable_incomplete_required_source_keeps_strict_and_partial_contracts() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let incomplete_root = tmp.path().join("incomplete");
+    let healthy_root = tmp.path().join("healthy");
+    for root in [&home, &incomplete_root, &healthy_root] {
+        std::fs::create_dir_all(root).unwrap();
+    }
+    pin_home(&home);
+    let incomplete = seeded_workspace(&incomplete_root);
+    std::fs::write(incomplete.join("prds/PRD-099-broken.md"), b"---\nid: [\n").unwrap();
+    let healthy = seeded_workspace(&healthy_root);
+    std::fs::remove_file(healthy.join("adrs/ADR-001-auth.md")).unwrap();
+    std::fs::write(
+        healthy.join("adrs/ADR-002-auth.md"),
+        "---\nid: ADR-002\nkind: adr\nstatus: accepted\ntitle: Healthy auth\n---\n\nHealthy auth source.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        healthy.join("prds/PRD-002-dependent.md"),
+        "---\nid: PRD-002\nkind: prd\nstatus: draft\ntitle: Dependent PRD\nlinks:\n- target: ADR-002\n  relation: based_on\n---\n\nA healthy dependent artifact.\n",
+    )
+    .unwrap();
+    let mut reg = registry::ConstellationRegistry::default();
+    registry::create(&mut reg, "crew").unwrap();
+    registry::add_source(
+        &mut reg,
+        "crew",
+        &incomplete,
+        registry::SourceRole::Required,
+    )
+    .unwrap();
+    registry::add_source(&mut reg, "crew", &healthy, registry::SourceRole::Required).unwrap();
+    registry::save(&registry::registry_path(&home), &reg).unwrap();
+    let incomplete_id =
+        federation::spec_source_id(&federation::SourceSpec::new(&incomplete)).unwrap();
+    let healthy_id = federation::spec_source_id(&federation::SourceSpec::new(&healthy)).unwrap();
+    let fixture = ReadFixture::new().await;
+    let scope = open_live_scope(&fixture).await;
+
+    for (tool, args) in [
+        ("constellation_search", serde_json::json!({"query":"auth"})),
+        ("constellation_get", serde_json::json!({"id":"ADR-002"})),
+        ("constellation_graph", serde_json::json!({})),
+        ("constellation_impact", serde_json::json!({"id":"ADR-002"})),
+        (
+            "constellation_pack",
+            serde_json::json!({"task":"auth","seeds":["ADR-002"]}),
+        ),
+    ] {
+        let mut strict_args = args.clone();
+        strict_args["scope_handle"] = serde_json::json!(scope);
+        strict_args["strict"] = serde_json::json!(true);
+        let strict = fixture.call(tool, strict_args).await;
+        assert_eq!(
+            strict.assert_ok()["error"],
+            "source_unavailable",
+            "{tool} must keep the strict refusal when malformed source is first"
+        );
+
+        let mut partial_args = args;
+        partial_args["scope_handle"] = serde_json::json!(scope);
+        partial_args["strict"] = serde_json::json!(false);
+        let partial_env = fixture.call(tool, partial_args).await;
+        let partial = partial_env.assert_ok();
+        assert!(
+            partial["failures"]
+                .as_array()
+                .is_some_and(|failures| failures.iter().any(|failure| {
+                    failure["path"] == "." && failure["reason"] == "source unavailable"
+                })),
+            "{tool}: {partial}"
+        );
+        match tool {
+            "constellation_search" => {
+                let hits = partial["hits"].as_array().unwrap();
+                assert!(
+                    hits.iter()
+                        .any(|hit| hit["source"]["source_id"] == incomplete_id)
+                );
+                assert!(
+                    hits.iter()
+                        .any(|hit| hit["source"]["source_id"] == healthy_id)
+                );
+                assert!(
+                    partial["diagnostics"]["sources"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|source| source["source_id"] == incomplete_id
+                            && source["coverage"] == "partial")
+                );
+            }
+            "constellation_get" => {
+                assert_eq!(partial["result"], "found");
+                assert_eq!(partial["source"]["source_id"], healthy_id);
+                assert!(
+                    partial["body"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Healthy auth source.")
+                );
+                assert_eq!(partial["sources"].as_array().unwrap().len(), 1);
+            }
+            "constellation_graph" => {
+                let nodes = partial["nodes"].as_array().unwrap();
+                assert!(!nodes.is_empty());
+                assert!(
+                    nodes
+                        .iter()
+                        .all(|node| node["source"]["source_id"] == healthy_id)
+                );
+                assert_eq!(partial["sources"].as_array().unwrap().len(), 1);
+            }
+            "constellation_impact" => {
+                let impacted = partial["impacted"].as_array().unwrap();
+                assert!(!impacted.is_empty());
+                assert!(
+                    impacted
+                        .iter()
+                        .all(|node| node["source"]["source_id"] == healthy_id)
+                );
+                assert_eq!(partial["sources"].as_array().unwrap().len(), 1);
+            }
+            "constellation_pack" => {
+                let units = partial["units"].as_array().unwrap();
+                assert!(!units.is_empty());
+                assert!(
+                    units
+                        .iter()
+                        .all(|unit| unit["source"]["source_id"] == healthy_id)
+                );
+                assert_eq!(partial["sources"].as_array().unwrap().len(), 1);
+                assert_eq!(partial["source_complete"], false);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    std::fs::write(incomplete.join("prds/PRD-099-broken.md"), b"---\nid: {\n").unwrap();
+    let changed_env = fixture
+        .call(
+            "constellation_search",
+            serde_json::json!({"query":"auth","scope_handle":scope,"strict":false}),
+        )
+        .await;
+    let changed = changed_env.assert_ok();
+    assert_eq!(changed["error"], "snapshot_expired");
+}
+
+#[tokio::test]
+#[serial(env_home)]
+async fn stable_incomplete_optional_source_is_allowed_by_default_strict_reads() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let required_root = tmp.path().join("required");
+    let optional_root = tmp.path().join("optional");
+    for root in [&home, &required_root, &optional_root] {
+        std::fs::create_dir_all(root).unwrap();
+    }
+    pin_home(&home);
+    let required = seeded_workspace(&required_root);
+    std::fs::remove_file(required.join("adrs/ADR-001-auth.md")).unwrap();
+    std::fs::write(
+        required.join("adrs/ADR-002-auth.md"),
+        "---\nid: ADR-002\nkind: adr\nstatus: accepted\ntitle: Healthy auth\n---\n\nHealthy auth source.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        required.join("prds/PRD-002-dependent.md"),
+        "---\nid: PRD-002\nkind: prd\nstatus: draft\ntitle: Dependent PRD\nlinks:\n- target: ADR-002\n  relation: based_on\n---\n\nA healthy dependent artifact.\n",
+    )
+    .unwrap();
+    let optional = seeded_workspace(&optional_root);
+    std::fs::remove_file(optional.join("adrs/ADR-001-auth.md")).unwrap();
+    std::fs::write(
+        optional.join("adrs/ADR-003-optional.md"),
+        "---\nid: ADR-003\nkind: adr\nstatus: accepted\ntitle: Optional auth\n---\n\nOptional auth source.\n",
+    )
+    .unwrap();
+    std::fs::write(optional.join("prds/PRD-099-broken.md"), b"---\nid: [\n").unwrap();
+    let mut reg = registry::ConstellationRegistry::default();
+    registry::create(&mut reg, "crew").unwrap();
+    registry::add_source(&mut reg, "crew", &required, registry::SourceRole::Required).unwrap();
+    registry::add_source(&mut reg, "crew", &optional, registry::SourceRole::Optional).unwrap();
+    registry::save(&registry::registry_path(&home), &reg).unwrap();
+    let required_id = federation::spec_source_id(&federation::SourceSpec::new(&required)).unwrap();
+    let optional_id = federation::spec_source_id(&federation::SourceSpec::new(&optional)).unwrap();
+    let fixture = ReadFixture::new().await;
+    let scope = open_live_scope(&fixture).await;
+
+    for (tool, args) in [
+        ("constellation_search", serde_json::json!({"query":"auth"})),
+        ("constellation_get", serde_json::json!({"id":"ADR-002"})),
+        ("constellation_graph", serde_json::json!({})),
+        ("constellation_impact", serde_json::json!({"id":"ADR-002"})),
+        (
+            "constellation_pack",
+            serde_json::json!({"task":"auth","seeds":["ADR-002"]}),
+        ),
+    ] {
+        let mut args = args;
+        args["scope_handle"] = serde_json::json!(scope);
+        let result_env = fixture.call(tool, args).await;
+        let result = result_env.assert_ok();
+        assert!(
+            result["failures"]
+                .as_array()
+                .is_some_and(|failures| failures.iter().any(|failure| {
+                    failure["path"] == "." && failure["reason"] == "source unavailable"
+                })),
+            "{tool}: {result}"
+        );
+        match tool {
+            "constellation_search" => {
+                let hits = result["hits"].as_array().unwrap();
+                assert!(
+                    hits.iter()
+                        .any(|hit| hit["source"]["source_id"] == required_id)
+                );
+                assert!(
+                    hits.iter()
+                        .any(|hit| hit["source"]["source_id"] == optional_id)
+                );
+                assert_eq!(result["partial"], true);
+            }
+            "constellation_get" => {
+                assert_eq!(result["result"], "found");
+                assert_eq!(result["source"]["source_id"], required_id);
+                assert!(
+                    result["body"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Healthy auth source.")
+                );
+                assert_eq!(result["sources"].as_array().unwrap().len(), 1);
+            }
+            "constellation_graph" => {
+                let nodes = result["nodes"].as_array().unwrap();
+                assert!(!nodes.is_empty());
+                assert!(
+                    nodes
+                        .iter()
+                        .all(|node| node["source"]["source_id"] == required_id)
+                );
+                assert_eq!(result["sources"].as_array().unwrap().len(), 1);
+            }
+            "constellation_impact" => {
+                let impacted = result["impacted"].as_array().unwrap();
+                assert!(!impacted.is_empty());
+                assert!(
+                    impacted
+                        .iter()
+                        .all(|node| node["source"]["source_id"] == required_id)
+                );
+                assert_eq!(result["sources"].as_array().unwrap().len(), 1);
+            }
+            "constellation_pack" => {
+                let units = result["units"].as_array().unwrap();
+                assert!(!units.is_empty());
+                assert!(
+                    units
+                        .iter()
+                        .all(|unit| unit["source"]["source_id"] == required_id)
+                );
+                assert_eq!(result["sources"].as_array().unwrap().len(), 1);
+                assert_eq!(result["source_complete"], false);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+#[serial(env_home)]
+async fn duplicate_bound_sources_are_rejected_before_live_witness_selection() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let workspace_root = tmp.path().join("workspace");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    pin_home(&home);
+    let source = seeded_workspace(&workspace_root);
+    let mut reg = registry::ConstellationRegistry::default();
+    registry::create(&mut reg, "crew").unwrap();
+    registry::add_source(&mut reg, "crew", &source, registry::SourceRole::Required).unwrap();
+    let mut alias = reg.constellations["crew"].sources[0].clone();
+    alias.path = format!("{}/.", alias.path.trim_end_matches('/'));
+    reg.constellations
+        .get_mut("crew")
+        .unwrap()
+        .sources
+        .push(alias);
+    registry::save(&registry::registry_path(&home), &reg).unwrap();
+
+    let fixture = ReadFixture::new().await;
+    let opened = fixture
+        .call("constellation_open", serde_json::json!({}))
+        .await;
+    assert_eq!(opened.assert_ok()["error"], "no_scope");
 }
 
 #[tokio::test]
