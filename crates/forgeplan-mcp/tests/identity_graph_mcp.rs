@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use forgeplan_core::constellation::capture::CaptureLimits;
-use forgeplan_core::constellation::facade;
+use forgeplan_core::constellation::facade::{self, MaintainCapability};
 use forgeplan_core::db::store::{LanceStore, NewArtifact};
 use forgeplan_core::workspace;
 
@@ -317,6 +317,108 @@ fn entry_for_draft(draft_key: &str, draft_prd_key: &str) -> serde_json::Value {
         "blocked_by": ["PRD-001"],
         "blocked_by_canonical_keys": [draft_prd_key]
     })
+}
+
+#[tokio::test]
+async fn dispatch_blocks_cycles_and_reports_only_unresolved_capture_parents() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let ws = workspace::init_workspace(temp.path(), "dispatch-prerequisites").unwrap();
+    let specs = [
+        ("RFC-001", "Cycle alpha", "rfc", "draft"),
+        ("RFC-002", "Cycle beta", "rfc", "draft"),
+        ("RFC-003", "Mixed parents", "rfc", "draft"),
+        ("RFC-004", "Runnable control", "rfc", "draft"),
+        ("RFC-005", "Self loop", "rfc", "draft"),
+        ("PRD-001", "Accepted parent", "prd", "active"),
+        ("PRD-002", "Pending parent", "prd", "draft"),
+        ("PRD-003", "Also pending", "prd", "draft"),
+    ];
+    let keys: Vec<_> = specs
+        .iter()
+        .map(|(_, title, kind, _)| mint_fixture_key(kind, title))
+        .collect();
+    for (index, (id, title, kind, status)) in specs.iter().enumerate() {
+        let targets: Vec<_> = match index {
+            0 => vec![(1, "based_on")],
+            1 => vec![(0, "based_on")],
+            2 => vec![(5, "based_on"), (6, "supersedes"), (7, "refines")],
+            4 => vec![(4, "based_on")],
+            _ => Vec::new(),
+        };
+        let mut links = String::new();
+        if !targets.is_empty() {
+            links.push_str("links:\n");
+            for (target, relation) in targets {
+                links.push_str(&format!(
+                    "  - target: {}\n    relation: {relation}\n",
+                    keys[target]
+                ));
+            }
+        }
+        let dir = if *kind == "rfc" { "rfcs" } else { "prds" };
+        std::fs::create_dir_all(ws.join(dir)).unwrap();
+        std::fs::write(
+            ws.join(dir).join(format!("{}.md", keys[index])),
+            format!(
+                "---\nid: {id}\nkind: {kind}\nstatus: {status}\ntitle: {title}\n\
+                 slug: {}\ndepth: tactical\naffected_files: [src/{id}.rs]\n{links}---\n\nDispatch regression.\n",
+                keys[index]
+            ),
+        )
+        .unwrap();
+    }
+
+    let canonical = ws
+        .canonicalize()
+        .expect("workspace directory canonicalizes");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .expect("open fixture source root");
+    let capability =
+        MaintainCapability::from_opened_root(canonical, root).expect("bind fixture source root");
+    facade::maintain_index(&capability, CaptureLimits::default(), deadline)
+        .await
+        .expect("bootstrap the Constellation index");
+    assert!(facade::workspace_is_migrated(&ws));
+
+    let fixture = McpFixture::new_rooted(temp.path().to_path_buf()).await;
+    let result = fixture
+        .call_tool_json(
+            "forgeplan_dispatch",
+            serde_json::json!({"agents": 1, "kind": "rfc"}),
+        )
+        .await
+        .assert_ok()
+        .clone();
+    assert_eq!(result["candidate_count"], 1);
+    assert_eq!(result["blocked_count"], 4);
+    assert_eq!(result["buckets"], serde_json::json!([[keys[3]]]));
+    let serial = result["serial_queue"].as_array().unwrap();
+    assert_eq!(serial.len(), 4);
+    let mut unresolved = [keys[6].as_str(), keys[7].as_str()];
+    unresolved.sort_unstable();
+    for (source, reason) in [
+        (0, format!("blocked by dependencies: {}", keys[1])),
+        (1, format!("blocked by dependencies: {}", keys[0])),
+        (
+            2,
+            format!(
+                "blocked by dependencies: {}, {}",
+                unresolved[0], unresolved[1]
+            ),
+        ),
+        (4, format!("blocked by dependencies: {}", keys[4])),
+    ] {
+        assert!(
+            serial
+                .iter()
+                .any(|entry| { entry["id"] == keys[source] && entry["reason"] == reason })
+        );
+    }
 }
 
 /// The capture and the index name one document the same way.

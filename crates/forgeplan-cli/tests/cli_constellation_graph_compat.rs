@@ -641,6 +641,102 @@ fn dispatch_json_dirty(root: &Path, extra: &[&str]) -> Value {
     result
 }
 
+fn seed_dispatch_unresolved_prerequisites(root: &Path) {
+    artifact(root, "EPIC-001", "epic", "active", "Release", "", "Scope.");
+    artifact(
+        root,
+        "PRD-001",
+        "prd",
+        "active",
+        "Accepted",
+        "",
+        "Resolved.",
+    );
+    artifact(
+        root,
+        "PRD-002",
+        "prd",
+        "draft",
+        "Pending",
+        "",
+        "Unresolved.",
+    );
+    artifact(
+        root,
+        "PRD-003",
+        "prd",
+        "draft",
+        "Also pending",
+        "",
+        "Unresolved.",
+    );
+    for (id, title, links) in [
+        (
+            "RFC-001",
+            "Cycle alpha",
+            "  - target: RFC-002\n    relation: based_on\n",
+        ),
+        (
+            "RFC-002",
+            "Cycle beta",
+            "  - target: RFC-001\n    relation: based_on\n",
+        ),
+        (
+            "RFC-003",
+            "Mixed parents",
+            "  - target: PRD-001\n    relation: based_on\n  - target: PRD-003\n    relation: refines\n  - target: PRD-002\n    relation: supersedes\n",
+        ),
+        ("RFC-004", "Runnable control", ""),
+        (
+            "RFC-005",
+            "Self loop",
+            "  - target: RFC-005\n    relation: based_on\n",
+        ),
+    ] {
+        let links = if links.is_empty() {
+            String::new()
+        } else {
+            format!("links:\n{links}")
+        };
+        artifact(
+            root,
+            id,
+            "rfc",
+            "draft",
+            title,
+            &format!("parent_epic: EPIC-001\naffected_files: [src/{id}.rs]\n{links}"),
+            "Dispatch regression.",
+        );
+    }
+}
+
+#[test]
+fn dispatch_blocks_cycles_and_only_names_unresolved_parents_on_both_layouts() {
+    let roots = paired(seed_dispatch_unresolved_prerequisites);
+    let before = dispatch_json(roots[0].path(), &[]);
+    let after = dispatch_json(roots[1].path(), &[]);
+    assert_eq!(before, after);
+    assert_eq!(after["candidate_count"], 1);
+    assert_eq!(after["blocked_count"], 4);
+    assert_eq!(after["claimed_count"], 0);
+    assert_eq!(after["skipped_parse_errors"], 0);
+    assert_eq!(after["buckets"], json!([["RFC-004"]]));
+    let serial = after["serial_queue"].as_array().unwrap();
+    assert_eq!(serial.len(), 4);
+    for (id, reason) in [
+        ("RFC-001", "blocked by dependencies: RFC-002"),
+        ("RFC-002", "blocked by dependencies: RFC-001"),
+        ("RFC-003", "blocked by dependencies: PRD-002, PRD-003"),
+        ("RFC-005", "blocked by dependencies: RFC-005"),
+    ] {
+        assert!(
+            serial
+                .iter()
+                .any(|entry| entry["id"] == id && entry["reason"] == reason)
+        );
+    }
+}
+
 #[test]
 fn dispatch_preserves_filters_claims_blockers_and_source_metadata() {
     let roots = paired(seed_dispatch);

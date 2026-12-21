@@ -11813,11 +11813,10 @@ impl ForgeplanServer {
             .await
             .map_err(|e| safe_mcp_error(anyhow::anyhow!("list_artifacts: {e}")))?;
 
-        // R3 audit task-completion MED: FR-003 requires the dispatcher to
-        // respect the artifact dependency graph — blocked artifacts must
-        // not land in a parallel bucket. Compute the blocked set by the
-        // same rules `forgeplan_blocked` uses: structural edges + records
-        // with status ∈ {active, deprecated, superseded} = resolved.
+        // FR-003: direct structural prerequisites with unresolved targets
+        // block dispatch, including prerequisites inside cycles. This is
+        // intentionally independent of aggregate `forgeplan_blocked`, whose
+        // Kahn-sort-based output omits cycle members.
         let relations = read
             .get_all_relations(_permit)
             .await
@@ -11826,16 +11825,15 @@ impl ForgeplanServer {
             .list_records(_permit, None)
             .await
             .map_err(|e| safe_mcp_error(anyhow::anyhow!("list_records: {e}")))?;
-        let resolved_ids: std::collections::HashSet<String> = records
+        let resolved_ids: std::collections::HashSet<&str> = records
             .iter()
             .filter(|r| {
                 r.status == "active" || r.status == "deprecated" || r.status == "superseded"
             })
-            .map(|r| r.canonical_key.clone())
+            .map(|r| r.canonical_key.as_str())
             .collect();
-        let topo = forgeplan_core::graph::topological::kahn_sort(&relations, &resolved_ids);
-        let blocked_ids: std::collections::HashSet<String> =
-            topo.blocked.iter().map(|(id, _)| id.clone()).collect();
+        let unresolved =
+            forgeplan_core::dispatch::UnresolvedPrerequisites::new(&relations, &resolved_ids);
 
         // Hydrate the dispatch-relevant fields. `ArtifactSummary` lacks
         // `parent_epic`; that plus `affected_files` + `domain` all live in
@@ -11925,7 +11923,7 @@ impl ForgeplanServer {
             }
             // FR-003: drop blocked artifacts; dispatcher shouldn't give an
             // agent work that can't proceed until a dependency resolves.
-            if blocked_ids.contains(&summary.canonical_key) {
+            if unresolved.contains(&summary.canonical_key) {
                 skipped_blocked.push(summary.canonical_key.clone());
                 continue;
             }
@@ -11972,23 +11970,12 @@ impl ForgeplanServer {
             );
         }
 
-        // PRD-077 FR-010 + CR-H4: surface blocked-by-dependency artifacts
-        // in the serial queue with a structured reason naming **every**
-        // unresolved parent. Without this they were invisible from the
-        // agent's perspective — only present in `reasoning[]`, not
-        // actionable.
-        //
-        // Helper lives in `forgeplan_core::dispatch::build_blocker_reasons_from_slice`
-        // so CLI and MCP surfaces share one implementation. Pre-CR-H4
-        // bug: the inline HashMap collapsed multi-parent edges to a
-        // single arbitrary parent AND counted non-`depends_on`/`blocks`
-        // relations (e.g. `informs`) as structural blockers. Both fixed
-        // by the helper.
-        plan.serial_queue
-            .extend(forgeplan_core::dispatch::build_blocker_reasons_from_slice(
-                &relations,
-                &skipped_blocked,
-            ));
+        // Reuse the membership index so reasons name only unresolved prerequisites.
+        plan.serial_queue.extend(
+            skipped_blocked
+                .iter()
+                .filter_map(|id| unresolved.serial_entry(id)),
+        );
 
         // CR-H3 — `DispatchSerialEntry` is `#[non_exhaustive]` so we go
         // through the `From<SerialEntry>` impl rather than a

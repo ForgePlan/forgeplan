@@ -11,6 +11,10 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`dispatch` keeps artifacts with unresolved prerequisites out of parallel work**, including artifacts in dependency cycles. CLI and MCP serial reasons now list only unresolved prerequisites.
+
 ## [0.39.3] - 2026-12-21
 
 Чтение актуальных артефактов больше не зависит от готовности семантического индекса, а обновление текста через MCP не меняет статус артефакта.
