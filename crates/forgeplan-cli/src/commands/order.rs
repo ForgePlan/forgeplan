@@ -50,24 +50,30 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
     if let Some(cycle) = result.cycles.first() {
         if let Some(first_id) = cycle.first() {
             hints_vec.push(
-                Hint::warning(format!("Cycle includes {} — break it", first_id))
-                    .with_action(format!("forgeplan get {}", first_id)),
+                Hint::warning(format!(
+                    "Cycle includes {}; inspect the dependency",
+                    display(first_id)
+                ))
+                .with_action(format!("forgeplan get {}", first_id)),
             );
         }
     } else if let Some(ready_id) = result
         .ready
         .iter()
-        .find(|id| !active_ids.contains(*id))
+        .find(|id| real_status(id) == "draft")
         .cloned()
     {
         hints_vec.push(
-            Hint::suggestion(format!("Activate ready artifact {}", ready_id))
+            Hint::suggestion(format!("Activate ready artifact {}", display(&ready_id)))
                 .with_action(format!("forgeplan activate {}", ready_id)),
         );
     } else if let Some(id) = result.order.first() {
         hints_vec.push(
-            Hint::info(format!("Inspect first in topological order ({})", id))
-                .with_action(format!("forgeplan get {}", id)),
+            Hint::info(format!(
+                "Inspect first in topological order ({})",
+                display(id)
+            ))
+            .with_action(format!("forgeplan get {}", id)),
         );
     }
 
@@ -95,13 +101,24 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
     }
 
     if result.order.is_empty() {
-        println!("  No linked artifacts found. Use `forgeplan link` to create dependencies.");
-        let bootstrap = vec![
-            Hint::suggestion("Link two artifacts to build a dependency graph").with_action(
-                "forgeplan link <source-id> <target-id> --relation refines".to_string(),
-            ),
-        ];
-        print!("{}", hints::render_next_action_line(&bootstrap));
+        if result.cycles.is_empty() {
+            println!("  No linked artifacts found. Use `forgeplan link` to create dependencies.");
+            println!("Done.");
+        } else {
+            println!(
+                "  No artifacts could be emitted because the dependency graph contains cycles."
+            );
+            let emitted: HashSet<&str> = result.order.iter().map(String::as_str).collect();
+            let omitted = all_relations
+                .iter()
+                .filter(|(_, _, relation)| topological::is_structural_relation(relation))
+                .flat_map(|(from, to, _)| [from.as_str(), to.as_str()])
+                .filter(|id| !emitted.contains(id))
+                .collect::<HashSet<_>>()
+                .len();
+            println!("  Omitted from order: {} artifact(s)", omitted);
+            print!("{}", hints::render_next_action_line(&hints_vec));
+        }
         return Ok(());
     }
 
@@ -115,10 +132,10 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
     println!("  Artifacts in dependency order:");
     println!();
     for id in &result.order {
-        let marker = if active_ids.contains(id) {
-            "v"
-        } else if blocked_map.contains_key(id.as_str()) {
+        let marker = if blocked_map.contains_key(id.as_str()) {
             "x"
+        } else if active_ids.contains(id) {
+            "v"
         } else {
             "o"
         };
@@ -129,11 +146,11 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
         // everything else we pair the real status with the readiness signal
         // (blocked-by vs ready).
         let lifecycle = real_status(id);
-        let status: String = if lifecycle == "active" {
-            "active".to_string()
-        } else if let Some(blockers) = blocked_map.get(id.as_str()) {
+        let status: String = if let Some(blockers) = blocked_map.get(id.as_str()) {
             let names = display_list(blockers);
             format!("{}, blocked by {}", lifecycle, names.join(", "))
+        } else if lifecycle == "active" {
+            "active".to_string()
         } else {
             format!("{}, ready", lifecycle)
         };
@@ -146,14 +163,41 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
     let active_count = result
         .order
         .iter()
-        .filter(|id| active_ids.contains(*id))
+        .filter(|id| active_ids.contains(*id) && !blocked_map.contains_key(id.as_str()))
         .count();
-    let ready_count = result.ready.len().saturating_sub(active_count);
-    let blocked_count = result.blocked.len();
+    let ready_count = result
+        .ready
+        .iter()
+        .filter(|id| !active_ids.contains(*id))
+        .count();
+    let blocked_count = result
+        .blocked
+        .iter()
+        .filter(|(id, _)| result.order.contains(id))
+        .count();
     println!(
         "  Total: {}  Active: {}  Ready: {}  Blocked: {}",
         total, active_count, ready_count, blocked_count
     );
+    let emitted: HashSet<&str> = result.order.iter().map(String::as_str).collect();
+    let omitted = all_relations
+        .iter()
+        .filter(|(_, _, relation)| topological::is_structural_relation(relation))
+        .flat_map(|(from, to, _)| [from.as_str(), to.as_str()])
+        .filter(|id| !emitted.contains(id))
+        .collect::<HashSet<_>>()
+        .len();
+    if omitted > 0 {
+        let direct_unresolved = result
+            .blocked
+            .iter()
+            .filter(|(id, _)| !emitted.contains(id.as_str()))
+            .count();
+        println!(
+            "  Omitted from order: {} structural endpoint(s), including {} with unresolved direct prerequisites",
+            omitted, direct_unresolved
+        );
+    }
 
     print!("{}", hints::render_next_action_line(&hints_vec));
     Ok(())

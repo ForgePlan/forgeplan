@@ -7996,7 +7996,7 @@ impl ForgeplanServer {
     }
 
     #[tool(
-        description = "Show blocked artifacts and their unmet dependencies. Only draft artifacts block — deprecated and superseded are considered resolved. Uses structural relations only (based_on, refines, supersedes, contradicts).",
+        description = "Show blocked artifacts and their unresolved direct dependencies. Active, deprecated, and superseded prerequisites are resolved; every other status remains unresolved. Uses structural relations only (based_on, refines, supersedes, contradicts).",
         annotations(
             title = "Blocked Artifacts",
             read_only_hint = true,
@@ -8062,8 +8062,28 @@ impl ForgeplanServer {
                 Err(error) => return Ok(error),
             };
             let safe_id = sanitize_for_hint(&canonical);
-            let blocked_by = topological::get_blocked_by(&canonical, &relations, &resolved_ids);
+            let mut blocked_by = topological::get_blocked_by(&canonical, &relations, &resolved_ids);
+            blocked_by.sort();
+            blocked_by.dedup();
             let is_blocked = !blocked_by.is_empty();
+            let cycle_result = if is_blocked {
+                None
+            } else {
+                Some(topological::kahn_sort(&relations, &resolved_ids))
+            };
+            let cycle_member = cycle_result.as_ref().is_some_and(|result| {
+                result
+                    .cycles
+                    .iter()
+                    .any(|cycle| cycle.iter().any(|id| id == &canonical))
+            });
+            let omitted_from_order = cycle_result.as_ref().is_some_and(|result| {
+                !result.order.contains(&canonical)
+                    && relations.iter().any(|(from, to, relation)| {
+                        topological::is_structural_relation(relation)
+                            && (from == &canonical || to == &canonical)
+                    })
+            });
             // PRD-071: real IDs (use the first blocker), single primary.
             let next_action = if is_blocked {
                 let first_dep = blocked_by.first().map(|d| sanitize_for_hint(d));
@@ -8075,6 +8095,14 @@ impl ForgeplanServer {
                     ),
                     None => format!("`{safe_id}` blocked. Inspect: `forgeplan_get {safe_id}`."),
                 }
+            } else if cycle_member {
+                format!(
+                    "`{safe_id}` is in an unresolved dependency cycle. Inspect: `forgeplan_graph`."
+                )
+            } else if omitted_from_order {
+                format!(
+                    "`{safe_id}` has no unresolved direct prerequisites but is omitted from ordering. Inspect: `forgeplan_get {safe_id}`."
+                )
             } else {
                 format!("`{safe_id}` has no blockers. Review: `forgeplan_review {safe_id}`.")
             };
@@ -8082,9 +8110,11 @@ impl ForgeplanServer {
                 "blocked": if is_blocked {
                     vec![blocked_entry(&canonical, &blocked_by)]
                 } else { vec![] },
-                "ready_count": if is_blocked { 0 } else { 1 },
+                "ready_count": if is_blocked || omitted_from_order { 0 } else { 1 },
                 "blocked_count": if is_blocked { 1 } else { 0 },
-                "cycles": Vec::<String>::new(),
+                "cycles": cycle_result
+                    .map(|result| result.cycles.iter().filter(|cycle| cycle.iter().any(|id| id == &canonical)).map(|cycle| cycle.iter().map(|id| display_id(id)).collect::<Vec<_>>()).collect::<Vec<_>>())
+                    .unwrap_or_default(),
                 "_next_action": next_action,
             })))
         } else {

@@ -328,6 +328,42 @@ fn seed_graph(root: &Path) {
         "",
         "## Composition\n- UC-001\n- HYP-001",
     );
+    artifact(
+        root,
+        "RFC-012",
+        "rfc",
+        "active",
+        "Resolved cycle A",
+        "links:\n  - target: RFC-013\n    relation: based_on\n",
+        "## Summary\nCycle A.",
+    );
+    artifact(
+        root,
+        "RFC-013",
+        "rfc",
+        "active",
+        "Resolved cycle B",
+        "links:\n  - target: RFC-012\n    relation: based_on\n",
+        "## Summary\nCycle B.",
+    );
+    artifact(
+        root,
+        "RFC-014",
+        "rfc",
+        "active",
+        "Resolved cycle tail",
+        "links:\n  - target: RFC-012\n    relation: based_on\n",
+        "## Summary\nTail.",
+    );
+    artifact(
+        root,
+        "RFC-015",
+        "rfc",
+        "active",
+        "Isolated control",
+        "",
+        "## Summary\nIsolated.",
+    );
 }
 
 fn has_edge(doc: &Value, from: &str, to: &str, relation: &str) -> bool {
@@ -359,41 +395,34 @@ fn graph_preserves_edges_and_parent_epics_on_both_layouts() {
 #[test]
 fn blockers_and_order_preserve_resolved_statuses_and_report_cycles() {
     let roots = paired(seed_graph);
+    let expected_blocked = json!([
+        {"id":"RFC-001","canonical_key":"RFC-001","blocked_by":["PRD-001"],"canonical_blocked_by":["PRD-001"]},
+        {"id":"RFC-005","canonical_key":"RFC-005","blocked_by":["PRD-005"],"canonical_blocked_by":["PRD-005"]},
+        {"id":"RFC-010","canonical_key":"RFC-010","blocked_by":["RFC-011"],"canonical_blocked_by":["RFC-011"]},
+        {"id":"RFC-011","canonical_key":"RFC-011","blocked_by":["RFC-010"],"canonical_blocked_by":["RFC-010"]}
+    ]);
+    let expected_ready = json!([
+        "PRD-001", "PRD-002", "PRD-003", "PRD-004", "PRD-005", "RFC-002", "RFC-003", "RFC-004"
+    ]);
+    let expected_cycles = json!([
+        ["RFC-010", "RFC-011", "RFC-010"],
+        ["RFC-012", "RFC-013", "RFC-012"]
+    ]);
+    let expected_order = json!([
+        "PRD-001", "PRD-002", "PRD-003", "PRD-004", "PRD-005", "RFC-001", "RFC-002", "RFC-003",
+        "RFC-004", "RFC-005"
+    ]);
     for args in [["blocked", "--json"], ["order", "--json"]] {
         let before = document(roots[0].path(), &args);
         let after = document(roots[1].path(), &args);
         assert_eq!(before, after);
-        assert_eq!(after["blocked"].as_array().unwrap().len(), 2);
-        assert!(
-            after["blocked"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|row| row["id"] == "RFC-001" && row["blocked_by"] == json!(["PRD-001"]))
-        );
-        assert!(
-            after["blocked"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|row| row["id"] == "RFC-005" && row["blocked_by"] == json!(["PRD-005"]))
-        );
-        for ready in ["RFC-002", "RFC-003", "RFC-004"] {
-            assert!(after["ready"].as_array().unwrap().contains(&json!(ready)));
+        assert_eq!(after["blocked"], expected_blocked);
+        assert_eq!(after["ready"], expected_ready);
+        assert_eq!(after["cycles"], expected_cycles);
+        assert_eq!(after["_next_action"], "forgeplan get RFC-010");
+        if args[0] == "order" {
+            assert_eq!(after["order"], expected_order);
         }
-        assert!(
-            after["cycles"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|cycle| cycle == &json!(["RFC-010", "RFC-011", "RFC-010"]))
-        );
-        assert!(
-            after["_next_action"]
-                .as_str()
-                .unwrap()
-                .starts_with("forgeplan ")
-        );
     }
     for root in &roots {
         for (id, expected) in [
@@ -411,15 +440,36 @@ fn blockers_and_order_preserve_resolved_statuses_and_report_cycles() {
             assert_eq!(result["blocked"], !expected.as_array().unwrap().is_empty());
         }
         let blocked = text(root.path(), &["blocked", "RFC-001"]);
+        let linked_unrelated = document(root.path(), &["blocked", "RFC-002", "--json"]);
+        assert_eq!(linked_unrelated["blocked"], json!(false));
+        assert_eq!(linked_unrelated["_next_action"], Value::Null);
         assert!(blocked.contains("RFC-001 is BLOCKED by:"));
         assert!(blocked.contains("PRD-001 (draft)"));
         let resolved = text(root.path(), &["blocked", "RFC-003"]);
         assert!(resolved.contains("NOT blocked") && resolved.contains("Done."));
+        let isolated = document(root.path(), &["blocked", "RFC-015", "--json"]);
+        assert_eq!(isolated["blocked"], json!(false));
+        assert_eq!(isolated["_next_action"], Value::Null);
+        let omitted = document(root.path(), &["blocked", "RFC-014", "--json"]);
+        assert_eq!(omitted["blocked"], json!(false));
+        assert!(
+            omitted["_next_action"]
+                .as_str()
+                .unwrap()
+                .starts_with("forgeplan get RFC-014")
+        );
+        assert!(
+            text(root.path(), &["blocked", "RFC-014"]).contains("omitted from dependency order")
+        );
+        assert!(text(root.path(), &["blocked", "RFC-015"]).contains("NOT blocked"));
         let all_blocked = text(root.path(), &["blocked"]);
         assert!(all_blocked.contains("Cycles detected:"));
         assert!(all_blocked.contains("RFC-005 <- blocked by: PRD-005"));
         let order = text(root.path(), &["order"]);
         assert!(order.contains("Cycles detected:"));
+        assert!(order.contains(
+            "Omitted from order: 5 structural endpoint(s), including 2 with unresolved direct prerequisites"
+        ));
         assert!(order.contains("PRD-003 (deprecated, ready)"));
         assert!(order.contains("PRD-004 (superseded, ready)"));
         assert!(order.contains("RFC-001 (draft, blocked by PRD-001)"));
