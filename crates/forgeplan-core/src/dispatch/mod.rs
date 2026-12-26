@@ -453,7 +453,7 @@ pub fn compute_dispatch_plan(
     // sources).
     let claimed_upper: HashSet<String> = claimed_ids.iter().map(|s| s.to_uppercase()).collect();
 
-    'outer: for cand in candidates {
+    for cand in candidates {
         if claimed_upper.contains(&cand.id.to_uppercase()) {
             reasoning.push(format!(
                 "{}: skipped (already claimed by another agent)",
@@ -485,12 +485,12 @@ pub fn compute_dispatch_plan(
         // Keep the first bucket in load order for the established reason text.
         let mut order: Vec<usize> = (0..buckets.len()).collect();
         order.sort_by_key(|&i| (buckets[i].len(), i));
-        let mut compatible_order = Vec::with_capacity(order.len());
+        let mut first_compatible = None;
         let mut conflict_with = None;
         for i in order {
             let skills = agent_skills.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            if skill_match(skills, cand.domain.as_deref()) {
-                compatible_order.push(i);
+            if first_compatible.is_none() && skill_match(skills, cand.domain.as_deref()) {
+                first_compatible = Some(i);
             }
             if conflict_with.is_none()
                 && buckets[i]
@@ -501,12 +501,12 @@ pub fn compute_dispatch_plan(
             }
         }
 
-        if compatible_order.is_empty() {
+        let Some(i) = first_compatible else {
             let reason = "no agent with matching skill";
             reasoning.push(format!("{}: serialized ({reason})", cand.id));
             serial_entries.push(SerialEntry::new(cand.id.clone(), reason));
             continue;
-        }
+        };
         if let Some(b) = conflict_with {
             let reason = format!("file overlap >={overlap_threshold:.2} with bucket {b}");
             reasoning.push(format!("{}: serialized ({reason})", cand.id));
@@ -514,22 +514,19 @@ pub fn compute_dispatch_plan(
             continue;
         }
 
-        // Least-loaded first distributes disjoint work across skill-compatible agents.
-        for i in compatible_order {
-            let skills = agent_skills.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            reasoning.push(format!(
-                "{}: assigned to agent {} (no file conflict{})",
-                cand.id,
-                i,
-                if skills.is_empty() {
-                    ""
-                } else {
-                    ", skill match"
-                }
-            ));
-            buckets[i].push(cand.clone());
-            continue 'outer;
-        }
+        // Least-loaded compatible agent receives the disjoint candidate.
+        let skills = agent_skills.get(i).map(Vec::as_slice).unwrap_or(&[]);
+        reasoning.push(format!(
+            "{}: assigned to agent {} (no file conflict{})",
+            cand.id,
+            i,
+            if skills.is_empty() {
+                ""
+            } else {
+                ", skill match"
+            }
+        ));
+        buckets[i].push(cand.clone());
     }
 
     DispatchPlan {
