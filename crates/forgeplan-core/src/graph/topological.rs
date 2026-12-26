@@ -37,132 +37,141 @@ pub fn kahn_sort(
     edges: &[(String, String, String)],
     resolved_ids: &HashSet<String>,
 ) -> TopologicalResult {
-    // Filter to structural (blocking) relations only
-    let structural_edges: Vec<_> = edges
-        .iter()
-        .filter(|(_, _, rel)| is_structural_relation(rel))
-        .cloned()
-        .collect();
-    let edges = structural_edges.as_slice();
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut prerequisites: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut all_nodes: HashSet<&str> = HashSet::new();
 
-    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
-    let mut in_degree: HashMap<String, usize> = HashMap::new();
-    let mut all_nodes: HashSet<String> = HashSet::new();
-
-    for (from, to, _rel) in edges {
-        all_nodes.insert(from.clone());
-        all_nodes.insert(to.clone());
-        adj.entry(from.clone()).or_default().push(to.clone());
-        *in_degree.entry(to.clone()).or_default() += 1;
-        in_degree.entry(from.clone()).or_default();
+    for (from, to, relation) in edges {
+        if !is_structural_relation(relation) {
+            continue;
+        }
+        all_nodes.insert(from);
+        all_nodes.insert(to);
+        dependents.entry(to).or_default().push(from);
+        prerequisites.entry(from).or_default().push(to);
+    }
+    for neighbors in dependents.values_mut().chain(prerequisites.values_mut()) {
+        neighbors.sort_unstable();
+        neighbors.dedup();
     }
 
-    // Kahn's: start with nodes that have in_degree 0
-    let mut queue: VecDeque<String> = all_nodes
+    let mut in_degree: HashMap<&str, usize> = all_nodes
         .iter()
-        .filter(|n| *in_degree.get(*n).unwrap_or(&0) == 0)
-        .cloned()
+        .map(|&node| (node, prerequisites.get(node).map_or(0, Vec::len)))
         .collect();
+    let mut initial: Vec<&str> = all_nodes
+        .iter()
+        .copied()
+        .filter(|node| in_degree.get(node) == Some(&0))
+        .collect();
+    initial.sort_unstable();
+    let mut queue: VecDeque<&str> = initial.into();
 
-    // Sort queue for deterministic output
-    let mut initial: Vec<String> = queue.drain(..).collect();
-    initial.sort();
-    queue.extend(initial);
-
-    let mut order = Vec::new();
-    let mut visited = HashSet::new();
-
+    let mut order = Vec::with_capacity(all_nodes.len());
+    let mut emitted = HashSet::with_capacity(all_nodes.len());
     while let Some(node) = queue.pop_front() {
-        order.push(node.clone());
-        visited.insert(node.clone());
-
-        if let Some(neighbors) = adj.get(&node) {
-            let mut sorted_neighbors: Vec<&String> = neighbors.iter().collect();
-            sorted_neighbors.sort();
-            for neighbor in sorted_neighbors {
-                if let Some(deg) = in_degree.get_mut(neighbor) {
-                    *deg -= 1;
-                    if *deg == 0 {
-                        queue.push_back(neighbor.clone());
-                    }
+        order.push(node);
+        emitted.insert(node);
+        if let Some(next) = dependents.get(node) {
+            for &dependent in next {
+                let degree = in_degree.get_mut(dependent).expect("known node");
+                *degree -= 1;
+                if *degree == 0 {
+                    queue.push_back(dependent);
                 }
             }
         }
     }
 
-    // Detect cycles: nodes not in order are part of cycles
-    let cycle_nodes: HashSet<String> = all_nodes.difference(&visited).cloned().collect();
-    let cycles = if cycle_nodes.is_empty() {
-        vec![]
-    } else {
-        detect_cycle_paths(&adj, &cycle_nodes)
-    };
+    let residual: HashSet<&str> = all_nodes.difference(&emitted).copied().collect();
+    let cycles = detect_cycle_paths(&prerequisites, &residual);
 
-    // Classify: ready (no unmet deps) vs blocked
     let mut ready = Vec::new();
     let mut blocked = Vec::new();
-
-    for node in &order {
-        let unmet: Vec<String> = edges
-            .iter()
-            .filter(|(from, _, _)| from == node)
-            .map(|(_, to, _)| to.clone())
-            .filter(|dep| !resolved_ids.contains(dep))
+    for &node in &all_nodes {
+        let mut unmet: Vec<&str> = prerequisites
+            .get(node)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|dep| !resolved_ids.contains(*dep))
             .collect();
-
-        if unmet.is_empty() {
-            ready.push(node.clone());
-        } else {
-            blocked.push((node.clone(), unmet));
+        unmet.sort_unstable();
+        if unmet.is_empty() && emitted.contains(node) {
+            ready.push(node.to_owned());
+        } else if !unmet.is_empty() {
+            blocked.push((
+                node.to_owned(),
+                unmet.into_iter().map(str::to_owned).collect(),
+            ));
         }
     }
+    ready.sort();
+    blocked.sort_by(|a, b| a.0.cmp(&b.0));
 
     TopologicalResult {
-        order,
+        order: order.into_iter().map(str::to_owned).collect(),
         cycles,
         ready,
         blocked,
     }
 }
 
-/// Find cycle paths using DFS.
+/// Find cycle paths using an iterative, authored-direction DFS.
 fn detect_cycle_paths(
-    adj: &HashMap<String, Vec<String>>,
-    cycle_nodes: &HashSet<String>,
+    adj: &HashMap<&str, Vec<&str>>,
+    residual: &HashSet<&str>,
 ) -> Vec<Vec<String>> {
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    let mut active_positions: HashMap<&str, usize> = HashMap::new();
+    let mut starts: Vec<&str> = residual.iter().copied().collect();
+    starts.sort_unstable();
     let mut cycles = Vec::new();
-    let mut visited = HashSet::new();
 
-    let mut sorted_starts: Vec<&String> = cycle_nodes.iter().collect();
-    sorted_starts.sort();
-
-    for start in sorted_starts {
-        if visited.contains(start) {
+    for start in starts {
+        if state.get(start) == Some(&2) {
             continue;
         }
-        let mut path = vec![start.clone()];
-        let mut current = start.clone();
+        let mut path = vec![start];
+        let mut frames = vec![(start, 0usize)];
+        state.insert(start, 1);
+        active_positions.insert(start, 0);
 
-        loop {
-            visited.insert(current.clone());
+        while let Some((node, next_index)) = frames.last_mut() {
             let next = adj
-                .get(&current)
-                .and_then(|neighbors| neighbors.iter().find(|n| cycle_nodes.contains(*n)));
-
-            match next {
-                Some(n) if path.contains(n) => {
-                    if let Some(pos) = path.iter().position(|x| x == n) {
-                        let mut cycle: Vec<String> = path[pos..].to_vec();
-                        cycle.push(n.clone());
-                        cycles.push(cycle);
+                .get(node)
+                .and_then(|items| items.get(*next_index))
+                .copied();
+            if let Some(next) = next {
+                *next_index += 1;
+                if !residual.contains(next) {
+                    continue;
+                }
+                match state.get(next).copied().unwrap_or(0) {
+                    0 => {
+                        let position = path.len();
+                        path.push(next);
+                        frames.push((next, 0));
+                        state.insert(next, 1);
+                        active_positions.insert(next, position);
                     }
-                    break;
+                    1 => {
+                        let position = active_positions[next];
+                        cycles.push(
+                            path[position..]
+                                .iter()
+                                .map(|id| (*id).to_owned())
+                                .chain(std::iter::once(next.to_owned()))
+                                .collect(),
+                        );
+                    }
+                    _ => {}
                 }
-                Some(n) => {
-                    path.push(n.clone());
-                    current = n.clone();
-                }
-                None => break,
+            } else {
+                let (finished, _) = frames.pop().expect("frame exists");
+                state.insert(finished, 2);
+                active_positions.remove(finished);
+                path.pop();
             }
         }
     }
@@ -196,13 +205,8 @@ mod tests {
             ("B".into(), "C".into(), "based_on".into()),
         ];
         let result = kahn_sort(&edges, &HashSet::new());
-        // A depends on B, B depends on C → order: A, B, C (roots first in Kahn's)
-        // But "from depends on to" means to has lower in-degree from from's perspective
-        // In our adjacency: A->B, B->C. in_degree: A=0, B=1, C=1
-        // Wait — Kahn's processes in_degree=0 first. A has in_degree 0.
-        // After removing A: B in_degree drops to 0. After B: C.
-        // So order = [A, B, C]
-        assert_eq!(result.order, vec!["A", "B", "C"]);
+        // Prerequisites are emitted before their dependents.
+        assert_eq!(result.order, vec!["C", "B", "A"]);
         assert!(result.cycles.is_empty());
     }
 
@@ -215,10 +219,9 @@ mod tests {
             ("C".into(), "A".into(), "based_on".into()),
         ];
         let result = kahn_sort(&edges, &HashSet::new());
-        // in_degree: D=0, B=1, C=1, A=2
-        // D first, then B and C (both in_degree 0), then A
-        assert_eq!(*result.order.first().unwrap(), "D");
-        assert_eq!(*result.order.last().unwrap(), "A");
+        // A is the prerequisite and D is the final dependent.
+        assert_eq!(*result.order.first().unwrap(), "A");
+        assert_eq!(*result.order.last().unwrap(), "D");
         assert!(result.cycles.is_empty());
     }
 
@@ -415,5 +418,116 @@ mod tests {
         assert!(cycle.contains(&"A".to_string()));
         assert!(cycle.contains(&"B".to_string()));
         assert!(cycle.contains(&"C".to_string()));
+    }
+
+    #[test]
+    fn mixed_cycle_classifies_all_unresolved_structural_endpoints() {
+        let edges = [
+            ("TAIL".into(), "A".into(), "based_on".into()),
+            ("A".into(), "P".into(), "based_on".into()),
+            ("A".into(), "B".into(), "refines".into()),
+            ("B".into(), "A".into(), "contradicts".into()),
+            ("P".into(), "Q".into(), "supersedes".into()),
+        ];
+        let result = kahn_sort(&edges, &HashSet::new());
+        assert_eq!(result.order, vec!["Q", "P"]);
+        assert_eq!(result.ready, vec!["Q"]);
+        assert_eq!(
+            result.blocked,
+            vec![
+                ("A".into(), vec!["B".into(), "P".into()]),
+                ("B".into(), vec!["A".into()]),
+                ("P".into(), vec!["Q".into()]),
+                ("TAIL".into(), vec!["A".into()]),
+            ]
+        );
+        assert_eq!(
+            result.cycles,
+            vec![vec!["A".to_string(), "B".to_string(), "A".to_string()]]
+        );
+    }
+
+    #[test]
+    fn sibling_cycles_and_duplicate_edges_are_deterministic() {
+        let edges = vec![
+            ("A".into(), "B".into(), "based_on".into()),
+            ("B".into(), "A".into(), "based_on".into()),
+            ("A".into(), "C".into(), "refines".into()),
+            ("C".into(), "A".into(), "contradicts".into()),
+            ("B".into(), "A".into(), "supersedes".into()),
+        ];
+        let expected = vec![
+            vec!["A".to_string(), "B".to_string(), "A".to_string()],
+            vec!["A".to_string(), "C".to_string(), "A".to_string()],
+        ];
+        let result = kahn_sort(&edges, &HashSet::new());
+        assert_eq!(result.cycles, expected);
+
+        let mut with_acyclic = edges;
+        with_acyclic.push(("Y".into(), "X".into(), "based_on".into()));
+        let resolved = HashSet::new();
+        let result = kahn_sort(&with_acyclic, &resolved);
+        assert_eq!(result.cycles, expected);
+
+        let reversed: Vec<_> = with_acyclic.into_iter().rev().collect();
+        let reversed_result = kahn_sort(&reversed, &resolved);
+        assert_eq!(reversed_result.order, result.order);
+        assert_eq!(reversed_result.cycles, result.cycles);
+        assert_eq!(reversed_result.ready, result.ready);
+        assert_eq!(reversed_result.blocked, result.blocked);
+    }
+    #[test]
+    fn duplicate_typed_edges_count_one_prerequisite() {
+        let edges = [
+            ("P".into(), "Q".into(), "based_on".into()),
+            ("P".into(), "Q".into(), "refines".into()),
+        ];
+        let result = kahn_sort(&edges, &HashSet::new());
+        assert_eq!(result.order, vec!["Q", "P"]);
+        assert_eq!(result.blocked, vec![("P".into(), vec!["Q".into()])]);
+    }
+
+    #[test]
+    fn self_loop_is_reported_once_and_blocks_endpoint() {
+        let edges = [("A".into(), "A".into(), "based_on".into())];
+        let result = kahn_sort(&edges, &HashSet::new());
+        assert!(result.order.is_empty());
+        assert_eq!(result.cycles, vec![vec!["A".to_string(), "A".to_string()]]);
+        assert_eq!(result.blocked, vec![("A".into(), vec!["A".into()])]);
+    }
+
+    #[test]
+    fn resolved_cycle_has_no_ready_nodes() {
+        let edges = [
+            ("A".into(), "B".into(), "based_on".into()),
+            ("B".into(), "A".into(), "based_on".into()),
+        ];
+        let resolved = HashSet::from(["A".to_string(), "B".to_string()]);
+        let result = kahn_sort(&edges, &resolved);
+        assert!(result.order.is_empty());
+        assert!(result.ready.is_empty());
+        assert_eq!(result.blocked.len(), 0);
+        assert_eq!(
+            result.cycles,
+            vec![vec!["A".to_string(), "B".to_string(), "A".to_string()]]
+        );
+    }
+
+    #[test]
+    fn deep_tail_cycle_detection_is_iterative() {
+        let mut edges = Vec::new();
+        for index in 0..10_000 {
+            edges.push((
+                format!("N{index:05}"),
+                format!("N{:05}", index + 1),
+                "based_on".into(),
+            ));
+        }
+        edges.push(("N10000".into(), "N10000".into(), "based_on".into()));
+        let result = kahn_sort(&edges, &HashSet::new());
+        assert_eq!(
+            result.cycles,
+            vec![vec!["N10000".to_string(), "N10000".to_string()]]
+        );
     }
 }

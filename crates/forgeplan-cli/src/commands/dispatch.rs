@@ -14,7 +14,6 @@ use forgeplan_core::dispatch::{
     self, ArtifactCandidate, DEFAULT_OVERLAP_THRESHOLD, MAX_AFFECTED_FILE_LEN, MAX_AFFECTED_FILES,
     MAX_AGENTS, MAX_SKILLS_PER_AGENT,
 };
-use forgeplan_core::graph::topological;
 use forgeplan_core::hints::{self, Hint};
 
 use crate::commands::common;
@@ -67,17 +66,16 @@ pub async fn run(
     // Compute blocked set so dependency-blocked artifacts never land in a
     // parallel bucket (FR-003).
     let relations = read.get_all_relations();
-    let resolved_ids: HashSet<String> = records
+    let resolved_ids: HashSet<&str> = records
         .iter()
         .filter(|record| {
             record.status == "active"
                 || record.status == "deprecated"
                 || record.status == "superseded"
         })
-        .map(|record| record.canonical_key.clone())
+        .map(|record| record.canonical_key.as_str())
         .collect();
-    let topo = topological::kahn_sort(&relations, &resolved_ids);
-    let blocked_ids: HashSet<String> = topo.blocked.iter().map(|(id, _)| id.clone()).collect();
+    let unresolved = dispatch::UnresolvedPrerequisites::new(&relations, &resolved_ids);
 
     let mut candidates = Vec::new();
     let mut skipped_parse_errors = 0usize;
@@ -105,7 +103,7 @@ pub async fn run(
                 continue;
             }
         }
-        if blocked_ids.contains(&summary.canonical_key) {
+        if unresolved.contains(&summary.canonical_key) {
             skipped_blocked.push(summary.canonical_key.clone());
             continue;
         }
@@ -161,25 +159,12 @@ pub async fn run(
         );
     }
 
-    // PRD-077 FR-010 + CR-H4: enrich serial entries with
-    // `blocked by dependencies: <PARENT>[, <PARENT>...]` when applicable.
-    // The bare structural-dep skip ran before `compute_dispatch_plan`, so
-    // those entries are already in `skipped_blocked` (and the `reasoning`
-    // log) — push them into the structured serial queue with a precise
-    // dependency-source reason so downstream agents can fix the root
-    // cause without re-running `forgeplan_blocked`.
-    //
-    // Helper extracted to `forgeplan_core::dispatch::build_blocker_reasons_from_slice`
-    // so CLI and MCP surfaces can't drift (CR-H4 closure mandate).
-    // Pre-CR-H4 bug: the inline HashMap collapsed multi-parent edges to
-    // a single arbitrary parent AND counted non-`depends_on`/`blocks`
-    // relations (e.g. `informs`) as structural blockers. Both fixed by
-    // the helper.
-    plan.serial_queue
-        .extend(forgeplan_core::dispatch::build_blocker_reasons_from_slice(
-            &relations,
-            &skipped_blocked,
-        ));
+    // Reuse the membership index so reasons name only unresolved prerequisites.
+    plan.serial_queue.extend(
+        skipped_blocked
+            .iter()
+            .filter_map(|id| unresolved.serial_entry(id)),
+    );
     let display_by_key: HashMap<&str, &str> = records
         .iter()
         .map(|record| (record.canonical_key.as_str(), record.id.as_str()))

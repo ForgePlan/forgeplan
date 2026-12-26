@@ -117,6 +117,107 @@ fn list_v1_and_v2_preserve_empty_and_populated_results() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn capture_creates_private_nested_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let existing = tmp.path().join("existing");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o751)).unwrap();
+    let nested = existing.join("missing").join("deep");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "list_v1_and_v2_preserve_empty_and_populated_results",
+        ])
+        .env("FORGEPLAN_JSON_CONTRACT_CAPTURE", &nested)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "child test failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let captures: Vec<_> = std::fs::read_dir(&nested)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file());
+            assert_eq!(
+                entry.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let bytes = std::fs::read(entry.path()).unwrap();
+            serde_json::from_slice::<Value>(&bytes).expect("capture is valid JSON")
+        })
+        .collect();
+    assert_eq!(captures.len(), 4);
+    let cases: std::collections::HashSet<_> = captures
+        .iter()
+        .map(|capture| {
+            assert_eq!(capture["command"], "list");
+            (
+                capture["branch"].as_u64().unwrap(),
+                capture["version"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(cases.len(), 4);
+    assert_eq!(cases, [(0, 1), (0, 2), (1, 1), (1, 2)].into());
+    assert_eq!(
+        std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+        0o751
+    );
+    assert_eq!(
+        std::fs::metadata(existing.join("missing"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[test]
+fn capture_with_empty_path_keeps_child_cwd_behavior() {
+    let cwd = TempDir::new().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "list_v1_and_v2_preserve_empty_and_populated_results",
+        ])
+        .current_dir(cwd.path())
+        .env("FORGEPLAN_JSON_CONTRACT_CAPTURE", "")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "child test failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let captures: Vec<_> = std::fs::read_dir(cwd.path())
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            assert_eq!(
+                path.extension().and_then(std::ffi::OsStr::to_str),
+                Some("json")
+            );
+            serde_json::from_slice::<Value>(&std::fs::read(path).unwrap())
+                .expect("capture is valid JSON")
+        })
+        .collect();
+    assert_eq!(captures.len(), 4);
+}
+
 #[test]
 fn read_reports_keep_their_v1_payload_inside_v2() {
     let tmp = TempDir::new().unwrap();

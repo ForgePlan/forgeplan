@@ -19,14 +19,15 @@ Forgeplan forces you to **think before coding**. Instead of "open IDE -> write c
 
 ## Installation
 
-### 1. AI Skill (for any AI agent)
+### 1. Skill for Claude Code
+
+If `forgeplan` isn't installed yet, install the CLI first (see step 2 below).
 
 ```bash
-# Install /forge skill for Claude Code, Cursor, Codex, Gemini, and 40+ agents
 forgeplan setup-skill
 ```
 
-The skill will be installed into selected agents. After that, in your AI chat:
+The command writes `~/.claude/skills/forge/SKILL.md`. After installation, use `/forge` in Claude Code:
 ```
 /forge "Add OAuth2 authentication"
 ```

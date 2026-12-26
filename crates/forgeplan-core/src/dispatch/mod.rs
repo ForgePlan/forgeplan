@@ -5,14 +5,13 @@
 //!
 //! 1. Filter candidates whose ID is in the active-claim set (another agent
 //!    is already working on it).
-//! 2. Compute pairwise **file-set Jaccard overlap** — artifacts that touch
-//!    more than `overlap_threshold` of the same files are marked as
-//!    conflicting and cannot share a bucket.
-//! 3. Greedy first-fit bucket packing in the candidate order (caller is
-//!    expected to pass artifacts in topological / priority order). For
-//!    each candidate, walk the buckets; place it in the first bucket where
-//!    no resident artifact conflicts AND (if skills are provided) the
-//!    agent's skill set intersects the artifact's domain.
+//! 2. Compute pairwise **file-set Jaccard overlap** — artifacts that reach
+//!    `overlap_threshold` are marked as conflicting and deferred to serial
+//!    work rather than assigned to another worker's bucket.
+//! 3. Greedy least-loaded bucket packing in the candidate order (caller is
+//!    expected to pass artifacts in topological / priority order). Defer any
+//!    candidate conflicting with already-assigned work, then place disjoint
+//!    work in the first skill-compatible bucket.
 //! 4. Anything that cannot fit any bucket goes into the serial queue in
 //!    the same order — the orchestrator can re-dispatch when a sub-agent
 //!    finishes and frees capacity.
@@ -172,6 +171,44 @@ impl std::fmt::Display for SerialEntry {
     /// additions without source edits.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} ({})", self.id, self.reason)
+    }
+}
+
+/// Borrowed structural prerequisites whose targets are not resolved.
+pub struct UnresolvedPrerequisites<'a> {
+    parents_by_source: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+impl<'a> UnresolvedPrerequisites<'a> {
+    pub fn new(relations: &'a [(String, String, String)], resolved_ids: &HashSet<&str>) -> Self {
+        let mut parents_by_source: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (source, target, relation) in relations {
+            if crate::graph::topological::is_structural_relation(relation)
+                && !resolved_ids.contains(target.as_str())
+            {
+                parents_by_source
+                    .entry(source.as_str())
+                    .or_default()
+                    .insert(target.as_str());
+            }
+        }
+        Self { parents_by_source }
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.parents_by_source.contains_key(id)
+    }
+
+    pub fn serial_entry(&self, id: &str) -> Option<SerialEntry> {
+        let parents = self.parents_by_source.get(id)?;
+        let mut reason = String::from("blocked by dependencies: ");
+        for (index, parent) in parents.iter().enumerate() {
+            if index != 0 {
+                reason.push_str(", ");
+            }
+            reason.push_str(parent);
+        }
+        Some(SerialEntry::new(id, reason))
     }
 }
 
@@ -350,6 +387,9 @@ pub fn jaccard(a: &BTreeSet<&str>, b: &BTreeSet<&str>) -> f64 {
 ///
 /// Boundary is inclusive (`>=`) so the MCP tool description "overlap >=
 /// threshold" matches behaviour (R3 audit rust-pro M-1 — contract bug).
+///
+/// A conflict with work already assigned to any bucket is deferred to serial;
+/// it is not safe to place the candidate with a different worker.
 fn conflicts(a: &ArtifactCandidate, b: &ArtifactCandidate, threshold: f64) -> bool {
     let sa = a.file_set();
     let sb = b.file_set();
@@ -413,7 +453,7 @@ pub fn compute_dispatch_plan(
     // sources).
     let claimed_upper: HashSet<String> = claimed_ids.iter().map(|s| s.to_uppercase()).collect();
 
-    'outer: for cand in candidates {
+    for cand in candidates {
         if claimed_upper.contains(&cand.id.to_uppercase()) {
             reasoning.push(format!(
                 "{}: skipped (already claimed by another agent)",
@@ -440,60 +480,53 @@ pub fn compute_dispatch_plan(
             continue;
         }
 
-        // Visit buckets in load order (ascending). Within a tie (equal
-        // load), prefer the lower-index bucket for deterministic output.
-        // Least-loaded first distributes work across agents — without
-        // this, a first-fit pass pours everything into agent 0.
+        // Any conflict with already-assigned work is cross-worker contention,
+        // so defer it rather than placing it in a different worker's bucket.
+        // Keep the first bucket in load order for the established reason text.
         let mut order: Vec<usize> = (0..buckets.len()).collect();
         order.sort_by_key(|&i| (buckets[i].len(), i));
-
-        // PRD-077 FR-010: track WHY each bucket rejected — keep the most
-        // specific reason for the serial entry (file overlap > skill
-        // mismatch > "no bucket fit"). Order of preference: overlap with
-        // an actually-placed artifact is most actionable.
-        let mut skill_blocks = 0usize;
-        let mut conflict_with: Option<usize> = None;
+        let mut first_compatible = None;
+        let mut conflict_with = None;
         for i in order {
             let skills = agent_skills.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            if !skill_match(skills, cand.domain.as_deref()) {
-                skill_blocks += 1;
-                continue;
+            if first_compatible.is_none() && skill_match(skills, cand.domain.as_deref()) {
+                first_compatible = Some(i);
             }
-            let any_conflict = buckets[i]
-                .iter()
-                .any(|existing| conflicts(existing, cand, overlap_threshold));
-            if any_conflict {
-                if conflict_with.is_none() {
-                    conflict_with = Some(i);
-                }
-                continue;
+            if conflict_with.is_none()
+                && buckets[i]
+                    .iter()
+                    .any(|existing| conflicts(existing, cand, overlap_threshold))
+            {
+                conflict_with = Some(i);
             }
-            reasoning.push(format!(
-                "{}: assigned to agent {} (no file conflict{})",
-                cand.id,
-                i,
-                if skills.is_empty() {
-                    ""
-                } else {
-                    ", skill match"
-                }
-            ));
-            buckets[i].push(cand.clone());
-            continue 'outer;
         }
 
-        // No bucket fit — defer to serial. Pick the most informative reason.
-        let reason = if let Some(b) = conflict_with {
-            format!("file overlap >={overlap_threshold:.2} with bucket {b}")
-        } else if skill_blocks > 0 {
-            "no agent with matching skill".to_string()
-        } else {
-            // Fallback when neither overlap nor skill applied — e.g. all
-            // buckets full of conflicts but loop ran out before counting.
-            "conflicts with every bucket".to_string()
+        let Some(i) = first_compatible else {
+            let reason = "no agent with matching skill";
+            reasoning.push(format!("{}: serialized ({reason})", cand.id));
+            serial_entries.push(SerialEntry::new(cand.id.clone(), reason));
+            continue;
         };
-        reasoning.push(format!("{}: serialized ({reason})", cand.id));
-        serial_entries.push(SerialEntry::new(cand.id.clone(), reason));
+        if let Some(b) = conflict_with {
+            let reason = format!("file overlap >={overlap_threshold:.2} with bucket {b}");
+            reasoning.push(format!("{}: serialized ({reason})", cand.id));
+            serial_entries.push(SerialEntry::new(cand.id.clone(), reason));
+            continue;
+        }
+
+        // Least-loaded compatible agent receives the disjoint candidate.
+        let skills = agent_skills.get(i).map(Vec::as_slice).unwrap_or(&[]);
+        reasoning.push(format!(
+            "{}: assigned to agent {} (no file conflict{})",
+            cand.id,
+            i,
+            if skills.is_empty() {
+                ""
+            } else {
+                ", skill match"
+            }
+        ));
+        buckets[i].push(cand.clone());
     }
 
     DispatchPlan {
@@ -577,6 +610,60 @@ mod tests {
     }
 
     #[test]
+    fn overlap_is_deferred_across_workers_at_inclusive_boundary() {
+        let candidates = vec![
+            cand("PRD-A", &["shared.rs", "a.rs"]),
+            cand("PRD-B", &["unrelated.rs"]),
+            cand("PRD-C", &["shared.rs", "c.rs"]),
+        ];
+        let plan = compute_dispatch_plan(&candidates, 2, &[], &HashSet::new(), 1.0 / 3.0);
+
+        assert_eq!(plan.buckets, vec![vec!["PRD-A"], vec!["PRD-B"]]);
+        assert_eq!(plan.serial_queue.len(), 1);
+        assert_eq!(plan.serial_queue[0].id, "PRD-C");
+        assert_eq!(
+            plan.serial_queue[0].reason,
+            "file overlap >=0.33 with bucket 0"
+        );
+    }
+
+    #[test]
+    fn overlap_reason_respects_skill_eligibility() {
+        let mut first = cand("PRD-A", &["shared.rs"]);
+        first.domain = Some("backend".to_string());
+        let mut second = cand("PRD-B", &["shared.rs"]);
+        second.domain = Some("frontend".to_string());
+        let skills = vec![vec!["backend".to_string()], vec!["frontend".to_string()]];
+
+        let plan = compute_dispatch_plan(
+            &[first.clone(), second.clone()],
+            2,
+            &skills,
+            &HashSet::new(),
+            DEFAULT_OVERLAP_THRESHOLD,
+        );
+        assert_eq!(plan.buckets, vec![vec!["PRD-A".to_string()], Vec::new()]);
+        assert_eq!(plan.serial_queue[0].id, "PRD-B");
+        assert_eq!(
+            plan.serial_queue[0].reason,
+            "file overlap >=0.30 with bucket 0"
+        );
+
+        second.domain = Some("mobile".to_string());
+        let no_matching_skill = compute_dispatch_plan(
+            &[first, second],
+            2,
+            &skills,
+            &HashSet::new(),
+            DEFAULT_OVERLAP_THRESHOLD,
+        );
+        assert_eq!(
+            no_matching_skill.serial_queue[0].reason,
+            "no agent with matching skill"
+        );
+    }
+
+    #[test]
     fn overlapping_artifacts_force_one_to_serial() {
         // Two artifacts touching same files → only first fits; second to serial.
         let candidates = vec![
@@ -591,12 +678,13 @@ mod tests {
             DEFAULT_OVERLAP_THRESHOLD,
         );
         assert_eq!(plan.buckets[0], vec!["PRD-A"]);
-        // PRD-B must NOT be in bucket 1 — overlap with PRD-A exceeds threshold.
-        // Our algorithm tries bucket 0 (rejected), bucket 1 (empty → accepts any
-        // candidate). So actually PRD-B lands in bucket 1 because it has no
-        // conflict with an EMPTY bucket. Let's verify the reasoning matches.
-        // Correction: the test of "forced to serial" requires all buckets to
-        // already contain a conflicting artifact. Move to the 1-agent case.
+        // Even with a free second worker, overlapping work is deferred.
+        assert_eq!(plan.serial_queue.len(), 1);
+        assert_eq!(plan.serial_queue[0].id, "PRD-B");
+        assert_eq!(
+            plan.serial_queue[0].reason,
+            "file overlap >=0.30 with bucket 0"
+        );
         let plan1 = compute_dispatch_plan(
             &candidates,
             1,
@@ -744,6 +832,90 @@ mod tests {
         claimed.insert("PRD-010".to_string());
         let plan = compute_dispatch_plan(&candidates, 2, &[], &claimed, DEFAULT_OVERLAP_THRESHOLD);
         assert_eq!(plan.total_assigned(), 0);
+    }
+
+    fn prerequisite_relations(edges: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+        edges
+            .iter()
+            .map(|(source, target, relation)| {
+                (source.to_string(), target.to_string(), relation.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unresolved_prerequisites_sort_deduplicate_and_filter_resolved_targets() {
+        let relations = prerequisite_relations(&[
+            ("RFC-A", "PRD-003", "based_on"),
+            ("RFC-A", "PRD-001", "refines"),
+            ("RFC-A", "PRD-003", "based_on"),
+            ("RFC-A", "PRD-002", "supersedes"),
+            ("RFC-A", "PRD-DONE", "contradicts"),
+            ("RFC-A", "PRD-INFO", "informs"),
+        ]);
+        let resolved = ["PRD-DONE"].into_iter().collect();
+        let index = UnresolvedPrerequisites::new(&relations, &resolved);
+        assert!(index.contains("RFC-A"));
+        assert_eq!(
+            index.serial_entry("RFC-A").unwrap().reason,
+            "blocked by dependencies: PRD-001, PRD-002, PRD-003"
+        );
+        assert!(!index.contains("RFC-CONTROL"));
+        assert_eq!(index.serial_entry("RFC-CONTROL"), None);
+    }
+
+    #[test]
+    fn unresolved_prerequisites_block_cycles_and_self_loops() {
+        let relations = prerequisite_relations(&[
+            ("RFC-A", "RFC-B", "based_on"),
+            ("RFC-B", "RFC-A", "based_on"),
+            ("RFC-SELF", "RFC-SELF", "refines"),
+        ]);
+        let index = UnresolvedPrerequisites::new(&relations, &HashSet::new());
+        for (id, parent) in [
+            ("RFC-A", "RFC-B"),
+            ("RFC-B", "RFC-A"),
+            ("RFC-SELF", "RFC-SELF"),
+        ] {
+            assert!(index.contains(id));
+            assert_eq!(
+                index.serial_entry(id).unwrap().reason,
+                format!("blocked by dependencies: {parent}")
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_prerequisites_include_every_structural_relation() {
+        for relation in ["based_on", "refines", "supersedes", "contradicts"] {
+            let relations = prerequisite_relations(&[("RFC-A", "PRD-1", relation)]);
+            let index = UnresolvedPrerequisites::new(&relations, &HashSet::new());
+            assert!(index.contains("RFC-A"));
+            assert_eq!(
+                index.serial_entry("RFC-A").unwrap().reason,
+                "blocked by dependencies: PRD-1"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_prerequisites_preserve_caller_order() {
+        let relations = prerequisite_relations(&[
+            ("RFC-A", "PRD-Z", "based_on"),
+            ("RFC-B", "PRD-Y", "based_on"),
+        ]);
+        let index = UnresolvedPrerequisites::new(&relations, &HashSet::new());
+        let entries: Vec<_> = ["RFC-B", "ABSENT", "RFC-A"]
+            .into_iter()
+            .filter_map(|id| index.serial_entry(id))
+            .collect();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["RFC-B", "RFC-A"]
+        );
     }
 
     #[test]

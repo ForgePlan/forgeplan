@@ -30,7 +30,7 @@
 //! `forgeplan_core::embed::tokenizer::set_test_layout_cache` — a test-only
 //! seam that reads no environment variable and needs no production change.
 //!
-//! That override is process-global, so all four tests carry
+//! That override is process-global, so tests in this file carry
 //! `#[serial_test::serial(model_cache_layout)]`. The serial group is not
 //! narrowed to the tests that install it: every test here publishes through
 //! `maintain_index` and re-reads through `capture_source`, and both resolve a
@@ -146,6 +146,203 @@ async fn migrated_workspace(root: &Path, body: &str) -> MigratedWorkspace {
         workspace,
         artifact,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(model_cache_layout)]
+async fn dispatch_prerequisites_cross_real_stdio() {
+    let tmp = TempDir::new().expect("isolated dispatch fixture");
+    let home = isolated_home(tmp.path());
+    let _layout = LayoutOverride::install(home.join("models"));
+    let fixture =
+        migrated_workspace(&tmp.path().join("project"), "Dispatch process fixture.\n").await;
+
+    let artifacts = [
+        (
+            "RFC-001",
+            "rfc",
+            "draft",
+            "Cycle alpha",
+            "  - target: RFC-002\n    relation: based_on\n",
+        ),
+        (
+            "RFC-002",
+            "rfc",
+            "draft",
+            "Cycle beta",
+            "  - target: RFC-001\n    relation: based_on\n",
+        ),
+        (
+            "RFC-003",
+            "rfc",
+            "draft",
+            "Mixed parents",
+            "  - target: PRD-001\n    relation: based_on\n  - target: PRD-002\n    relation: refines\n  - target: PRD-003\n    relation: supersedes\n",
+        ),
+        ("RFC-004", "rfc", "draft", "Runnable control", ""),
+        (
+            "RFC-005",
+            "rfc",
+            "draft",
+            "Self loop",
+            "  - target: RFC-005\n    relation: based_on\n",
+        ),
+        ("PRD-001", "prd", "active", "Resolved parent", ""),
+        ("PRD-002", "prd", "draft", "Unresolved parent one", ""),
+        ("PRD-003", "prd", "draft", "Unresolved parent two", ""),
+    ];
+    for (id, kind, status, title, links) in artifacts {
+        let directory = if kind == "rfc" { "rfcs" } else { "prds" };
+        let path = fixture.workspace.join(directory).join(format!("{id}.md"));
+        std::fs::write(
+            path,
+            format!(
+                "---\nid: {id}\nkind: {kind}\nstatus: {status}\ntitle: {title}\ndepth: tactical\naffected_files: [src/{id}.rs]\n{}---\n\nDispatch process fixture.\n",
+                if links.is_empty() { String::new() } else { format!("links:\n{links}") }
+            ),
+        )
+        .expect("write dispatch canonical fixture");
+    }
+    let deadline = std::time::Instant::now() + FIXTURE_TIMEOUT;
+    let capability = opened_maintenance_capability(&fixture.workspace, deadline);
+    timeout(
+        FIXTURE_TIMEOUT,
+        maintain_index(&capability, CaptureLimits::default(), deadline),
+    )
+    .await
+    .expect("dispatch fixture publication deadline")
+    .expect("publish dispatch fixture");
+    assert!(workspace_is_migrated(&fixture.workspace));
+
+    let process =
+        McpProcess::start(&fixture.root, None, None, &home, "dispatch-prerequisites").await;
+    let result = process
+        .call("forgeplan_dispatch", json!({"agents": 1, "kind": "rfc"}))
+        .await;
+    assert_eq!(result["candidate_count"], 1);
+    assert_eq!(result["blocked_count"], 4);
+    assert_eq!(result["buckets"], json!([["RFC-004"]]));
+    let serial = result["serial_queue"].as_array().expect("serial queue");
+    assert_eq!(serial.len(), 4);
+    for (id, reason) in [
+        ("RFC-001", "blocked by dependencies: RFC-002"),
+        ("RFC-002", "blocked by dependencies: RFC-001"),
+        ("RFC-003", "blocked by dependencies: PRD-002, PRD-003"),
+        ("RFC-005", "blocked by dependencies: RFC-005"),
+    ] {
+        assert!(
+            serial
+                .iter()
+                .any(|entry| entry["id"] == id && entry["reason"] == reason),
+            "missing exact serial reason for {id}: {serial:?}"
+        );
+    }
+    process.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(model_cache_layout)]
+async fn legacy_dispatch_prerequisites_cross_real_stdio() {
+    let tmp = TempDir::new().expect("isolated legacy dispatch fixture");
+    let home = isolated_home(tmp.path());
+    let _layout = LayoutOverride::install(home.join("models"));
+    let root = tmp.path().join("legacy project");
+    std::fs::create_dir_all(&root).expect("create project root");
+    let root = root.canonicalize().expect("canonical project root");
+    let workspace = forgeplan_core::workspace::init_workspace(&root, "legacy-dispatch-process")
+        .expect("initialize legacy workspace");
+    let lock = forgeplan_core::workspace::acquire_workspace_lock(&workspace)
+        .await
+        .expect("acquire seed lock");
+    let store = forgeplan_core::db::store::LanceStore::init_new(&workspace, &lock)
+        .await
+        .expect("initialize legacy store");
+
+    let artifacts = [
+        ("RFC-001", "rfc", "draft", "Cycle alpha"),
+        ("RFC-002", "rfc", "draft", "Cycle beta"),
+        ("RFC-003", "rfc", "draft", "Mixed parents"),
+        ("RFC-004", "rfc", "draft", "Runnable control"),
+        ("PRD-001", "prd", "active", "Resolved parent"),
+        ("PRD-002", "prd", "draft", "Unresolved parent one"),
+        ("PRD-003", "prd", "draft", "Unresolved parent two"),
+    ];
+    for (id, kind, status, title) in artifacts {
+        let directory = if kind == "rfc" { "rfcs" } else { "prds" };
+        let links = match id {
+            "RFC-001" => "links:\n  - target: RFC-002\n    relation: based_on\n",
+            "RFC-002" => "links:\n  - target: RFC-001\n    relation: based_on\n",
+            "RFC-003" => {
+                "links:\n  - target: PRD-001\n    relation: based_on\n  - target: PRD-002\n    relation: refines\n  - target: PRD-003\n    relation: supersedes\n"
+            }
+            _ => "",
+        };
+        let content = format!(
+            "---\nid: {id}\nkind: {kind}\nstatus: {status}\ntitle: {title}\ndepth: tactical\naffected_files: [src/{id}.rs]\n{links}---\n\nLegacy dispatch fixture.\n"
+        );
+        std::fs::write(workspace.join(directory).join(format!("{id}.md")), &content)
+            .expect("write legacy artifact Markdown");
+        store
+            .create_artifact_for_test(
+                &lock,
+                &forgeplan_core::db::store::NewArtifact {
+                    canonical_key: id.to_string(),
+                    id: id.to_string(),
+                    kind: kind.to_string(),
+                    status: status.to_string(),
+                    title: title.to_string(),
+                    body: content,
+                    depth: "tactical".to_string(),
+                    author: None,
+                    parent_epic: None,
+                    valid_until: None,
+                    tags: Vec::new(),
+                },
+            )
+            .await
+            .expect("seed legacy artifact row");
+    }
+    for (source, target, relation) in [
+        ("RFC-001", "RFC-002", "based_on"),
+        ("RFC-002", "RFC-001", "based_on"),
+        ("RFC-003", "PRD-001", "based_on"),
+        ("RFC-003", "PRD-002", "refines"),
+        ("RFC-003", "PRD-003", "supersedes"),
+    ] {
+        store
+            .add_relation_for_test(&lock, source, target, relation)
+            .await
+            .expect("seed legacy prerequisite");
+    }
+    drop(store);
+    drop(lock);
+
+    assert!(!workspace_is_migrated(&workspace));
+    let process =
+        McpProcess::start(&root, None, None, &home, "legacy-dispatch-prerequisites").await;
+    let result = process
+        .call("forgeplan_dispatch", json!({"agents": 1, "kind": "rfc"}))
+        .await;
+    assert_eq!(result["candidate_count"], 1);
+    assert_eq!(result["blocked_count"], 3);
+    assert_eq!(result["claimed_count"], 0);
+    assert_eq!(result["skipped_parse_errors"], 0);
+    assert_eq!(result["buckets"], json!([["RFC-004"]]));
+    let serial = result["serial_queue"].as_array().expect("serial queue");
+    assert_eq!(serial.len(), 3);
+    for (id, reason) in [
+        ("RFC-001", "blocked by dependencies: RFC-002"),
+        ("RFC-002", "blocked by dependencies: RFC-001"),
+        ("RFC-003", "blocked by dependencies: PRD-002, PRD-003"),
+    ] {
+        assert!(
+            serial
+                .iter()
+                .any(|entry| entry["id"] == id && entry["reason"] == reason),
+            "missing exact serial reason for {id}: {serial:?}"
+        );
+    }
+    process.close().await;
 }
 
 fn isolated_home(root: &Path) -> PathBuf {
