@@ -334,7 +334,7 @@ pub struct CaptureBudget {
     derived_allowance: Option<Duration>,
     expected_raw_source_set_digest: Option<String>,
     // Enabled only by callers that must bind live results to their opening selection.
-    source_witnesses: Option<std::collections::HashMap<usize, SourceWitnessEntry>>,
+    source_witnesses: Option<Box<std::collections::HashMap<usize, SourceWitnessEntry>>>,
     // Parse hint within this operation only; each pass reselects and hashes the live metadata.
     prepared_tokenizer: Option<Arc<MetadataTokenizer>>,
 }
@@ -434,7 +434,7 @@ impl CaptureBudget {
     /// Retain exact source digests for a caller that verifies results from this operation.
     pub fn enable_source_witnesses(&mut self) {
         self.source_witnesses
-            .get_or_insert_with(std::collections::HashMap::new);
+            .get_or_insert_with(|| Box::new(std::collections::HashMap::new()));
     }
     pub fn source_witnesses_enabled(&self) -> bool {
         self.source_witnesses.is_some()
