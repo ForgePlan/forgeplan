@@ -327,6 +327,112 @@ fn journal_lists_new_decision() {
 /// `order` topologically sorts linked artifacts — a linked chain must appear
 /// in dependency order (based_on target first).
 #[test]
+fn order_reports_cycle_and_omitted_blockers_without_activation_hint() {
+    let tmp = TempDir::new().unwrap();
+    init_workspace(&tmp);
+    let a = new_artifact(&tmp, "prd", "Cycle A");
+    let b = new_artifact(&tmp, "rfc", "Cycle B");
+    let p = new_artifact(&tmp, "adr", "Prerequisite P");
+    let q = new_artifact(&tmp, "spec", "Prerequisite Q");
+    let tail = new_artifact(&tmp, "note", "Blocked tail");
+
+    for (from, to, relation) in [
+        (&a, &b, "based_on"),
+        (&b, &a, "based_on"),
+        (&a, &p, "based_on"),
+        (&p, &q, "based_on"),
+        (&tail, &a, "based_on"),
+    ] {
+        forgeplan()
+            .args(["link", from, to, "--relation", relation])
+            .current_dir(tmp.path())
+            .assert()
+            .success();
+    }
+
+    let json_out = forgeplan()
+        .args(["order", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(json["order"], serde_json::json!([q, p]));
+    assert_eq!(json["ready"], serde_json::json!([q]));
+    assert_eq!(json["cycles"], serde_json::json!([[a, b, a]]));
+    let mut blockers: Vec<_> = json["blocked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["id"].as_str().unwrap().to_owned(),
+                row["blocked_by"].clone(),
+            )
+        })
+        .collect();
+    blockers.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut expected = vec![
+        (a.clone(), serde_json::json!([p.clone(), b.clone()])),
+        (b.clone(), serde_json::json!([a.clone()])),
+        (p.clone(), serde_json::json!([q.clone()])),
+        (tail.clone(), serde_json::json!([a.clone()])),
+    ];
+    expected.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(blockers, expected);
+    assert!(
+        json["_next_action"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("forgeplan get ")
+    );
+    assert!(
+        !json["_next_action"]
+            .as_str()
+            .unwrap_or("")
+            .contains("activate")
+    );
+
+    let text_out = forgeplan()
+        .args(["order"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        text.contains("Omitted from order: 3 structural endpoint(s), including 3 with unresolved direct prerequisites"),
+        "{text}"
+    );
+    assert!(text.contains("Cycle"), "{text}");
+    assert!(text.contains("forgeplan get "), "{text}");
+}
+
+#[test]
+fn order_cycle_only_text_is_not_mislabeled_as_empty_graph() {
+    let tmp = TempDir::new().unwrap();
+    init_workspace(&tmp);
+    let a = new_artifact(&tmp, "prd", "Cycle A only");
+    let b = new_artifact(&tmp, "rfc", "Cycle B only");
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        forgeplan()
+            .args(["link", from, to, "--relation", "based_on"])
+            .current_dir(tmp.path())
+            .assert()
+            .success();
+    }
+    let out = forgeplan()
+        .args(["order"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success());
+    assert!(text.contains("No artifacts could be emitted"), "{text}");
+    assert!(!text.contains("No linked artifacts found"), "{text}");
+    assert!(text.contains("forgeplan get "), "{text}");
+}
+
+#[test]
 fn order_respects_based_on_dependency() {
     let tmp = TempDir::new().unwrap();
     init_workspace(&tmp);
@@ -348,7 +454,11 @@ fn order_respects_based_on_dependency() {
     // Both ids must appear; PRD (the dependency) must be listed.
     assert!(
         stdout.contains(&prd) && stdout.contains(&rfc),
-        "order must list both linked artifacts; got:\n{stdout}"
+        "order must list both linked artifacts; got:\\n{stdout}"
+    );
+    assert!(
+        stdout.find(&prd).unwrap() < stdout.find(&rfc).unwrap(),
+        "the prerequisite must precede its dependent: {stdout}"
     );
 }
 

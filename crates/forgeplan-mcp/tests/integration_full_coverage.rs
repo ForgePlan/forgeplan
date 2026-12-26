@@ -83,6 +83,148 @@ async fn c04_forgeplan_order_smoke() {
 }
 
 #[tokio::test]
+async fn c04b_forgeplan_order_handles_resolved_overlapping_cycles() {
+    let fx = McpFixture::new_with_seed(|store, lock| async move {
+        use forgeplan_core::db::store::NewArtifact;
+
+        for (id, kind, status, title, canonical_key) in [
+            ("PRD-981", "prd", "active", "Resolved cycle A", "prd-cycle-a"),
+            ("PRD-982", "prd", "active", "Resolved cycle B", "prd-cycle-b"),
+            ("PRD-983", "prd", "active", "Resolved cycle tail", "prd-cycle-tail"),
+            ("PRD-984", "prd", "draft", "Ready child", "prd-ready-child"),
+            ("PRD-985", "prd", "draft", "Ready parent", "prd-ready-parent"),
+            ("PRD-986", "prd", "draft", "Isolated control", "prd-isolated"),
+        ] {
+            let body = format!(
+                "---\nid: {id}\nkind: {kind}\nstatus: {status}\ntitle: {title}\nslug: {canonical_key}\n---\n\n{title}.\n"
+            );
+            store
+                .create_artifact_for_test(
+                    &lock,
+                    &NewArtifact {
+                        canonical_key: canonical_key.into(),
+                        id: id.into(),
+                        kind: kind.into(),
+                        status: status.into(),
+                        title: title.into(),
+                        body,
+                        depth: "standard".into(),
+                        author: None,
+                        parent_epic: None,
+                        valid_until: None,
+                        tags: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .add_relation_for_test(&lock, "prd-cycle-a", "prd-cycle-b", "based_on")
+            .await
+            .unwrap();
+        store
+            .add_relation_for_test(&lock, "prd-cycle-b", "prd-cycle-a", "based_on")
+            .await
+            .unwrap();
+        store
+            .add_relation_for_test(&lock, "prd-cycle-a", "prd-cycle-tail", "based_on")
+            .await
+            .unwrap();
+        store
+            .add_relation_for_test(&lock, "prd-cycle-tail", "prd-cycle-b", "based_on")
+            .await
+            .unwrap();
+        store
+            .add_relation_for_test(&lock, "prd-ready-child", "prd-ready-parent", "based_on")
+            .await
+            .unwrap();
+        store
+            .add_relation_for_test(&lock, "prd-ready-child", "prd-ready-parent", "refines")
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let order_envelope = fx.call_tool_json("forgeplan_order", json!({})).await;
+    let order = order_envelope.assert_ok();
+    assert_eq!(order["order"], json!(["PRD-985", "PRD-984"]));
+    assert_eq!(order["ready"], json!(["PRD-985"]));
+    assert_eq!(
+        order["blocked"],
+        json!([{
+            "id": "PRD-984",
+            "canonical_key": "prd-ready-child",
+            "blocked_by": ["PRD-985"],
+            "blocked_by_canonical_keys": ["prd-ready-parent"]
+        }])
+    );
+    assert_eq!(order["cycles"], json!([["PRD-981", "PRD-982", "PRD-981"]]));
+    assert!(
+        order["_next_action"]
+            .as_str()
+            .unwrap()
+            .contains("forgeplan_graph")
+    );
+
+    let cycle_envelope = fx
+        .call_tool_json("forgeplan_blocked", json!({"id": "PRD-981"}))
+        .await;
+    let cycle_member = cycle_envelope.assert_ok();
+    assert_eq!(cycle_member["ready_count"], 0);
+    assert_eq!(cycle_member["blocked_count"], 0);
+    assert_eq!(
+        cycle_member["cycles"],
+        json!([["PRD-981", "PRD-982", "PRD-981"]])
+    );
+    assert!(
+        cycle_member["_next_action"]
+            .as_str()
+            .unwrap()
+            .contains("forgeplan_graph")
+    );
+
+    let overlap_envelope = fx
+        .call_tool_json("forgeplan_blocked", json!({"id": "PRD-983"}))
+        .await;
+    let overlap = overlap_envelope.assert_ok();
+    assert_eq!(overlap["ready_count"], 0);
+    assert_eq!(overlap["blocked_count"], 0);
+    assert_eq!(overlap["cycles"], json!([]));
+    assert!(
+        overlap["_next_action"]
+            .as_str()
+            .unwrap()
+            .contains("omitted from ordering")
+    );
+    assert!(
+        !overlap["_next_action"]
+            .as_str()
+            .unwrap()
+            .contains("forgeplan_graph")
+    );
+
+    let unrelated_envelope = fx
+        .call_tool_json("forgeplan_blocked", json!({"id": "PRD-986"}))
+        .await;
+    let unrelated = unrelated_envelope.assert_ok();
+    assert_eq!(unrelated["ready_count"], 1);
+    assert_eq!(unrelated["cycles"], json!([]));
+
+    let duplicate_envelope = fx
+        .call_tool_json("forgeplan_blocked", json!({"id": "PRD-984"}))
+        .await;
+    let duplicate_parents = duplicate_envelope.assert_ok();
+    assert_eq!(
+        duplicate_parents["blocked"][0]["blocked_by"],
+        json!(["PRD-985"])
+    );
+    assert_eq!(
+        duplicate_parents["blocked"][0]["blocked_by_canonical_keys"],
+        json!(["prd-ready-parent"])
+    );
+}
+
+#[tokio::test]
 async fn c05_forgeplan_stale_smoke() {
     let fx = McpFixture::new().await;
     let env = fx.call_tool_json("forgeplan_stale", json!({})).await;

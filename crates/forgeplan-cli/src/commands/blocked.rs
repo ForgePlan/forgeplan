@@ -24,7 +24,10 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
     if let Some(selector) = id {
         let (artifact_id, _) =
             common::resolve_required_identity(&source, &workspace, selector).await?;
-        let blocked_by = topological::get_blocked_by(&artifact_id, &all_relations, &resolved_ids);
+        let mut blocked_by =
+            topological::get_blocked_by(&artifact_id, &all_relations, &resolved_ids);
+        blocked_by.sort();
+        blocked_by.dedup();
 
         // Compose hints: surface the activate-the-draft suggestion from
         // blocked_hints when there are blockers. When the artifact has no
@@ -39,7 +42,23 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
                 .unwrap_or("unknown");
             blocker_pairs.push((dep.clone(), status.to_string()));
         }
-        let hint_list: Vec<Hint> = forgeplan_core::hints::blocked_hints(&blocker_pairs);
+        let mut hint_list: Vec<Hint> = forgeplan_core::hints::blocked_hints(&blocker_pairs);
+        let omitted_from_order = if blocked_by.is_empty() {
+            let ordered = topological::kahn_sort(&all_relations, &resolved_ids);
+            all_relations.iter().any(|(from, to, relation)| {
+                topological::is_structural_relation(relation)
+                    && (from == &artifact_id || to == &artifact_id)
+                    && !ordered.order.contains(&artifact_id)
+            })
+        } else {
+            false
+        };
+        if omitted_from_order {
+            hint_list.push(
+                Hint::warning("Artifact has no unresolved direct prerequisites but is omitted from dependency order")
+                    .with_action(format!("forgeplan get {}", artifact_id)),
+            );
+        }
 
         if json {
             let data = serde_json::json!({
@@ -55,12 +74,20 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
             return Ok(());
         }
         if blocked_by.is_empty() {
-            println!(
-                "  {} is NOT blocked (all dependencies met)",
-                display(&artifact_id)
-            );
-            println!();
-            println!("Done.");
+            if omitted_from_order {
+                println!(
+                    "  {} has no unresolved direct prerequisites but is omitted from dependency order.",
+                    display(&artifact_id)
+                );
+                print!("{}", hints::render_next_action_line(&hint_list));
+            } else {
+                println!(
+                    "  {} is NOT blocked (no unmet direct dependencies)",
+                    display(&artifact_id)
+                );
+                println!();
+                println!("Done.");
+            }
             return Ok(());
         } else {
             println!("  {} is BLOCKED by:", display(&artifact_id));
@@ -78,7 +105,14 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
         // Pick a hint: surface the first blocked artifact's first blocker,
         // or push the user toward `forgeplan order` when nothing is blocked.
         let mut hint_list: Vec<Hint> = Vec::new();
-        if let Some((blocked_id, blockers)) = result.blocked.first() {
+        if !result.cycles.is_empty() {
+            if let Some(cycle) = result.cycles.first() {
+                hint_list.push(
+                    Hint::warning("Dependency cycle prevents a complete ordering")
+                        .with_action(format!("forgeplan get {}", cycle[0])),
+                );
+            }
+        } else if let Some((blocked_id, blockers)) = result.blocked.first() {
             if let Some(first_blocker) = blockers.first() {
                 hint_list.push(
                     Hint::warning(format!("{} is blocked by {}", blocked_id, first_blocker))
@@ -117,7 +151,10 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
         }
 
         if result.blocked.is_empty() {
-            println!("  No blocked artifacts. All dependencies met.");
+            println!("  No blocked artifacts. No direct prerequisites remain unresolved.");
+            if !result.cycles.is_empty() {
+                println!("  Cycles may still prevent dependency ordering.");
+            }
         } else {
             println!("  Blocked artifacts:");
             for (id, blockers) in &result.blocked {
@@ -132,6 +169,9 @@ pub async fn run(id: Option<&str>, json: bool) -> anyhow::Result<()> {
         println!();
         println!("  Ready to work: {}", result.ready.len());
         println!("  Blocked: {}", result.blocked.len());
+        if !result.cycles.is_empty() {
+            println!("  Some cycle members may have no unresolved direct dependencies.");
+        }
 
         // PRD-071 CONDITIONALITY: when there are no blockers and no actionable
         // hint, the workspace is in a terminal "all clear" state. Emit `Done.`
