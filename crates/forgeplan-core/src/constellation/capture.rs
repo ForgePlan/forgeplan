@@ -334,6 +334,10 @@ pub struct CaptureBudget {
     derived_allowance: Option<Duration>,
     expected_raw_source_set_digest: Option<String>,
     // Enabled only by callers that must bind live results to their opening selection.
+    #[allow(
+        clippy::box_collection,
+        reason = "Box keeps the inline HashMap header out of CaptureBudget; witness reads alone allocate it"
+    )]
     source_witnesses: Option<Box<std::collections::HashMap<usize, SourceWitnessEntry>>>,
     // Parse hint within this operation only; each pass reselects and hashes the live metadata.
     prepared_tokenizer: Option<Arc<MetadataTokenizer>>,
