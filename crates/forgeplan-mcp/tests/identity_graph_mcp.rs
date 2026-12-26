@@ -320,6 +320,89 @@ fn entry_for_draft(draft_key: &str, draft_prd_key: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn dispatch_defers_shared_files_but_parallelizes_unrelated_work() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let ws = workspace::init_workspace(temp.path(), "dispatch-overlap").unwrap();
+    let specs = [
+        ("RFC-101", "Shared alpha", "src/shared.rs"),
+        ("RFC-102", "Shared beta", "src/shared.rs"),
+        ("RFC-103", "Unrelated", "src/unrelated.rs"),
+    ];
+    let mut keys = Vec::new();
+    for (id, title, path) in specs {
+        let key = mint_fixture_key("rfc", title);
+        let body = format!(
+            "---\nid: {id}\nkind: rfc\nstatus: draft\ntitle: {title}\n\
+             slug: {key}\ndepth: tactical\naffected_files: [{path}]\n---\n\nDispatch regression.\n"
+        );
+        std::fs::create_dir_all(ws.join("rfcs")).unwrap();
+        std::fs::write(ws.join("rfcs").join(format!("{key}.md")), body).unwrap();
+        keys.push(key);
+    }
+
+    let canonical = ws
+        .canonicalize()
+        .expect("workspace directory canonicalizes");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut budget = forgeplan_core::constellation::capture::CaptureBudget::until(deadline);
+    let root = forgeplan_core::constellation::source_root::OpenedSourceRoot::open_registered(
+        &canonical,
+        &mut budget,
+    )
+    .expect("open fixture source root");
+    let capability =
+        MaintainCapability::from_opened_root(canonical, root).expect("bind fixture source root");
+    facade::maintain_index(&capability, CaptureLimits::default(), deadline)
+        .await
+        .expect("bootstrap the Constellation index");
+
+    let fixture = McpFixture::new_rooted(temp.path().to_path_buf()).await;
+    let result = fixture
+        .call_tool_json(
+            "forgeplan_dispatch",
+            serde_json::json!({"agents": 2, "kind": "rfc"}),
+        )
+        .await
+        .assert_ok()
+        .clone();
+    let buckets = result["buckets"].as_array().expect("agent buckets");
+    assert_eq!(buckets.len(), 2);
+    let first = buckets[0].as_array().unwrap();
+    let second = buckets[1].as_array().unwrap();
+    let assigned_shared = keys[..2]
+        .iter()
+        .find(|key| {
+            first.contains(&serde_json::json!(key)) || second.contains(&serde_json::json!(key))
+        })
+        .expect("one shared-file artifact assigned");
+    let deferred_shared = keys[..2]
+        .iter()
+        .find(|key| *key != assigned_shared)
+        .expect("other shared-file artifact deferred");
+    let assigned_bucket = if first.contains(&serde_json::json!(assigned_shared)) {
+        first
+    } else {
+        second
+    };
+    let other_bucket = if std::ptr::eq(assigned_bucket, first) {
+        second
+    } else {
+        first
+    };
+    assert!(other_bucket.contains(&serde_json::json!(&keys[2])));
+    assert!(!first.contains(&serde_json::json!(deferred_shared)));
+    assert!(!second.contains(&serde_json::json!(deferred_shared)));
+    assert!(
+        result["serial_queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == *deferred_shared
+                && entry["reason"] == "file overlap >=0.30 with bucket 0")
+    );
+}
+
+#[tokio::test]
 async fn dispatch_blocks_cycles_and_reports_only_unresolved_capture_parents() {
     let temp = tempfile::TempDir::new().unwrap();
     let ws = workspace::init_workspace(temp.path(), "dispatch-prerequisites").unwrap();
