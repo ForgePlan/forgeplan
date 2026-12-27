@@ -2152,6 +2152,23 @@ impl CanonicalSourceCapture {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureFailureClass {
+    InvalidConfiguration,
+}
+
+#[derive(Debug)]
+pub(crate) struct CaptureFailure {
+    pub(crate) error: ConstellationError,
+    pub(crate) class: Option<CaptureFailureClass>,
+}
+
+impl From<ConstellationError> for CaptureFailure {
+    fn from(error: ConstellationError) -> Self {
+        Self { error, class: None }
+    }
+}
+
 fn anchored_io(error: std::io::Error) -> ConstellationError {
     ConstellationError::SourceUnavailable {
         detail: format!("anchored source I/O: {error}"),
@@ -2190,7 +2207,7 @@ fn anchored_pass(
     parse: bool,
     scan: SourceSetScan,
     budget: &mut PassBudget<'_>,
-) -> Result<Pass, ConstellationError> {
+) -> Result<Pass, CaptureFailure> {
     anchored_pass_with_pool(root, parse, scan, budget, &RETAINED_PAYLOAD_POOL)
 }
 
@@ -2200,7 +2217,7 @@ fn anchored_pass_with_pool(
     scan: SourceSetScan,
     budget: &mut PassBudget<'_>,
     pool: &'static RetainedPool,
-) -> Result<Pass, ConstellationError> {
+) -> Result<Pass, CaptureFailure> {
     use std::ffi::OsStr;
     budget.check_deadline()?;
     budget.check_read_budget()?;
@@ -2230,7 +2247,12 @@ fn anchored_pass_with_pool(
         budget.check_deadline()?;
         let probe = canonical_config_probe(bytes);
         budget.check_deadline()?;
-        probe?;
+        if let Err(error) = probe {
+            return Err(CaptureFailure {
+                error,
+                class: Some(CaptureFailureClass::InvalidConfiguration),
+            });
+        }
     }
     // No embedding settings are interpreted by the canonical-only projection.
     let body_prefix_chars = 0;
@@ -2486,7 +2508,8 @@ fn anchored_semantic_pass(
     prepared: Option<&Arc<MetadataTokenizer>>,
     budget: &mut PassBudget<'_>,
 ) -> Result<Pass, ConstellationError> {
-    let mut pass = anchored_pass(root, parse, SourceSetScan::Canonical, budget)?;
+    let mut pass = anchored_pass(root, parse, SourceSetScan::Canonical, budget)
+        .map_err(|failure| failure.error)?;
     budget.check_deadline()?;
     pass.body_prefix_chars = match pass.config_bytes.as_deref() {
         None => DEFAULT_BODY_PREFIX_CHARS,
@@ -2521,6 +2544,19 @@ pub async fn capture_canonical_census_at_with_budget(
     operation: &mut CaptureBudget,
     root: &super::source_root::OpenedSourceRoot,
 ) -> Result<CanonicalSourceCapture, ConstellationError> {
+    capture_canonical_census_at_with_budget_classified(request, limits, operation, root)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+/// The registered-read variant preserves a typed classification for a config
+/// probe failure without changing the public capture error contract.
+pub(crate) async fn capture_canonical_census_at_with_budget_classified(
+    request: &CaptureRequest,
+    limits: CaptureLimits,
+    operation: &mut CaptureBudget,
+    root: &super::source_root::OpenedSourceRoot,
+) -> Result<CanonicalSourceCapture, CaptureFailure> {
     capture_census_at_with_scan(request, limits, operation, root, SourceSetScan::Canonical).await
 }
 
@@ -2546,6 +2582,7 @@ pub async fn capture_legacy_recovery_census_at_with_budget(
         SourceSetScan::LegacyIdentity,
     )
     .await
+    .map_err(|failure| failure.error)
 }
 
 async fn capture_census_at_with_scan(
@@ -2554,11 +2591,12 @@ async fn capture_census_at_with_scan(
     operation: &mut CaptureBudget,
     root: &super::source_root::OpenedSourceRoot,
     scan: SourceSetScan,
-) -> Result<CanonicalSourceCapture, ConstellationError> {
+) -> Result<CanonicalSourceCapture, CaptureFailure> {
     if !root.matches_request(&request.workspace) {
         return Err(ConstellationError::SourceUnavailable {
             detail: "capture request does not match registered root".to_string(),
-        });
+        }
+        .into());
     }
     // The census window starts here, not at operation entry: one federated
     // operation shares its aggregate deadline across several sources, so
@@ -2613,7 +2651,7 @@ async fn capture_census_at_with_scan(
             return Ok(result);
         }
     }
-    Err(busy(limits.max_attempts, started))
+    Err(busy(limits.max_attempts, started).into())
 }
 
 fn compute_raw_source_set_digest(
@@ -5820,7 +5858,10 @@ mod tests {
             release_tx.send(()).unwrap();
             assert!(matches!(
                 rejected,
-                Err(ConstellationError::SourceUnavailable { .. })
+                Err(CaptureFailure {
+                    error: ConstellationError::SourceUnavailable { .. },
+                    class: None,
+                })
             ));
         });
         assert_eq!(POOL.used.load(Ordering::Acquire), retained);
