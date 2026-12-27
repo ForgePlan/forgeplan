@@ -283,6 +283,22 @@ fn playbook_show_json_returns_full_playbook() {
 // =====================================================================
 
 #[test]
+fn playbook_run_help_keeps_shell_permission_separate_from_yes() {
+    let output = forgeplan()
+        .args(["playbook", "run", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("--allow-shell"));
+    assert!(help.contains("does not replace `--yes`"));
+    assert!(help.contains("playbook: { allow_shell: true }"));
+    assert!(help.contains(".forgeplan/config.yaml"));
+    assert!(help.contains("--yes"));
+    assert!(!help.contains("Implies `--yes`"));
+}
+
+#[test]
 fn playbook_run_without_yes_exits_two_with_fix_hint() {
     let tmp = init_workspace();
     write_workspace_playbook(&tmp, "demo.yaml", &good_playbook_yaml("run-target"));

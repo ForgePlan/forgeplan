@@ -427,44 +427,272 @@ async fn t7_forgeplan_get_post_merge_hint_uses_display_id() {
     );
 }
 
-// ── T8: forgeplan_validate via display id ─────────────────────────────
-
-/// `forgeplan_validate` accepts the artifact's display id and returns a
-/// structured `ValidateResponse`. The handler currently does NOT route
-/// through `resolve_id`, so this test pins the existing contract: display
-/// id input works, slug input lands as "not found" today.
 #[tokio::test]
-async fn t8_forgeplan_validate_via_display_id() {
-    let fx = McpFixture::new().await;
+async fn lifecycle_reporting_hints_use_resolved_tool_arguments() {
+    let fx = McpFixture::new_with_seed(|store, lock| async move {
+        for (id, canonical, kind, status, body) in [
+            (
+                "PRD-001",
+                "prd-hint-broken",
+                "prd",
+                "draft",
+                "A deliberately incomplete proposal.",
+            ),
+            (
+                "EVID-001",
+                "evid-active-support",
+                "evidence",
+                "active",
+                "verdict: supports\ncongruence_level: 3\nevidence_type: test",
+            ),
+            (
+                "EVID-002",
+                "evid-active-weaken",
+                "evidence",
+                "active",
+                "verdict: weakens\ncongruence_level: 3\nevidence_type: test",
+            ),
+            (
+                "EVID-003",
+                "evid-active-refute",
+                "evidence",
+                "active",
+                "verdict: refutes\ncongruence_level: 3\nevidence_type: test",
+            ),
+            (
+                "EVID-004",
+                "evid-terminal-deprecated",
+                "evidence",
+                "deprecated",
+                "verdict: supports\ncongruence_level: 3\nevidence_type: test",
+            ),
+            (
+                "EVID-005",
+                "evid-terminal-superseded",
+                "evidence",
+                "superseded",
+                "verdict: supports\ncongruence_level: 3\nevidence_type: test",
+            ),
+            (
+                "HYP-001",
+                "hyp-hint-proposed",
+                "hypothesis",
+                "draft",
+                "## Hypothesis\n\nThe release format preserves current client compatibility.",
+            ),
+        ] {
+            let hypothesis_state = if kind == "hypothesis" {
+                "hypothesis_state: inferred\n"
+            } else {
+                ""
+            };
+            let body = format!(
+                "---\nid: {id}\nkind: {kind}\nstatus: {status}\ntitle: Hint fixture\n\
+                 slug: {canonical}\n{hypothesis_state}depth: standard\n---\n\n{body}\n"
+            );
+            store
+                .create_artifact_for_test(
+                    &lock,
+                    &NewArtifact {
+                        id: id.into(),
+                        canonical_key: canonical.into(),
+                        kind: kind.into(),
+                        status: status.into(),
+                        title: "Hint fixture".into(),
+                        body,
+                        depth: "standard".into(),
+                        author: None,
+                        parent_epic: None,
+                        valid_until: None,
+                        tags: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    })
+    .await;
 
-    fx.call_tool_json(
-        "forgeplan_new",
-        json!({"kind": "prd", "title": "Validation Subject"}),
-    )
-    .await
-    .assert_ok();
-
-    let env = fx
+    let invalid_envelope = fx
         .call_tool_json("forgeplan_validate", json!({"id": "PRD-001"}))
         .await;
+    let invalid = invalid_envelope.assert_ok();
+    assert_eq!(
+        invalid["_next_action"],
+        "forgeplan_validate id=prd-hint-broken"
+    );
+    let invalid_review_envelope = fx
+        .call_tool_json("forgeplan_review", json!({"id": "PRD-001"}))
+        .await;
+    let invalid_review = invalid_review_envelope.assert_ok();
+    assert_eq!(
+        invalid_review["_next_action"],
+        "forgeplan_validate id=prd-hint-broken"
+    );
+
+    for (id, canonical) in [
+        ("EVID-001", "evid-active-support"),
+        ("EVID-002", "evid-active-weaken"),
+        ("EVID-003", "evid-active-refute"),
+        ("EVID-004", "evid-terminal-deprecated"),
+        ("EVID-005", "evid-terminal-superseded"),
+    ] {
+        let validated_envelope = fx
+            .call_tool_json("forgeplan_validate", json!({"id": id}))
+            .await;
+        let validated = validated_envelope.assert_ok();
+        assert_eq!(
+            validated["_next_action"],
+            format!("forgeplan_get id={canonical}")
+        );
+        let reviewed_envelope = fx
+            .call_tool_json("forgeplan_review", json!({"id": id}))
+            .await;
+        let reviewed = reviewed_envelope.assert_ok();
+        assert_eq!(
+            reviewed["_next_action"],
+            format!("forgeplan_get id={canonical}")
+        );
+        let get_id = reviewed["_next_action"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("forgeplan_get id=")
+            .unwrap();
+        let followed_envelope = fx
+            .call_tool_json("forgeplan_get", json!({"id": get_id}))
+            .await;
+        assert_eq!(followed_envelope.assert_ok()["canonical_key"], canonical);
+        assert!(
+            !reviewed["_next_action"]
+                .as_str()
+                .unwrap()
+                .contains("activate")
+        );
+    }
+
+    let explicit_workspace = fx.workspace_path.to_string_lossy();
+    let explicit = fx
+        .call_tool_json(
+            "forgeplan_review",
+            json!({"id": "EVID-001", "workspace": explicit_workspace}),
+        )
+        .await;
+    assert_eq!(
+        explicit.assert_ok()["_next_action"],
+        format!(
+            "forgeplan_get id=evid-active-support workspace=\"{}\"",
+            fx.workspace_path.display()
+        )
+    );
+
+    let grouped_envelope = fx.call_tool_json("forgeplan_validate", json!({})).await;
+    let grouped = grouped_envelope.assert_ok();
+    assert_eq!(grouped["_next_action"], "forgeplan_health");
+    let explicit_workspace = fx.workspace_path.to_string_lossy();
+    let grouped_explicit_envelope = fx
+        .call_tool_json(
+            "forgeplan_validate",
+            json!({"workspace": explicit_workspace}),
+        )
+        .await;
+    let grouped_explicit = grouped_explicit_envelope.assert_ok();
+    assert_eq!(
+        grouped_explicit["_next_action"],
+        format!(
+            "forgeplan_list workspace=\"{}\"",
+            fx.workspace_path.display()
+        )
+    );
+
+    let empty = McpFixture::new().await;
+    let empty_envelope = empty.call_tool_json("forgeplan_validate", json!({})).await;
+    let empty_result = empty_envelope.assert_ok();
+    assert_eq!(empty_result["_next_action"], "forgeplan_health");
+}
+
+// ── T8: forgeplan_validate via resolved identity ──────────────────────
+
+/// Validation accepts both display ids and canonical keys for the same
+/// valid draft, and returns one stable primary action.
+#[tokio::test]
+async fn t8_forgeplan_validate_via_display_id() {
+    let fx = McpFixture::new_with_seed(|store, lock| async move {
+        let body = "---\nid: NOTE-001\nkind: note\nstatus: draft\n\
+                    title: Validation Subject\nslug: note-validation-subject\n\
+                    depth: tactical\n---\n\n## Summary\n\n\
+                    A valid note records the selected publication format and rationale.\n";
+        store
+            .create_artifact_for_test(
+                &lock,
+                &NewArtifact {
+                    id: "NOTE-001".into(),
+                    canonical_key: "note-validation-subject".into(),
+                    kind: "note".into(),
+                    status: "draft".into(),
+                    title: "Validation Subject".into(),
+                    body: body.into(),
+                    depth: "tactical".into(),
+                    author: None,
+                    parent_epic: None,
+                    valid_until: None,
+                    tags: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let env = fx
+        .call_tool_json("forgeplan_validate", json!({"id": "NOTE-001"}))
+        .await;
     let resp = env.assert_ok();
+    assert_eq!(
+        resp["_next_action"],
+        "forgeplan_review id=note-validation-subject"
+    );
+    let next = resp["_next_action"].as_str().expect("primary action");
+    let follow_id = next
+        .strip_prefix("forgeplan_review id=")
+        .expect("review tool arguments");
+    let followed_envelope = fx
+        .call_tool_json("forgeplan_review", json!({"id": follow_id}))
+        .await;
+    assert_eq!(followed_envelope.assert_ok()["artifact_id"], "NOTE-001");
     assert_eq!(resp["total_artifacts"], 1, "scoped to the requested id");
     let results = resp["results"].as_array().expect("results array");
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0]["artifact_id"], "PRD-001");
+    assert_eq!(results[0]["artifact_id"], "NOTE-001");
 
-    // Slug input is NOT yet resolved by validate — pin current behaviour
-    // so any future change is intentional and tested.
     let slug_env = fx
         .call_tool_json(
             "forgeplan_validate",
-            json!({"id": "prd-validation-subject"}),
+            json!({"id": "note-validation-subject"}),
         )
         .await;
-    assert!(
-        slug_env.is_error,
-        "validate via slug not yet supported — pinning current contract: {}",
-        slug_env.raw_text
+    let slug = slug_env.assert_ok();
+    assert_eq!(slug["total_artifacts"], resp["total_artifacts"]);
+    assert_eq!(
+        slug["results"][0]["canonical_key"],
+        "note-validation-subject"
+    );
+    assert_eq!(slug["results"][0]["artifact_id"], "NOTE-001");
+    assert_eq!(slug["_next_action"], resp["_next_action"]);
+
+    let workspace = fx.workspace_path.to_string_lossy();
+    let explicit = fx
+        .call_tool_json(
+            "forgeplan_validate",
+            json!({"id": "NOTE-001", "workspace": workspace}),
+        )
+        .await;
+    let explicit = explicit.assert_ok();
+    assert_eq!(
+        explicit["_next_action"],
+        format!(
+            "forgeplan_review id=note-validation-subject workspace=\"{}\"",
+            fx.workspace_path.display()
+        )
     );
 }
 

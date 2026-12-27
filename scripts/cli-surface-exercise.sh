@@ -221,7 +221,7 @@ run context PRD-001;            expect context "PRD-001"
 # ---------------------------------------------------------------------------
 # 4. Lifecycle state machine
 # ---------------------------------------------------------------------------
-run review PRD-001;             expect review "PRD-001"
+run review PRD-001;             expect review "Review PASSED"
 run score PRD-001;              expect score "R_eff"
 run activate PRD-001;           expect activate "active"
 run new prd "Second payment PRD"; expect "new prd 2" "PRD-002"

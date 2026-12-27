@@ -140,8 +140,41 @@ fn report_alias(outcome: &AliasOutcome) {
 /// file from one the user wrote and refuse to clobber theirs.
 const HOOK_MARKER: &str = "# managed by `forgeplan setup --hooks`";
 
+/// Exact known legacy bytes are kept verbatim for a one-time migration.
+const STALE_CHECKOUT_HOOK_BODY: &str = r#"#!/bin/sh
+# managed by `forgeplan setup --hooks`
+#
+# Keeps the LanceDB index in step with the markdown that git just
+# changed. Without it, search answers from the state before the pull —
+# silently, including semantic results computed from text that is no
+# longer in the artifact (PROB-097).
+#
+# git-sync drains pending vectors only if a model is already cached.
+# Git never starts a multi-GB download; missing vectors stay visible
+# in Constellation status until a model becomes available.
+#
+# Remove this file to opt out; `forgeplan setup --hooks` restores it.
+
+# No workspace here, or no forgeplan on PATH: stay out of the way.
+[ -d .forgeplan ] || exit 0
+command -v forgeplan >/dev/null 2>&1 || exit 0
+
+sync_index() {
+  [ "$3" = "1" ] || exit 0
+  [ "$1" = "$2" ] && exit 0
+  SINCE="--since $1"
+  # Never fail the git operation. A stale index is recoverable with
+  # `forgeplan reindex`; a git command that errors after a
+  # successful merge is confusing and worse.
+  forgeplan git-sync $SINCE >/dev/null 2>&1 || true
+}
+
+sync_index
+"#;
+
 /// Outcome per hook, so the report states what happened instead of implying
 /// success for a file we declined to touch.
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum HookOutcome {
     Installed(PathBuf),
@@ -160,12 +193,20 @@ pub enum HookOutcome {
 /// `$1` — passed through as `--since`, because `ORIG_HEAD` is not set for a
 /// checkout and the command would otherwise refuse.
 fn hook_body(kind: &str) -> String {
-    let since = if kind == "post-checkout" {
+    let (since, sync_call, invoke) = if kind == "post-checkout" {
         // $3 == 1 means a branch switch; 0 means a file checkout, which does
         // not move HEAD and needs no sync.
-        "  [ \"$3\" = \"1\" ] || exit 0\n  [ \"$1\" = \"$2\" ] && exit 0\n  SINCE=\"--since $1\"\n"
+        (
+            "  [ \"$3\" = \"1\" ] || exit 0\n  [ \"$1\" = \"$2\" ] && exit 0\n",
+            "  forgeplan git-sync --since \"$1\" >/dev/null 2>&1 || true\n",
+            "sync_index \"$@\"",
+        )
     } else {
-        "  SINCE=\"\"\n"
+        (
+            "  SINCE=\"\"\n",
+            "  forgeplan git-sync $SINCE >/dev/null 2>&1 || true\n",
+            "sync_index",
+        )
     };
 
     format!(
@@ -192,10 +233,10 @@ fn hook_body(kind: &str) -> String {
          \x20 # Never fail the git operation. A stale index is recoverable with\n\
          \x20 # `forgeplan reindex`; a git command that errors after a\n\
          \x20 # successful merge is confusing and worse.\n\
-         \x20 forgeplan git-sync $SINCE >/dev/null 2>&1 || true\n\
+         {sync_call}\
          }}\n\
          \n\
-         sync_index\n"
+         {invoke}\n"
     )
 }
 
@@ -232,14 +273,21 @@ pub fn install_hook(repo: &Path, kind: &str) -> Result<HookOutcome> {
     let path = dir.join(kind);
     let body = hook_body(kind);
 
-    if path.exists() {
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
-        if !existing.contains(HOOK_MARKER) {
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
             return Ok(HookOutcome::Foreign(path));
         }
-        if existing == body {
-            return Ok(HookOutcome::AlreadyCurrent(path));
+        Ok(_) => {
+            let existing = std::fs::read(&path).unwrap_or_default();
+            if existing == body.as_bytes() {
+                return Ok(HookOutcome::AlreadyCurrent(path));
+            }
+            if kind != "post-checkout" || existing != STALE_CHECKOUT_HOOK_BODY.as_bytes() {
+                return Ok(HookOutcome::Foreign(path));
+            }
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Ok(HookOutcome::Foreign(path)),
     }
 
     std::fs::write(&path, &body)
@@ -467,14 +515,20 @@ mod tests {
     fn git_repo(dir: &Path) {
         for args in [
             vec!["init", "-q"],
+            vec!["config", "--local", "core.hooksPath", ".git/hooks"],
             vec!["config", "user.email", "t@example.com"],
             vec!["config", "user.name", "t"],
         ] {
-            std::process::Command::new("git")
+            let output = std::process::Command::new("git")
                 .args(&args)
                 .current_dir(dir)
                 .output()
                 .expect("git available in test env");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 
@@ -516,6 +570,37 @@ mod tests {
 
     /// The user's own automation outranks ours. Silently replacing a hook
     /// someone wrote would be the worst possible way to be helpful.
+    #[cfg(unix)]
+    #[test]
+    fn refuses_to_overwrite_custom_marker_hook_and_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        git_repo(tmp.path());
+        let dir = tmp.path().join(".git/hooks");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let custom = dir.join("post-merge");
+        let custom_bytes = format!("#!/bin/sh\n{HOOK_MARKER}\necho mine\n");
+        std::fs::write(&custom, custom_bytes.as_bytes()).unwrap();
+        assert!(matches!(
+            install_hook(tmp.path(), "post-merge").unwrap(),
+            HookOutcome::Foreign(_)
+        ));
+        assert_eq!(std::fs::read(&custom).unwrap(), custom_bytes.as_bytes());
+
+        let target = tmp.path().join("custom-hook-target");
+        std::fs::write(&target, b"preserve target\n").unwrap();
+        let link = dir.join("post-checkout");
+        symlink(&target, &link).unwrap();
+        assert!(matches!(
+            install_hook(tmp.path(), "post-checkout").unwrap(),
+            HookOutcome::Foreign(_)
+        ));
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        assert_eq!(std::fs::read(&target).unwrap(), b"preserve target\n");
+    }
+
     #[test]
     fn refuses_to_overwrite_a_hook_we_did_not_write() {
         let tmp = tempfile::tempdir().unwrap();
@@ -544,29 +629,262 @@ mod tests {
         assert_eq!(outcome, HookOutcome::NotAGitRepo);
     }
 
-    /// `post-checkout` has no ORIG_HEAD, so it must pass the previous HEAD
-    /// explicitly or `git-sync` refuses. `post-merge` must NOT — git sets
-    /// ORIG_HEAD there and $1 means something else entirely.
+    /// Runs real Git operations against an isolated repository. The recorder
+    /// deliberately fails so each operation also proves the hook is best-effort.
+    #[cfg(unix)]
     #[test]
-    fn checkout_passes_the_previous_head_and_merge_does_not() {
-        let checkout = hook_body("post-checkout");
-        assert!(
-            checkout.contains("--since $1"),
-            "post-checkout must pass the previous HEAD: git-sync has no \
-             ORIG_HEAD to fall back on after a branch switch"
-        );
-        assert!(
-            checkout.contains("\"$3\" = \"1\""),
-            "a file checkout does not move HEAD and must be skipped"
-        );
+    fn hooks_sync_only_head_changes_with_the_correct_reference() {
+        use std::os::unix::fs::PermissionsExt;
 
-        let merge = hook_body("post-merge");
-        assert!(
-            !merge.contains("--since $1"),
-            "post-merge gets ORIG_HEAD from git; $1 is the squash flag there"
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir(repo.join(".forgeplan")).unwrap();
+
+        let recorder = bin.join("forgeplan");
+        let log = tmp.path().join("calls");
+        std::fs::write(
+            &recorder,
+            "#!/bin/sh\nprintf '%s\\0' \"$@\" >> \"$HOOK_CALL_LOG\"\nexit 19\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&recorder).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&recorder, permissions).unwrap();
+        let git_path = std::env::var_os("PATH").unwrap();
+        let path = format!("{}:{}", bin.display(), git_path.to_string_lossy());
+
+        let git = |dir: &Path, args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("PATH", &path)
+                .env("HOOK_CALL_LOG", &log)
+                .output()
+                .unwrap_or_else(|error| panic!("git {args:?}: {error}"))
+        };
+        let success = |dir: &Path, args: &[&str]| {
+            let output = git(dir, args);
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let clear = || std::fs::write(&log, b"").unwrap();
+        let calls = || {
+            let bytes = std::fs::read(&log).unwrap_or_default();
+            if bytes.is_empty() {
+                Vec::new()
+            } else {
+                bytes
+                    .split(|byte| *byte == 0)
+                    .filter(|argument| !argument.is_empty())
+                    .map(|argument| String::from_utf8(argument.to_vec()).unwrap())
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        success(&repo, &["init", "-q", "-b", "main"]);
+        success(
+            &repo,
+            &["config", "--local", "core.hooksPath", ".git/hooks"],
         );
+        success(&repo, &["config", "user.email", "t@example.com"]);
+        success(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("tracked-file"), b"one\n").unwrap();
+        success(&repo, &["add", "tracked-file"]);
+        success(&repo, &["commit", "-qm", "base"]);
+        success(&repo, &["branch", "other"]);
+        success(&repo, &["branch", "same"]);
+        success(&repo, &["checkout", "-q", "other"]);
+        std::fs::write(repo.join("tracked-file"), b"two\n").unwrap();
+        success(&repo, &["commit", "-qam", "other"]);
+        let other_head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        success(&repo, &["checkout", "-q", "main"]);
+        let previous = String::from_utf8(git(&repo, &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        install_git_hooks(&repo).unwrap();
+
+        clear();
+        success(&repo, &["checkout", "-q", "other"]);
+        assert_eq!(calls(), ["git-sync", "--since", previous.as_str()]);
+        assert_eq!(
+            String::from_utf8(git(&repo, &["rev-parse", "HEAD"]).stdout)
+                .unwrap()
+                .trim(),
+            other_head
+        );
+        success(&repo, &["checkout", "-q", "main"]);
+
+        clear();
+        std::fs::write(repo.join("tracked-file"), b"dirty\n").unwrap();
+        success(&repo, &["checkout", "--", "tracked-file"]);
+        assert_eq!(std::fs::read(repo.join("tracked-file")).unwrap(), b"one\n");
+        assert!(calls().is_empty());
+
+        clear();
+        success(&repo, &["checkout", "-q", "same"]);
+        assert!(calls().is_empty());
+
+        let pre_merge = String::from_utf8(git(&repo, &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        clear();
+        success(&repo, &["merge", "--ff-only", "-q", "other"]);
+        assert_eq!(calls(), ["git-sync"]);
+        let merged_head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        let orig_head = String::from_utf8(git(&repo, &["rev-parse", "ORIG_HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(orig_head, pre_merge);
+        assert_eq!(merged_head, other_head);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn refreshes_only_exact_stale_checkout_hook_and_leaves_merge_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const HISTORICAL_CHECKOUT: &str = r#"#!/bin/sh
+# managed by `forgeplan setup --hooks`
+#
+# Keeps the LanceDB index in step with the markdown that git just
+# changed. Without it, search answers from the state before the pull —
+# silently, including semantic results computed from text that is no
+# longer in the artifact (PROB-097).
+#
+# git-sync drains pending vectors only if a model is already cached.
+# Git never starts a multi-GB download; missing vectors stay visible
+# in Constellation status until a model becomes available.
+#
+# Remove this file to opt out; `forgeplan setup --hooks` restores it.
+
+# No workspace here, or no forgeplan on PATH: stay out of the way.
+[ -d .forgeplan ] || exit 0
+command -v forgeplan >/dev/null 2>&1 || exit 0
+
+sync_index() {
+  [ "$3" = "1" ] || exit 0
+  [ "$1" = "$2" ] && exit 0
+  SINCE="--since $1"
+  # Never fail the git operation. A stale index is recoverable with
+  # `forgeplan reindex`; a git command that errors after a
+  # successful merge is confusing and worse.
+  forgeplan git-sync $SINCE >/dev/null 2>&1 || true
+}
+
+sync_index
+"#;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir(repo.join(".forgeplan")).unwrap();
+
+        let recorder = bin.join("forgeplan");
+        let log = tmp.path().join("calls");
+        std::fs::write(
+            &recorder,
+            "#!/bin/sh\nprintf '%s\\0' \"$@\" >> \"$HOOK_CALL_LOG\"\nexit 19\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&recorder).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&recorder, permissions).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var_os("PATH").unwrap().to_string_lossy()
+        );
+
+        let run_git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("PATH", &path)
+                .env("HOOK_CALL_LOG", &log)
+                .output()
+                .unwrap()
+        };
+        let success = |args: &[&str]| {
+            let output = run_git(args);
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        success(&["init", "-q", "-b", "main"]);
+        success(&["config", "--local", "core.hooksPath", ".git/hooks"]);
+        success(&["config", "user.email", "t@example.com"]);
+        success(&["config", "user.name", "t"]);
+        std::fs::write(repo.join("tracked-file"), b"one\n").unwrap();
+        success(&["add", "tracked-file"]);
+        success(&["commit", "-qm", "base"]);
+        success(&["branch", "other"]);
+        success(&["checkout", "-q", "other"]);
+        std::fs::write(repo.join("tracked-file"), b"two\n").unwrap();
+        success(&["commit", "-qam", "other"]);
+        success(&["checkout", "-q", "main"]);
+        let previous = String::from_utf8(run_git(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let hooks = repo.join(".git/hooks");
+        let old_checkout = hooks.join("post-checkout");
+        let old_merge = hooks.join("post-merge");
+        std::fs::write(&old_checkout, HISTORICAL_CHECKOUT).unwrap();
+        let merge_bytes = HISTORICAL_CHECKOUT.replacen(
+            "  [ \"$3\" = \"1\" ] || exit 0\n  [ \"$1\" = \"$2\" ] && exit 0\n  SINCE=\"--since $1\"\n",
+            "  SINCE=\"\"\n",
+            1,
+        );
+        assert_ne!(merge_bytes, HISTORICAL_CHECKOUT);
+        std::fs::write(&old_merge, &merge_bytes).unwrap();
+        assert_eq!(
+            install_hook(&repo, "post-merge").unwrap(),
+            HookOutcome::AlreadyCurrent(old_merge.clone())
+        );
+
+        assert!(matches!(
+            install_hook(&repo, "post-checkout").unwrap(),
+            HookOutcome::Installed(_)
+        ));
+        assert_eq!(
+            std::fs::read(&old_checkout).unwrap(),
+            hook_body("post-checkout").as_bytes()
+        );
+        assert_eq!(
+            install_hook(&repo, "post-checkout").unwrap(),
+            HookOutcome::AlreadyCurrent(old_checkout)
+        );
+        assert_eq!(std::fs::read(&old_merge).unwrap(), merge_bytes.as_bytes());
+
+        std::fs::write(&log, b"").unwrap();
+        success(&["checkout", "-q", "other"]);
+        let recorded = std::fs::read(&log).unwrap();
+        assert_eq!(
+            recorded,
+            format!("git-sync\0--since\0{previous}\0").as_bytes()
+        );
+    }
     /// A hook that can fail the git command is worse than a stale index —
     /// the merge already succeeded, and erroring after it only confuses.
     #[test]

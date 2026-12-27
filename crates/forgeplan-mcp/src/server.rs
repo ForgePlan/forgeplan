@@ -4659,27 +4659,33 @@ impl ForgeplanServer {
             results.push(dto);
         }
 
-        let hint = if total_errors > 0 {
-            Some(format!(
-                "{total_errors} MUST error(s) across {} artifact(s). Fix them, then re-validate. \
-                 Do NOT code until validate PASS — coding on incomplete spec wastes work.",
-                to_validate.len()
-            ))
-        } else if total_warnings > 0 {
-            Some(format!(
-                "All MUST passed ({total_passed}/{}). {total_warnings} SHOULD warning(s) remain — \
-                 fix if in scope, then `forgeplan_review <id>` → `forgeplan_activate <id>`.",
-                to_validate.len()
-            ))
-        } else if total_passed == to_validate.len() {
-            Some(
-                "All passed! Implement → create EvidencePack with structured fields \
-                 (verdict/congruence_level/evidence_type) → `forgeplan_link EVID-XXX <id>` → \
-                 `forgeplan_activate <id>`."
-                    .into(),
-            )
+        let resolved_ref = selected.as_ref().map(|capture| capture.canonical_key());
+        let workspace_arg = p.workspace.as_deref().map(|workspace| {
+            let escaped = workspace.replace('\\', "\\\\").replace('"', "\\\"");
+            format!(" workspace=\"{escaped}\"")
+        });
+        let workspace_suffix = workspace_arg.as_deref().unwrap_or("");
+        let hint = if to_validate.is_empty() {
+            Some(if workspace_suffix.is_empty() {
+                "forgeplan_health".to_string()
+            } else {
+                format!("forgeplan_list{workspace_suffix}")
+            })
+        } else if let Some(record) = to_validate.first().filter(|_| selected.is_some()) {
+            let reference = resolved_ref.unwrap_or(&record.canonical_key);
+            if total_errors > 0 {
+                Some(format!(
+                    "forgeplan_validate id={reference}{workspace_suffix}"
+                ))
+            } else if record.status == "draft" {
+                Some(format!("forgeplan_review id={reference}{workspace_suffix}"))
+            } else {
+                Some(format!("forgeplan_get id={reference}{workspace_suffix}"))
+            }
+        } else if workspace_suffix.is_empty() {
+            Some("forgeplan_health".to_string())
         } else {
-            None
+            Some(format!("forgeplan_list{workspace_suffix}"))
         };
 
         let mut response = serde_json::json!({
@@ -6210,41 +6216,52 @@ impl ForgeplanServer {
                 Err(error) => return read_source_error_result(error),
             };
         let _permit: &dyn forgeplan_core::workspace::lock::WorkspaceReadPermit = &read_guard;
-        let review = match &read {
+        let (review, canonical_key) = match &read {
             ReadSource::Workspace(view) => {
-                let canonical = match view.resolve_artifact(&p.id) {
+                let canonical_key = match view.resolve_artifact(&p.id) {
                     Ok(Some(found)) => found.identity.canonical_key,
                     Ok(None) => return Ok(artifact_not_found(&p.id)),
                     Err(error) => return Ok(resolve_error_result(error)),
                 };
-                forgeplan_core::lifecycle::canonical::review_captured(view, &canonical)
+                (
+                    forgeplan_core::lifecycle::canonical::review_captured(view, &canonical_key),
+                    canonical_key,
+                )
             }
             ReadSource::Legacy(_) => unreachable!("rooted read source"),
         };
         match review {
             Ok(result) => {
-                // PROB-060 / SPEC-005 / ADR-012 (W1.B, CD-5) — emit slug
-                // pre-merge / display id post-merge for the activate /
-                // validate hint so commit `Refs:` stays canonical. Fall back
-                // to the canonical id if the record is missing (race).
-                let ref_form: String = match read.get_record(_permit, &result.artifact_id).await {
-                    Ok(Some(rec)) => forgeplan_core::artifact::frontmatter::refs_form_from_body(
-                        &rec.body, &rec.id,
-                    ),
-                    _ => result.artifact_id.clone(),
-                };
-                let safe_id = sanitize_for_hint(&ref_form);
-                // PRD-071: single deterministic primary — activate when ready,
-                // re-validate when blocked. R_eff strength is reported by
-                // forgeplan_score, not forced into the review hint.
-                let next_action = if result.can_activate {
-                    format!("Ready. Activate: `forgeplan_activate {safe_id}`.")
+                let record = read
+                    .get_record(_permit, &canonical_key)
+                    .await
+                    .ok()
+                    .flatten();
+                let status = record
+                    .as_ref()
+                    .map(|record| record.status.as_str())
+                    .unwrap_or("unknown");
+                let is_hypothesis = record
+                    .as_ref()
+                    .is_some_and(|record| record.kind.eq_ignore_ascii_case("hypothesis"));
+
+                let workspace_arg = p.workspace.as_deref().map(|workspace| {
+                    let escaped = workspace.replace('\\', "\\\\").replace('"', "\\\"");
+                    format!(" workspace=\"{escaped}\"")
+                });
+                let workspace_suffix = workspace_arg.as_deref().unwrap_or("");
+                let safe_id = sanitize_for_hint(&canonical_key);
+                // PRD-071: single primary action. Non-drafts are inspected;
+                // blocked drafts are validated, and ready drafts may activate.
+                // R_eff strength is reported by forgeplan_score, not here.
+                let next_action = if status != "draft" {
+                    format!("forgeplan_get id={safe_id}{workspace_suffix}")
+                } else if !result.must_findings.is_empty() {
+                    format!("forgeplan_validate id={safe_id}{workspace_suffix}")
+                } else if result.can_activate && !is_hypothesis {
+                    format!("forgeplan_activate id={safe_id}{workspace_suffix}")
                 } else {
-                    format!(
-                        "Cannot activate: {} MUST finding(s). Fix them, then re-validate: \
-                         `forgeplan_validate {safe_id}`.",
-                        result.must_findings.len()
-                    )
+                    format!("forgeplan_get id={safe_id}{workspace_suffix}")
                 };
                 Ok(json_result(&serde_json::json!({
                     "artifact_id": result.artifact_id,
