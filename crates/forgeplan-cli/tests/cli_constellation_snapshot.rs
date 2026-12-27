@@ -59,6 +59,227 @@ fn snapshot_source(root: &Path, home: &Path, title: &str) {
     git(&["commit", "-qm", "init"]);
 }
 
+fn workspace_image(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn visit(root: &Path, dir: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
+        if !dir.is_dir() {
+            return;
+        }
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(root, &path, files);
+            } else if path.is_file() {
+                files.push((
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    std::fs::read(path).unwrap(),
+                ));
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    visit(root, root, &mut files);
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files
+}
+
+#[test]
+fn doctor_reports_invalid_config_reason_without_leaking_source_details() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let invalid_root = tmp.path().join("invalid-source");
+    let type_invalid_root = tmp.path().join("type-invalid-source");
+    let healthy_root = tmp.path().join("healthy-source");
+    std::fs::create_dir_all(&home).unwrap();
+    snapshot_source(&invalid_root, &home, "Invalid source");
+    snapshot_source(&type_invalid_root, &home, "Type-invalid source");
+    snapshot_source(&healthy_root, &home, "Healthy source");
+
+    let invalid_workspace = invalid_root.join(".forgeplan");
+    let type_invalid_workspace = type_invalid_root.join(".forgeplan");
+    let healthy_workspace = healthy_root.join(".forgeplan");
+    let canonical_invalid_root = invalid_root.canonicalize().unwrap();
+    let canonical_type_invalid_root = type_invalid_root.canonicalize().unwrap();
+    let canonical_healthy_root = healthy_root.canonicalize().unwrap();
+    let invalid_source_id = forgeplan_core::constellation::federation::spec_source_id(
+        &forgeplan_core::constellation::federation::SourceSpec::new(invalid_workspace.clone()),
+    )
+    .unwrap();
+    let type_invalid_source_id = forgeplan_core::constellation::federation::spec_source_id(
+        &forgeplan_core::constellation::federation::SourceSpec::new(type_invalid_workspace.clone()),
+    )
+    .unwrap();
+    let healthy_source_id = forgeplan_core::constellation::federation::spec_source_id(
+        &forgeplan_core::constellation::federation::SourceSpec::new(healthy_workspace.clone()),
+    )
+    .unwrap();
+    let registry_file = forgeplan_core::constellation::registry::registry_path(&home);
+    constellation(&home, &["create", "doctor-check"]).success();
+    for workspace in [
+        &invalid_workspace,
+        &type_invalid_workspace,
+        &healthy_workspace,
+    ] {
+        constellation(
+            &home,
+            &["add", workspace.to_str().unwrap(), "--to", "doctor-check"],
+        )
+        .success();
+    }
+
+    let sentinel = "CONFIG_SECRET_SENTINEL_587";
+    let type_sentinel = "TYPE_INVALID_CONFIG_SENTINEL_587";
+    let malformed_config = format!("config_value: [{sentinel}");
+    let raw_parser_error = serde_yaml::from_str::<serde_yaml::Value>(&malformed_config)
+        .unwrap_err()
+        .to_string();
+    std::fs::write(invalid_workspace.join("config.yaml"), &malformed_config).unwrap();
+    std::fs::write(
+        type_invalid_workspace.join("config.yaml"),
+        format!("embedding:\n  chunk_size: {type_sentinel}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        healthy_workspace.join("adrs/ADR-200-healthy.md"),
+        "---\nid: ADR-200\nkind: adr\nstatus: accepted\ntitle: Healthy hit\n---\n\nhealthyneedle survives\n",
+    )
+    .unwrap();
+
+    let registry_before = std::fs::read(&registry_file).unwrap();
+    let invalid_workspace_before = workspace_image(&invalid_workspace);
+    let type_invalid_workspace_before = workspace_image(&type_invalid_workspace);
+    let healthy_workspace_before = workspace_image(&healthy_workspace);
+
+    let doctor = constellation(&home, &["doctor"]).success();
+    let stdout = String::from_utf8_lossy(&doctor.get_output().stdout);
+    let stderr = String::from_utf8_lossy(&doctor.get_output().stderr);
+    let output = format!("{stdout}{stderr}");
+    let lines: Vec<_> = stdout.lines().collect();
+    for source_id in [&invalid_source_id, &type_invalid_source_id] {
+        let header = format!("unavailable [doctor-check] {source_id} @ unknown");
+        let unavailable_line = lines
+            .iter()
+            .position(|line| *line == header)
+            .expect("each invalid source is associated with its exact src: id");
+        let reason: serde_json::Value =
+            serde_json::from_str(lines[unavailable_line + 1].trim()).unwrap();
+        assert_eq!(
+            reason,
+            serde_json::json!({
+                "class": "incomplete_content",
+                "relative_path": null,
+                "detail": "invalid workspace configuration"
+            })
+        );
+    }
+    assert!(lines.iter().any(|line| {
+        line.starts_with(&format!("healthy [doctor-check] {healthy_source_id} @ "))
+    }));
+    assert!(
+        !output.contains(canonical_invalid_root.to_str().unwrap()),
+        "{output}"
+    );
+    assert!(
+        !output.contains(canonical_type_invalid_root.to_str().unwrap()),
+        "{output}"
+    );
+    assert!(
+        !output.contains(canonical_healthy_root.to_str().unwrap()),
+        "{output}"
+    );
+    assert!(!output.contains(&sentinel), "{output}");
+    assert!(!output.contains(&type_sentinel), "{output}");
+    assert!(!output.contains("config_value"), "{output}");
+    assert!(!output.contains(&raw_parser_error), "{output}");
+    assert!(!output.contains("invalid config.yaml"), "{output}");
+    assert_eq!(registry_before, std::fs::read(&registry_file).unwrap());
+    assert_eq!(
+        invalid_workspace_before,
+        workspace_image(&invalid_workspace)
+    );
+    assert_eq!(
+        type_invalid_workspace_before,
+        workspace_image(&type_invalid_workspace)
+    );
+    assert_eq!(
+        healthy_workspace_before,
+        workspace_image(&healthy_workspace)
+    );
+
+    let strict = constellation(&home, &["search", "healthyneedle", "--json"]).failure();
+    let strict_json: serde_json::Value =
+        serde_json::from_slice(&strict.get_output().stdout).unwrap();
+    assert_eq!(
+        strict_json,
+        serde_json::json!({"ok": false, "error": "source_unavailable"})
+    );
+
+    let partial = constellation(
+        &home,
+        &["search", "healthyneedle", "--allow-partial", "--json"],
+    )
+    .success();
+    let partial_json: serde_json::Value =
+        serde_json::from_slice(&partial.get_output().stdout).unwrap();
+    assert_eq!(partial_json["partial"], true);
+    assert!(
+        partial_json["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["title"] == "Healthy hit"),
+        "{partial_json}"
+    );
+    assert_eq!(
+        partial_json["failures"],
+        serde_json::json!([
+            {"path": ".", "reason": "source unavailable"},
+            {"path": ".", "reason": "source unavailable"}
+        ])
+    );
+    let partial_diagnostics = partial_json["diagnostics"]["sources"].as_array().unwrap();
+    for source_id in [&invalid_source_id, &type_invalid_source_id] {
+        let failed_source = partial_diagnostics
+            .iter()
+            .find(|source| source["source_id"] == *source_id)
+            .expect("failed source diagnostics retain the source id");
+        assert_eq!(
+            failed_source["diagnostics"],
+            serde_json::json!([{
+                "class": "incomplete_content",
+                "relative_path": null,
+                "detail": "source unavailable"
+            }])
+        );
+        assert!(
+            !failed_source
+                .to_string()
+                .contains("invalid workspace configuration")
+        );
+        assert!(!failed_source.to_string().contains("config.yaml"));
+    }
+    assert!(
+        partial_json["hits"].as_array().unwrap().iter().any(|hit| {
+            hit["title"] == "Healthy hit"
+                && hit["source"]["source_id"] == healthy_source_id
+                && hit["relative_path"] == "adrs/ADR-200-healthy.md"
+        }),
+        "{partial_json}"
+    );
+    assert!(!partial_json.to_string().contains(&sentinel));
+    assert!(!partial_json.to_string().contains("config.yaml"));
+    assert!(
+        !partial_json
+            .to_string()
+            .contains(invalid_root.to_str().unwrap())
+    );
+    assert!(
+        !partial_json
+            .to_string()
+            .contains(type_invalid_root.to_str().unwrap())
+    );
+}
+
 /// Two sources both claiming `ADR-001` at one snapshot: an unqualified
 /// get is `ambiguous`, a path-fragment or `src:` qualifier answers only
 /// the named source's pinned bytes, and an unknown qualifier fails.
@@ -839,6 +1060,19 @@ fn live_and_pinned_strict_partial_reads_preserve_diagnostics_and_do_not_write() 
     let registry_before = std::fs::read(&registry_path).unwrap();
     let required_before = image(&required_workspace);
     let optional_before = image(&optional_workspace);
+    let required_source_id = forgeplan_core::constellation::federation::spec_source_id(
+        &forgeplan_core::constellation::federation::SourceSpec::new(required_workspace.clone()),
+    )
+    .unwrap();
+
+    let doctor = constellation(&home, &["doctor"]).success();
+    let doctor_stdout = String::from_utf8_lossy(&doctor.get_output().stdout);
+    assert!(
+        doctor_stdout
+            .lines()
+            .any(|line| line.starts_with(&format!("partial [coverage] {required_source_id} @ "))),
+        "{doctor_stdout}"
+    );
 
     constellation(&home, &["search", "diagnosticneedle"])
         .failure()
