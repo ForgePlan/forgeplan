@@ -1673,6 +1673,20 @@ impl LanceStore {
         #[cfg(windows)]
         anyhow::bail!("legacy identity writes are unavailable on Windows");
         _lock.matches_workspace(workspace_path)?;
+        let config_path = workspace_path.join("config.yaml");
+        match std::fs::symlink_metadata(&config_path) {
+            Ok(_) => {
+                crate::workspace::load_config(workspace_path)
+                    .map_err(|error| anyhow::anyhow!("invalid workspace config: {error}"))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "workspace config {} is unavailable: {error}",
+                    config_path.display()
+                ));
+            }
+        }
         let lance = workspace_path.join("lance");
         migrate::ensure_legacy_layout(&lance)?;
         if migrate::read_identity_v5_marker(&lance)?.is_none() {
