@@ -11,6 +11,24 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
 
 ## [Unreleased]
 
+## [0.39.5] - 2026-12-27
+
+### Fixed
+
+- Refresh the project index when a Git checkout changes HEAD. The checkout hook passes the actual previous commit, skips file checkout and unchanged HEAD, and leaves post-merge behavior unchanged. Re-run `forgeplan setup --skip-model --skip-alias` to upgrade an exact old generated hook. Custom hooks and symlinks are preserved. ([#539](https://github.com/ForgePlan/forgeplan/issues/539), [PR #628](https://github.com/ForgePlan/forgeplan/pull/628))
+- `validate` and `review` no longer suggest activating an already-active Evidence pack. Their next actions use the artifact's resolved identity. ([#529](https://github.com/ForgePlan/forgeplan/issues/529), [PR #630](https://github.com/ForgePlan/forgeplan/pull/630))
+- A refuting Evidence pack no longer gets advice to add fields it already has. Its trust score is unchanged. ([#488](https://github.com/ForgePlan/forgeplan/issues/488), PR #630)
+- `coverage --backfill` explicitly rejects JSON reporting flags without changing artifacts. ([#584](https://github.com/ForgePlan/forgeplan/issues/584), PR #630)
+
+### Documentation
+
+- `playbook run --help` explains that shell permission does not replace confirmation. ([#503](https://github.com/ForgePlan/forgeplan/issues/503), PR #630)
+- Correct the EPIC-004 Phase 3 diagram to point to SPEC-002. The artifact status and stored relationships did not change. ([#514](https://github.com/ForgePlan/forgeplan/issues/514), [PR #627](https://github.com/ForgePlan/forgeplan/pull/627))
+
+### Security
+
+- This patch does not change dependencies. Website Dependabot alerts #142–#151 (including two high `domutils` alerts) and the low Rust `lru` alert #3 remain open and are scheduled for separate, validated dependency updates.
+
 ## [0.39.4] - 2026-12-27
 
 ### Fixed
