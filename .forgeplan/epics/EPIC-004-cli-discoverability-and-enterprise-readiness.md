@@ -109,7 +109,7 @@ graph TD
     EPIC --> PRD052[PRD-052]
     EPIC --> PRD053[PRD-053]
     PRD053 --> ADR007[ADR-007]
-    PRD053 --> SPEC007[SPEC-007]
+    PRD053 --> SPEC002[SPEC-002]
     PRD050 -.->|blocked by| PRD049
     PRD053 -.->|blocked by| PRD050
 ```
