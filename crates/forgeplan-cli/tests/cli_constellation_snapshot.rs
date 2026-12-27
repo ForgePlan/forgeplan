@@ -187,8 +187,8 @@ fn doctor_reports_invalid_config_reason_without_leaking_source_details() {
         !output.contains(canonical_healthy_root.to_str().unwrap()),
         "{output}"
     );
-    assert!(!output.contains(&sentinel), "{output}");
-    assert!(!output.contains(&type_sentinel), "{output}");
+    assert!(!output.contains(sentinel), "{output}");
+    assert!(!output.contains(type_sentinel), "{output}");
     assert!(!output.contains("config_value"), "{output}");
     assert!(!output.contains(&raw_parser_error), "{output}");
     assert!(!output.contains("invalid config.yaml"), "{output}");
@@ -266,7 +266,7 @@ fn doctor_reports_invalid_config_reason_without_leaking_source_details() {
         }),
         "{partial_json}"
     );
-    assert!(!partial_json.to_string().contains(&sentinel));
+    assert!(!partial_json.to_string().contains(sentinel));
     assert!(!partial_json.to_string().contains("config.yaml"));
     assert!(
         !partial_json
