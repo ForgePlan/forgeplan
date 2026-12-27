@@ -26,6 +26,12 @@ pub async fn run(id: Option<&str>, json: bool, adversarial: bool, ci: bool) -> a
     };
     if all_records.is_empty() && !json {
         println!("No artifacts found.");
+        print!(
+            "{}",
+            hints::render_next_action_line(&[
+                Hint::info("Inspect workspace status").with_action("forgeplan health")
+            ])
+        );
         return Ok(());
     }
     let to_validate: Vec<_> = all_records
@@ -110,24 +116,28 @@ Fix: forgeplan list",
         }
     }
 
-    // PRD-071 contract: emit deterministic primary next-action.
-    // - single ID + 0 errors → activate
-    // - single ID + errors → fix-style hint (re-validate after editing)
-    // - multi/CI mode → run health to get blind-spot view
-    // PROB-060 / SPEC-005 / ADR-012 (W1.B, CD-5) — emit slug pre-merge and
-    // display id post-merge so the next command keeps canonical refs in
-    // commit messages. Falls back to user input only if no record was
-    // resolved (defensive — `to_validate.is_empty()` already errors above).
+    // PRD-071 contract: lifecycle hints follow the resolved artifact's status.
+    // A passing validation is not itself a lifecycle transition; drafts proceed
+    // to review, while non-drafts are inspected rather than re-activated.
+    // Grouped/empty reports always point to workspace health, never a guessed ID.
+    // The resolved canonical key is unambiguous in the captured workspace;
+    // record bodies exclude frontmatter, so they cannot supply a slug here.
     let next_hints: Vec<Hint> = if let Some(target_id) = id {
         let ref_form = to_validate
             .first()
-            .map(|r| forgeplan_core::artifact::frontmatter::refs_form_from_body(&r.body, &r.id))
-            .unwrap_or_else(|| target_id.to_string());
-        if total_errors == 0 {
+            .map(|record| record.canonical_key.as_str())
+            .unwrap_or(target_id);
+        if total_errors == 0
+            && to_validate
+                .first()
+                .is_some_and(|record| record.status == "draft")
+        {
             vec![
                 Hint::info("Validation passed")
-                    .with_action(format!("forgeplan activate {}", ref_form)),
+                    .with_action(format!("forgeplan review {}", ref_form)),
             ]
+        } else if total_errors == 0 {
+            vec![Hint::info("Validation passed").with_action(format!("forgeplan get {}", ref_form))]
         } else {
             vec![
                 Hint::warning(format!(

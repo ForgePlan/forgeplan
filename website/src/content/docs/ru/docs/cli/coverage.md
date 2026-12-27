@@ -27,11 +27,8 @@ forgeplan coverage [OPTIONS]
 
 ## Опции
 
-```text
-      --backfill  Заполнить раздел "Affected Files" в отсутствующих артефактах
-  -h, --help      Вывести справку
-  -V, --version   Вывести версию
-```
+- `--json` или `--json-version <VERSION>` выводит отчёт о покрытии в машинном формате.
+- `--backfill` добавляет недостающие разделы `Affected Files`. Его нельзя использовать вместе с параметрами JSON.
 
 ## Примеры
 
@@ -41,6 +38,20 @@ forgeplan coverage [OPTIONS]
 forgeplan scan         # необязательный просмотр; coverage сканирует самостоятельно
 forgeplan coverage
 ```
+
+### Заполнение устаревших артефактов
+
+```bash
+forgeplan coverage --backfill
+```
+
+Добавляет шаблонные пути `crates/forgeplan-core/src/**` и
+`crates/forgeplan-cli/src/**` в `Affected Files` активных PRD/RFC/ADR, где
+раздел отсутствует. Если уже указан `Affected Scope`, артефакт не меняется.
+Проверьте и замените шаблоны фактическими путями: они не подтверждают
+покрытие. Отчёт поддерживает `--json` и `--json-version`; вместе с
+`--backfill` оба параметра отклоняются до изменения workspace с кодом 2 и
+ошибкой `unsupported_json_operation`.
 
 Иллюстративный отчёт с вымышленными модулями и числами, не дословный вывод:
 
@@ -62,21 +73,14 @@ uncovered (3) ⚠ blind spots:
 overall coverage: 62% (5 of 8 modules)
 ```
 
-### Заполнение устаревших артефактов
-
-```bash
-forgeplan coverage --backfill
-```
-
-Добавляет `## Affected Files` с заполнителем в активные PRD/RFC/ADR, у которых раздел отсутствует. Заполните реальные пути: заполнитель ещё не означает фактического покрытия.
-
 ### Фокус на непокрытых модулях
 
 ```bash
-forgeplan coverage
+forgeplan coverage --json
 ```
 
-Изучите раздел непокрытых модулей в текстовом отчёте. В выбранной сборке у команды нет `--json`.
+Изучите раздел непокрытых модулей в JSON-отчёте. Для текстового отчёта
+запустите `forgeplan coverage` без машинных параметров.
 
 ## Интерпретация вывода
 
@@ -107,7 +111,7 @@ scan → coverage → spot uncovered module → forgeplan new adr → link affec
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan coverage --help`.
+Источник: кандидат 0.39.5, `forgeplan coverage --help`.
 
 ```text
 Show decision coverage per code module
@@ -115,8 +119,10 @@ Show decision coverage per code module
 Usage: forgeplan coverage [OPTIONS]
 
 Options:
-      --backfill  Backfill "Affected Files" section into artifacts missing it
-  -h, --help      Print help
-  -V, --version   Print version
+      --backfill                Backfill "Affected Files" section into artifacts missing it. Not supported with --json or --json-version
+      --json-version <VERSION>  Select the machine-output wire version
+      --json                    Output as JSON for machine consumption
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

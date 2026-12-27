@@ -31,11 +31,8 @@ forgeplan coverage [OPTIONS]
 
 ## Options
 
-```text
-      --backfill  Backfill "Affected Files" section into artifacts missing it
-  -h, --help      Print help
-  -V, --version   Print version
-```
+- `--json` or `--json-version <VERSION>` selects machine-readable output for the coverage report.
+- `--backfill` adds missing `Affected Files` sections and cannot be combined with either JSON option.
 
 ## Examples
 
@@ -45,6 +42,22 @@ forgeplan coverage [OPTIONS]
 forgeplan scan         # optional preview; coverage performs its own scan
 forgeplan coverage
 ```
+
+### Backfill legacy artifacts
+
+```bash
+forgeplan coverage --backfill
+```
+
+Adds the default patterns `crates/forgeplan-core/src/**` and
+`crates/forgeplan-cli/src/**` to active PRD/RFC/ADR artifacts that do not
+already declare affected files. An existing `Affected Scope` section is left
+unchanged. Review or replace the defaults with actual affected paths; they
+are not evidence of real coverage. Standalone coverage reports support
+`--json` and `--json-version`; either flag is rejected with `--backfill`.
+That combination exits with status 2 and an `unsupported_json_operation`
+error before changing the workspace.
+
 
 Illustrative report (invented modules/counts, not literal CLI output):
 
@@ -66,24 +79,14 @@ uncovered (3) ⚠ blind spots:
 overall coverage: 62% (5 of 8 modules)
 ```
 
-### Backfill legacy artifacts
-
-```bash
-forgeplan coverage --backfill
-```
-
-Adds a placeholder `## Affected Files` section to active PRD/RFC/ADR artifacts
-that lack one. Fill it with actual paths; the placeholder is not evidence of
-real coverage.
-
 ### Focus on uncovered modules
 
 ```bash
-forgeplan coverage
+forgeplan coverage --json
 ```
 
-Inspect the uncovered-module section in the text report. This command has no
-`--json` option in the selected build.
+Use `--json` or `--json-version` to request machine-readable coverage reports.
+They cannot be combined with `--backfill`.
 
 ## Output interpretation
 
@@ -116,7 +119,7 @@ from vibes into a prioritized list.
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan coverage --help`.
+Source: 0.39.5 development candidate, `forgeplan coverage --help`.
 
 ```text
 Show decision coverage per code module
@@ -124,8 +127,10 @@ Show decision coverage per code module
 Usage: forgeplan coverage [OPTIONS]
 
 Options:
-      --backfill  Backfill "Affected Files" section into artifacts missing it
-  -h, --help      Print help
-  -V, --version   Print version
+      --backfill                Backfill "Affected Files" section into artifacts missing it. Not supported with --json or --json-version
+      --json-version <VERSION>  Select the machine-output wire version
+      --json                    Output as JSON for machine consumption
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
