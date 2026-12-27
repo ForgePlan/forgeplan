@@ -281,6 +281,49 @@ fn coverage_backfill_refusal_preserves_initialized_workspace() {
 }
 
 #[test]
+fn coverage_backfill_refusal_preserves_eligible_workspace() {
+    let tmp = Fixture::new();
+    init(tmp.path());
+    let workspace = tmp.path().join(".forgeplan");
+    let artifact = workspace.join("prds/PRD-001-eligible.md");
+    fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+    fs::write(
+        &artifact,
+        b"---\nid: PRD-001\nkind: prd\nstatus: active\ntitle: Eligible active decision\nslug: prd-eligible-active\ndepth: standard\n---\n\nA current decision with no declared affected files.\n",
+    )
+    .unwrap();
+    let reindex = run(tmp.path(), &["reindex"]);
+    assert!(
+        reindex.status.success(),
+        "reindex failed: {}",
+        String::from_utf8_lossy(&reindex.stderr)
+    );
+    let help = run(tmp.path(), &["coverage", "--help"]);
+    assert!(help.status.success());
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("Not supported with --json or --json-version"));
+
+    let before = snapshot(&workspace);
+
+    for (flag, version) in [("--json", 1), ("--json-version=2", 2)] {
+        let output = run(tmp.path(), &["coverage", "--backfill", flag]);
+        assert_eq!(output.status.code(), Some(2));
+        let value = document(&output);
+        assert_eq!(value["ok"], false);
+        if version == 1 {
+            assert_eq!(
+                value["error"],
+                "unsupported_json_operation: machine output is not supported for this operation"
+            );
+        } else {
+            assert_eq!(value["error"]["code"], "unsupported_json_operation");
+            assert_eq!(value["meta"]["v"], 2);
+        }
+        assert_eq!(snapshot(&workspace), before);
+    }
+}
+
+#[test]
 fn refused_mutations_do_not_initialize_a_missing_workspace() {
     let tmp = Fixture::new();
     for args in [

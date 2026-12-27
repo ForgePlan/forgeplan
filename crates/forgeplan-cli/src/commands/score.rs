@@ -2,7 +2,7 @@ use chrono::{NaiveDate, Utc};
 
 use forgeplan_core::artifact::frontmatter::Frontmatter;
 use forgeplan_core::artifact::types::{ArtifactKind, Mode};
-use forgeplan_core::hints;
+
 use forgeplan_core::scoring::fgr;
 use forgeplan_core::scoring::reff::{self, EvidenceItem};
 
@@ -234,8 +234,7 @@ async fn score_from_read(
         .get_record(&target_id)
         .cloned()
         .ok_or_else(|| not_found(&target_id))?;
-    let target_ref =
-        forgeplan_core::artifact::frontmatter::refs_form_from_body(&target.body, &target.id);
+    let target_ref = target.canonical_key.clone();
 
     let report = reff::assurance_report_captured(&target_id, read).await?;
 
@@ -321,6 +320,17 @@ fn render_score(view: ScoreView, json: bool) -> anyhow::Result<()> {
     // modifier — using it here printed a band that did not contain the R_eff
     // shown two lines below it.
     let ci = reff::r_eff_ci_around(report.r_eff, &evidence_items);
+    let leaf_evidence = target.kind.eq_ignore_ascii_case("evidence") && evidence_items.is_empty();
+    let leaf_fields_complete =
+        !leaf_evidence || forgeplan_core::scoring::evidence::is_evidence_complete(&target.body);
+    let has_evidence = evidence_items.iter().any(|e| e.is_scoring_eligible());
+    let primary_action = if leaf_evidence {
+        (!leaf_fields_complete).then(|| format!("forgeplan get {}", target.canonical_key))
+    } else if report.r_eff >= 0.5 && target.status == "draft" {
+        Some(format!("forgeplan review {}", target.canonical_key))
+    } else {
+        Some(format!("forgeplan get {}", target.canonical_key))
+    };
 
     // --- JSON output ---
     if json {
@@ -350,28 +360,12 @@ fn render_score(view: ScoreView, json: bool) -> anyhow::Result<()> {
             .collect();
 
         // PRD-071 contract: surface deterministic primary next-action.
-        // Reuse score_hints (already exposed in text mode). When all hints
-        // are silent, fall back to "activate" (R_eff is healthy).
+        // Reuse score_hints (already exposed in text mode). A healthy draft
+        // proceeds to review; leaf Evidence is handled from its own fields.
         // ADR-020: hints reason over the ACTIVE population — a superseded
         // CL0 pack must not trigger "fix CL0" advice, and all-terminal
         // means "no active evidence", not "has evidence".
-        let cl0_count_json = evidence_items
-            .iter()
-            .filter(|e| e.is_scoring_eligible() && e.congruence_level == 0)
-            .count();
-        let score_hints_json = hints::score_hints(
-            &target_ref,
-            report.r_eff,
-            evidence_items.iter().any(|e| e.is_scoring_eligible()),
-            cl0_count_json,
-        );
-        let next_action_json = hints::primary_action(&score_hints_json).or_else(|| {
-            if report.r_eff >= 0.5 && target.status == "draft" {
-                Some(format!("forgeplan activate {}", target_ref))
-            } else {
-                None
-            }
-        });
+        let next_action_json = primary_action.as_deref();
 
         let json_data = serde_json::json!({
             "id": target.id,
@@ -412,31 +406,17 @@ fn render_score(view: ScoreView, json: bool) -> anyhow::Result<()> {
     // the same defect class the PRD exists to close, committed by the printer
     // rather than the scorer. Caught by dogfooding on the real graph; the unit
     // and integration tests both passed because neither reads this line.
-    let is_evidence = target.kind.eq_ignore_ascii_case("evidence");
-    if evidence_items.is_empty() && is_evidence {
+    if leaf_evidence {
         ui::info(&format!(
             "Leaf evidence — scored on its own structured fields. R_eff = {:.2}",
             report.r_eff
         ));
-        if report.r_eff <= 0.1 {
-            println!();
-            ui::error_hint(
-                "Structured fields missing or undeclared",
-                &format!(
-                    "forgeplan get {target_ref} — add `verdict:` and `congruence_level:` under `## Structured Fields`"
-                ),
-            );
+        if !leaf_fields_complete {
+            ui::warning("Structured fields are missing or invalid; inspect this evidence pack.");
         }
     } else if evidence_items.is_empty() {
         ui::info("No evidence linked. R_eff = 0.0");
-        println!();
-        ui::error_hint(
-            "No evidence found",
-            &format!(
-                "forgeplan new evidence \"Benchmark for {}\" && forgeplan link EVID-NNN {} --relation informs",
-                target_ref, target_ref
-            ),
-        );
+        ui::warning("No evidence is linked; inspect the canonical artifact reference above.");
     } else {
         ui::section("Evidence breakdown");
         for item in &evidence_items {
@@ -547,14 +527,14 @@ fn render_score(view: ScoreView, json: bool) -> anyhow::Result<()> {
         fgr_score.grade()
     );
 
-    // Hints for low scores
-    if fgr_score.formality < 0.4 {
+    // F-G-R warnings describe decision artifacts, not Evidence leaf packs.
+    if !leaf_evidence && fgr_score.formality < 0.4 {
         ui::warning("Fill in required sections to improve formality");
     }
-    if fgr_score.granularity < 0.4 {
+    if !leaf_evidence && fgr_score.granularity < 0.4 {
         ui::warning("Add more FR checkboxes to improve granularity");
     }
-    if fgr_score.reliability < 0.3 {
+    if !leaf_evidence && fgr_score.reliability < 0.3 {
         ui::warning("Add evidence with `forgeplan new evidence`");
     }
 
@@ -562,30 +542,31 @@ fn render_score(view: ScoreView, json: bool) -> anyhow::Result<()> {
     // (ADR-020 audit MAJOR: text and JSON hints must not contradict; a
     // superseded CL0 pack must not trigger fix-CL0 advice, and all-terminal
     // means "no active evidence").
-    let has_evidence = evidence_items.iter().any(|e| e.is_scoring_eligible());
     let cl0_count = evidence_items
         .iter()
         .filter(|e| e.is_scoring_eligible() && e.congruence_level == 0)
         .count();
-    let score_hints =
-        forgeplan_core::hints::score_hints(&target_ref, report.r_eff, has_evidence, cl0_count);
+    let score_hints = if leaf_evidence || !has_evidence {
+        Vec::new()
+    } else {
+        forgeplan_core::hints::score_hints(&target_ref, report.r_eff, has_evidence, cl0_count)
+    };
     if !score_hints.is_empty() {
         print!("{}", forgeplan_core::hints::format_hints(&score_hints));
     }
 
-    // PRD-071 contract: surface single primary next-action via Next: line.
-    // Falls back to activate when score is healthy and artifact is still draft.
-    let next_hints: Vec<forgeplan_core::hints::Hint> =
-        if let Some(action) = hints::primary_action(&score_hints) {
-            vec![forgeplan_core::hints::Hint::info("score advisory").with_action(action)]
-        } else if report.r_eff >= 0.5 && target.status == "draft" {
+    // PRD-071 contract: surface one primary next-action via Next: line.
+    // A healthy draft proceeds to review; a leaf Evidence is inspected only
+    // when its structured fields are incomplete.
+    let next_hints: Vec<forgeplan_core::hints::Hint> = primary_action
+        .as_ref()
+        .map(|action| {
             vec![
-                forgeplan_core::hints::Hint::info("R_eff healthy — ready to activate")
-                    .with_action(format!("forgeplan activate {}", target_ref)),
+                forgeplan_core::hints::Hint::info("Inspect score and evidence")
+                    .with_action(action.clone()),
             ]
-        } else {
-            Vec::new()
-        };
+        })
+        .unwrap_or_default();
     print!(
         "{}",
         forgeplan_core::hints::render_next_action_line(&next_hints)

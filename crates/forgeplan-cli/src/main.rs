@@ -626,7 +626,8 @@ enum Commands {
     },
     /// Show decision coverage per code module
     Coverage {
-        /// Backfill "Affected Files" section into artifacts missing it
+        /// Backfill "Affected Files" section into artifacts missing it.
+        /// Not supported with --json or --json-version.
         #[arg(long)]
         backfill: bool,
         /// Output as JSON for machine consumption
@@ -1118,8 +1119,8 @@ enum PlaybookAction {
         yes: bool,
         /// Allow `Delegation::Command` (shell-exec) steps to run.
         /// PROB-053 / PRD-074 §FR-1: default-deny gate for the CWE-78
-        /// surface. Implies `--yes`. Alternative: set `[playbook]
-        /// allow_shell = true` in workspace `config.yaml`.
+        /// surface. This does not replace `--yes`. Alternative: set
+        /// `playbook: { allow_shell: true }` in `.forgeplan/config.yaml`.
         #[arg(long)]
         allow_shell: bool,
         /// Print steps without executing

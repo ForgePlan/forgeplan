@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use console::style;
 use forgeplan_core::hints::{self, Hint};
 use forgeplan_core::lifecycle;
@@ -10,8 +12,11 @@ pub async fn run(id: &str) -> anyhow::Result<()> {
     let resolution = common::resolve_against_capture(&read, id);
     let (canonical, _) = common::require_found_identity(id, &resolution)?;
     let result = forgeplan_core::lifecycle::canonical::review_captured(&read, &canonical)?;
-    let kind = read
-        .get_record(&canonical)
+    let record = read.get_record(&canonical);
+    let status = record
+        .map(|record| record.status.as_str())
+        .unwrap_or("unknown");
+    let kind = record
         .and_then(|record| {
             record
                 .kind
@@ -19,9 +24,9 @@ pub async fn run(id: &str) -> anyhow::Result<()> {
                 .ok()
         })
         .unwrap_or(forgeplan_core::artifact::types::ArtifactKind::Note);
-    let ref_form = forgeplan_core::lifecycle::canonical::refs_form(&read, &canonical);
+    let ref_form = canonical;
 
-    render(&result, kind, &ref_form)
+    render(&result, kind, status, &ref_form)
 }
 
 /// Render a review verdict.
@@ -33,12 +38,34 @@ pub async fn run(id: &str) -> anyhow::Result<()> {
 fn render(
     result: &lifecycle::ReviewResult,
     kind: forgeplan_core::artifact::types::ArtifactKind,
+    status: &str,
     ref_form: &str,
 ) -> anyhow::Result<()> {
-    // Styled output — distinguish MUST errors from gate warnings
-    if result.can_activate {
+    let activation_available = result.can_activate
+        && status == "draft"
+        && kind != forgeplan_core::artifact::types::ArtifactKind::Hypothesis;
+
+    // Styled output — distinguish current status from an available transition.
+    if status != "draft" {
+        println!(
+            "  {}",
+            style(format!("Artifact status: {status}")).green().bold()
+        );
+        if !result.can_activate {
+            println!(
+                "  {}",
+                style("Current review gates are not met; see findings above.").yellow()
+            );
+        }
+    } else if activation_available {
         println!("  {}", style("Review PASSED").green().bold());
         println!("  {}", style("Ready to activate").green());
+    } else if result.can_activate {
+        println!("  {}", style("Review PASSED").green().bold());
+        println!(
+            "  {}",
+            style("This artifact kind uses a different lifecycle action.").green()
+        );
     } else if !result.must_findings.is_empty() {
         println!("  {}", style("Review FAILED").red().bold());
         println!("  {}", style("Fix MUST validation errors first").red());
@@ -78,10 +105,15 @@ fn render(
     if !result.warnings.is_empty() {
         println!();
         for warning in &result.warnings {
+            let display_warning = if status != "draft" && warning.contains(" before activating") {
+                Cow::Owned(warning.replace(" before activating", ""))
+            } else {
+                Cow::Borrowed(warning.as_str())
+            };
             println!(
                 "  {} {}",
                 style("!").yellow().bold(),
-                style(warning).yellow()
+                style(display_warning.as_ref()).yellow()
             );
         }
     }
@@ -99,34 +131,53 @@ fn render(
         .iter()
         .any(|warning| warning.contains("unfilled template") || warning.contains("Body too short"));
     let has_must_errors = !result.must_findings.is_empty();
-    let review_hints = forgeplan_core::hints::review_hints(
-        ref_form,
-        has_evidence,
-        is_stub,
-        has_must_errors,
-        &kind,
-    );
-    if !review_hints.is_empty() {
-        print!("{}", forgeplan_core::hints::format_hints(&review_hints));
+    let review_hints = if status == "draft"
+        && kind != forgeplan_core::artifact::types::ArtifactKind::Hypothesis
+    {
+        forgeplan_core::hints::review_hints(ref_form, has_evidence, is_stub, has_must_errors, &kind)
+    } else {
+        Vec::new()
+    };
+    // Avoid suggesting placeholder evidence IDs from advisory hints; the
+    // primary lifecycle action below uses only the resolved artifact reference.
+    let actionable_review_hints: Vec<_> = review_hints
+        .into_iter()
+        .map(|mut hint| {
+            if hint
+                .action
+                .as_deref()
+                .is_some_and(|action| action.contains("EVID-NNN"))
+            {
+                hint.action = None;
+            }
+            hint
+        })
+        .collect();
+    if !actionable_review_hints.is_empty() {
+        print!(
+            "{}",
+            forgeplan_core::hints::format_hints(&actionable_review_hints)
+        );
     }
 
     // PRD-071 contract: emit single primary next-action.
     // - MUST errors → Fix path (validate to see specifics)
-    // - clean review → Next path (activate)
-    // - intermediate (warnings only) → Next path (advisory hints already covered above)
-    let next_hints: Vec<Hint> = if has_must_errors {
+    // - clean draft review → Next path (activate)
+    // - non-drafts and blocked drafts → inspect the resolved artifact
+    let next_hints: Vec<Hint> = if status != "draft" {
+        vec![
+            Hint::info("Inspect current artifact status")
+                .with_action(format!("forgeplan get {ref_form}")),
+        ]
+    } else if has_must_errors {
         vec![
             Hint::warning("Validation has MUST errors")
                 .with_action(format!("forgeplan validate {ref_form}")),
         ]
-    } else if result.can_activate {
+    } else if activation_available {
         vec![Hint::info("Review passed").with_action(format!("forgeplan activate {ref_form}"))]
     } else {
-        // Pull primary action from the advisory review_hints (e.g. add evidence).
-        match hints::primary_action(&review_hints) {
-            Some(action) => vec![Hint::info("Methodology gate not met").with_action(action)],
-            None => Vec::new(),
-        }
+        vec![Hint::info("Review blocked").with_action(format!("forgeplan get {ref_form}"))]
     };
     print!("{}", hints::render_next_action_line(&next_hints));
 

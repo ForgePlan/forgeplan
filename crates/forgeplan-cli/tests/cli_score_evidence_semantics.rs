@@ -549,6 +549,112 @@ fn audit_evidence_breakdown_reports_the_score_actually_used() {
     );
 }
 #[test]
+fn leaf_score_hint_only_reports_structured_fields_when_incomplete() {
+    let tmp = init_workspace();
+    forgeplan()
+        .args(["new", "evidence", "Leaf score hint"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+
+    let evidence_path = sole_evidence_path(&tmp);
+    let frontmatter = std::fs::read_to_string(&evidence_path).unwrap();
+    let frontmatter_end = frontmatter
+        .find("\n---")
+        .map(|offset| offset + 4)
+        .expect("evidence frontmatter");
+    let frontmatter = &frontmatter[..frontmatter_end];
+    let canonical_key = frontmatter
+        .lines()
+        .find_map(|line| line.strip_prefix("slug: "))
+        .expect("generated evidence slug")
+        .trim_matches('"')
+        .to_owned();
+
+    for (name, body, expected_score, expects_inspection) in [
+        (
+            "refutes-cl3",
+            "verdict: refutes\ncongruence_level: 3\nevidence_type: test\n",
+            0.0,
+            false,
+        ),
+        (
+            "supports-cl0",
+            "verdict: supports\ncongruence_level: 0\nevidence_type: test\n",
+            0.1,
+            false,
+        ),
+        (
+            "expired-complete",
+            "verdict: supports\ncongruence_level: 3\nevidence_type: test\n",
+            0.1,
+            false,
+        ),
+        (
+            "missing-verdict-cl0",
+            "congruence_level: 0\nevidence_type: test\n",
+            0.1,
+            true,
+        ),
+    ] {
+        let dated_frontmatter = if name == "expired-complete" {
+            format!(
+                "{}\nvalid_until: 2000-01-01\n---",
+                frontmatter.trim_end_matches("---").trim_end()
+            )
+        } else {
+            frontmatter.to_string()
+        };
+        std::fs::write(&evidence_path, format!("{dated_frontmatter}\n{body}")).unwrap();
+        forgeplan()
+            .args(["reindex"])
+            .current_dir(tmp.path())
+            .assert()
+            .success();
+
+        let output = forgeplan()
+            .args(["score", "EVID-001"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "score failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            stdout.contains("Structured fields are missing or invalid"),
+            expects_inspection,
+            "{name}: {stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("R_eff = {expected_score:.2}")),
+            "{name}: expected exact score {expected_score:.2}, got {stdout}"
+        );
+        assert!(!stdout.contains("Add evidence with `forgeplan new evidence`"));
+        assert!(!stdout.contains("Add more FR checkboxes"));
+        let json = score_json(&tmp, "EVID-001");
+        let actual_score = json["r_eff"].as_f64().expect("numeric R_eff");
+        assert!(
+            (actual_score - expected_score).abs() < 1e-12,
+            "{name}: expected {expected_score}, got {actual_score}: {json}"
+        );
+        let expected_action = expects_inspection.then(|| format!("forgeplan get {canonical_key}"));
+        assert_eq!(
+            json["_next_action"].as_str(),
+            expected_action.as_deref(),
+            "{name}: {json}"
+        );
+        assert_eq!(
+            stdout.contains(&format!("Next: forgeplan get {canonical_key}")),
+            expects_inspection,
+            "{name}: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn get_and_score_report_the_same_recursive_leaf_evidence_value() {
     let tmp = init_workspace();
     forgeplan()

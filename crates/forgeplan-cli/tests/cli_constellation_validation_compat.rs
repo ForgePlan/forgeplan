@@ -372,6 +372,363 @@ async fn validate_resolves_ids_slugs_and_uppercase_fallback() {
 }
 
 #[tokio::test]
+async fn lifecycle_reporting_hints_follow_resolved_artifact_status() {
+    let fixtures = paired(&VALIDATION_ARTIFACTS[..4]).await;
+    for fixture in &fixtures {
+        for (reference, expected_action) in [
+            ("NOTE-001", "forgeplan get note-linked-check"),
+            ("note-linked-check", "forgeplan get note-linked-check"),
+            ("NOTE-003", "forgeplan review NOTE-003"),
+            ("PRD-004", "forgeplan validate prd-broken-check"),
+        ] {
+            let output = fixture.run(&["validate", reference]);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(if reference == "PRD-004" { 1 } else { 0 })
+            );
+            assert_eq!(
+                stdout.matches("Next:").count()
+                    + stdout.matches("Fix:").count()
+                    + stderr.matches("Next:").count()
+                    + stderr.matches("Fix:").count(),
+                1,
+                "expected exactly one primary marker, got stdout={stdout:?}, stderr={stderr:?}"
+            );
+            assert!(
+                stdout.contains(&format!("Next: {expected_action}"))
+                    || stdout.contains(&format!("Fix: {expected_action}"))
+                    || stderr.contains(&format!("Next: {expected_action}"))
+                    || stderr.contains(&format!("Fix: {expected_action}")),
+                "expected {expected_action}, got stdout={stdout:?}, stderr={stderr:?}"
+            );
+            if reference == "NOTE-001" {
+                assert!(!stdout.contains("Next: forgeplan activate"));
+            }
+            fixture.assert_read_only();
+
+            let json = fixture.run(&["validate", reference, "--json"]);
+            assert_eq!(
+                json.status.code(),
+                Some(if reference == "PRD-004" { 1 } else { 0 })
+            );
+            assert_eq!(payload(&json)["_next_action"], expected_action);
+        }
+
+        for (reference, status, expected_reference) in [
+            ("NOTE-001", "active", "note-linked-check"),
+            ("NOTE-002", "stale", "note-ordinary-check"),
+        ] {
+            let output = fixture.run(&["review", reference]);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success());
+            assert!(
+                stdout.contains(&format!("Next: forgeplan get {expected_reference}")),
+                "status={status}: {stdout}"
+            );
+            assert!(!stdout.contains("Next: forgeplan activate"));
+            assert!(!stdout.contains("EVID-NNN"));
+        }
+    }
+
+    for fixture in paired(&[]).await {
+        let output = fixture.run(&["validate"]);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Next: forgeplan health"));
+        let json = fixture.run(&["validate", "--json"]);
+        assert_eq!(payload(&json)["_next_action"], "forgeplan health");
+    }
+
+    let terminal_sources = [
+        (
+            "notes/NOTE-301-superseded.md",
+            "---\nid: NOTE-301\nkind: note\nstatus: superseded\ntitle: Superseded\n\
+             depth: tactical\n---\n\nA superseded note with enough context for review.\n",
+        ),
+        (
+            "notes/NOTE-302-deprecated.md",
+            "---\nid: NOTE-302\nkind: note\nstatus: deprecated\ntitle: Deprecated\n\
+             depth: tactical\n---\n\nA deprecated note with enough context for review.\n",
+        ),
+    ];
+    for fixture in paired(&terminal_sources).await {
+        for (reference, expected_reference) in [("NOTE-301", "NOTE-301"), ("NOTE-302", "NOTE-302")]
+        {
+            let output = fixture.run(&["review", reference]);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success());
+            assert!(stdout.contains(&format!("Next: forgeplan get {expected_reference}")));
+            assert_eq!(stdout.matches("Next:").count(), 1);
+            assert!(!stdout.contains("activate"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_hints_respect_evidence_and_lifecycle_kind() {
+    let artifacts = [
+        (
+            "notes/NOTE-801-ready.md",
+            "---\nid: NOTE-801\nkind: note\nstatus: draft\ntitle: Ready draft\n\
+             slug: note-ready-check\ndepth: tactical\n---\n\n\
+             ## Summary\n\nThis note records the selected release format and explains why it fits the release. \
+             The team compared the supported formats, checked their compatibility with existing clients, \
+             and selected the option that preserves the current integration contract.\n",
+        ),
+        (
+            "prds/PRD-802-no-evidence.md",
+            "---\nid: PRD-802\nkind: prd\nstatus: draft\ntitle: Draft decision\n\
+             slug: prd-no-evidence-check\ndepth: standard\n---\n\n\
+             ## Problem\n\nA release needs a documented format decision.\n\n\
+             ## Goals\n\nChoose a format that preserves compatibility with current clients.\n\n\
+             ## Non-Goals\n\nDo not change the client integration protocol.\n\n\
+             ## Target Users\n\nRelease engineers maintaining existing integrations.\n\n\
+             ## Functional Requirements\n\n| ID | Category | Priority | Requirement | Journey |\n\
+             |----|----------|----------|-------------|---------|\n\
+             | FR-001 | Core | Must | Preserve existing client compatibility | Release |\n\n\
+             ## Implementation Phases\n\n- [ ] **1.1** Verify compatibility\n\n\
+             ## Related Artifacts\n\nNo related artifacts are required.\n",
+        ),
+        (
+            "prds/PRD-803-active-no-evidence.md",
+            "---\nid: PRD-803\nkind: prd\nstatus: active\ntitle: Active decision\n\
+             slug: prd-active-no-evidence\ndepth: standard\n---\n\n\
+             ## Problem\n\nA release needs a documented format decision.\n\n\
+             ## Goals\n\nChoose a format that preserves compatibility with current clients.\n\n\
+             ## Non-Goals\n\nDo not change the client integration protocol.\n\n\
+             ## Target Users\n\nRelease engineers maintaining existing integrations.\n\n\
+             ## Functional Requirements\n\n| ID | Category | Priority | Requirement | Journey |\n\
+             |----|----------|----------|-------------|---------|\n\
+             | FR-001 | Core | Must | Preserve existing client compatibility | Release |\n\n\
+             ## Implementation Phases\n\n- [ ] **1.1** Verify compatibility\n\n\
+             ## Related Artifacts\n\nNo related artifacts are required.\n",
+        ),
+        (
+            "prds/PRD-805-short-active.md",
+            "---\nid: PRD-805\nkind: prd\nstatus: active\ntitle: Short active decision\n\
+             slug: prd-short-active-evidence\ndepth: standard\n---\n\n\
+             A short active PRD body.\n",
+        ),
+        (
+            "evidence/EVID-805-support.md",
+            "---\nid: EVID-805\nkind: evidence\nstatus: active\ntitle: Supporting evidence\n\
+             slug: evid-short-active-support\ndepth: standard\nlinks:\n  - target: PRD-805\n    relation: informs\n---\n\n\
+             verdict: supports\ncongruence_level: 3\nevidence_type: test\n",
+        ),
+        (
+            "hypotheses/HYP-804-proposed.md",
+            "---\nid: HYP-804\nkind: hypothesis\nstatus: draft\ntitle: Proposed hypothesis\n\
+             slug: hyp-proposed-check\nhypothesis_state: inferred\ntier: intent\ndepth: standard\n---\n\n\
+             ## Hypothesis\n\nThe selected release format preserves current client compatibility.\n\n\
+             ## Lifecycle State\n\ninferred\n\n\
+             ## Evidence For\n\nNo evidence has been collected yet; this is an initial compatibility hypothesis.\n\n\
+             ## Evidence Against\n\nNo counterexample has been observed in the current client behavior.\n\n\
+             ## How To Verify\n\nRun the compatibility checks against an existing client and compare the results with the prior release contract.\n\n\
+             ## Source\n\nThe claim follows from the current release specification and the existing integration contract used by supported clients.\n",
+        ),
+    ];
+    for fixture in paired(&artifacts).await {
+        for (reference, expected_action) in [
+            ("note-ready-check", "forgeplan activate note-ready-check"),
+            (
+                "prd-no-evidence-check",
+                "forgeplan get prd-no-evidence-check",
+            ),
+            (
+                "prd-active-no-evidence",
+                "forgeplan get prd-active-no-evidence",
+            ),
+            ("hyp-proposed-check", "forgeplan get hyp-proposed-check"),
+            (
+                "prd-short-active-evidence",
+                "forgeplan get prd-short-active-evidence",
+            ),
+        ] {
+            let output = fixture.run(&["review", reference]);
+            assert_code(&output, 0);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains(&format!("Next: {expected_action}")),
+                "{stdout}"
+            );
+            assert_eq!(stdout.matches("Next:").count(), 1);
+            assert!(!stdout.contains("EVID-NNN"));
+            if reference == "prd-active-no-evidence" {
+                assert!(stdout.contains("Artifact status: active"), "{stdout}");
+                assert!(
+                    stdout.contains("No evidence linked — create evidence and link it"),
+                    "{stdout}"
+                );
+                assert!(!stdout.to_lowercase().contains("before activating"));
+                assert!(!stdout.contains("Ready to activate"));
+            }
+            if reference == "prd-short-active-evidence" {
+                assert!(stdout.contains("Artifact status: active"), "{stdout}");
+                assert!(stdout.contains("Body too short ("), "{stdout}");
+                assert!(stdout.contains("chars, need 100+"), "{stdout}");
+                assert!(!stdout.contains("No evidence linked"), "{stdout}");
+                assert!(!stdout.to_lowercase().contains("activate"), "{stdout}");
+            }
+            if reference == "hyp-proposed-check" {
+                assert!(stdout.contains("Review PASSED"), "{stdout}");
+                assert!(
+                    stdout.contains("Next: forgeplan get hyp-proposed-check"),
+                    "{stdout}"
+                );
+                assert!(!stdout.to_lowercase().contains("activate"), "{stdout}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_hint_uses_canonical_key_when_display_alias_is_contested() {
+    let artifacts = [
+        (
+            "notes/NOTE-701-first.md",
+            "---\nid: NOTE-701\nkind: note\nstatus: active\ntitle: First claimant\n\
+             slug: note-first-claimant\ndepth: tactical\n---\n\n\
+             ## Summary\n\nFirst claimant for a duplicated display id.\n",
+        ),
+        (
+            "notes/NOTE-701-second.md",
+            "---\nid: NOTE-701\nkind: note\nstatus: active\ntitle: Second claimant\n\
+             slug: note-second-claimant\ndepth: tactical\n---\n\n\
+             ## Summary\n\nSecond claimant for a duplicated display id.\n",
+        ),
+    ];
+    for fixture in paired(&artifacts).await {
+        let output = fixture.run(&["review", "note-first-claimant"]);
+        assert_code(&output, 0);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Next: forgeplan get note-first-claimant"),
+            "{stdout}"
+        );
+        assert_eq!(stdout.matches("Next:").count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn leaf_evidence_score_hints_match_on_both_workspace_layouts() {
+    let artifacts = [
+        (
+            "evidence/EVID-101-refutes.md",
+            "---\nid: EVID-101\nkind: evidence\nstatus: active\ntitle: Refuting evidence\n\
+             slug: evid-refuting-leaf\ndepth: standard\n---\n\n\
+             verdict: refutes\ncongruence_level: 3\nevidence_type: test\n",
+            "EVID-101",
+            0.0,
+            None,
+        ),
+        (
+            "evidence/EVID-102-cl0.md",
+            "---\nid: EVID-102\nkind: evidence\nstatus: active\ntitle: CL0 evidence\n\
+             slug: evid-cl0-leaf\ndepth: standard\n---\n\n\
+             verdict: supports\ncongruence_level: 0\nevidence_type: test\n",
+            "EVID-102",
+            0.1,
+            None,
+        ),
+        (
+            "evidence/EVID-103-expired.md",
+            "---\nid: EVID-103\nkind: evidence\nstatus: active\ntitle: Expired evidence\n\
+             slug: evid-expired-leaf\ndepth: standard\nvalid_until: 2000-01-01\n---\n\n\
+             verdict: supports\ncongruence_level: 3\nevidence_type: test\n",
+            "EVID-103",
+            0.1,
+            None,
+        ),
+        (
+            "evidence/EVID-104-incomplete.md",
+            "---\nid: EVID-104\nkind: evidence\nstatus: active\ntitle: Incomplete evidence\n\
+             slug: evid-incomplete-leaf\ndepth: standard\n---\n\n\
+             congruence_level: 0\nevidence_type: test\n",
+            "EVID-104",
+            0.1,
+            Some("forgeplan get evid-incomplete-leaf"),
+        ),
+    ];
+    let sources: Vec<_> = artifacts
+        .iter()
+        .map(|(path, body, _, _, _)| (*path, *body))
+        .collect();
+
+    for fixture in paired(&sources).await {
+        for (_, _, id, expected_score, expected_action) in &artifacts {
+            let output = fixture.run(&["score", *id]);
+            assert_code(&output, 0);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains(&format!("R_eff = {expected_score:.2}")),
+                "expected score {expected_score:.2} for {id}, got {stdout}"
+            );
+            assert!(!stdout.contains("Add evidence with `forgeplan new evidence`"));
+            assert!(!stdout.contains("Add more FR checkboxes"));
+            assert_eq!(
+                stdout.contains("Next:"),
+                expected_action.is_some(),
+                "unexpected primary hint for {id}: {stdout}"
+            );
+            if let Some(action) = expected_action {
+                assert!(stdout.contains(*action), "{id}: {stdout}");
+            }
+
+            let json = fixture.run(&["score", *id, "--json"]);
+            assert_code(&json, 0);
+            let value = payload(&json);
+            let actual_score = value["r_eff"].as_f64().expect("numeric R_eff");
+            assert!(
+                (actual_score - expected_score).abs() < 1e-12,
+                "{id}: expected {expected_score}, got {actual_score}"
+            );
+            assert_eq!(value["_next_action"].as_str(), *expected_action, "{id}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn evidence_less_prd_score_uses_canonical_primary_action() {
+    let source = (
+        "prds/PRD-811-evidence-less.md",
+        "---\nid: PRD-811\nkind: prd\nstatus: draft\ntitle: Evidence-less decision\n\
+         slug: prd-evidence-less-score\ndepth: standard\n---\n\n\
+         ## Problem\n\nA release needs a documented format decision.\n\n\
+         ## Goals\n\nChoose a format that preserves compatibility with current clients.\n\n\
+         ## Non-Goals\n\nDo not change the client integration protocol.\n\n\
+         ## Target Users\n\nRelease engineers maintaining existing integrations.\n\n\
+         ## Functional Requirements\n\n| ID | Category | Priority | Requirement | Journey |\n\
+         |----|----------|----------|-------------|---------|\n\
+         | FR-001 | Core | Must | Preserve existing client compatibility | Release |\n\n\
+         ## Implementation Phases\n\n- [ ] **1.1** Verify compatibility\n\n\
+         ## Related Artifacts\n\nNo related artifacts are required.\n",
+    );
+    for fixture in paired(&[source]).await {
+        let validation = fixture.run(&["validate", "prd-evidence-less-score"]);
+        assert_code(&validation, 0);
+
+        let text = fixture.run(&["score", "prd-evidence-less-score"]);
+        assert_code(&text, 0);
+        let stdout = String::from_utf8_lossy(&text.stdout);
+        assert!(
+            stdout.contains("Next: forgeplan get prd-evidence-less-score"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("EVID-NNN"));
+
+        let json = fixture.run(&["score", "prd-evidence-less-score", "--json"]);
+        assert_code(&json, 0);
+        let value = payload(&json);
+        assert_eq!(value["r_eff"].as_f64(), Some(0.0));
+        assert_eq!(
+            value["_next_action"],
+            "forgeplan get prd-evidence-less-score"
+        );
+        assert!(!value["_next_action"].as_str().unwrap().contains("EVID-NNN"));
+    }
+}
+
+#[tokio::test]
 async fn validation_must_findings_fail_with_existing_json_severities() {
     let fixtures = paired(VALIDATION_ARTIFACTS).await;
     for fixture in &fixtures {
