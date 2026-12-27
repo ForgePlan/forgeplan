@@ -3,10 +3,9 @@
 //!
 //! ## Phase 0b prototype scope (binding contract — see Worker 1 prompt)
 //!
-//! The CI-bot binary part of the EVID-A evidence pack. Wrapped at the
-//! `.github/workflows/assign-id.yml` level (Worker 2's owned file) by a
-//! `concurrency: forgeplan-id-assign` group that serializes parallel merges.
-//! The binary itself is a pure batch job:
+//! The CLI scans the checked-out workspace and plans assignments against a
+//! git base ref. Its preview workflow is read-only and manual; it does not
+//! commit or push. The CLI's apply mode remains available to other callers.
 //!
 //! 1. Walk `--head` for `.forgeplan/**/*.md` artifacts whose frontmatter
 //!    carries `slug:` + `assigned_number: null` (Phase 2 lazy-assignment
@@ -16,8 +15,9 @@
 //!    LanceDB-free (ADR-003 invariant + PROB-061 isolation).
 //! 3. Mint sequential numbers starting from `max+1`, deterministic order.
 //! 4. Detect canonical-key collisions — the key a document claims is read
-//!    from its frontmatter (ADR-030), and the file names of `--base` are
-//!    checked as well. A collision is reported and the command exits 1: a
+//!    from its frontmatter (ADR-030), and local `origin/dev` filenames are
+//!    checked in preview when available. Without that tracking ref, preview
+//!    has no upstream filename collision set. A collision exits 1: a
 //!    suffix is not an identity, so no suffix is ever suggested and no
 //!    collision is ever silently skipped.
 //! 5. Rewrite frontmatter and (Phase 2.2) rename file from
@@ -29,8 +29,9 @@
 //!
 //! - Touch LanceDB (`lance/`) — ADR-003 red-line #8.
 //! - Read `change_log` table — PROB-061 isolation.
-//! - Run `git commit` / `git push` — workflow YAML wraps and commits.
-//! - Network calls — purely local git plumbing.
+//! - Run `git commit` / `git push`.
+//! - Network calls in preview mode — it reads the already-fetched local
+//!   `origin/dev` tracking ref.
 //!
 //! ## Phase 2.2 — file rename atomicity (CD-4 binding)
 //!
@@ -81,8 +82,9 @@ use forgeplan_core::artifact::frontmatter::{
 };
 use forgeplan_core::artifact::types::{ArtifactKind, is_canonical_key};
 use forgeplan_core::git::{
-    artifact_filenames_in_origin_dev, max_assigned_number_in_base, slug_exists_in_filenames,
-    validate_git_ref,
+    artifact_filenames_in_commit, artifact_filenames_in_origin_dev, max_assigned_number_in_base,
+    max_assigned_number_in_commit, resolve_local_commit, resolve_local_origin_dev_commit,
+    slug_exists_in_filenames, validate_git_ref,
 };
 use serde::Serialize;
 
@@ -90,8 +92,8 @@ use serde::Serialize;
 /// this struct via `clap::Parser` derive on the subcommand variant).
 #[derive(Debug, Clone)]
 pub struct CiAssignIdArgs {
-    /// PR number (informational, used in commit message). Required in CI;
-    /// defaults to 0 for local/test runs.
+    /// Optional PR number included in the suggested commit message.
+    /// Defaults to 0 for local/test runs.
     pub pr: u64,
     /// Repo slug `owner/name` (informational). Optional. Default: detect
     /// from `git remote get-url origin`. We do **not** require it — the
@@ -104,7 +106,8 @@ pub struct CiAssignIdArgs {
     pub head: String,
     /// Workspace root. Default: cwd.
     pub workspace: Option<PathBuf>,
-    /// Do not write frontmatter; print what would change.
+    /// Preview without writing or renaming artifacts. Reads the selected local
+    /// base for numbering and local `origin/dev` for collisions when present.
     pub dry_run: bool,
     /// Accepted for compatibility. It no longer offers a suffix: a
     /// canonical key that is already claimed is a collision the repair
@@ -346,9 +349,54 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
         return Ok(EXIT_NO_CANDIDATES);
     }
 
+    // Resolve the numeric floor from the selected base. Collision checks keep
+    // their established origin/dev source when that exact tracking ref exists;
+    // without it, both checks fall back to the selected base.
+    let (preview_base, preview_collision_base) = if args.dry_run {
+        let base = match resolve_local_commit(&workspace, &args.base) {
+            Ok(commit) => commit,
+            Err(error) => {
+                let message = format!("cannot resolve preview base ref: {error}");
+                if args.json {
+                    emit_ci_error(
+                        &message,
+                        "invalid_git_ref",
+                        serde_json::Map::from_iter([
+                            ("ref_kind".into(), "base".into()),
+                            ("ref_value".into(), args.base.clone().into()),
+                        ]),
+                    )?;
+                }
+                eprintln!("ci-assign-id: {message}");
+                return Ok(EXIT_CONFIG_ERROR);
+            }
+        };
+        let collision_base = match resolve_local_origin_dev_commit(&workspace) {
+            Ok(commit) => commit,
+            Err(error) => {
+                let message =
+                    format!("cannot resolve local origin/dev for collision checks: {error}");
+                if args.json {
+                    emit_ci_error(&message, "invalid_git_ref", serde_json::Map::new())?;
+                }
+                eprintln!("ci-assign-id: {message}");
+                return Ok(EXIT_CONFIG_ERROR);
+            }
+        };
+        (Some(base), collision_base)
+    } else {
+        (None, None)
+    };
+
     // 2. Compute assignment plan against base.
     // CRIT-2 Layer B: catch invariant violations and return EXIT_INVARIANT_VIOLATION
-    let plan = match compute_assignment_plan(&workspace, &args.base, &candidates) {
+    let plan = match compute_assignment_plan_with_lookup(
+        &workspace,
+        &args.base,
+        &candidates,
+        preview_base.as_deref(),
+        preview_collision_base.as_deref(),
+    ) {
         Ok(p) => p,
         Err(e) if e.downcast_ref::<AssignmentInvariantViolation>().is_some() => {
             if args.json {
@@ -497,8 +545,8 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
     Ok(exit_code)
 }
 
-/// Walk the workspace's `.forgeplan/<kind_dir>/*.md` files; collect those
-/// with a parseable frontmatter and a `slug:` field.
+/// Walk the checked-out workspace's `.forgeplan/<kind_dir>/*.md` files;
+/// collect those with a parseable frontmatter and a `slug:` field.
 ///
 /// **Idempotency contract (Phase 0b)**: candidates *include* artifacts whose
 /// `assigned_number` is already set — but the planner marks them
@@ -718,9 +766,10 @@ fn collision_for_candidate(
 /// carry a pre-set assigned_number — only the CI bot is allowed to assign
 /// these numbers after merge. Fail-closed to defend against tampering.
 ///
-/// [Round 3 Code FINDING-4] This is the production wrapper that fetches
-/// `max_per_kind` and `base_files_per_kind` from git
-/// (`max_assigned_number_in_base` + `artifact_filenames_in_origin_dev`).
+/// This production wrapper reads `max_per_kind` and base filenames from the
+/// selected base. Preview resolves the selected ref once for numbering and
+/// independently reads local `origin/dev` for collisions when present;
+/// non-preview preserves the creator/apply fetch path.
 /// The pure inner function [`compute_assignment_plan_with_bases`] takes
 /// those two maps as parameters so unit tests can inject fixture data
 /// without standing up a remote — see `compute_plan_layer_b_*` tests.
@@ -728,6 +777,16 @@ pub fn compute_assignment_plan(
     workspace: &Path,
     base_ref: &str,
     candidates: &[Candidate],
+) -> Result<Vec<PlanItem>> {
+    compute_assignment_plan_with_lookup(workspace, base_ref, candidates, None, None)
+}
+
+fn compute_assignment_plan_with_lookup(
+    workspace: &Path,
+    base_ref: &str,
+    candidates: &[Candidate],
+    preview_base: Option<&str>,
+    preview_collision_base: Option<&str>,
 ) -> Result<Vec<PlanItem>> {
     use std::collections::BTreeMap;
 
@@ -748,9 +807,20 @@ pub fn compute_assignment_plan(
             Some(k) => k,
             None => continue,
         };
-        let max_in_base = max_assigned_number_in_base(workspace, base_ref, &kind)?;
+        let (max_in_base, files) = if let Some(base_commit) = preview_base {
+            let max_in_base = max_assigned_number_in_commit(workspace, base_commit, &kind)?;
+            let files = match preview_collision_base {
+                Some(commit) => artifact_filenames_in_commit(workspace, commit, kind_dir)?,
+                None => Vec::new(),
+            };
+            (max_in_base, files)
+        } else {
+            (
+                max_assigned_number_in_base(workspace, base_ref, &kind)?,
+                artifact_filenames_in_origin_dev(workspace, kind_dir),
+            )
+        };
         max_per_kind.insert(kind_dir.clone(), max_in_base);
-        let files = artifact_filenames_in_origin_dev(workspace, kind_dir);
         base_files_per_kind.insert(kind_dir.clone(), files);
     }
 
@@ -780,10 +850,10 @@ pub fn compute_assignment_plan(
 ///   no artifacts for that kind). Drives the `max_in_base` field on
 ///   each emitted [`PlanItem`].
 /// * `base_files_per_kind` — for each kind dir present in `candidates`,
-///   the basenames of `.md` files in `<base_ref>:.forgeplan/<kind_dir>/`.
-///   Drives both Layer B's "exists in base" check (CRIT-2 invariant
-///   guard against tampered new artifacts) и the collision-suggestion
-///   field on each emitted [`PlanItem`].
+///   the basenames of `.md` files in the collision-check commit's
+///   `.forgeplan/<kind_dir>/`. Preview uses local `origin/dev` when present;
+///   without it the collision set is empty. Drives the collision field on
+///   each emitted [`PlanItem`].
 ///
 /// **Errors**: `Err(_)` on CRIT-2 invariant violation — a candidate with
 /// `current_assigned: Some(_)` whose slug doesn't exist in the

@@ -442,6 +442,103 @@ pub fn artifact_filenames_in_origin_dev(repo_root: &Path, kind_dir: &str) -> Vec
         .collect()
 }
 
+/// Resolve a user-selected base ref to one local commit without allowing a
+/// preview Git subprocess to lazy-fetch missing objects.
+pub fn resolve_local_commit(repo_root: &Path, ref_name: &str) -> anyhow::Result<String> {
+    validate_git_ref(ref_name).context("invalid base ref")?;
+    let exact_ref = if ref_name == "origin/dev" {
+        "refs/remotes/origin/dev"
+    } else {
+        ref_name
+    };
+    let expression = format!("{exact_ref}^{{commit}}");
+    let output = Command::new("git")
+        .args(["rev-parse", "--verify", "--end-of-options", &expression])
+        .current_dir(repo_root)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .output()
+        .context("resolve local base commit")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "base ref does not resolve to a local commit: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    validate_commit_id(&commit)?;
+    Ok(commit)
+}
+
+/// Resolve the exact local tracking ref used for collision checks, if present.
+pub fn resolve_local_origin_dev_commit(repo_root: &Path) -> anyhow::Result<Option<String>> {
+    let output = Command::new("git")
+        .args(["show-ref", "--verify", "--quiet", "refs/remotes/origin/dev"])
+        .current_dir(repo_root)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .output()
+        .context("check local origin/dev tracking ref")?;
+    match output.status.code() {
+        Some(0) => resolve_local_commit(repo_root, "refs/remotes/origin/dev").map(Some),
+        Some(1) => Ok(None),
+        _ => anyhow::bail!(
+            "cannot inspect local origin/dev tracking ref: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
+/// List artifact filenames from one exact local commit. Missing objects are
+/// errors; this read never fetches, updates refs, or follows replacement refs.
+pub fn artifact_filenames_in_commit(
+    repo_root: &Path,
+    commit: &str,
+    kind_dir: &str,
+) -> anyhow::Result<Vec<String>> {
+    validate_commit_id(commit)?;
+    if kind_dir.is_empty() || kind_dir.contains('/') || kind_dir.contains("..") {
+        anyhow::bail!("invalid artifact kind directory");
+    }
+
+    let path_arg = format!(".forgeplan/{}/", kind_dir.trim_end_matches('/'));
+    let output = Command::new("git")
+        .args(["ls-tree", "--name-only", commit, &path_arg])
+        .current_dir(repo_root)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .output()
+        .context("list artifacts in local base commit")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git ls-tree local base commit failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            std::path::Path::new(line.trim())
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        })
+        .filter(|name| name.ends_with(".md"))
+        .collect())
+}
+
+fn validate_commit_id(commit: &str) -> anyhow::Result<()> {
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        anyhow::bail!("base commit must be a full 40- or 64-character object ID");
+    }
+    Ok(())
+}
+
 /// Pure check: does any filename in `filenames` correspond to the given slug?
 ///
 /// Used by Phase 1.3 to detect upstream slug collisions before file creation.
@@ -544,6 +641,25 @@ pub fn max_assigned_number_in_base(
     base_ref: &str,
     kind: &ArtifactKind,
 ) -> anyhow::Result<Option<u32>> {
+    max_assigned_number_in_base_inner(repo_root, base_ref, kind, false)
+}
+
+/// Find the maximum assigned number at an exact commit without lazy-fetching.
+pub fn max_assigned_number_in_commit(
+    repo_root: &Path,
+    commit: &str,
+    kind: &ArtifactKind,
+) -> anyhow::Result<Option<u32>> {
+    validate_commit_id(commit)?;
+    max_assigned_number_in_base_inner(repo_root, commit, kind, true)
+}
+
+fn max_assigned_number_in_base_inner(
+    repo_root: &Path,
+    base_ref: &str,
+    kind: &ArtifactKind,
+    no_lazy_fetch: bool,
+) -> anyhow::Result<Option<u32>> {
     // PROB-060 Phase 0b SEC-1 [CWE-88]: harden ref input. `base_ref` flows
     // verbatim to `git ls-tree <ref> ...` and `git show <ref>:<path>` —
     // a leading-dash ref would be parsed as a git option.
@@ -559,9 +675,17 @@ pub fn max_assigned_number_in_base(
     }
     let path_arg = format!(".forgeplan/{kind_dir}/");
 
-    let ls_output = Command::new("git")
+    let mut ls_command = Command::new("git");
+    ls_command
         .args(["ls-tree", "-r", "--name-only", base_ref, &path_arg])
-        .current_dir(repo_root)
+        .current_dir(repo_root);
+    if no_lazy_fetch {
+        ls_command
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_NO_REPLACE_OBJECTS", "1");
+    }
+    let ls_output = ls_command
         .output()
         .map_err(|e| anyhow::anyhow!("git ls-tree spawn failed: {e}"))?;
 
@@ -588,9 +712,17 @@ pub fn max_assigned_number_in_base(
         }
 
         // Read blob from base.
-        let show_output = Command::new("git")
+        let mut show_command = Command::new("git");
+        show_command
             .args(["show", &format!("{base_ref}:{path}")])
-            .current_dir(repo_root)
+            .current_dir(repo_root);
+        if no_lazy_fetch {
+            show_command
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "")
+                .env("GIT_NO_REPLACE_OBJECTS", "1");
+        }
+        let show_output = show_command
             .output()
             .map_err(|e| anyhow::anyhow!("git show {path} spawn failed: {e}"))?;
 

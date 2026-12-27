@@ -234,6 +234,27 @@ fn fpf_check_reports_a_typed_missing_selector_without_mutating_workspace() {
     }
 }
 
+fn git_output(root: &Path, home: &Path, args: &[&str]) -> Vec<u8> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .env("HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_COUNT")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git fixture query failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
 fn fixture_git(root: &Path, home: &Path, args: &[&str]) {
     let status = Command::new("git")
         .args(args)
@@ -386,7 +407,6 @@ fn ci_assignment_reports_success_collision_and_preassigned_invariant() {
             ],
         );
         if scenario == "invariant" {
-            // The invariant guard checks filenames from origin/dev, not --base.
             fixture_git(
                 &root,
                 &home,
@@ -399,6 +419,26 @@ fn ci_assignment_reports_success_collision_and_preassigned_invariant() {
             "---\nid: PRD-002\nkind: prd\nstatus: draft\ntitle: New item\nslug: prd-new-item\npredicted_number: 2\nassigned_number: {assigned}\ndepth: standard\n---\n\nA new artifact.\n"
         );
         fs::write(&path, &text).unwrap();
+        if scenario == "success" {
+            fixture_git(
+                &root,
+                &home,
+                &["add", "-f", ".forgeplan/prds/prd-new-item.md"],
+            );
+            fixture_git(
+                &root,
+                &home,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-qm",
+                    "committed preview candidate",
+                ],
+            );
+        }
         let duplicate = dir.join("prd-other.md");
         if scenario == "collision" {
             fs::write(&duplicate, "---\nid: PRD-003\nkind: prd\nstatus: draft\ntitle: Conflicting key\nslug: prd-new-item\npredicted_number: 3\nassigned_number: null\ndepth: standard\n---\n\nA competing artifact.\n").unwrap();
@@ -438,11 +478,24 @@ fn ci_assignment_reports_success_collision_and_preassigned_invariant() {
                 } else {
                     &document
                 };
+                assert_eq!(result["base"], "HEAD");
                 assert_eq!(result["summary"]["exit_code"], exit);
                 if scenario == "success" {
+                    assert!(
+                        result["collisions"].as_array().unwrap().is_empty(),
+                        "an artifact committed in the selected base must not collide with itself"
+                    );
                     assert!(result["assignments"].as_array().unwrap().iter().any(
                         |row| row["slug"] == "prd-new-item" && row["action"] == "would_assign"
                     ));
+                    assert!(
+                        result["assignments"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|row| row["slug"] == "prd-existing"
+                                && row["action"] == "skipped_already_assigned")
+                    );
                 } else {
                     assert!(!result["collisions"].as_array().unwrap().is_empty());
                 }
@@ -470,6 +523,243 @@ fn ci_assignment_reports_success_collision_and_preassigned_invariant() {
             );
         }
     }
+}
+
+#[test]
+fn ci_assignment_preview_uses_local_dev_without_mutating_git_state() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("project");
+    let home = temp.path().join("home");
+    let origin = temp.path().join("origin.git");
+    let writer = temp.path().join("writer");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let status = Command::new("git")
+        .args(["init", "--bare", "--quiet", "--initial-branch=dev"])
+        .arg(&origin)
+        .status()
+        .unwrap();
+    assert!(status.success(), "initialize preview remote");
+    init(&root, &home);
+
+    fixture_git(&root, &home, &["init", "-q", "--initial-branch=dev"]);
+    fixture_git(
+        &root,
+        &home,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    let base_path = root.join(".forgeplan/prds/PRD-001-existing.md");
+    let base_bytes = b"---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Existing\nslug: prd-existing\npredicted_number: 1\nassigned_number: 1\ndepth: standard\n---\n\nExisting base artifact.\n";
+    fs::write(&base_path, base_bytes).unwrap();
+    fixture_git(&root, &home, &["add", "-A"]);
+    fixture_git(
+        &root,
+        &home,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+
+    fixture_git(&root, &home, &["push", "-u", "origin", "dev"]);
+    fixture_git(&root, &home, &["fetch", "--quiet", "origin", "dev"]);
+
+    let candidate_path = root.join(".forgeplan/prds/prd-new-item.md");
+    let candidate_bytes = b"---\nid: PRD-002\nkind: prd\nstatus: draft\ntitle: New item\nslug: prd-new-item\npredicted_number: 2\nassigned_number: null\ndepth: standard\n---\n\nA new artifact.\n";
+    fs::write(&candidate_path, candidate_bytes).unwrap();
+
+    let local_dev_before = git_output(&root, &home, &["rev-parse", "refs/remotes/origin/dev"]);
+
+    let status = Command::new("git")
+        .args(["clone", "--quiet"])
+        .arg(&origin)
+        .arg(&writer)
+        .status()
+        .unwrap();
+    assert!(status.success(), "clone preview remote writer");
+    let remote_artifact = writer.join(".forgeplan/prds/PRD-002-remote.md");
+    fs::create_dir_all(remote_artifact.parent().unwrap()).unwrap();
+    fs::write(
+        &remote_artifact,
+        b"---\nid: PRD-002\nkind: prd\nstatus: draft\ntitle: Remote\nslug: prd-remote\npredicted_number: 2\nassigned_number: 2\ndepth: standard\n---\n\nRemote artifact.\n",
+    )
+    .unwrap();
+    fixture_git(&writer, &home, &["add", "-A"]);
+    fixture_git(
+        &writer,
+        &home,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "advance remote dev",
+        ],
+    );
+    fixture_git(&writer, &home, &["push", "origin", "dev"]);
+    assert_ne!(
+        git_output(&writer, &home, &["rev-parse", "HEAD"]),
+        local_dev_before,
+        "disposable remote must advance beyond the preview checkout"
+    );
+
+    let index_before = fs::read(root.join(".git/index")).unwrap();
+    let refs_before = git_output(
+        &root,
+        &home,
+        &["for-each-ref", "--format=%(refname)=%(objectname)"],
+    );
+    let fetch_head_before = fs::read(root.join(".git/FETCH_HEAD")).unwrap();
+    let artifacts_before = artifact_tree(&root.join(".forgeplan"));
+    let head_before = git_output(&root, &home, &["rev-parse", "HEAD"]);
+
+    let output = run(
+        &root,
+        &home,
+        &[
+            "ci-assign-id",
+            "--base",
+            "origin/dev",
+            "--dry-run",
+            "--pr",
+            "507",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["pr"], 507);
+    assert_eq!(document["dry_run"], true);
+    assert_eq!(document["summary"]["exit_code"], 0);
+    assert!(
+        document["assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|assignment| assignment["slug"] == "prd-new-item"
+                && assignment["assigned_number"] == 2
+                && assignment["action"] == "would_assign"),
+        "preview should use stale local origin/dev rather than fetch the advanced remote"
+    );
+
+    assert_eq!(fs::read(&candidate_path).unwrap(), candidate_bytes);
+    assert_eq!(fs::read(&base_path).unwrap(), base_bytes);
+    assert_eq!(artifact_tree(&root.join(".forgeplan")), artifacts_before);
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index_before);
+    assert_eq!(
+        git_output(
+            &root,
+            &home,
+            &["for-each-ref", "--format=%(refname)=%(objectname)"]
+        ),
+        refs_before
+    );
+    assert_eq!(
+        fs::read(root.join(".git/FETCH_HEAD")).unwrap(),
+        fetch_head_before
+    );
+    assert_eq!(
+        git_output(&root, &home, &["rev-parse", "HEAD"]),
+        head_before
+    );
+
+    // A newer local origin/dev contributes collision knowledge, while HEAD
+    // remains the selected base for the numeric floor.
+    fixture_git(&root, &home, &["fetch", "--quiet", "origin", "dev"]);
+    fixture_git(&root, &home, &["tag", "origin/dev", "HEAD"]);
+    let tracking_commit = String::from_utf8_lossy(&git_output(
+        &root,
+        &home,
+        &["rev-parse", "refs/remotes/origin/dev"],
+    ))
+    .trim()
+    .to_owned();
+    assert_eq!(
+        forgeplan_core::git::resolve_local_commit(&root, "origin/dev").unwrap(),
+        tracking_commit,
+        "the default shorthand must resolve the qualified tracking ref, not a same-named tag"
+    );
+    let collision_candidate = root.join(".forgeplan/prds/prd-remote-copy.md");
+    fs::write(
+        &collision_candidate,
+        b"---\nid: PRD-003\nkind: prd\nstatus: draft\ntitle: Remote copy\nslug: prd-remote\npredicted_number: 3\nassigned_number: null\ndepth: standard\n---\n\nRemote collision candidate.\n",
+    )
+    .unwrap();
+    let artifacts_before_collision_preview = artifact_tree(&root.join(".forgeplan"));
+    let index_before_collision_preview = fs::read(root.join(".git/index")).unwrap();
+    let refs_before_collision_preview = git_output(
+        &root,
+        &home,
+        &["for-each-ref", "--format=%(refname)=%(objectname)"],
+    );
+    let fetch_head_before_collision_preview = fs::read(root.join(".git/FETCH_HEAD")).unwrap();
+    let output = run(
+        &root,
+        &home,
+        &["ci-assign-id", "--base", "HEAD", "--dry-run", "--json"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["base"], "HEAD");
+    assert_eq!(document["summary"]["exit_code"], 1);
+    assert!(
+        document["collisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|collision| collision["slug"] == "prd-remote")
+    );
+    assert!(
+        document["assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|assignment| assignment["slug"] == "prd-new-item"
+                && assignment["max_in_base"] == 1
+                && assignment["action"] == "would_assign"),
+        "the numeric floor must come from the older selected HEAD"
+    );
+    assert_eq!(
+        artifact_tree(&root.join(".forgeplan")),
+        artifacts_before_collision_preview
+    );
+    assert_eq!(
+        fs::read(root.join(".git/index")).unwrap(),
+        index_before_collision_preview
+    );
+    assert_eq!(
+        git_output(
+            &root,
+            &home,
+            &["for-each-ref", "--format=%(refname)=%(objectname)"]
+        ),
+        refs_before_collision_preview
+    );
+    assert_eq!(
+        fs::read(root.join(".git/FETCH_HEAD")).unwrap(),
+        fetch_head_before_collision_preview
+    );
+    assert_eq!(
+        git_output(&root, &home, &["rev-parse", "HEAD"]),
+        head_before
+    );
 }
 
 #[test]

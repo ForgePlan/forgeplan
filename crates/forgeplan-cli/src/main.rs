@@ -830,33 +830,31 @@ enum Commands {
     },
     /// Run schema migrations on existing workspace
     Migrate,
-    /// PROB-060 Phase 0b — atomic CI assigner of `assigned_number`. Walks
-    /// `.forgeplan/**/*.md` in `--head`, finds candidates with
-    /// `assigned_number: null`, computes `next = max(assigned_number)+1`
-    /// per kind from `--base` git ref, rewrites frontmatter (no file
-    /// rename — Phase 2.1). LanceDB-free per ADR-003. Wrapped in production
-    /// by `.github/workflows/assign-id.yml` `concurrency: forgeplan-id-assign`.
+    /// Assign `assigned_number` values to candidates in the checked-out
+    /// workspace. In apply mode the CLI rewrites frontmatter and renames
+    /// files to their display-ID-prefixed names. `--dry-run` previews those
+    /// changes without writing or renaming artifacts; it reads the local
+    /// `origin/dev` tracking ref and does not fetch it.
     CiAssignId {
-        /// PR number (informational, used in commit message). Required in CI.
+        /// Optional PR number included in the report and suggested commit message.
         #[arg(long, default_value_t = 0)]
         pr: u64,
         /// Repo slug "owner/name" (informational). Default: detect from origin.
         #[arg(long)]
         repo: Option<String>,
-        /// Git ref for "destination" state for max(assigned_number) lookup.
+        /// Git ref used to seed assigned-number counters.
         #[arg(long, default_value = "origin/dev")]
         base: String,
-        /// Git ref for "incoming" PR state.
+        /// Git ref recorded in the report; does not select the checkout.
         #[arg(long, default_value = "HEAD")]
         head: String,
         /// Workspace root. Default: cwd.
         #[arg(long)]
         workspace: Option<std::path::PathBuf>,
-        /// Do not write frontmatter; print what would change.
+        /// Preview only; no artifact writes or renames. Uses local --base for numbering and local origin/dev for collision checks when present.
         #[arg(long)]
         dry_run: bool,
-        /// On slug collision (slug already exists on --base), suggest
-        /// `<slug>-<assigned_number>` rename. Phase 0b: warning only.
+        /// Compatibility flag; does not suggest suffixes or resolve collisions.
         #[arg(long)]
         auto_suffix: bool,
         /// Emit machine-readable JSON to stdout.
