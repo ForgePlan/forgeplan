@@ -11,9 +11,24 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
 
 ## [Unreleased]
 
+## [0.39.4] - 2026-12-27
+
 ### Fixed
 
-- **`dispatch` keeps artifacts with unresolved prerequisites out of parallel work**, including artifacts in dependency cycles. CLI and MCP serial reasons now list only unresolved prerequisites.
+- `dispatch` keeps work with unresolved prerequisites out of parallel groups, including cycle members and self-dependencies. Independent work remains eligible. ([#622](https://github.com/ForgePlan/forgeplan/pull/622))
+- `dispatch` defers overlapping work across worker groups without hiding a missing skill match. ([#548](https://github.com/ForgePlan/forgeplan/issues/548))
+- `order` lists prerequisites before dependents. `blocked` preserves unresolved prerequisites for work omitted from ordering, and cycle omissions are not reported as ready. Stored relations, scoring, and lifecycle rules are unchanged. ([#549](https://github.com/ForgePlan/forgeplan/issues/549))
+- Constellation MCP partial reads return available results with an explicit source failure when a required source is incomplete but unchanged. Strict reads still reject incomplete required coverage, and a real source change still expires the live scope. ([#558](https://github.com/ForgePlan/forgeplan/issues/558))
+
+### Security
+
+- This patch does not change dependencies. Dependabot alerts #145 (medium, `semver`), #146 (medium, `domutils`), #147 (high, `domutils`), and #142–#144 (medium, `css-what`) remain open and are scheduled for separate, validated website dependency updates.
+- Dependabot alert #3 (low, `lru`) remains open in the Rust dependency graph and is scheduled for a separate validated update. This patch does not resolve it.
+
+### Documentation and testing
+
+- Corrected the skill installation guides: `forgeplan setup-skill` installs the bundled skill for Claude Code. The associated code fixes already shipped in 0.39.0. ([#561](https://github.com/ForgePlan/forgeplan/issues/561))
+- On Unix, Rust acceptance tests create missing private JSON capture directories without changing existing permissions or the caller’s umask. Elsewhere, the directories are still created. ([#596](https://github.com/ForgePlan/forgeplan/issues/596))
 
 ## [0.39.3] - 2026-12-21
 

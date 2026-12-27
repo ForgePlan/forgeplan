@@ -92,12 +92,22 @@ semantic search via BGE-M3, typed links, lifecycle with validation gates.
 
 ## Current status
 
-Версия исходников — `0.39.3`. Записи релизов ниже — датированная история,
+Версия исходников — `0.39.4`. Записи релизов ниже — датированная история,
 а не свежий прогон текущего дерева.
 В captured interface этого среза: 120 CLI command paths без root help,
 76 full MCP tools и отдельные 9 constellation-read tools.
 Регистрация не доказывает поддержку каждого handler: совместимость нужно
 проверять реальными сценариями на обоих форматах хранения.
+
+- **v0.39.4** (2026-12-27) — `dispatch` исключает из параллельных групп
+  работу с неразрешёнными prerequisites, включая циклы и self-dependencies;
+  `order` выводит prerequisites до dependents, а `blocked` сохраняет
+  unresolved prerequisites, исключённые из ordering. Constellation MCP
+  partial reads показывают доступные результаты с явной ошибкой источника,
+  если обязательный источник неполон, но не изменился. Dependabot #147 и
+  #146 (`domutils`), #145 (`semver`), #142–#144 (`css-what`) и #3 (`lru`)
+  остаются открытыми и запланированы к отдельным обновлениям. Подробности —
+  в [CHANGELOG.md](CHANGELOG.md).
 
 - **v0.39.3** (2026-12-21) — CLI и MCP возвращают актуальный Markdown,
   пока индекс обрабатывает семантические секции. Обновление тела через MCP
