@@ -11,6 +11,21 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
 
 ## [Unreleased]
 
+## [0.39.6] - 2026-12-28
+
+### Fixed
+
+- The legacy writer rejects an invalid existing configuration before preparing identity or history storage; recovery remains possible when the configuration file is missing. ([#569](https://github.com/ForgePlan/forgeplan/issues/569), [PR #635](https://github.com/ForgePlan/forgeplan/pull/635))
+- `doctor` uses a safe reason for Constellation checks. ([#587](https://github.com/ForgePlan/forgeplan/issues/587), [PR #636](https://github.com/ForgePlan/forgeplan/pull/636))
+
+### Added
+
+- The `ci-assign-id` workflow provides a manual, read-only assignment preview for the selected checkout; it does not write assignments. Automatic writing is not included in this release. ([#501](https://github.com/ForgePlan/forgeplan/issues/501), [#507](https://github.com/ForgePlan/forgeplan/issues/507), [PR #629](https://github.com/ForgePlan/forgeplan/pull/629); #502 remains separate).
+
+### Security
+
+- This patch does not change dependencies. Website Dependabot alerts #142–#151 (including two high `domutils` alerts) and the low Rust `lru` alert #3 remain open and are scheduled for separate, validated dependency updates.
+
 ## [0.39.5] - 2026-12-27
 
 ### Fixed
