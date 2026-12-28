@@ -594,16 +594,10 @@ pub async fn run(action: ConstellationAction) -> Result<()> {
             for name in registry.constellations.keys() {
                 let selected = registry::bind_named_sources(&registry, name, &mut budget)
                     .ok_or_else(|| anyhow::anyhow!("registered constellation disappeared"))?;
-                let outcome = federation::search_registered(
-                    &selected,
-                    "",
-                    1,
-                    QueryMode::AllowPartial,
-                    &mut budget,
-                )
-                .await
-                .map_err(public_read_error)?;
-                for source in &outcome.diagnostics.sources {
+                let diagnostics = federation::doctor_registered(&selected, &mut budget)
+                    .await
+                    .map_err(public_read_error)?;
+                for source in &diagnostics.sources {
                     let state = match source.coverage {
                         federation::SearchCoverage::Complete if source.observed_group_count > 0 => {
                             "searchable-conflicted"

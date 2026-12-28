@@ -697,6 +697,7 @@ pub(crate) fn bind_ad_hoc_sources(
 pub(crate) struct SelectedSourceFailure {
     pub(crate) failure: SourceFailure,
     pub(crate) error: ConstellationError,
+    failure_class: Option<super::capture::CaptureFailureClass>,
 }
 
 impl SelectedSourceFailure {
@@ -705,7 +706,29 @@ impl SelectedSourceFailure {
             path,
             reason: error.to_string(),
         };
-        Self { failure, error }
+        Self {
+            failure,
+            error,
+            failure_class: None,
+        }
+    }
+
+    fn with_capture_class(
+        path: String,
+        error: ConstellationError,
+        failure_class: Option<super::capture::CaptureFailureClass>,
+    ) -> Self {
+        let mut failure = Self::new(path, error);
+        failure.failure_class = failure_class;
+        failure
+    }
+
+    fn invalid_configuration(path: String, error: ConstellationError) -> Self {
+        Self::with_capture_class(
+            path,
+            error,
+            Some(super::capture::CaptureFailureClass::InvalidConfiguration),
+        )
     }
 
     /// The version-token wire code: exhausted time stays `source_busy`;
@@ -749,6 +772,7 @@ pub(crate) async fn select_registered_source_typed(
             error: ConstellationError::SourceUnavailable {
                 detail: failure.reason.clone(),
             },
+            failure_class: None,
         })?;
     let now = Instant::now();
     let per_source = Duration::from_millis(DEFAULT_CAPTURE_BUDGET_MS);
@@ -761,14 +785,16 @@ pub(crate) async fn select_registered_source_typed(
     limits.budget = limits
         .budget
         .min(source_deadline.saturating_duration_since(Instant::now()));
-    let capture = super::capture::capture_canonical_census_at_with_budget(
+    let capture = super::capture::capture_canonical_census_at_with_budget_classified(
         &CaptureRequest::new(&binding.spec.path),
         limits,
         budget,
         root,
     )
     .await
-    .map_err(|error| SelectedSourceFailure::new(path.clone(), error))?;
+    .map_err(|failure| {
+        SelectedSourceFailure::with_capture_class(path.clone(), failure.error, failure.class)
+    })?;
     let basis = super::read_selection::select_federated_source_basis_at(
         root,
         std::sync::Arc::new(capture),
@@ -780,7 +806,10 @@ pub(crate) async fn select_registered_source_typed(
     // This surface has no compatible config-invalid diagnostic block. Refuse
     // rather than serving a view which looks as though configuration decoded.
     if let Some(error) = basis.config_error() {
-        return Err(SelectedSourceFailure::new(path, error.clone()));
+        return Err(SelectedSourceFailure::invalid_configuration(
+            path,
+            error.clone(),
+        ));
     }
     budget.record_source_witness(binding.binding_id, basis.census().source_set_digest());
     Ok(basis)
@@ -942,6 +971,27 @@ pub async fn search_registered(
     mode: QueryMode,
     budget: &mut CaptureBudget,
 ) -> Result<FederatedSearchOutcome, ConstellationError> {
+    search_registered_inner(selected, query, limit, mode, budget, false).await
+}
+
+/// Read the same live federation once and return diagnostics for the CLI doctor.
+pub async fn doctor_registered(
+    selected: &RegisteredSources,
+    budget: &mut CaptureBudget,
+) -> Result<SearchDiagnostics, ConstellationError> {
+    search_registered_inner(selected, "", 1, QueryMode::AllowPartial, budget, true)
+        .await
+        .map(|outcome| outcome.diagnostics)
+}
+
+async fn search_registered_inner(
+    selected: &RegisteredSources,
+    query: &str,
+    limit: usize,
+    mode: QueryMode,
+    budget: &mut CaptureBudget,
+    doctor_only: bool,
+) -> Result<FederatedSearchOutcome, ConstellationError> {
     if limit == 0 {
         return Err(ConstellationError::Io {
             detail: "a federated search with limit 0 cannot return anything".into(),
@@ -962,11 +1012,22 @@ pub async fn search_registered(
                 }
                 let source_id = source_id_for(Path::new(&failed.failure.path));
                 let busy = failed.error.code() == DiagnosticCode::SourceBusy;
-                diagnostics.push(if busy {
+                let source_diagnostic = if doctor_only
+                    && failed.failure_class
+                        == Some(super::capture::CaptureFailureClass::InvalidConfiguration)
+                {
+                    SearchSourceDiagnostics::unobserved(
+                        source_id,
+                        None,
+                        SearchCoverage::Unavailable,
+                        "invalid workspace configuration",
+                    )
+                } else if busy {
                     SearchSourceDiagnostics::busy(source_id)
                 } else {
                     SearchSourceDiagnostics::unavailable(source_id, None)
-                });
+                };
+                diagnostics.push(source_diagnostic);
                 failures.push(failed.failure);
                 continue;
             }

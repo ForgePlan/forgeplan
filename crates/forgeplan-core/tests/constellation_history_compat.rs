@@ -70,6 +70,39 @@ fn assert_no_other_history_tables(workspace: &Path) {
         );
     }
 }
+#[cfg(unix)]
+fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn visit(root: &Path, path: &Path, snapshot: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let entry_path = entry.path();
+            let relative = entry_path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let metadata = std::fs::symlink_metadata(&entry_path).unwrap();
+            if metadata.file_type().is_symlink() {
+                snapshot.insert(
+                    relative,
+                    std::fs::read_link(&entry_path)
+                        .unwrap()
+                        .to_string_lossy()
+                        .as_bytes()
+                        .to_vec(),
+                );
+            } else if metadata.is_dir() {
+                visit(root, &entry_path, snapshot);
+            } else {
+                snapshot.insert(relative, std::fs::read(&entry_path).unwrap());
+            }
+        }
+    }
+
+    let mut snapshot = BTreeMap::new();
+    visit(root, root, &mut snapshot);
+    snapshot
+}
 
 /// Seed the old on-disk format directly, without using either history writer.
 async fn seed_old_rows(workspace: &Path, entries: &[ChangeLogEntry]) {
@@ -307,6 +340,127 @@ async fn legacy_fixture_refuses_existing_markdown_and_managed_ownership() {
     );
     assert!(workspace.join("lance/IDENTITY_V5.json").is_file());
     assert_eq!(table_names(&workspace).await, before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn open_for_write_rejects_existing_invalid_config_without_mutating_workspace() {
+    use std::os::unix::fs::symlink;
+
+    for (layout, config_kind, history_state) in [
+        ("legacy", "malformed", "none"),
+        ("marked", "malformed", "missing"),
+        ("legacy", "known-invalid", "none"),
+        ("marked", "known-invalid", "old"),
+        ("legacy", "dangling", "none"),
+        ("marked", "dangling", "missing"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join(".forgeplan");
+        std::fs::create_dir_all(workspace.join("notes")).unwrap();
+        std::fs::write(
+            workspace.join("notes/NOTE-001-existing.md"),
+            "---\nid: NOTE-001\nkind: note\nstatus: draft\ntitle: Existing\ndepth: tactical\n---\n\nExisting body.\n",
+        )
+        .unwrap();
+        let lock = acquire_workspace_lock(&workspace).await.unwrap();
+        if layout == "legacy" {
+            let db = connect(&workspace).await;
+            seed_legacy_core_tables(&db).await;
+            drop(db);
+        } else {
+            let marked = LanceStore::init_from_markdown(&workspace, &lock)
+                .await
+                .unwrap();
+            drop(marked);
+            if history_state == "old" {
+                seed_old_rows(
+                    &workspace,
+                    &[entry("2026-01-01T00:00:00Z", "NOTE-001", "update", "test")],
+                )
+                .await;
+            }
+        }
+
+        let config = workspace.join("config.yaml");
+        match config_kind {
+            "malformed" => std::fs::write(&config, b"integrity: [unterminated").unwrap(),
+            "known-invalid" => {
+                std::fs::write(&config, b"integrity:\n  duplicate_threshold: 1.5\n").unwrap()
+            }
+            "dangling" => symlink(workspace.join("missing-config-target"), &config).unwrap(),
+            _ => unreachable!(),
+        }
+        let before = snapshot_tree(&workspace);
+        let error = match LanceStore::open_for_write(&workspace, &lock).await {
+            Err(error) => error,
+            Ok(store) => {
+                drop(store);
+                panic!("{layout} {config_kind} config unexpectedly admitted")
+            }
+        };
+        assert!(
+            error.to_string().contains("config"),
+            "{layout} {config_kind} should fail during config admission, got {error:#}"
+        );
+        assert_eq!(
+            snapshot_tree(&workspace),
+            before,
+            "{layout} {config_kind} config failure must leave the complete workspace unchanged"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn open_for_write_accepts_valid_and_absent_config_before_preparation() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join(".forgeplan");
+    std::fs::create_dir_all(workspace.join("notes")).unwrap();
+    std::fs::write(
+        workspace.join("notes/NOTE-001-existing.md"),
+        "---\nid: NOTE-001\nkind: note\nstatus: draft\ntitle: Existing\ndepth: tactical\n---\n\nExisting body.\n",
+    )
+    .unwrap();
+    let lock = acquire_workspace_lock(&workspace).await.unwrap();
+    let marked = LanceStore::init_from_markdown(&workspace, &lock)
+        .await
+        .unwrap();
+    drop(marked);
+    seed_old_rows(
+        &workspace,
+        &[entry("2026-01-01T00:00:00Z", "NOTE-001", "update", "test")],
+    )
+    .await;
+    std::fs::write(
+        workspace.join("config.yaml"),
+        "integrity:\n  duplicate_threshold: 0.6\n",
+    )
+    .unwrap();
+    let store = LanceStore::open_for_write(&workspace, &lock).await.unwrap();
+    drop(store);
+    let db = connect(&workspace).await;
+    let history = db.open_table("change_log").execute().await.unwrap();
+    assert_eq!(
+        history.schema().await.unwrap().fields().len(),
+        schema::change_log_schema().fields().len(),
+        "valid config must reach old change_log preparation"
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join(".forgeplan");
+    std::fs::create_dir_all(workspace.join("notes")).unwrap();
+    std::fs::write(
+        workspace.join("notes/NOTE-001-existing.md"),
+        "---\nid: NOTE-001\nkind: note\nstatus: draft\ntitle: Existing\ndepth: tactical\n---\n\nExisting body.\n",
+    )
+    .unwrap();
+    let lock = acquire_workspace_lock(&workspace).await.unwrap();
+    let store = LanceStore::open_for_write(&workspace, &lock).await.unwrap();
+    drop(store);
+    assert!(
+        workspace.join("lance/IDENTITY_V5.json").is_file(),
+        "absent config must preserve fresh-workspace writer initialization from Markdown"
+    );
 }
 
 #[tokio::test]
