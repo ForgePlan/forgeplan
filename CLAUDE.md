@@ -92,12 +92,21 @@ semantic search via BGE-M3, typed links, lifecycle with validation gates.
 
 ## Current status
 
-Версия исходников — `0.39.5`. Записи релизов ниже — датированная история,
+Версия исходников — `0.39.6`. Записи релизов ниже — датированная история,
 а не свежий прогон текущего дерева.
 В captured interface этого среза: 120 CLI command paths без root help,
 76 full MCP tools и отдельные 9 constellation-read tools.
 Регистрация не доказывает поддержку каждого handler: совместимость нужно
 проверять реальными сценариями на обоих форматах хранения.
+
+- **v0.39.6** (2026-12-28) — the legacy writer rejects an invalid existing
+  configuration before preparing identity or history storage; missing-config
+  recovery remains possible. `doctor` uses a safe reason for Constellation
+  checks; `ci-assign-id` provides a manual, read-only preview for the selected
+  checkout and does not write assignments. Automatic writing is not included.
+  Dependabot #142–#151 (including two high `domutils` alerts) and #3 (`lru`,
+  low) remain open and scheduled for separate, validated updates. Details:
+  [CHANGELOG.md](CHANGELOG.md).
 
 - **v0.39.5** (2026-12-27) — обновление индекса после смены Git checkout
   при изменении HEAD; пропускаются checkout отдельного файла и неизменившийся
@@ -459,10 +468,14 @@ forgeplan reopen <id> --reason "Context changed"           # deprecate + NEW dra
 ## Working with artifact IDs (PROB-060)
 
 Двухслойная identity: **slug** (`prd-auth-system`) — каноничный, immutable,
-пишется в `forgeplan new`. **Display number** (`PRD-074`) — выставляется
-CI-ботом на merge в `dev`. До merge артефакт виден как `PRD-74?`
-(маркер `?` = «номер предсказан, не финален»). Frontmatter: `slug`,
-`predicted_number`, `assigned_number` (последний — `null` до merge).
+пишется в `forgeplan new`. **Display number** (`PRD-074`) действителен только
+после фактического присвоения; до этого `Refs:` должен использовать slug.
+До merge артефакт может отображаться как `PRD-74?` (маркер `?` означает
+«номер предсказан, не финален»). Frontmatter: `slug`, `predicted_number`,
+`assigned_number` (`null`, пока номер не присвоен).
+`ci-assign-id` workflow выполняет только read-only preview для выбранного
+checkout и не записывает присвоения; автоматическая запись #502 не входит
+в релиз.
 
 **Три правила для коммитов и refs:**
 
@@ -473,12 +486,15 @@ CI-ботом на merge в `dev`. До merge артефакт виден как
    ❌ Refs: PRD-74?, FR-001..003
    ❌ Refs: PRD-074, FR-001..003   # broken pointer — номер не assigned
    ```
-2. **После merge — работают оба формата**: `Refs: PRD-074` или
-   `Refs: prd-auth-system`. Резолвер маппит в один артефакт.
-3. **`assigned_number` — write-once, выставляется только CI-ботом**
-   (workflow `.github/workflows/assign-id.yml`, concurrency-serialized).
-   Ручная правка `assigned_number` в frontmatter — нарушение контракта
-   (mirrors §RED LINES #7/#8: artifact integrity).
+2. **После merge оба формата работают только если номер действительно
+   присвоен**: `Refs: PRD-074` или `Refs: prd-auth-system`. Если присвоения
+   нет, используй slug. Резолвер маппит оба допустимых формата в один артефакт.
+3. **`assigned_number` — write-once**: не заполняй его по результату preview
+   и не считай номер присвоенным, пока присвоение фактически не произошло.
+   Workflow `.github/workflows/assign-id.yml` только показывает preview для
+   выбранного checkout и ничего не записывает; автоматическая запись (#502)
+   не входит в этот релиз. Ручная правка `assigned_number` во frontmatter
+   остаётся нарушением контракта (см. §RED LINES #7/#8: целостность артефакта).
 
 **Pre-create check**: `forgeplan new` warning'ит если slug уже существует
 в `origin/dev` и предлагает alt-slug. Игнор без явной причины запрещён.
