@@ -28,7 +28,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -36,9 +36,14 @@ jobs:
         id: base
         run: |
           set -euo pipefail
-          base_sha="$(git rev-parse --verify --quiet --end-of-options 'refs/remotes/origin/dev^{commit}')"
+          base_object="$(git show-ref --verify --hash refs/remotes/origin/dev)"
+          if ! [[ "$base_object" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "origin/dev did not resolve to one full object ID" >&2
+            exit 1
+          fi
+          base_sha="$(git rev-parse --verify --quiet --end-of-options "${base_object}^{commit}")"
           if ! [[ "$base_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
-            echo "origin/dev did not resolve to one full commit ID" >&2
+            echo "origin/dev did not peel to one full commit ID" >&2
             exit 1
           fi
           echo "sha=$base_sha" >> "$GITHUB_OUTPUT"
@@ -67,7 +72,7 @@ jobs:
           BASE_SHA: ${{ steps.base.outputs.sha }}
         run: |
           set -euo pipefail
-          args=(ci-assign-id --dry-run --base "$BASE_SHA" --head HEAD --json)
+          args=(ci-assign-id --dry-run --base "$BASE_SHA" --head "$GITHUB_SHA" --json)
           if [[ -n "$PR_NUMBER" ]]; then
             args+=(--pr "$PR_NUMBER")
           fi
@@ -77,7 +82,7 @@ jobs:
           status=$?
           set -e
 
-          jq -e -s --argjson status "$status" '
+          if ! jq -e -s --argjson status "$status" '
             def nullable_number: . == null or type == "number";
             length == 1 and
             (.[0] | type == "object" and
@@ -121,7 +126,14 @@ jobs:
                   (.conflicts_with_base_path | type == "string") and
                   (.suggested_resolution | type == "string"))
               end))
-          ' /tmp/assignment.json >/dev/null
+          ' /tmp/assignment.json >/dev/null; then
+            if [[ "$status" -ne 0 ]]; then
+              echo "Preview failed; ForgePlan returned invalid JSON." >&2
+              exit "$status"
+            fi
+            echo "Preview failed; ForgePlan returned invalid JSON." >&2
+            exit 1
+          fi
 
           if jq -e 'has("error") and .ok == false' /tmp/assignment.json >/dev/null; then
             jq -e . /tmp/assignment.json

@@ -39,7 +39,9 @@ pub(crate) fn redact_path(workspace: &Path, path: &Path) -> String {
         .unwrap_or_else(|| "<unknown>".to_string())
 }
 
-use crate::artifact::frontmatter::{assigned_number_from_frontmatter, parse_frontmatter};
+use crate::artifact::frontmatter::{
+    Frontmatter, MAX_ARTIFACT_NUMBER, assigned_number_from_frontmatter, parse_frontmatter,
+};
 use crate::artifact::types::ArtifactKind;
 
 /// Validate that `s` is safe to pass as a git ref/object argument.
@@ -446,18 +448,13 @@ pub fn artifact_filenames_in_origin_dev(repo_root: &Path, kind_dir: &str) -> Vec
 /// preview Git subprocess to lazy-fetch missing objects.
 pub fn resolve_local_commit(repo_root: &Path, ref_name: &str) -> anyhow::Result<String> {
     validate_git_ref(ref_name).context("invalid base ref")?;
-    let exact_ref = if ref_name == "origin/dev" {
-        "refs/remotes/origin/dev"
-    } else {
-        ref_name
-    };
-    let expression = format!("{exact_ref}^{{commit}}");
-    let output = Command::new("git")
+    if matches!(ref_name, "origin/dev" | "refs/remotes/origin/dev") {
+        return resolve_local_origin_dev_commit(repo_root)?
+            .ok_or_else(|| anyhow::anyhow!("local origin/dev tracking ref is absent"));
+    }
+    let expression = format!("{ref_name}^{{commit}}");
+    let output = local_preview_git_command(repo_root)
         .args(["rev-parse", "--verify", "--end-of-options", &expression])
-        .current_dir(repo_root)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .output()
         .context("resolve local base commit")?;
     if !output.status.success() {
@@ -474,22 +471,53 @@ pub fn resolve_local_commit(repo_root: &Path, ref_name: &str) -> anyhow::Result<
 
 /// Resolve the exact local tracking ref used for collision checks, if present.
 pub fn resolve_local_origin_dev_commit(repo_root: &Path) -> anyhow::Result<Option<String>> {
-    let output = Command::new("git")
-        .args(["show-ref", "--verify", "--quiet", "refs/remotes/origin/dev"])
-        .current_dir(repo_root)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
+    const TRACKING_REF: &str = "refs/remotes/origin/dev";
+    let resolved = local_preview_git_command(repo_root)
+        .args(["show-ref", "--verify", "--hash", TRACKING_REF])
         .output()
-        .context("check local origin/dev tracking ref")?;
-    match output.status.code() {
-        Some(0) => resolve_local_commit(repo_root, "refs/remotes/origin/dev").map(Some),
-        Some(1) => Ok(None),
-        _ => anyhow::bail!(
-            "cannot inspect local origin/dev tracking ref: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+        .context("read exact local origin/dev tracking ref (git show-ref --verify --hash)")?;
+    if resolved.status.success() && resolved.stderr.is_empty() {
+        let oid = String::from_utf8(resolved.stdout)
+            .context("local origin/dev object id is not UTF-8")?;
+        let oid = oid.trim();
+        validate_commit_id(oid).context("local origin/dev has an invalid full object id")?;
+        return peel_local_commit_oid(repo_root, oid).map(Some);
+    }
+
+    let exists = local_preview_git_command(repo_root)
+        .args(["show-ref", "--exists", TRACKING_REF])
+        .output()
+        .context("check local origin/dev after exact lookup failed")?;
+    match exists.status.code() {
+        Some(2) => Ok(None),
+        Some(0) => anyhow::bail!(
+            "local origin/dev exists but its exact object id cannot be resolved (git show-ref --verify --hash): {}; repair the tracking ref",
+            String::from_utf8_lossy(&resolved.stderr).trim()
+        ),
+        status => anyhow::bail!(
+            "cannot resolve local origin/dev (git show-ref --verify --hash returned {:?}, then --exists returned {status:?}): {}; this preview requires Git with `show-ref --exists` support; upgrade Git or repair the tracking ref",
+            resolved.status.code(),
+            String::from_utf8_lossy(&exists.stderr).trim()
         ),
     }
+}
+
+fn peel_local_commit_oid(repo_root: &Path, oid: &str) -> anyhow::Result<String> {
+    validate_commit_id(oid)?;
+    let expression = format!("{oid}^{{commit}}");
+    let output = local_preview_git_command(repo_root)
+        .args(["rev-parse", "--verify", "--end-of-options", &expression])
+        .output()
+        .context("peel local ref object to commit")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "local ref does not resolve to a commit: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    validate_commit_id(&commit)?;
+    Ok(commit)
 }
 
 /// List artifact filenames from one exact local commit. Missing objects are
@@ -505,12 +533,16 @@ pub fn artifact_filenames_in_commit(
     }
 
     let path_arg = format!(".forgeplan/{}/", kind_dir.trim_end_matches('/'));
-    let output = Command::new("git")
-        .args(["ls-tree", "--name-only", commit, &path_arg])
-        .current_dir(repo_root)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
+    let output = local_preview_git_command(repo_root)
+        .args([
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--name-only",
+            commit,
+            "--",
+            &path_arg,
+        ])
         .output()
         .context("list artifacts in local base commit")?;
     if !output.status.success() {
@@ -520,16 +552,47 @@ pub fn artifact_filenames_in_commit(
         );
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            std::path::Path::new(line.trim())
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)
-        })
+    let names = String::from_utf8(output.stdout)
+        .context("local base artifact filenames are not valid UTF-8")?;
+    let filenames = names
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .filter_map(|name| name.rsplit('/').next().map(str::to_owned))
         .filter(|name| name.ends_with(".md"))
-        .collect())
+        .collect();
+    Ok(filenames)
+}
+
+fn local_preview_git_command(repo_root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(repo_root)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        );
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        command.env_remove(variable);
+    }
+    command
 }
 
 fn validate_commit_id(commit: &str) -> anyhow::Result<()> {
@@ -651,7 +714,266 @@ pub fn max_assigned_number_in_commit(
     kind: &ArtifactKind,
 ) -> anyhow::Result<Option<u32>> {
     validate_commit_id(commit)?;
-    max_assigned_number_in_base_inner(repo_root, commit, kind, true)
+    max_assigned_number_in_commit_inner(repo_root, commit, kind)
+}
+
+fn max_assigned_number_in_commit_inner(
+    repo_root: &Path,
+    commit: &str,
+    kind: &ArtifactKind,
+) -> anyhow::Result<Option<u32>> {
+    let kind_dir = kind.dir_name();
+    if kind_dir.is_empty() || kind_dir.contains('/') || kind_dir.contains("..") {
+        anyhow::bail!("max_assigned_number_in_commit: invalid kind_dir {kind_dir:?}");
+    }
+    let path_arg = format!(".forgeplan/{kind_dir}/");
+    let output = local_preview_git_command(repo_root)
+        .args([
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-z",
+            commit,
+            "--",
+            &path_arg,
+        ])
+        .output()
+        .map_err(|error| anyhow::anyhow!("git ls-tree spawn failed: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("git ls-tree failed: {}", stderr.trim());
+    }
+
+    let mut max = None;
+    for entry in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            anyhow::bail!("git ls-tree returned a malformed entry");
+        };
+        let (header, path) = entry.split_at(tab);
+        let mut fields = header.split(|byte| byte.is_ascii_whitespace());
+        let Some(mode) = fields.next() else {
+            anyhow::bail!("git ls-tree returned a malformed mode");
+        };
+        let Some(object_type) = fields.next() else {
+            anyhow::bail!("git ls-tree returned a malformed object type");
+        };
+        let Some(oid) = fields.next() else {
+            anyhow::bail!("git ls-tree returned a malformed object id");
+        };
+        if fields.next().is_some() || !path[1..].ends_with(b".md") {
+            continue;
+        }
+        if object_type != b"blob" || !matches!(mode, b"100644" | b"100755") {
+            continue;
+        }
+        if !(oid.len() == 40 || oid.len() == 64) || !oid.iter().all(u8::is_ascii_hexdigit) {
+            anyhow::bail!("git ls-tree returned an invalid object id");
+        }
+        let oid = std::str::from_utf8(oid)?;
+        let blob = local_preview_git_command(repo_root)
+            .args(["cat-file", "blob", oid])
+            .output()
+            .map_err(|error| anyhow::anyhow!("git cat-file spawn failed: {error}"))?;
+        if !blob.status.success() {
+            let stderr = String::from_utf8_lossy(&blob.stderr);
+            anyhow::bail!("git cat-file {oid} failed: {}", stderr.trim());
+        }
+        let content = String::from_utf8_lossy(&blob.stdout);
+        let Some((_, _, assigned_number)) =
+            parse_preview_frontmatter(&content).map_err(|error| {
+                let path = String::from_utf8_lossy(&path[1..]);
+                anyhow::anyhow!(
+                    "max_assigned_number_in_commit: malformed declared frontmatter in {path}: {error}"
+                )
+            })?
+        else {
+            continue;
+        };
+        if let Some(number) = assigned_number {
+            max = Some(max.map_or(number, |current: u32| current.max(number)));
+        }
+    }
+
+    Ok(max)
+}
+
+/// Parses preview frontmatter canonically, skipping ordinary Markdown and
+/// rejecting damaged artifact metadata or invalid assigned numbers.
+pub fn parse_preview_frontmatter(
+    content: &str,
+) -> anyhow::Result<Option<(Frontmatter, String, Option<u32>)>> {
+    let (frontmatter, body) = match parse_frontmatter(content) {
+        Ok(parsed) => parsed,
+        Err(original_error) => {
+            if let Some(normalized) = normalize_preview_frontmatter_delimiter(content) {
+                if let Ok(parsed) = parse_frontmatter(&normalized) {
+                    parsed
+                } else if has_declared_preview_frontmatter(content) {
+                    return Err(original_error);
+                } else {
+                    return Ok(None);
+                }
+            } else if has_declared_preview_frontmatter(content) {
+                return Err(original_error);
+            } else {
+                return Ok(None);
+            }
+        }
+    };
+    let assigned_number = match frontmatter.get("assigned_number") {
+        None => None,
+        Some(value) if value.is_null() => None,
+        Some(_) => Some(
+            assigned_number_from_frontmatter(&frontmatter).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "assigned_number must be null or an integer in 0..={MAX_ARTIFACT_NUMBER}"
+                )
+            })?,
+        ),
+    };
+    Ok(Some((frontmatter, body, assigned_number)))
+}
+
+const MAX_PREVIEW_FRONTMATTER_BYTES: usize = 64 * 1024;
+
+fn normalize_preview_frontmatter_delimiter(content: &str) -> Option<String> {
+    let content = content.trim_start();
+    let line_end = content.find(['\r', '\n'])?;
+    let opening = &content[..line_end];
+    let after_delimiter = opening.strip_prefix("---")?;
+    let comment = after_delimiter.trim_start_matches([' ', '\t']);
+    let opening_is_valid = after_delimiter.trim_matches([' ', '\t']).is_empty()
+        || (comment.len() < after_delimiter.len() && comment.starts_with('#'));
+    if !opening_is_valid {
+        return None;
+    }
+
+    let normalized_comment = if comment.starts_with('#') {
+        format!(" {comment}")
+    } else {
+        String::new()
+    };
+    let normalized_opening = format!("---{normalized_comment}");
+    if normalized_opening == opening {
+        return None;
+    }
+
+    let mut rest = line_end + 1;
+    if content.as_bytes().get(line_end) == Some(&b'\r')
+        && content.as_bytes().get(rest) == Some(&b'\n')
+    {
+        rest += 1;
+    }
+    let mut normalized =
+        String::with_capacity(content.len() - opening.len() + normalized_opening.len());
+    normalized.push_str(&normalized_opening);
+    normalized.push_str(&content[line_end..rest]);
+    normalized.push_str(&content[rest..]);
+    Some(normalized)
+}
+
+fn has_declared_preview_frontmatter(content: &str) -> bool {
+    let content = content.trim_start();
+    let (opening, remaining) = match content.find(['\r', '\n']) {
+        Some(end) => {
+            let opening = content[..end].strip_suffix('\r').unwrap_or(&content[..end]);
+            let mut rest = end + 1;
+            if content.as_bytes().get(end) == Some(&b'\r')
+                && content.as_bytes().get(rest) == Some(&b'\n')
+            {
+                rest += 1;
+            }
+            (opening, &content[rest..])
+        }
+        None => (content, ""),
+    };
+    let Some(after_delimiter) = opening.strip_prefix("---") else {
+        return false;
+    };
+    let comment = after_delimiter.trim_start_matches([' ', '\t']);
+    let opening_is_valid = after_delimiter.trim_matches([' ', '\t']).is_empty()
+        || (comment.len() < after_delimiter.len() && comment.starts_with('#'));
+    if !opening_is_valid {
+        return false;
+    }
+
+    let mut prefix = String::new();
+    for line in remaining.split_inclusive('\n') {
+        let marker = line.trim_matches(['\r', '\n']).trim_start();
+        if marker.starts_with("---")
+            || marker.starts_with("```")
+            || marker.starts_with("~~~")
+            || marker == "..."
+        {
+            break;
+        }
+        let available = MAX_PREVIEW_FRONTMATTER_BYTES - prefix.len();
+        if line.len() > available {
+            let mut end = available;
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            prefix.push_str(&line[..end]);
+            break;
+        }
+        prefix.push_str(line);
+    }
+    if serde_yaml::from_str::<Frontmatter>(&prefix).is_ok_and(|frontmatter| {
+        frontmatter
+            .keys()
+            .any(|key| is_preview_artifact_metadata_key(key))
+    }) {
+        return true;
+    }
+
+    let mut in_flow_map = false;
+    for line in remaining.split_inclusive('\n') {
+        let marker = line.trim_start();
+        if marker.starts_with("---")
+            || marker.starts_with("```")
+            || marker.starts_with("~~~")
+            || marker.trim_end_matches(['\r', '\n']) == "..."
+        {
+            break;
+        }
+        let opens_flow_map = marker.starts_with('{');
+        if in_flow_map || opens_flow_map {
+            if line.split(',').any(has_preview_mapping_key) {
+                return true;
+            }
+            if opens_flow_map {
+                in_flow_map = !line.contains('}');
+            } else if line.contains('}') {
+                in_flow_map = false;
+            }
+        } else if has_preview_mapping_key(line) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_preview_mapping_key(entry: &str) -> bool {
+    let Some((key, _)) = entry.split_once(':') else {
+        return false;
+    };
+    let key = key
+        .trim()
+        .trim_start_matches('{')
+        .trim()
+        .trim_matches(['"', '\'']);
+    is_preview_artifact_metadata_key(key)
+}
+
+fn is_preview_artifact_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "id" | "slug" | "kind" | "assigned_number" | "predicted_number"
+    )
 }
 
 fn max_assigned_number_in_base_inner(
@@ -1155,53 +1477,183 @@ mod tests {
     fn init_repo_with_files(files: &[(&str, &str)]) -> tempfile::TempDir {
         let tmp = TempDir::new().unwrap();
         let work = tmp.path();
-        let st = Command::new("git")
-            .args(["init", "--quiet", "--initial-branch=dev"])
-            .current_dir(work)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git init");
-        for (k, v) in [("user.email", "test@local"), ("user.name", "Test")] {
-            Command::new("git")
-                .args(["config", k, v])
-                .current_dir(work)
-                .status()
-                .ok();
-        }
+        run_git(work, &["init", "--quiet", "--initial-branch=dev"]);
+        run_git(work, &["config", "user.email", "test@local"]);
+        run_git(work, &["config", "user.name", "Test"]);
         std::fs::write(work.join(".gitkeep"), "").unwrap();
         for (rel, content) in files {
-            let p = work.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, content).unwrap();
+            let path = work.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
         }
-        let st = Command::new("git")
-            .args(["add", "."])
-            .current_dir(work)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git add");
-        let st = Command::new("git")
-            .args(["commit", "--quiet", "-m", "fixture"])
-            .current_dir(work)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git commit");
+        run_git(work, &["add", "."]);
+        run_git(work, &["commit", "--quiet", "-m", "fixture"]);
         tmp
+    }
+
+    #[test]
+    fn preview_commit_numbering_reads_nested_workspace_blobs_from_selected_tree() {
+        let nested = ".forgeplan/prds/Проба With Space.md";
+        let repo = init_repo_with_files(&[
+            (".forgeplan/prds/root.md", "---\nassigned_number: 91\n---\n"),
+            (
+                "nested/.forgeplan/prds/Проба With Space.md",
+                "---\nassigned_number: 7\n---\n",
+            ),
+            (
+                "sibling/.forgeplan/prds/sibling.md",
+                "---\nassigned_number: 43\n---\n",
+            ),
+        ]);
+        let selected_base = String::from_utf8_lossy(
+            &local_preview_git_command(repo.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_owned();
+
+        assert_eq!(
+            max_assigned_number_in_commit(repo.path(), &selected_base, &ArtifactKind::Prd).unwrap(),
+            Some(91),
+            "repository root numbering must remain unchanged"
+        );
+
+        let nested_root = repo.path().join("nested");
+        std::fs::write(nested_root.join(nested), "---\nassigned_number: 99\n---\n").unwrap();
+        assert_eq!(
+            max_assigned_number_in_commit(&nested_root, &selected_base, &ArtifactKind::Prd)
+                .unwrap(),
+            Some(7),
+            "preview must read the selected commit, not the live nested file"
+        );
+        let sibling_root = repo.path().join("sibling");
+        assert_eq!(
+            max_assigned_number_in_commit(&sibling_root, &selected_base, &ArtifactKind::Prd)
+                .unwrap(),
+            Some(43),
+            "sibling workspace numbering must not leak into the nested floor"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn committed_git_filenames_preserve_literal_backslashes() {
+        let repo = init_repo_with_files(&[(
+            ".forgeplan/prds/odd\\prd-new.md",
+            "---\nassigned_number: 1\n---\n",
+        )]);
+        let commit =
+            String::from_utf8_lossy(&fixture_git_output(repo.path(), &["rev-parse", "HEAD"]))
+                .trim()
+                .to_owned();
+
+        assert_eq!(
+            artifact_filenames_in_commit(repo.path(), &commit, "prds").unwrap(),
+            vec!["odd\\prd-new.md"]
+        );
+    }
+
+    #[test]
+    fn local_origin_dev_requires_exact_tracking_ref_and_commit_object() {
+        let repo =
+            init_repo_with_files(&[(".forgeplan/prds/base.md", "---\nassigned_number: 1\n---\n")]);
+        let work = repo.path();
+        let initial_commit =
+            String::from_utf8_lossy(&fixture_git_output(work, &["rev-parse", "HEAD"]))
+                .trim()
+                .to_owned();
+
+        run_git(work, &["tag", "refs/remotes/origin/dev", &initial_commit]);
+        assert_eq!(
+            resolve_local_origin_dev_commit(work).unwrap(),
+            None,
+            "a same-named tag cannot stand in for an absent tracking ref"
+        );
+        assert!(
+            resolve_local_commit(work, "origin/dev").is_err(),
+            "the default shorthand must not DWIM to a tag"
+        );
+
+        let tracking_commit = commit_files(
+            work,
+            &[(".forgeplan/prds/next.md", "---\nassigned_number: 2\n---\n")],
+            "tracking target",
+        );
+        run_git(
+            work,
+            &["update-ref", "refs/remotes/origin/dev", &tracking_commit],
+        );
+        assert_eq!(
+            resolve_local_origin_dev_commit(work).unwrap(),
+            Some(tracking_commit.clone()),
+            "the exact tracking ref OID must be peeled and selected over the tag"
+        );
+        assert_eq!(
+            resolve_local_commit(work, "origin/dev").unwrap(),
+            tracking_commit
+        );
+
+        run_git(work, &["update-ref", "-d", "refs/remotes/origin/dev"]);
+        run_git(
+            work,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/dev",
+                "refs/remotes/origin/missing",
+            ],
+        );
+        assert!(
+            resolve_local_origin_dev_commit(work).is_err(),
+            "a dangling exact symbolic ref is broken, not absent"
+        );
+        run_git(
+            work,
+            &["symbolic-ref", "--delete", "refs/remotes/origin/dev"],
+        );
+        let blob_oid =
+            String::from_utf8_lossy(&fixture_git_output(work, &["rev-parse", "HEAD:.gitkeep"]))
+                .trim()
+                .to_owned();
+        run_git(work, &["update-ref", "refs/remotes/origin/dev", &blob_oid]);
+        assert!(
+            resolve_local_origin_dev_commit(work).is_err(),
+            "an exact tracking ref to a non-commit object is broken, not absent"
+        );
     }
 
     // ── #360 / PRD-082 FR-001: ground-truth delta between two commits ────
 
     /// Helper: run a git subcommand in `work`, asserting success.
     fn run_git(work: &Path, args: &[&str]) {
+        let output = local_preview_git_command(work)
+            .env("HOME", work.join(".fixture-home"))
+            .env("GIT_CONFIG_GLOBAL", work.join(".fixture-home/config"))
+            .args(args)
+            .output()
+            .unwrap();
         assert!(
-            Command::new("git")
-                .args(args)
-                .current_dir(work)
-                .status()
-                .unwrap()
-                .success(),
-            "git {args:?}"
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    fn fixture_git_output(work: &Path, args: &[&str]) -> Vec<u8> {
+        let output = local_preview_git_command(work)
+            .env("HOME", work.join(".fixture-home"))
+            .env("GIT_CONFIG_GLOBAL", work.join(".fixture-home/config"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
     }
 
     /// Helper: write `files` and commit them, returning the new HEAD sha.
@@ -1211,25 +1663,11 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, content).unwrap();
         }
-        assert!(
-            Command::new("git")
-                .args(["add", "."])
-                .current_dir(work)
-                .status()
-                .unwrap()
-                .success(),
-            "git add"
-        );
-        assert!(
-            Command::new("git")
-                .args(["commit", "--quiet", "-m", msg])
-                .current_dir(work)
-                .status()
-                .unwrap()
-                .success(),
-            "git commit"
-        );
-        head_commit_hash(work).expect("HEAD after commit")
+        run_git(work, &["add", "."]);
+        run_git(work, &["commit", "--quiet", "-m", msg]);
+        String::from_utf8_lossy(&fixture_git_output(work, &["rev-parse", "HEAD"]))
+            .trim()
+            .to_owned()
     }
 
     #[test]

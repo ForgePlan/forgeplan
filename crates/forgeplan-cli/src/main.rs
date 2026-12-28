@@ -832,9 +832,9 @@ enum Commands {
     Migrate,
     /// Assign `assigned_number` values to candidates in the checked-out
     /// workspace. In apply mode the CLI rewrites frontmatter and renames
-    /// files to their display-ID-prefixed names. `--dry-run` previews those
-    /// changes without writing or renaming artifacts; it reads the local
-    /// `origin/dev` tracking ref and does not fetch it.
+    /// files to their display-ID-prefixed names. `--dry-run` previews number
+    /// assignments and checks collisions, but does not report apply-time
+    /// renames. It reads the local `origin/dev` tracking ref and does not fetch it.
     CiAssignId {
         /// Optional PR number included in the report and suggested commit message.
         #[arg(long, default_value_t = 0)]
@@ -851,7 +851,7 @@ enum Commands {
         /// Workspace root. Default: cwd.
         #[arg(long)]
         workspace: Option<std::path::PathBuf>,
-        /// Preview only; no artifact writes or renames. Uses local --base for numbering and local origin/dev for collision checks when present.
+        /// Preview number assignments and check collisions without reporting apply-time renames. Uses local --base for numbering and local origin/dev for collision checks when present.
         #[arg(long)]
         dry_run: bool,
         /// Compatibility flag; does not suggest suffixes or resolve collisions.
