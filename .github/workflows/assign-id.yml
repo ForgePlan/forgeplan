@@ -1,54 +1,56 @@
-name: Assign artifact ID (PROB-060 Phase 0b prototype)
+name: Assign artifact ID preview
 
 on:
-  pull_request:
-    types: [labeled]
   workflow_dispatch:
     inputs:
       pr-number:
-        description: 'PR number for manual dry-run'
+        description: 'Optional PR number for preview metadata'
         required: false
         type: string
-      dry-run-only:
-        description: 'Run in dry-run mode (no push, no commit)'
+      apply:
+        description: 'Unsupported; this workflow is preview-only'
         required: false
         type: boolean
         default: false
 
-concurrency:
-  group: forgeplan-id-assign
-  cancel-in-progress: false
-
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
-  assign:
-    if: |
-      (github.event_name == 'pull_request' &&
-       github.event.label.name == 'ready-to-merge' &&
-       !github.event.pull_request.draft &&
-       github.event.pull_request.base.ref == 'dev') ||
-      github.event_name == 'workflow_dispatch'
+  preview:
     runs-on: ubuntu-latest
-    env:
-      PR_NUMBER: ${{ github.event.inputs.pr-number || github.event.pull_request.number }}
-      DRY_RUN_MODE: ${{ github.event.inputs.dry-run-only || false }}
-
     steps:
+      - name: Reject apply requests
+        if: ${{ inputs.apply }}
+        run: |
+          echo "apply is unsupported; this workflow only previews assignments" >&2
+          exit 2
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.head_ref || github.ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
 
-      - name: Fetch base
-        run: git fetch origin dev:refs/remotes/origin/dev --no-tags --depth=200
+      - name: Resolve fetched dev commit
+        id: base
+        run: |
+          set -euo pipefail
+          base_object="$(git show-ref --verify --hash refs/remotes/origin/dev)"
+          if ! [[ "$base_object" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "origin/dev did not resolve to one full object ID" >&2
+            exit 1
+          fi
+          base_sha="$(git rev-parse --verify --quiet --end-of-options "${base_object}^{commit}")"
+          if ! [[ "$base_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "origin/dev did not peel to one full commit ID" >&2
+            exit 1
+          fi
+          echo "sha=$base_sha" >> "$GITHUB_OUTPUT"
 
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # v1.17.0
         with:
-          toolchain: stable
+          toolchain: '1.95'
           components: ''
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
@@ -56,92 +58,91 @@ jobs:
           workspaces: crates/forgeplan-cli
           cache-targets: release
 
-      # PROB-060 Phase 0b SEC-3 [policy]: this `cargo build --release` step
-      # compiles PR-controlled code (incl. any PR-supplied `build.rs`) с
-      # GITHUB_TOKEN active. Mitigation is the `ready-to-merge` label gate
-      # — see `.github/SECURITY-PROB-060.md` for the mandatory PR review
-      # checklist that maintainers MUST run before applying the label.
-      # Phase 2.1 productionization will rebuild from a trusted ref.
+      - name: Install protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b  # v3.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Build forgeplan
-        run: cargo build --release -p forgeplan-cli --bin forgeplan
+        run: cargo build --locked --release -p forgeplan --bin forgeplan
 
-      - name: Assign IDs
-        id: assign
-        run: |
-          DRY_RUN_FLAG=""
-          if [[ "$DRY_RUN_MODE" == "true" ]]; then
-            DRY_RUN_FLAG="--dry-run-only"
-          fi
-
-          ./target/release/forgeplan ci-assign-id \
-            --pr "$PR_NUMBER" \
-            --repo "${{ github.repository }}" \
-            --base origin/dev \
-            --json \
-            $DRY_RUN_FLAG > /tmp/assignment.json
-
-          cat /tmp/assignment.json | jq .
-
-          # PROB-060 Phase 0b SEC-2 [CWE-94] fix Part A: pass commit_msg
-          # to GITHUB_OUTPUT through a heredoc rather than a raw `echo
-          # "k=$(jq …)"`. Multi-line или metacharacter-laden values from
-          # PR-controlled YAML would otherwise corrupt the GITHUB_OUTPUT
-          # file format и leak control over the variable.
-          # See: https://docs.github.com/en/actions/using-workflows/workflow-commands-for-github-actions#multiline-strings
-          if [[ "$DRY_RUN_MODE" != "true" ]]; then
-            {
-              echo "commit_msg<<FORGEPLAN_EOF"
-              jq -r '.commit_message_suggested' /tmp/assignment.json
-              echo "FORGEPLAN_EOF"
-            } >> "$GITHUB_OUTPUT"
-          fi
-
-      # PROB-060 Phase 0b SEC-2 [CWE-94] fix Part A (continued): pass
-      # commit_msg through an env var rather than embedding `${{ … }}`
-      # directly in the shell script body. `${{ }}` is interpolated
-      # verbatim by the GitHub Actions runner *before* shell parsing, so
-      # a slug containing `"; rm -rf /` would break out of the `git
-      # commit -m "…"` quotes. Env-var pass keeps the value confined to
-      # a shell parameter where `"$COMMIT_MSG"` quoting holds.
-      #
-      # HIGH-2 [CWE-94] fix: Also apply env-var pattern to HEAD_REF.
-      # Branch names allow $, backticks, (), &, | which can RCE via unquoted
-      # interpolation. Fork PR with evil$(cmd) triggers RCE in runner's
-      # GITHUB_TOKEN context (write to contents + PRs). Now passed via env var
-      # + validated: only alphanumeric, dots, underscores, slashes, hyphens.
-      - name: Commit and push
-        if: github.event_name == 'pull_request' && env.DRY_RUN_MODE != 'true'
+      - name: Preview assignment
         env:
-          COMMIT_MSG: ${{ steps.assign.outputs.commit_msg }}
-          HEAD_REF: ${{ github.head_ref }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          BASE_SHA: ${{ steps.base.outputs.sha }}
         run: |
-          if git diff --quiet; then
-            echo "no changes detected"
-            exit 0
+          set -euo pipefail
+          args=(ci-assign-id --dry-run --base "$BASE_SHA" --head "$GITHUB_SHA" --json)
+          if [[ -n "$PR_NUMBER" ]]; then
+            args+=(--pr "$PR_NUMBER")
           fi
 
-          # Validate HEAD_REF against whitelist to prevent RCE
-          if ! [[ "$HEAD_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            echo "ERROR: invalid branch name in HEAD_REF: $HEAD_REF (rejected by security filter)"
-            echo "Branch names must contain only alphanumeric, dots, underscores, slashes, or hyphens"
+          set +e
+          ./target/release/forgeplan "${args[@]}" > /tmp/assignment.json
+          status=$?
+          set -e
+
+          if ! jq -e -s --argjson status "$status" '
+            def nullable_number: . == null or type == "number";
+            length == 1 and
+            (.[0] | type == "object" and
+              (if has("error") then
+                .ok == false and $status != 0 and (.error | type == "string")
+              else
+                .schema_version == 1 and
+                (.ran_at | type == "string") and
+                (.pr | type == "number") and
+                (.repo | type == "string") and
+                (.base | type == "string") and
+                (.head | type == "string") and
+                .dry_run == true and
+                (.assignments | type == "array") and
+                (.collisions | type == "array") and
+                (.summary | type == "object") and
+                (.summary.total_candidates | type == "number") and
+                (.summary.assigned | type == "number") and
+                (.summary.skipped_already_assigned | type == "number") and
+                (.summary.collisions | type == "number") and
+                (.summary.exit_code | type == "number") and
+                .summary.exit_code == $status and
+                (.commit_message_suggested | type == "string") and
+                all(.assignments[];
+                  type == "object" and
+                  (.slug | type == "string") and
+                  (.kind | type == "string") and
+                  (.path | type == "string") and
+                  has("predicted_number") and
+                  (.predicted_number | nullable_number) and
+                  has("assigned_number") and
+                  (.assigned_number | type == "number") and
+                  has("max_in_base") and
+                  (.max_in_base | nullable_number) and
+                  (.action | type == "string")) and
+                all(.collisions[];
+                  type == "object" and
+                  (.slug | type == "string") and
+                  (.kind | type == "string") and
+                  (.path | type == "string") and
+                  (.conflicts_with_base_path | type == "string") and
+                  (.suggested_resolution | type == "string"))
+              end))
+          ' /tmp/assignment.json >/dev/null; then
+            if [[ "$status" -ne 0 ]]; then
+              echo "Preview failed; ForgePlan returned invalid JSON." >&2
+              exit "$status"
+            fi
+            echo "Preview failed; ForgePlan returned invalid JSON." >&2
             exit 1
           fi
 
-          git config user.name  "forgeplan-bot"
-          git config user.email "bot@forgeplan.dev"
-          git add -A
-          git commit -m "$COMMIT_MSG"
-          git push origin "HEAD:refs/heads/$HEAD_REF"
+          if jq -e 'has("error") and .ok == false' /tmp/assignment.json >/dev/null; then
+            jq -e . /tmp/assignment.json
+            echo "Preview failed: ForgePlan returned a non-report error." >&2
+            exit "$status"
+          fi
 
-      - name: Comment on PR
-        if: github.event_name == 'pull_request' && failure() && env.DRY_RUN_MODE != 'true'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: 'ID assignment workflow failed. Check logs in Actions tab.'
-            })
+          jq -e . /tmp/assignment.json
+          echo "Preview only: no assignment was applied."
+          if [[ "$status" -ne 0 ]]; then
+            exit "$status"
+          fi

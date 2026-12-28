@@ -3,10 +3,9 @@
 //!
 //! ## Phase 0b prototype scope (binding contract — see Worker 1 prompt)
 //!
-//! The CI-bot binary part of the EVID-A evidence pack. Wrapped at the
-//! `.github/workflows/assign-id.yml` level (Worker 2's owned file) by a
-//! `concurrency: forgeplan-id-assign` group that serializes parallel merges.
-//! The binary itself is a pure batch job:
+//! The CLI scans the checked-out workspace and plans assignments against a
+//! git base ref. Its preview workflow is read-only and manual; it does not
+//! commit or push. The CLI's apply mode remains available to other callers.
 //!
 //! 1. Walk `--head` for `.forgeplan/**/*.md` artifacts whose frontmatter
 //!    carries `slug:` + `assigned_number: null` (Phase 2 lazy-assignment
@@ -16,8 +15,9 @@
 //!    LanceDB-free (ADR-003 invariant + PROB-061 isolation).
 //! 3. Mint sequential numbers starting from `max+1`, deterministic order.
 //! 4. Detect canonical-key collisions — the key a document claims is read
-//!    from its frontmatter (ADR-030), and the file names of `--base` are
-//!    checked as well. A collision is reported and the command exits 1: a
+//!    from its frontmatter (ADR-030), and local `origin/dev` filenames are
+//!    checked in preview when available. Without that tracking ref, preview
+//!    has no upstream filename collision set. A collision exits 1: a
 //!    suffix is not an identity, so no suffix is ever suggested and no
 //!    collision is ever silently skipped.
 //! 5. Rewrite frontmatter and (Phase 2.2) rename file from
@@ -29,8 +29,9 @@
 //!
 //! - Touch LanceDB (`lance/`) — ADR-003 red-line #8.
 //! - Read `change_log` table — PROB-061 isolation.
-//! - Run `git commit` / `git push` — workflow YAML wraps and commits.
-//! - Network calls — purely local git plumbing.
+//! - Run `git commit` / `git push`.
+//! - Network calls in preview mode — it reads the already-fetched local
+//!   `origin/dev` tracking ref.
 //!
 //! ## Phase 2.2 — file rename atomicity (CD-4 binding)
 //!
@@ -49,7 +50,7 @@
 //! `schema_version` stays at `1` because consumers must already treat
 //! `action` as an open-set string per the original CD-3 contract.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -76,13 +77,14 @@ fn redact_path(workspace: &Path, path: &Path) -> String {
 }
 use forgeplan_core::artifact::canonical_key::canonical_key_from_document;
 use forgeplan_core::artifact::frontmatter::{
-    assigned_number_from_frontmatter, parse_frontmatter, predicted_number_from_frontmatter,
-    set_assigned_number, slug_from_frontmatter,
+    MAX_ARTIFACT_NUMBER, assigned_number_from_frontmatter, parse_frontmatter,
+    predicted_number_from_frontmatter, set_assigned_number, slug_from_frontmatter,
 };
 use forgeplan_core::artifact::types::{ArtifactKind, is_canonical_key};
 use forgeplan_core::git::{
-    artifact_filenames_in_origin_dev, max_assigned_number_in_base, slug_exists_in_filenames,
-    validate_git_ref,
+    artifact_filenames_in_commit, artifact_filenames_in_origin_dev, max_assigned_number_in_base,
+    max_assigned_number_in_commit, parse_preview_frontmatter, resolve_local_commit,
+    resolve_local_origin_dev_commit, slug_exists_in_filenames, validate_git_ref,
 };
 use serde::Serialize;
 
@@ -90,8 +92,8 @@ use serde::Serialize;
 /// this struct via `clap::Parser` derive on the subcommand variant).
 #[derive(Debug, Clone)]
 pub struct CiAssignIdArgs {
-    /// PR number (informational, used in commit message). Required in CI;
-    /// defaults to 0 for local/test runs.
+    /// Optional PR number included in the suggested commit message.
+    /// Defaults to 0 for local/test runs.
     pub pr: u64,
     /// Repo slug `owner/name` (informational). Optional. Default: detect
     /// from `git remote get-url origin`. We do **not** require it — the
@@ -104,7 +106,8 @@ pub struct CiAssignIdArgs {
     pub head: String,
     /// Workspace root. Default: cwd.
     pub workspace: Option<PathBuf>,
-    /// Do not write frontmatter; print what would change.
+    /// Preview without writing or renaming artifacts. Reads the selected local
+    /// base for numbering and local `origin/dev` for collisions when present.
     pub dry_run: bool,
     /// Accepted for compatibility. It no longer offers a suffix: a
     /// canonical key that is already claimed is a collision the repair
@@ -267,6 +270,10 @@ pub struct PlanItem {
     pub already_assigned: bool,
     pub collision: Option<String>, // human-readable suggestion
 }
+struct ComputedAssignmentPlan {
+    items: Vec<PlanItem>,
+    claims: BTreeMap<String, Vec<PathBuf>>,
+}
 
 /// Top-level entry point.
 ///
@@ -311,8 +318,12 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
     };
 
     // 1. Discover candidate artifacts.
-    let candidates = discover_candidates(&workspace)
-        .with_context(|| format!("discovering candidates under {}", workspace.display()))?;
+    let candidates = if args.dry_run {
+        discover_preview_candidates(&workspace)
+    } else {
+        discover_candidates(&workspace)
+    }
+    .with_context(|| format!("discovering candidates under {}", workspace.display()))?;
 
     if candidates.is_empty() {
         let output = CiAssignIdOutput {
@@ -346,9 +357,62 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
         return Ok(EXIT_NO_CANDIDATES);
     }
 
+    // Resolve the numeric floor from the selected base. Collision checks use
+    // only the exact local origin/dev tracking ref; without it, there is no
+    // upstream filename set to compare against.
+    let (preview_base, preview_collision_base) = if args.dry_run {
+        let collision_base = match resolve_local_origin_dev_commit(&workspace) {
+            Ok(commit) => commit,
+            Err(error) => {
+                let message =
+                    format!("cannot resolve local origin/dev for collision checks: {error}");
+                if args.json {
+                    emit_ci_error(&message, "invalid_git_ref", serde_json::Map::new())?;
+                }
+                eprintln!("ci-assign-id: {message}");
+                return Ok(EXIT_CONFIG_ERROR);
+            }
+        };
+        let base_result = if matches!(args.base.as_str(), "origin/dev" | "refs/remotes/origin/dev")
+        {
+            collision_base
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("local origin/dev tracking ref is absent"))
+        } else {
+            resolve_local_commit(&workspace, &args.base)
+        };
+        let base = match base_result {
+            Ok(commit) => commit,
+            Err(error) => {
+                let message = format!("cannot resolve preview base ref: {error}");
+                if args.json {
+                    emit_ci_error(
+                        &message,
+                        "invalid_git_ref",
+                        serde_json::Map::from_iter([
+                            ("ref_kind".into(), "base".into()),
+                            ("ref_value".into(), args.base.clone().into()),
+                        ]),
+                    )?;
+                }
+                eprintln!("ci-assign-id: {message}");
+                return Ok(EXIT_CONFIG_ERROR);
+            }
+        };
+        (Some(base), collision_base)
+    } else {
+        (None, None)
+    };
+
     // 2. Compute assignment plan against base.
     // CRIT-2 Layer B: catch invariant violations and return EXIT_INVARIANT_VIOLATION
-    let plan = match compute_assignment_plan(&workspace, &args.base, &candidates) {
+    let computed_plan = match compute_assignment_plan_with_lookup(
+        &workspace,
+        &args.base,
+        &candidates,
+        preview_base.as_deref(),
+        preview_collision_base.as_deref(),
+    ) {
         Ok(p) => p,
         Err(e) if e.downcast_ref::<AssignmentInvariantViolation>().is_some() => {
             if args.json {
@@ -367,6 +431,9 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
         }
     };
 
+    let plan = computed_plan.items;
+    let report_claims = computed_plan.claims;
+
     // 3. Apply (or simulate if --dry-run). Round 2 [CR-7]: auto_suffix
     //    no longer plumbed through to apply_plan — collision suffix is
     //    decided in compute_assignment_plan above.
@@ -378,7 +445,12 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
     } else {
         None
     };
-    let (assignments, collisions) = match apply_plan(&workspace, &plan, args.dry_run) {
+    let applied = if args.dry_run {
+        apply_plan_with_claims(&workspace, &plan, true, Some(report_claims))
+    } else {
+        apply_plan(&workspace, &plan, false)
+    };
+    let (assignments, mut collisions) = match applied {
         Ok(outcome) => outcome,
         Err(error) => {
             if args.json
@@ -407,6 +479,36 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
             }));
         }
     };
+
+    if args.dry_run
+        && let Some(commit) = preview_collision_base.as_deref()
+    {
+        for collision in &mut collisions {
+            let Some(item) = plan.iter().find(|item| {
+                item.candidate.slug == collision.slug
+                    && item.candidate.path.to_string_lossy() == collision.path
+            }) else {
+                continue;
+            };
+            let files =
+                artifact_filenames_in_commit(&workspace, commit, item.candidate.kind.dir_name())?;
+            let own_file = item
+                .candidate
+                .path
+                .file_name()
+                .and_then(|name| name.to_str());
+            if let Some(competing_file) = files.iter().find(|file| {
+                Some(file.as_str()) != own_file
+                    && slug_exists_in_filenames(&item.candidate.slug, std::slice::from_ref(*file))
+            }) {
+                collision.conflicts_with_base_path = format!(
+                    ".forgeplan/{}/{}",
+                    item.candidate.kind.dir_name(),
+                    competing_file
+                );
+            }
+        }
+    }
 
     drop(guard);
     if !args.dry_run
@@ -497,8 +599,8 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
     Ok(exit_code)
 }
 
-/// Walk the workspace's `.forgeplan/<kind_dir>/*.md` files; collect those
-/// with a parseable frontmatter and a `slug:` field.
+/// Walk the checked-out workspace's `.forgeplan/<kind_dir>/*.md` files;
+/// collect those with a parseable frontmatter and a `slug:` field.
 ///
 /// **Idempotency contract (Phase 0b)**: candidates *include* artifacts whose
 /// `assigned_number` is already set — but the planner marks them
@@ -506,6 +608,17 @@ pub async fn run(args: CiAssignIdArgs) -> Result<i32> {
 /// instead of mutating. Re-running the binary on a fully-assigned PR is
 /// thus a no-op (exit 0).
 pub fn discover_candidates(workspace: &Path) -> Result<Vec<Candidate>> {
+    discover_candidates_with_mode(workspace, false)
+}
+
+fn discover_preview_candidates(workspace: &Path) -> Result<Vec<Candidate>> {
+    discover_candidates_with_mode(workspace, true)
+}
+
+fn discover_candidates_with_mode(
+    workspace: &Path,
+    fail_on_malformed_declared_frontmatter: bool,
+) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
     let all_kinds = [
         ArtifactKind::Prd,
@@ -540,8 +653,23 @@ pub fn discover_candidates(workspace: &Path) -> Result<Vec<Candidate>> {
             // race), not a "silent skip-OK" case.
             let content = std::fs::read_to_string(&path)
                 .with_context(|| format!("ci-assign-id: read {}", redact_path(workspace, &path)))?;
-            let (fm, _body) = match parse_frontmatter(&content) {
-                Ok(parts) => parts,
+            let parsed = if fail_on_malformed_declared_frontmatter {
+                parse_preview_frontmatter(&content)
+            } else {
+                parse_frontmatter(&content).map(|(frontmatter, body)| {
+                    let assigned_number = assigned_number_from_frontmatter(&frontmatter);
+                    Some((frontmatter, body, assigned_number))
+                })
+            };
+            let (fm, _body, current_assigned) = match parsed {
+                Ok(Some(parts)) => parts,
+                Ok(None) => continue,
+                Err(e) if fail_on_malformed_declared_frontmatter => {
+                    anyhow::bail!(
+                        "ci-assign-id: malformed declared frontmatter in {}: {e}",
+                        redact_path(workspace, &path)
+                    );
+                }
                 Err(e) => {
                     // PROB-060 Phase 0b CR-2 fix: surface parse failures
                     // instead of silently skipping. Continue с remaining
@@ -574,7 +702,6 @@ pub fn discover_candidates(workspace: &Path) -> Result<Vec<Candidate>> {
                 );
             }
             let predicted = predicted_number_from_frontmatter(&fm);
-            let current_assigned = assigned_number_from_frontmatter(&fm);
             out.push(Candidate {
                 slug,
                 kind: kind.clone(),
@@ -600,8 +727,71 @@ pub fn discover_candidates(workspace: &Path) -> Result<Vec<Candidate>> {
 ///
 /// The map is keyed by the canonical key and names the documents that
 /// claim it, workspace-relative.
-fn frontmatter_claims(workspace: &Path) -> BTreeMap<String, Vec<String>> {
-    let mut claims: BTreeMap<String, Vec<String>> = BTreeMap::new();
+fn frontmatter_claims_for_preview(
+    workspace: &Path,
+    candidates: &[Candidate],
+) -> BTreeMap<String, Vec<PathBuf>> {
+    let candidate_paths: BTreeSet<&Path> = candidates
+        .iter()
+        .map(|candidate| candidate.path.as_path())
+        .collect();
+    let mut claims: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for candidate in candidates {
+        claims
+            .entry(candidate.slug.clone())
+            .or_default()
+            .push(candidate.path.clone());
+    }
+
+    for kind in ci_scan_kinds() {
+        let dir = workspace.join(".forgeplan").join(kind.dir_name());
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("md")
+                || candidate_paths.contains(path.as_path())
+            {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(Some((frontmatter, _, _))) = parse_preview_frontmatter(&content) else {
+                continue;
+            };
+            let display_id = frontmatter
+                .get("id")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    path.file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .map(str::to_string)
+                });
+            let Some(display_id) = display_id else {
+                continue;
+            };
+            let key = match slug_from_frontmatter(&frontmatter) {
+                Some(slug) if is_canonical_key(slug) => slug.to_string(),
+                _ => display_id,
+            };
+            claims.entry(key).or_default().push(path);
+        }
+    }
+
+    for paths in claims.values_mut() {
+        paths.sort();
+    }
+    claims
+}
+
+fn frontmatter_claims(workspace: &Path) -> BTreeMap<String, Vec<PathBuf>> {
+    let mut claims: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for kind in ci_scan_kinds() {
         let dir = workspace.join(".forgeplan").join(kind.dir_name());
         if !dir.is_dir() {
@@ -634,10 +824,7 @@ fn frontmatter_claims(workspace: &Path) -> BTreeMap<String, Vec<String>> {
                 continue;
             };
             let key = canonical_key_from_document(&display_id, &content);
-            claims
-                .entry(key)
-                .or_default()
-                .push(redact_path(workspace, &path));
+            claims.entry(key).or_default().push(path);
         }
     }
     for paths in claims.values_mut() {
@@ -665,6 +852,27 @@ fn ci_scan_kinds() -> Vec<ArtifactKind> {
     ]
 }
 
+fn exact_base_filename_is_unique(candidate: &Candidate, base_files: &[String]) -> bool {
+    let Some(file_name) = candidate.path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    base_files
+        .iter()
+        .filter(|base_file| base_file.as_str() == file_name)
+        .count()
+        == 1
+}
+
+fn has_other_base_filename_match(candidate: &Candidate, base_files: &[String]) -> bool {
+    let Some(file_name) = candidate.path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    base_files.iter().any(|base_file| {
+        base_file.as_str() != file_name
+            && slug_exists_in_filenames(&candidate.slug, std::slice::from_ref(base_file))
+    })
+}
+
 /// The collision report of one candidate, or `None` when its canonical key
 /// is free.
 ///
@@ -674,16 +882,16 @@ fn ci_scan_kinds() -> Vec<ArtifactKind> {
 /// path has to settle — not something the numbering may paper over.
 fn collision_for_candidate(
     workspace: &Path,
-    claims: &BTreeMap<String, Vec<String>>,
+    claims: &BTreeMap<String, Vec<PathBuf>>,
     candidate: &Candidate,
     base_files: &[String],
+    preview_collision_base: Option<&str>,
 ) -> Option<String> {
-    let own = redact_path(workspace, &candidate.path);
     if let Some(conflicts) = claims.get(&candidate.slug) {
-        let others: Vec<&str> = conflicts
+        let others: Vec<String> = conflicts
             .iter()
-            .filter(|path| **path != own)
-            .map(|path| path.as_str())
+            .filter(|path| path.as_path() != candidate.path.as_path())
+            .map(|path| redact_path(workspace, path))
             .collect();
         if !others.is_empty() {
             return Some(format!(
@@ -694,6 +902,15 @@ fn collision_for_candidate(
         }
     }
     if slug_exists_in_filenames(&candidate.slug, base_files) {
+        let exact_path_is_the_only_match = preview_collision_base.is_some_and(|commit| {
+            exact_base_filename_is_unique(candidate, base_files)
+                && !has_other_base_filename_match(candidate, base_files)
+                && preview_candidate_matches_committed_blob(workspace, candidate, commit)
+        });
+
+        if exact_path_is_the_only_match {
+            return None;
+        }
         return Some(format!(
             "the canonical key {:?} already exists in the base ref — the artifact needs its own canonical key; a suffix is not an identity",
             candidate.slug
@@ -718,9 +935,10 @@ fn collision_for_candidate(
 /// carry a pre-set assigned_number — only the CI bot is allowed to assign
 /// these numbers after merge. Fail-closed to defend against tampering.
 ///
-/// [Round 3 Code FINDING-4] This is the production wrapper that fetches
-/// `max_per_kind` and `base_files_per_kind` from git
-/// (`max_assigned_number_in_base` + `artifact_filenames_in_origin_dev`).
+/// This production wrapper reads `max_per_kind` and base filenames from the
+/// selected base. Preview resolves the selected ref once for numbering and
+/// independently reads local `origin/dev` for collisions when present;
+/// non-preview preserves the creator/apply fetch path.
 /// The pure inner function [`compute_assignment_plan_with_bases`] takes
 /// those two maps as parameters so unit tests can inject fixture data
 /// without standing up a remote — see `compute_plan_layer_b_*` tests.
@@ -729,6 +947,17 @@ pub fn compute_assignment_plan(
     base_ref: &str,
     candidates: &[Candidate],
 ) -> Result<Vec<PlanItem>> {
+    compute_assignment_plan_with_lookup(workspace, base_ref, candidates, None, None)
+        .map(|computed| computed.items)
+}
+
+fn compute_assignment_plan_with_lookup(
+    workspace: &Path,
+    base_ref: &str,
+    candidates: &[Candidate],
+    preview_base: Option<&str>,
+    preview_collision_base: Option<&str>,
+) -> Result<ComputedAssignmentPlan> {
     use std::collections::BTreeMap;
 
     // Discover unique kind dirs touched by this batch.
@@ -748,19 +977,293 @@ pub fn compute_assignment_plan(
             Some(k) => k,
             None => continue,
         };
-        let max_in_base = max_assigned_number_in_base(workspace, base_ref, &kind)?;
+        let (max_in_base, files) = if let Some(base_commit) = preview_base {
+            let max_in_base = max_assigned_number_in_commit(workspace, base_commit, &kind)?;
+            let files = match preview_collision_base {
+                Some(commit) => artifact_filenames_in_commit(workspace, commit, kind_dir)?,
+                None => Vec::new(),
+            };
+            (max_in_base, files)
+        } else {
+            (
+                max_assigned_number_in_base(workspace, base_ref, &kind)?,
+                artifact_filenames_in_origin_dev(workspace, kind_dir),
+            )
+        };
         max_per_kind.insert(kind_dir.clone(), max_in_base);
-        let files = artifact_filenames_in_origin_dev(workspace, kind_dir);
         base_files_per_kind.insert(kind_dir.clone(), files);
     }
 
-    compute_assignment_plan_with_bases(
+    compute_assignment_plan_with_bases_and_preview_commit(
         workspace,
         base_ref,
         candidates,
         &max_per_kind,
         &base_files_per_kind,
+        preview_collision_base,
+        preview_base.is_some(),
     )
+}
+
+struct PreviewCommittedBlob {
+    bytes: Vec<u8>,
+    slug: Option<String>,
+    assigned_number: Option<u32>,
+    predicted_number: Option<u32>,
+}
+
+fn preview_git_command(workspace: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command
+        .current_dir(workspace)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        );
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        command.env_remove(variable);
+    }
+    command
+}
+
+fn read_preview_committed_blob(
+    workspace: &Path,
+    candidate: &Candidate,
+    commit: &str,
+) -> anyhow::Result<Option<PreviewCommittedBlob>> {
+    use std::path::Component;
+
+    let read = || -> Result<Option<PreviewCommittedBlob>> {
+        let relative = candidate.path.strip_prefix(workspace)?;
+        let components: Vec<_> = relative.components().collect();
+        if components.len() != 3
+            || components[0] != Component::Normal(".forgeplan".as_ref())
+            || components[1] != Component::Normal(candidate.kind.dir_name().as_ref())
+            || !matches!(components[2], Component::Normal(_))
+            || candidate.path.extension().and_then(|ext| ext.to_str()) != Some("md")
+        {
+            anyhow::bail!("preview candidate path is not a direct artifact file");
+        }
+
+        let canonical_workspace = std::fs::canonicalize(workspace)?;
+
+        let work_tree = preview_git_command(&canonical_workspace)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()?;
+        if !work_tree.status.success() {
+            anyhow::bail!("cannot resolve the workspace Git worktree");
+        }
+        let work_tree_path = std::str::from_utf8(&work_tree.stdout)?.trim_end_matches(['\r', '\n']);
+        let canonical_work_tree = std::fs::canonicalize(work_tree_path)?;
+        let workspace_from_work_tree = canonical_workspace
+            .strip_prefix(&canonical_work_tree)
+            .map_err(|_| anyhow::anyhow!("workspace is outside the Git worktree"))?;
+        let derived_prefix = if workspace_from_work_tree.as_os_str().is_empty() {
+            String::new()
+        } else {
+            let path = workspace_from_work_tree
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("workspace prefix is not valid UTF-8"))?;
+            format!("{}/", path.replace(std::path::MAIN_SEPARATOR, "/"))
+        };
+
+        let prefix = preview_git_command(&canonical_workspace)
+            .args(["rev-parse", "--show-prefix"])
+            .output()?;
+        let expected_prefix = format!("{derived_prefix}\n");
+        let prefix_matches = if derived_prefix.is_empty() {
+            prefix.stdout.is_empty() || prefix.stdout == b"\n"
+        } else {
+            prefix.stdout == expected_prefix.as_bytes()
+        };
+        if !prefix.status.success() || !prefix_matches {
+            anyhow::bail!("Git workspace prefix does not match the canonical workspace path");
+        }
+
+        let file_name = components[2]
+            .as_os_str()
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("preview artifact filename is not valid UTF-8"))?;
+        let relative_text = format!(
+            "{derived_prefix}.forgeplan/{}/{file_name}",
+            candidate.kind.dir_name()
+        );
+        let tree = preview_git_command(&canonical_workspace)
+            .arg("--literal-pathspecs")
+            .args([
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                commit,
+                "--",
+                relative_text.as_str(),
+            ])
+            .output()?;
+        if !tree.status.success() {
+            anyhow::bail!(
+                "cannot inspect committed preview path: {}",
+                String::from_utf8_lossy(&tree.stderr).trim()
+            );
+        }
+        if tree.stdout.is_empty() {
+            validate_preview_candidate_worktree_path(workspace, candidate)?;
+            return Ok(None);
+        }
+        let Some(entry) = tree.stdout.strip_suffix(b"\0") else {
+            anyhow::bail!("Git returned a malformed committed preview entry");
+        };
+        if entry.contains(&0) {
+            anyhow::bail!("Git returned multiple committed preview entries");
+        }
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            anyhow::bail!("Git returned a malformed committed preview entry");
+        };
+        let (header, path_with_tab) = entry.split_at(tab);
+        let path = &path_with_tab[1..];
+        if path != relative_text.as_bytes() {
+            anyhow::bail!("Git returned a different committed preview path");
+        }
+        let mut fields = header.split(|byte| byte.is_ascii_whitespace());
+        let Some(mode) = fields.next() else {
+            anyhow::bail!("Git returned a malformed committed preview mode");
+        };
+        let Some(object_type) = fields.next() else {
+            anyhow::bail!("Git returned a malformed committed preview object type");
+        };
+        let Some(blob_oid) = fields.next() else {
+            anyhow::bail!("Git returned a malformed committed preview object id");
+        };
+        if fields.next().is_some()
+            || !matches!(mode, b"100644" | b"100755")
+            || object_type != b"blob"
+            || !(blob_oid.len() == 40 || blob_oid.len() == 64)
+            || !blob_oid.iter().all(u8::is_ascii_hexdigit)
+        {
+            anyhow::bail!("committed preview path is not a regular blob");
+        }
+
+        validate_preview_candidate_worktree_path(workspace, candidate)?;
+        let blob_oid = std::str::from_utf8(blob_oid)?;
+        let blob = preview_git_command(&canonical_workspace)
+            .args(["cat-file", "blob", blob_oid])
+            .output()?;
+        if !blob.status.success() {
+            anyhow::bail!(
+                "cannot read committed preview blob: {}",
+                String::from_utf8_lossy(&blob.stderr).trim()
+            );
+        }
+        let text = std::str::from_utf8(&blob.stdout)?;
+        let Some((document, _, assigned_number)) = parse_preview_frontmatter(text)? else {
+            return Ok(None);
+        };
+        Ok(Some(PreviewCommittedBlob {
+            bytes: blob.stdout,
+            slug: slug_from_frontmatter(&document).map(str::to_owned),
+            assigned_number,
+            predicted_number: predicted_number_from_frontmatter(&document),
+        }))
+    };
+
+    read()
+}
+
+fn validate_preview_candidate_worktree_path(
+    workspace: &Path,
+    candidate: &Candidate,
+) -> anyhow::Result<()> {
+    for (path, want_directory) in [
+        (workspace.join(".forgeplan"), true),
+        (
+            workspace.join(".forgeplan").join(candidate.kind.dir_name()),
+            true,
+        ),
+        (candidate.path.clone(), false),
+    ] {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink()
+            || metadata.file_type().is_dir() != want_directory
+            || metadata.file_type().is_file() == want_directory
+        {
+            anyhow::bail!("preview candidate path crosses a symlink or has an invalid type");
+        }
+    }
+
+    let canonical_workspace = std::fs::canonicalize(workspace)?;
+    let canonical_candidate = std::fs::canonicalize(&candidate.path)?;
+    if !canonical_candidate.starts_with(&canonical_workspace) {
+        anyhow::bail!("preview candidate is outside its canonical workspace");
+    }
+    Ok(())
+}
+
+fn preview_candidate_matches_committed_blob(
+    workspace: &Path,
+    candidate: &Candidate,
+    commit: &str,
+) -> bool {
+    let Ok(Some(committed)) = read_preview_committed_blob(workspace, candidate, commit) else {
+        return false;
+    };
+    let Ok(current_bytes) = std::fs::read(&candidate.path) else {
+        return false;
+    };
+    let Ok(current_text) = std::str::from_utf8(&current_bytes) else {
+        return false;
+    };
+    let Ok(Some((document, _, current_assigned))) = parse_preview_frontmatter(current_text) else {
+        return false;
+    };
+
+    committed.bytes == current_bytes
+        && committed.slug.as_deref() == Some(candidate.slug.as_str())
+        && committed.assigned_number == candidate.current_assigned
+        && committed.predicted_number == candidate.predicted_number
+        && slug_from_frontmatter(&document) == Some(candidate.slug.as_str())
+        && current_assigned == candidate.current_assigned
+        && predicted_number_from_frontmatter(&document) == candidate.predicted_number
+}
+
+fn preview_candidate_has_committed_identity(
+    workspace: &Path,
+    candidate: &Candidate,
+    commit: &str,
+) -> bool {
+    let Ok(Some(committed)) = read_preview_committed_blob(workspace, candidate, commit) else {
+        return false;
+    };
+    let Ok(current_bytes) = std::fs::read(&candidate.path) else {
+        return false;
+    };
+    let Ok(current_text) = std::str::from_utf8(&current_bytes) else {
+        return false;
+    };
+    let Ok(Some((current, _, current_assigned))) = parse_preview_frontmatter(current_text) else {
+        return false;
+    };
+
+    committed.slug.as_deref() == Some(candidate.slug.as_str())
+        && committed.assigned_number == candidate.current_assigned
+        && slug_from_frontmatter(&current) == Some(candidate.slug.as_str())
+        && current_assigned == candidate.current_assigned
 }
 
 /// Pure plan computation given pre-fetched per-kind bases.
@@ -780,10 +1283,10 @@ pub fn compute_assignment_plan(
 ///   no artifacts for that kind). Drives the `max_in_base` field on
 ///   each emitted [`PlanItem`].
 /// * `base_files_per_kind` — for each kind dir present in `candidates`,
-///   the basenames of `.md` files in `<base_ref>:.forgeplan/<kind_dir>/`.
-///   Drives both Layer B's "exists in base" check (CRIT-2 invariant
-///   guard against tampered new artifacts) и the collision-suggestion
-///   field on each emitted [`PlanItem`].
+///   the basenames of `.md` files in the collision-check commit's
+///   `.forgeplan/<kind_dir>/`. Preview uses local `origin/dev` when present;
+///   without it the collision set is empty. Drives the collision field on
+///   each emitted [`PlanItem`].
 ///
 /// **Errors**: `Err(_)` on CRIT-2 invariant violation — a candidate with
 /// `current_assigned: Some(_)` whose slug doesn't exist in the
@@ -796,6 +1299,27 @@ pub fn compute_assignment_plan_with_bases(
     max_per_kind: &std::collections::BTreeMap<String, Option<u32>>,
     base_files_per_kind: &std::collections::BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<PlanItem>> {
+    compute_assignment_plan_with_bases_and_preview_commit(
+        workspace,
+        base_ref,
+        candidates,
+        max_per_kind,
+        base_files_per_kind,
+        None,
+        false,
+    )
+    .map(|computed| computed.items)
+}
+
+fn compute_assignment_plan_with_bases_and_preview_commit(
+    workspace: &Path,
+    base_ref: &str,
+    candidates: &[Candidate],
+    max_per_kind: &std::collections::BTreeMap<String, Option<u32>>,
+    base_files_per_kind: &std::collections::BTreeMap<String, Vec<String>>,
+    preview_collision_base: Option<&str>,
+    is_preview: bool,
+) -> Result<ComputedAssignmentPlan> {
     use std::collections::HashMap;
 
     let mut seq_per_kind: HashMap<String, u32> = HashMap::new();
@@ -813,11 +1337,11 @@ pub fn compute_assignment_plan_with_bases(
             let kind_dir = c.kind.dir_name().to_string();
             let base_files = base_files_per_kind
                 .get(&kind_dir)
-                .cloned()
+                .map(Vec::as_slice)
                 .unwrap_or_default();
 
             // Skip check if no artifacts exist in base yet for this kind
-            if base_files.is_empty() {
+            if base_files.is_empty() && preview_collision_base.is_none() {
                 continue;
             }
 
@@ -842,10 +1366,19 @@ pub fn compute_assignment_plan_with_bases(
             // (`prd-auth-system.md`) and post-merge (`PRD-074-auth-system.md`)
             // forms via case-insensitive ASCII compare, exactly mirroring the
             // collision check at line 574 below.
-            let exists_in_base = slug_exists_in_filenames(&c.slug, &base_files);
+            let exists_in_base = slug_exists_in_filenames(&c.slug, base_files);
+            let is_known_preview_identity = match preview_collision_base {
+                Some(commit) if exists_in_base => {
+                    exact_base_filename_is_unique(c, base_files)
+                        && !has_other_base_filename_match(c, base_files)
+                        && preview_candidate_has_committed_identity(workspace, c, commit)
+                }
+                Some(commit) => preview_candidate_matches_committed_blob(workspace, c, commit),
+                None => exists_in_base,
+            };
 
             // Fail closed: new artifact (not in base) with pre-set assigned_number is an invariant violation
-            if !exists_in_base {
+            if !is_known_preview_identity {
                 eprintln!(
                     "INVARIANT VIOLATION: New artifact {} in {} has pre-set assigned_number: {} \
                      (only CI bot may assign numbers after merge)",
@@ -858,6 +1391,32 @@ pub fn compute_assignment_plan_with_bases(
                      (file: {})",
                     c.slug,
                     redact_path(workspace, &c.path)
+                ))
+                .into());
+            }
+        } else if let Some(commit) = preview_collision_base {
+            let committed = match read_preview_committed_blob(workspace, c, commit) {
+                Ok(committed) => committed,
+                Err(error) => {
+                    let path = redact_path(workspace, &c.path);
+                    return Err(AssignmentInvariantViolation(format!(
+                        "CRIT-2 invariant violation: cannot verify committed identity for '{}' (file: {path}): {error}",
+                        c.slug
+                    ))
+                    .into());
+                }
+            };
+            let committed_assigned = committed
+                .filter(|committed| committed.slug.as_deref() == Some(c.slug.as_str()))
+                .and_then(|committed| committed.assigned_number);
+            if let Some(number) = committed_assigned {
+                let path = redact_path(workspace, &c.path);
+                eprintln!(
+                    "INVARIANT VIOLATION: Existing artifact {path} cleared committed assigned_number {number}"
+                );
+                return Err(AssignmentInvariantViolation(format!(
+                    "CRIT-2 invariant violation: assigned_number cleared from committed artifact '{}' (file: {path})",
+                    c.slug
                 ))
                 .into());
             }
@@ -883,15 +1442,34 @@ pub fn compute_assignment_plan_with_bases(
     // frontmatter of every document: a file name is not an identity, and
     // two documents that declare the same key collide whatever their file
     // names look like.
-    let claims = frontmatter_claims(workspace);
+    let claims = if is_preview {
+        frontmatter_claims_for_preview(workspace, candidates)
+    } else {
+        frontmatter_claims(workspace)
+    };
     let mut output: Vec<PlanItem> = Vec::with_capacity(candidates.len());
     for c in candidates {
         let kind_dir = c.kind.dir_name().to_string();
         let max_in_base = max_per_kind.get(&kind_dir).cloned().flatten();
         let base_files = base_files_per_kind
             .get(&kind_dir)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
+
+        if is_preview
+            && c.current_assigned.is_some()
+            && let Some(other) = claims
+                .get(&c.slug)
+                .and_then(|paths| paths.iter().find(|path| path.as_path() != c.path.as_path()))
+        {
+            return Err(AssignmentInvariantViolation(format!(
+                "CRIT-2 invariant violation: preassigned canonical key '{}' is claimed by both {} and {}",
+                c.slug,
+                redact_path(workspace, &c.path),
+                redact_path(workspace, other)
+            ))
+            .into());
+        }
 
         if let Some(existing) = c.current_assigned {
             output.push(PlanItem {
@@ -905,10 +1483,18 @@ pub fn compute_assignment_plan_with_bases(
         }
 
         let seq = seq_per_kind.entry(kind_dir.clone()).or_insert(0);
+        if is_preview && *seq >= MAX_ARTIFACT_NUMBER {
+            return Err(AssignmentInvariantViolation(format!(
+                "CRIT-2 invariant violation: preview cannot assign '{}' above the maximum artifact number {MAX_ARTIFACT_NUMBER}",
+                c.slug
+            ))
+            .into());
+        }
         *seq += 1;
         let assigned_number = *seq;
 
-        let collision = collision_for_candidate(workspace, &claims, c, &base_files);
+        let collision =
+            collision_for_candidate(workspace, &claims, c, base_files, preview_collision_base);
 
         output.push(PlanItem {
             candidate: c.clone(),
@@ -919,7 +1505,10 @@ pub fn compute_assignment_plan_with_bases(
         });
     }
 
-    Ok(output)
+    Ok(ComputedAssignmentPlan {
+        items: output,
+        claims,
+    })
 }
 
 /// Compute the Phase 2.2 target filename for a freshly assigned artifact.
@@ -1053,6 +1642,15 @@ pub fn apply_plan(
     plan: &[PlanItem],
     dry_run: bool,
 ) -> Result<(Vec<Assignment>, Vec<Collision>)> {
+    apply_plan_with_claims(workspace, plan, dry_run, None)
+}
+
+fn apply_plan_with_claims(
+    workspace: &Path,
+    plan: &[PlanItem],
+    dry_run: bool,
+    planned_claims: Option<BTreeMap<String, Vec<PathBuf>>>,
+) -> Result<(Vec<Assignment>, Vec<Collision>)> {
     let mut assignments = Vec::new();
     let mut collisions = Vec::new();
     let mut current_index = None;
@@ -1067,7 +1665,7 @@ pub fn apply_plan(
     // The canonical keys the workspace already claims — read from the
     // frontmatter, so the report names the document that actually holds
     // the key rather than a file name guessed from the slug.
-    let claims = frontmatter_claims(workspace);
+    let claims = planned_claims.unwrap_or_else(|| frontmatter_claims(workspace));
 
     let result = (|| -> Result<()> {
         for (index, item) in plan.iter().enumerate() {
@@ -1079,10 +1677,15 @@ pub fn apply_plan(
             let path_str = current_path.to_string_lossy().into_owned();
 
             if let Some(suggested) = &item.collision {
-                let own = redact_path(workspace, &current_path);
-                let conflicting: Vec<&String> = claims
+                let conflicting: Vec<String> = claims
                     .get(&item.candidate.slug)
-                    .map(|paths| paths.iter().filter(|path| **path != own).collect())
+                    .map(|paths| {
+                        paths
+                            .iter()
+                            .filter(|path| path.as_path() != current_path.as_path())
+                            .map(|path| redact_path(workspace, path))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let conflicts_with = if conflicting.is_empty() {
                     format!(
@@ -1091,11 +1694,7 @@ pub fn apply_plan(
                         item.candidate.slug
                     )
                 } else {
-                    conflicting
-                        .iter()
-                        .map(|path| path.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    conflicting.join(", ")
                 };
                 collisions.push(Collision {
                     slug: item.candidate.slug.clone(),
@@ -2073,17 +2672,44 @@ mod tests {
                 &artifact("prd-auth-system", 75, None),
             ),
         ]);
-        // A repository, so the base-ref lookup has an answer ("no such
-        // ref" is a valid empty base).
-        std::process::Command::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(tmp.path())
-            .output()
-            .expect("git init");
+        // A real local baseline keeps preview resolution deterministic even
+        // though this fixture has no configured remote.
+        let setup_git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .env("HOME", tmp.path().join(".fixture-home"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", tmp.path().join(".fixture-home/config"))
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_CONFIG_COUNT")
+                .env_remove("GIT_CONFIG_PARAMETERS")
+                .output()
+                .expect("launch isolated Git fixture command");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        setup_git(&["init", "-b", "main"]);
+        setup_git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "empty baseline",
+        ]);
+        setup_git(&["update-ref", "refs/remotes/origin/dev", "HEAD"]);
         let args = CiAssignIdArgs {
             pr: 7,
             repo: Some("owner/repo".to_string()),
-            base: "origin/dev".to_string(),
+            base: "HEAD".to_string(),
             head: "HEAD".to_string(),
             workspace: Some(tmp.path().to_path_buf()),
             dry_run: true,

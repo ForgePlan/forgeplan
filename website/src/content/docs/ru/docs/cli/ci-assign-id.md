@@ -1,33 +1,36 @@
 ---
 title: "forgeplan ci-assign-id"
-description: "PROB-060 Phase 0b — atomic CI assigner of `assigned_number`. Walks `.forgeplan/**/*.md` in `--head`, finds candidates with `assigned_number: null`, computes `next = max(assigned_number)+1` per kind from `--base` git ref, rewrites frontmatter (no file rename — Phase 2.1). LanceDB-free per ADR-003. Wrapped in production by `.github/workflows/assign-id.yml` `concurrency: forgeplan-id-assign`"
+description: "Проверка назначения номеров по локальным ссылкам Git. Без режима предварительного просмотра CLI может обновить frontmatter и переименовать файлы."
 ---
 
 ## Использование
 
-Точная сигнатура и параметры выбранной сборки приведены ниже. Наличие команды не подтверждает поддержку всех раскладок workspace.
+Ручной запуск workflow в GitHub только показывает результат назначения. Он не меняет файлы артефактов и не отправляет коммиты.
+
+Справка снята с preview-сборки ветки, которая сообщает версию `0.39.4`; это не означает, что v0.39.4 опубликована.
 
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan ci-assign-id --help`.
+Источник: `forgeplan 0.39.4`, `forgeplan ci-assign-id --help`.
 
 ```text
-PROB-060 Phase 0b — atomic CI assigner of `assigned_number`. Walks `.forgeplan/**/*.md` in `--head`, finds candidates with `assigned_number: null`, computes `next = max(assigned_number)+1` per kind from `--base` git ref, rewrites frontmatter (no file rename — Phase 2.1). LanceDB-free per ADR-003. Wrapped in production by `.github/workflows/assign-id.yml` `concurrency: forgeplan-id-assign`
+Assign `assigned_number` values to candidates in the checked-out workspace. In apply mode the CLI rewrites frontmatter and renames files to their display-ID-prefixed names. `--dry-run` previews number assignments and checks collisions, but does not report apply-time renames. It reads the local `origin/dev` tracking ref and does not fetch it
 
 Usage: forgeplan ci-assign-id [OPTIONS]
 
 Options:
-      --pr <PR>                PR number (informational, used in commit message). Required in CI [default: 0]
-      --repo <REPO>            Repo slug "owner/name" (informational). Default: detect from origin
-      --base <BASE>            Git ref for "destination" state for max(assigned_number) lookup [default: origin/dev]
-      --head <HEAD>            Git ref for "incoming" PR state [default: HEAD]
-      --workspace <WORKSPACE>  Workspace root. Default: cwd
-      --dry-run                Do not write frontmatter; print what would change
-      --auto-suffix            On slug collision (slug already exists on --base), suggest `<slug>-<assigned_number>` rename. Phase 0b: warning only
-      --json                   Emit machine-readable JSON to stdout
-  -h, --help                   Print help
-  -V, --version                Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --pr <PR>                 Optional PR number included in the report and suggested commit message [default: 0]
+      --repo <REPO>             Repo slug "owner/name" (informational). Default: detect from origin
+      --base <BASE>             Git ref used to seed assigned-number counters [default: origin/dev]
+      --head <HEAD>             Git ref recorded in the report; does not select the checkout [default: HEAD]
+      --workspace <WORKSPACE>   Workspace root. Default: cwd
+      --dry-run                 Preview number assignments and check collisions without reporting apply-time renames. Uses local --base for numbering and local origin/dev for collision checks when present
+      --auto-suffix             Compatibility flag; does not suggest suffixes or resolve collisions
+      --json                    Emit machine-readable JSON to stdout
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 
