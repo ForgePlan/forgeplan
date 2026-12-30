@@ -1,0 +1,91 @@
+---
+assigned_number: 243
+author: null
+created: 2026-12-30
+depth: tactical
+id: EVID-243
+kind: evidence
+links:
+- target: PRD-071
+  relation: informs
+- target: PROB-046
+  relation: informs
+parent_epic: null
+predicted_number: 243
+slug: evidence-independent-v0-39-7-remeasurement-of-kac769dbe68c1a60b10667501ce1dd449
+status: draft
+tags: []
+title: Independent v0.39.7 remeasurement of CLI and MCP hint contracts
+updated: 2026-12-30
+valid_until: null
+---
+
+---
+assigned_number: 243
+created: 2026-12-30
+predicted_number: 243
+slug: evidence-independent-v0-39-7-remeasurement-of-kac769dbe68c1a60b10667501ce1dd449
+updated: 2026-12-30
+---
+
+# Independent v0.39.7 remeasurement of CLI and MCP hint contracts
+
+## Structured Fields
+
+verdict: weakens
+congruence_level: 2
+evidence_type: audit
+
+## Context and links
+
+- `informs` **PRD-071** (unified hint contract) and `informs` **PROB-046** (inconsistent next actions across CLI and MCP). Same two parents as EVID-086.
+- Remeasures the claims in **EVID-086**; its `70/70` and `36/36` are historical, not observations of this candidate. The predecessor records its expiry as 2026-10-27. This draft does not change it or approve publication.
+- Follow-up: [#642](https://github.com/ForgePlan/forgeplan/issues/642). [#640’s preflight comment](https://github.com/ForgePlan/forgeplan/pull/640#issuecomment-8215868122) and the [#639 patch description](https://github.com/ForgePlan/forgeplan/pull/639) are author reports. Source, retained logs and new offline spot checks are identified separately below.
+
+## Measurement
+
+Independent reviewer: `openai-codex/gpt-6.2-sol`, 2026-12-30. Source reviewed at [v0.39.7 preparation merge `60e1a7dda3abb48c8f462b7acd680a4bf3fb814c`](https://github.com/ForgePlan/forgeplan/commit/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c). Its tree is `43a4e5c7e3b852e474857d118983c651f6ac081d`, identical to PR head `3632dbba79926cee7e4f2bca6a8950f7f2a207f4`. The [PR test job](https://github.com/ForgePlan/forgeplan/actions/runs/52711372579/job/163137135450) actually checked out the synthetic merge `fda110c59017c6e12e24d98ea838368aa79dd9bb` of that head into `75c650f50b5b476d412850779d5c9f83d8f41737`, as captured at CI log lines 108–138. The actual merge has those same two parents and the head's tree. This is archived PR CI, not a new job on the final SHA. Git comparison of the #639 merge `75c650f50b5b476d412850779d5c9f83d8f41737` with the reviewed candidate showed no changes to CLI/MCP Rust sources, tests, or the hint audit script (only package manifests within `crates/`).
+
+| Input | Provenance and use |
+|---|---|
+| `/private/tmp/397-busy.dlf7WL4t/ci640-tests.log` | 1,203,446 bytes; SHA-256 `a345579746c695013b5f532ce13ae9f98d4745992d6572dab33416f1f289217e`. Counted nextest `PASS` lines by test target or module after stripping ANSI escape codes. Looked at the corresponding assertions, not only test names. |
+| `/private/tmp/397-hints.SJRf0qHM/report.md` | Archived audit report, 3,645 bytes; SHA-256 `3208359b7ced6862496094878da142e1eb5b0027da04d1a658b3e041d7372467`. Path recorded in `/private/tmp/397-busy.dlf7WL4t/hintroot`. Recounted its rows; did not rerun its mutating script. Attribution to #639 behavior is from #642/#640, not a build attestation. |
+| `/private/tmp/397-busy.dlf7WL4t/bin/forgeplan` | Mach-O arm64, 402,364,648 bytes; SHA-256 `bc181d5f03ce41bb8f1da03404d745ed2484db13969f5d10dac116edff95af2a`; reports **0.39.6**, not 0.39.7. Supplementary spot checks only, on `/private/tmp/397-readcmp.IF1HoCwh/ssd`, a pre-existing disposable snapshot. Used an empty inherited environment with a disposable home, and a process sandbox denying network and file writes. No provider calls. |
+
+## Result
+
+### Automation and the revised denominator
+
+- The original implementation [commit `79008b37437ff3f92ed662a0c06d78547a7e039a`](https://github.com/ForgePlan/forgeplan/commit/79008b37437ff3f92ed662a0c06d78547a7e039a) contains **36** `#[test]` annotations in `hint_contract.rs`. The immediate parent of [regression commit `263ed7c73d6ba42f731fe6ea4c63865124e8d8b3`](https://github.com/ForgePlan/forgeplan/commit/263ed7c73d6ba42f731fe6ea4c63865124e8d8b3), `e3b809f5833d13133c4e4a5c5b1960385e2a7a82`, contains **38**; the regression commit and the reviewed candidate contain **one**. The surviving [test, lines 32–44](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-cli/tests/hint_contract.rs#L32-L44), asserts that `update --status active` fails and the artifact stays `draft`. It asserts no hint behavior. Keep the guard, but do not count it as a hint case.
+- The archived test job records **5,753 passed, 14 skipped** overall (line 6349), with **1** `forgeplan::hint_contract` pass (line 1785), **115** `forgeplan::cli_integration_test` passes, and **18** `forgeplan-core hints::tests::*` passes (lines 4145–4164). Those are test counts, not counts of command paths, hint assertions or MCP tools. Other test targets retain some relevant assertions: CLI lifecycle/reporting hints (1129, 1137), no-provider `generate` Fix (1396), claim-owner release JSON guidance (1590), and activity v1/v2 result hints (1356). MCP `get` identity hints (6224, 6226) and lifecycle hint arguments (6198) passed. This is meaningful residual coverage, not the dedicated guard required by FR-010/011.
+- Independently enumerating the supplied binary's top-level `--help` gives **86 entries excluding `help`**. The archived audit skips `serve` and `watch`, leaving **84 top-level command rows** with one sampled invocation per mode; this is not a census of leaf subcommands, states, wire versions or tools. The report has **72/84 text-marker rows (85.7%)**, **12 text MISSING**, zero text PARTIAL and zero NULL_OK. Among the 72 overall GOOD rows, the JSON heuristic separately called **39 GOOD, 30 MISSING, and 3 N/A** (`list`, `tree`, `reason`). The 12 other rows were MISSING in both columns. No valid current five-rule or two-mode conformance percentage is available. The protocol guide's separately scoped 120 command paths are not this denominator.
+- **Confirmed audit false positive:** [the script, lines 134–182](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/scripts/audit-hints.sh#L134-L182) merges stdout/stderr, discards nonzero exits with `|| true`, treats leading `{` plus a substring as JSON shape validation, and computes both the last column and totals exclusively from `text_classification`. Example from the retained report: `init | GOOD | MISSING | GOOD`; 29 other rows have the same classifications. Removing a required JSON field cannot change an otherwise GOOD text row's final classification under this code. The missing label in that example is not itself proof that `init` owed a field; it is proof the summary ignores its own JSON result. This draft does not claim that a repaired summary has passed a negative control.
+
+### Five surfaces: observed successes and confirmed gaps
+
+| Surface | Success and scope | Gap or exception |
+|---|---|---|
+| CLI text success | Offline 0.39.6 `get PRD-071` exited 0 twice and ended stdout with `Next: forgeplan validate PRD-071` twice. Candidate [`get.rs`](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-cli/src/commands/get.rs#L103-L148) computes a real reference from frontmatter and shares that action between renderings. | This verifies a fixed draft state, not universal determinism or actionability. `renew` source has an actionable success path; the historical sample instead targets a fresh draft. Do not count it as a success-path measurement. |
+| CLI text error | Offline `get PRD-9999` exited 3 twice, with `Error: Artifact 'PRD-9999' not found` then exactly one `Fix: forgeplan list` on stderr. Candidate [`common.rs`](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-cli/src/commands/common.rs#L1548-L1571) shows that remediation. | The candidate [`renew` legacy and file-first paths](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-cli/src/commands/renew.rs) propagate stored-status/lifecycle rejections without a command-level `Fix:` or `Doc:`; they emit a score hint only on success. An argument parser's usage message is not a domain error test. |
+| CLI JSON | `get` emits `_next_action` in the successful payload, and nextest passed `activity_empty_windows_preserve_hints_and_do_not_create_logs`, which tests v1/v2 action and terminal null. `list` and unrooted `tree` intentionally keep v1 bare-array stdout with `Next:` on stderr; rooted `tree` emits an object with its hint on stderr as well. In v2 the previous payload is under `result`. [List source](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-cli/src/commands/list.rs#L57-L116), [tree source](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-cli/src/commands/tree.rs#L382-L424), [v1/v2 tests](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-cli/tests/cli_json_read_contract.rs#L40-L112); CI lines 1356, 1360 and 1720. | **Confirmed source gap:** [`score --all --json`](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-cli/src/commands/score.rs#L13-L147) emits `results` and `errors` but no `_next_action` at all, even if terminal and the field could be null. The same payload lacks it inside v2 `result`. The heuristic audits single-item `score`, not `--all`. v2 uses `error.code/message/details` on failures, and v1 preserves legacy error payloads; inspect these separately from a successful JSON payload. |
+| MCP success | [`hinted_result` and `json_result`](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-mcp/src/server.rs#L2777-L2801) put `_next_action` in the serialized object delivered in a text content block, not directly on the JSON-RPC `result` envelope. CI positively pins selected `get`, `validate`, `review` and dispatch branches. The 0.39.6 offline stdio server initialized and returned **76** full-profile tools from `tools/list`. | The inventory count is not tool-call coverage. `_next_action` is composed at call sites; the helper emits strings and does not enforce a single complete operation or terminal null. The [`get` draft/status/claim branches](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-mcp/src/server.rs#L5614-L5679) can append another suggested operation to the primary status action, and a terminal artifact may still invite finding a successor. Source confirms variable behavior, not achievement of SC-2/4. |
+| MCP error | The candidate resolver can return a JSON text payload with `_next_action` inside `result.content[0].text`, with `isError=true`. The incomplete-capture protocol error explicitly supplies `_next_action` in JSON-RPC error data. [Resolver and incomplete-capture code](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-mcp/src/server.rs#L2334-L2380). | **Confirmed wire-shape gap:** `forgeplan_get` maps an ordinary miss to `artifact_not_found` → `err_hinted`, a tool error with a plain-text `_next_action:` suffix and multiple proposed actions. It does not populate `error.data._next_action`. Internal errors can also carry `None` for data. See [`err_hinted`](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-mcp/src/server.rs#L2106-L2117), [`artifact_not_found`](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-mcp/src/server.rs#L2233-L2245) and [`forgeplan_get`](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-mcp/src/server.rs#L5586-L5600). This is contract drift, not an assertion that MCP itself requires all tool errors to be JSON-RPC errors. |
+
+### Other original obligations
+
+- **FR-001/002 (shared foundation):** [`hints.rs`](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/crates/forgeplan-core/src/hints.rs#L9-L75) provides `Hint`, `HintLevel`, `primary_action` and `render_next_action_line`. The proposed five-valued `HintKind` and `HintEmitter` trait are not implemented as specified. The historical PRD says the helper approach was an adaptation, not enforcement at all producers.
+- **FR-003–009 (behavior and formatting):** Partially demonstrated as above. Marker presence does not prove a single executable primary command with a real target, deterministic rendering, a truthful terminal state, or CLI/MCP semantic parity. The 100% coverage and >=95% quality targets (SC-1–4) cannot be carried forward. The structured error and score-all examples disprove the corresponding universal statements.
+- **FR-010–013 (drift prevention):** CLI-wide dedicated hint guard is absent. There is no `crates/forgeplan-mcp/tests/hint_contract.rs` covering every tool response; existing focused suites are not that guarantee. The audit emits a number but not a trustworthy cross-mode gate. No dedicated hint-coverage metric was found in the candidate health module or CLI health producer; localization was explicitly deferred (FR-014).
+- **Documentation and merge:** [Repository protocol](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/docs/methodology/agent-protocol.md) and [CLAUDE.md](https://github.com/ForgePlan/forgeplan/blob/60e1a7dda3abb48c8f462b7acd680a4bf3fb814c/CLAUDE.md#L41-L55) exist and caution that implementation is not universal. The locally installed workflow plugin v1.28.0 has a separate `sections/06-output-hints/agent-protocol.md` with examples, backward-compatibility guidance and limits on hint authority. The candidate `setup-skill` bundles `crates/forgeplan-cli/src/commands/forge-skill.md`, which mentions `_next_action` but does not contain the dedicated examples section; the exact historical `~/.claude/skills/forge/SKILL.md` install or current public deployment was not reverified. The implementation merged via [#212](https://github.com/ForgePlan/forgeplan/pull/212), `8fb46d9e2e0a9a15d64b7cd653f3f80b3ecf5de6`; the [v0.25.0 release merge](https://github.com/ForgePlan/forgeplan/pull/213), `fd76a17c56bf82daf4d31cc83dd6f62cd22aa1e4`, contains it. That settles historical merge, not present conformance.
+- **Build/lint/format (SC-6–8):** The archived #640 Check, Lint & Format job status lists fmt/check/clippy and the feature variants as passed ([job](https://github.com/ForgePlan/forgeplan/actions/runs/52711372579/job/163184063859), local `ci640k.log`, lines 183–195). The smoke workflow builds `cargo build --bin forgeplan`, not `cargo build --release`, and exercises the CLI with separate external/skip classifications. A release-profile build was not re-established in this audit. No Cargo commands were run for this remeasurement.
+
+## Interpretation
+
+The shared hint machinery, some meaningful assertions and important CLI wire compatibility remain. The evidence **weakens** the historical claim that current coverage is complete and enforced in CI. The loss of 37 dedicated tests, a summary that ignores the JSON result, and source-confirmed missing or misplaced hints are separate findings. They do not mean every non-GOOD historical row is a product defect. Congruence level 2 reflects direct review of the exact candidate source and matching test surface with bounded archived CI and an older auxiliary executable, not comprehensive live testing of the release binary. Neither this draft nor a green general CI job closes #642 or makes the publication gate green.
+
+## Limitations and next verification
+
+- Treat missing leaf subcommands (`playbook`, `plugins`, `constellation`), missing `ingest --mapping/--source`, and missing workspace/Git prerequisites (`git-sync --since HEAD`, `ci-assign-id` with default `origin/dev`) as unusable when the sample cannot reach its intended handler. `release-notes --json` is unsupported; the actual machine format uses `--output json`. `list`/`tree` are compatibility shapes, not JSON non-support. A successful parse of an error object is not success of the requested operation. The remaining MISSING rows need proper fixtures before classification.
+- The supplementary sandbox denied the JSON serializer's temporary file, so attempts to collect successful CLI JSON there were **not** counted as product failures or passes. The source and archived assertions above establish the scoped JSON behavior. MCP tool calls did not produce replies before the bounded offline deadline; only initialize/list were counted as live MCP observations. No provider-dependent success path, installer/write path, remote endpoint or exact release binary was exercised.
+- To close [#642](https://github.com/ForgePlan/forgeplan/issues/642), keep the direct-activation guard and restore contract tests with isolated success and failure fixtures. Start with draft `get` text/JSON action parity, resolver miss status and one stderr Fix, list/tree v1 stream placement and v2 wrapping, `score --all` action-or-null, valid and rejected renewal, no-provider refusal, and MCP success, tool-error content and protocol-error data. Verify complete parameters and resolved IDs, controlled repeated calls, terminal null, and one primary action with an explicitly labeled fallback. Decide which MCP error category and legacy JSON shape the contract supports before measuring them.
+- Define the inventory as **command/tool path × fixture state × applicable wire mode**, with JSON v1/v2 and documented stream exceptions separate. Parse each stream independently, assert exits and expected envelopes, and distinguish unsupported, terminal, unusable/skipped, and failed. Report exclusions and denominator explicitly; do not score unexercised rows as passes. Add a negative control that leaves text GOOD but drops a required `_next_action` from otherwise valid machine JSON; assert a failing row, reduced coverage and nonzero gate exit. Then rerun the matrix and release-profile checks on the exact candidate. Keep the old 70/70 as history.
