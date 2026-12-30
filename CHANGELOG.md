@@ -11,6 +11,32 @@ corresponding sprint evidence under `.forgeplan/evidence/`.
 
 ## [Unreleased]
 
+## [0.39.7] - 2026-12-30
+
+### Fixed
+
+- `remember` can allocate a new memory ID after importing supported historical slugless `mem-*` IDs, including digit-leading literal suffixes. Numeric IDs, ledger reservations, ambiguity checks, malformed input, and overflow handling remain enforced; existing records and relationships are preserved. ([#633](https://github.com/ForgePlan/forgeplan/issues/633), [PR #639](https://github.com/ForgePlan/forgeplan/pull/639))
+- `claim` and `release` share the default CLI owner `cli-<version>` when `--agent` is omitted. A bare release removes a claim made with that same default, but does not remove a claim held by an explicitly named different owner. Explicit owner and force behavior remain unchanged; MCP defaults are not changed. ([#353](https://github.com/ForgePlan/forgeplan/issues/353), [PR #639](https://github.com/ForgePlan/forgeplan/pull/639))
+- Requirement validation ignores matching text inside Markdown comments, fenced code, and inline code, including fences opened with longer backtick or tilde runs. ([#474](https://github.com/ForgePlan/forgeplan/issues/474), [PR #639](https://github.com/ForgePlan/forgeplan/pull/639))
+- The pre-PR evidence hook evaluates the selected explicit `base..head` range and recognizes intentional PR references from trailers; example references do not count as evidence. ([#482](https://github.com/ForgePlan/forgeplan/issues/482), [PR #639](https://github.com/ForgePlan/forgeplan/pull/639))
+- `health` and `anomalies` exclude EvidencePacks from inapplicable early phase-mismatch reports without hiding unreadable sidecars. ([#491](https://github.com/ForgePlan/forgeplan/issues/491), [PR #639](https://github.com/ForgePlan/forgeplan/pull/639))
+- Validation of canonical links and aliases reports only confirmed omissions; ambiguous identities and incomplete reads are not treated as proof that a link is missing. ([#446](https://github.com/ForgePlan/forgeplan/issues/446), [PR #639](https://github.com/ForgePlan/forgeplan/pull/639))
+- Configuration and Git helper paths tolerate unrelated non-Unicode environment entries. Git tests isolate inherited Git configuration and verify that the tested fetch is necessary. ([#454](https://github.com/ForgePlan/forgeplan/issues/454), [PR #639](https://github.com/ForgePlan/forgeplan/pull/639))
+
+### Documentation
+
+- MCP and CLI help clarify supported `unlink` relations, `ingest` planning behavior, and index recovery commands; the Constellation guide describes the `get` body contract accurately. ([#504](https://github.com/ForgePlan/forgeplan/issues/504), [#542](https://github.com/ForgePlan/forgeplan/issues/542), [PR #639](https://github.com/ForgePlan/forgeplan/pull/639))
+- Corrected English and Russian guide examples and links, including the status of design recommendations, tutorial limits, and unverified performance claims. ([#543](https://github.com/ForgePlan/forgeplan/issues/543), [PR #639](https://github.com/ForgePlan/forgeplan/pull/639))
+- Added npm aliases for content, translation, and link checks, with documented prerequisites and fail-fast sequencing. ([#505](https://github.com/ForgePlan/forgeplan/issues/505), [PR #639](https://github.com/ForgePlan/forgeplan/pull/639))
+
+### Internal
+
+- Reuses a successfully parsed tokenizer within a process only when the exact selected snapshot root and freshly computed hashes of all three tokenizer metadata files match. Cold CLI processes still parse the metadata; this does not increase the timeout.
+
+### Security
+
+- No alert remediation is claimed in this release. Website Dependabot alerts #142–#151 and Rust alert #3 remain open and scheduled for separate, validated dependency updates; see [the 2026-12-30 triage](docs/operations/dependabot-triage-2026-12-30.md).
+
 ## [0.39.6] - 2026-12-28
 
 ### Fixed
