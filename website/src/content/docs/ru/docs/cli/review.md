@@ -110,18 +110,19 @@ code → new evidence → link → score → REVIEW
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan review --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan review --help`.
 
 ```text
 Review an artifact — run validation and show lifecycle checklist
 
-Usage: forgeplan review <ID>
+Usage: forgeplan review [OPTIONS] <ID>
 
 Arguments:
   <ID>  Artifact ID
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

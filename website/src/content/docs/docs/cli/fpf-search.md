@@ -85,7 +85,7 @@ ingest → search → (human reads OR reason consumes) → better decisions
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan fpf search --help`.
+Source: `forgeplan 0.39.6`, `forgeplan fpf search --help`.
 
 ```text
 Search FPF knowledge base
@@ -96,9 +96,10 @@ Arguments:
   <QUERY>  Search query
 
 Options:
-      --limit <LIMIT>  Max results [default: 5]
-      --semantic       Use semantic vector search (requires --features semantic-search; falls back to keyword otherwise)
-  -h, --help           Print help
-  -V, --version        Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --limit <LIMIT>           Max results [default: 5]
+      --semantic                Use semantic vector search (requires --features semantic-search; falls back to keyword otherwise)
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

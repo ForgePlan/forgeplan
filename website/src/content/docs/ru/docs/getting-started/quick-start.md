@@ -53,8 +53,9 @@ forgeplan init -y
 выполните `init -y --force`, затем верните свои настройки из копии.
 
 Этот CLI lifecycle пример не означает, что каждая команда поддерживает
-мигрированный workspace локальной `0.39.0+constellation.s1.1`. Для такого
-layout см. [руководство Constellation](/ru/docs/guides/constellation/).
+мигрированные workspace. Для такого layout см. [руководство Constellation](/ru/docs/guides/constellation/)
+и проверьте справку выбранного бинарника перед использованием его команд
+и параметров.
 
 ```bash
 forgeplan health

@@ -102,7 +102,7 @@ session start → health → stale → renew | reopen | deprecate → start new 
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan stale --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan stale --help`.
 
 ```text
 Detect stale artifacts with expired valid_until
@@ -110,8 +110,9 @@ Detect stale artifacts with expired valid_until
 Usage: forgeplan stale [OPTIONS]
 
 Options:
-      --json     Output as JSON for machine consumption
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON for machine consumption
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

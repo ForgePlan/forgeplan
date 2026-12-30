@@ -116,6 +116,7 @@
 //! next tier. [`resolve_author`] returns `String`, not `Result`: a
 //! `remember` must never fail because of an author lookup.
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
 
@@ -149,9 +150,26 @@ const GIT_LOOKUP_BUDGET: Duration = Duration::from_secs(2);
 ///
 /// Infallible by construction — see the module docs.
 pub async fn resolve_author(dir: &Path, caller: Option<&AgentIdentity>) -> String {
+    resolve_author_with_env(
+        dir,
+        caller,
+        std::env::var_os(ENV_AUTHOR_NAME),
+        std::env::var_os(ENV_AUTHOR_EMAIL),
+    )
+    .await
+}
+
+async fn resolve_author_with_env(
+    dir: &Path,
+    caller: Option<&AgentIdentity>,
+    name: Option<OsString>,
+    email: Option<OsString>,
+) -> String {
     // Tier 1 — the human. `timeout` returns Err(Elapsed) if git hangs; the
     // inner future is dropped and the child killed.
-    if let Ok(Some(author)) = tokio::time::timeout(GIT_LOOKUP_BUDGET, git_identity(dir)).await {
+    if let Ok(Some(author)) =
+        tokio::time::timeout(GIT_LOOKUP_BUDGET, git_identity_with_env(dir, name, email)).await
+    {
         return author;
     }
 
@@ -189,12 +207,16 @@ const ENV_AUTHOR_EMAIL: &str = "GIT_AUTHOR_EMAIL";
 ///
 /// The env reads are synchronous and free, and short-circuit the
 /// subprocess: with both vars set this function spawns no git at all.
-async fn git_identity(dir: &Path) -> Option<String> {
-    let name = match env_component(std::env::var_os(ENV_AUTHOR_NAME)) {
+async fn git_identity_with_env(
+    dir: &Path,
+    raw_name: Option<OsString>,
+    raw_email: Option<OsString>,
+) -> Option<String> {
+    let name = match env_component(raw_name) {
         Some(n) => Some(n),
         None => git_config_value(dir, "user.name").await,
     };
-    let email = match env_component(std::env::var_os(ENV_AUTHOR_EMAIL)) {
+    let email = match env_component(raw_email) {
         Some(e) => Some(e),
         None => git_config_value(dir, "user.email").await,
     };
@@ -371,7 +393,7 @@ fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
+
     use std::path::Path;
     use std::process::Command;
     use tempfile::TempDir;
@@ -381,96 +403,107 @@ mod tests {
         Command::new("git").arg("--version").output().is_ok()
     }
 
-    /// RAII: clear `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL` for the duration
-    /// of a test and restore the ambient values on drop.
-    ///
-    /// Mandatory for EVERY `resolve_author` test now that env outranks
-    /// config. A developer shell that exports `GIT_AUTHOR_NAME`, or a test
-    /// runner invoked from inside `git rebase` / `git am` (both of which
-    /// export the pair), would otherwise satisfy tier 1 before git config
-    /// or the fallback is ever reached — turning four currently-green
-    /// assertions into environment-dependent flakes.
-    ///
-    /// Users must also carry `#[serial_test::serial(env_path)]`. That key
-    /// is reused rather than a fresh one on purpose: it is the same lock
-    /// the PATH test already holds, and a PATH test running concurrently
-    /// with an author-env test that still needs to spawn git would corrupt
-    /// both. One key = all env mutation in this module is mutually
-    /// exclusive.
-    struct AuthorEnvGuard {
-        name: Option<OsString>,
-        email: Option<OsString>,
+    /// Run Git-dependent tests in a child test binary with isolated Git state.
+    fn run_in_clean_git_test_process(test_name: &str) -> bool {
+        if std::env::var_os("FORGEPLAN_AUTHOR_TEST_CLEAN_CHILD").is_some() {
+            return false;
+        }
+        let output = Command::new(std::env::current_exe().expect("current test executable"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+            .env("TMPDIR", std::env::var_os("TMPDIR").unwrap_or_default())
+            .args(["--exact", test_name, "--nocapture"])
+            .env("FORGEPLAN_AUTHOR_TEST_CLEAN_CHILD", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .output()
+            .expect("run author fixture test in clean Git environment");
+        assert!(
+            output.status.success(),
+            "isolated author test failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated author child did not run exactly one test: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        true
     }
 
-    impl AuthorEnvGuard {
-        fn cleared() -> Self {
-            let saved = Self {
-                name: std::env::var_os(ENV_AUTHOR_NAME),
-                email: std::env::var_os(ENV_AUTHOR_EMAIL),
-            };
-            unsafe {
-                std::env::remove_var(ENV_AUTHOR_NAME);
-                std::env::remove_var(ENV_AUTHOR_EMAIL);
-            }
-            saved
-        }
-
-        /// Set a var for the rest of the guard's life. Takes `&self` so the
-        /// guard is provably still alive at the call site.
-        fn set(&self, key: &str, value: &str) {
-            unsafe { std::env::set_var(key, value) }
-        }
-    }
-
-    impl Drop for AuthorEnvGuard {
-        fn drop(&mut self) {
-            unsafe {
-                match self.name.take() {
-                    Some(v) => std::env::set_var(ENV_AUTHOR_NAME, v),
-                    None => std::env::remove_var(ENV_AUTHOR_NAME),
-                }
-                match self.email.take() {
-                    Some(v) => std::env::set_var(ENV_AUTHOR_EMAIL, v),
-                    None => std::env::remove_var(ENV_AUTHOR_EMAIL),
-                }
-            }
-        }
-    }
-
-    /// Temp repo with `user.name` / `user.email` written to the LOCAL
-    /// config. Local overrides global, so these tests are deterministic
-    /// regardless of the developer's own `~/.gitconfig`.
-    fn init_repo_with(dir: &Path, name: &str, email: &str) {
-        Command::new("git")
-            .args(["init", "-q", "-b", "main"])
+    /// Setup commands use fixture-local identity and no host Git config.
+    fn isolated_fixture_git(dir: &Path) -> Command {
+        let mut command = Command::new("git");
+        command
             .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            );
+        for (key, _) in std::env::vars_os() {
+            if key == "GIT_CONFIG_COUNT"
+                || key == "GIT_CONFIG_PARAMETERS"
+                || key.to_string_lossy().starts_with("GIT_CONFIG_KEY_")
+                || key.to_string_lossy().starts_with("GIT_CONFIG_VALUE_")
+            {
+                command.env_remove(key);
+            }
+        }
+        for variable in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG",
+        ] {
+            command.env_remove(variable);
+        }
+        command
+    }
+
+    fn init_repo_with(dir: &Path, name: &str, email: &str) {
+        isolated_fixture_git(dir)
+            .args(["init", "-q", "-b", "main"])
             .output()
             .expect("git init");
-        Command::new("git")
+        isolated_fixture_git(dir)
             .args(["config", "user.name", name])
-            .current_dir(dir)
             .output()
             .expect("git config user.name");
-        Command::new("git")
+        isolated_fixture_git(dir)
             .args(["config", "user.email", email])
-            .current_dir(dir)
             .output()
             .expect("git config user.email");
     }
 
     #[tokio::test]
-    #[serial_test::serial(env_path)]
     async fn resolve_author_uses_git_config_when_set() {
+        if run_in_clean_git_test_process(
+            "git::author::tests::resolve_author_uses_git_config_when_set",
+        ) {
+            return;
+        }
         if !git_available() {
             return;
         }
-        // Ambient GIT_AUTHOR_* now outranks config; without this the test
-        // would assert the developer's shell, not the repo.
-        let _env = AuthorEnvGuard::cleared();
         let tmp = TempDir::new().unwrap();
         init_repo_with(tmp.path(), "Ada Lovelace", "ada@example.org");
 
-        let author = resolve_author(tmp.path(), None).await;
+        let author = resolve_author_with_env(tmp.path(), None, None, None).await;
 
         assert_eq!(
             author, "Ada Lovelace <ada@example.org>",
@@ -480,61 +513,27 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(env_path)]
     async fn resolve_author_falls_through_when_git_config_is_empty() {
+        if run_in_clean_git_test_process(
+            "git::author::tests::resolve_author_falls_through_when_git_config_is_empty",
+        ) {
+            return;
+        }
         if !git_available() {
             return;
         }
-        let _env = AuthorEnvGuard::cleared();
         let tmp = TempDir::new().unwrap();
         // `git config --get` on an explicitly-empty key exits 0 with empty
         // stdout — the subtle case that a naive `status.success()` check
         // would turn into `author: ""`.
         init_repo_with(tmp.path(), "", "");
 
-        let author = resolve_author(tmp.path(), None).await;
+        let author = resolve_author_with_env(tmp.path(), None, None, None).await;
 
         assert_eq!(
             author, FALLBACK_AUTHOR,
             "empty git config must fall through, not emit an empty author"
         );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(env_path)]
-    async fn resolve_author_falls_back_to_cli_when_git_cannot_answer() {
-        // The env tier answers without touching git at all, so a tier-1
-        // miss now requires the env to be clear as well as the path bad.
-        let _env = AuthorEnvGuard::cleared();
-        // `git -C /nonexistent` exits 128 — a deterministic tier-1 miss
-        // that needs no env mutation. Structurally identical to the
-        // git-absent path (`.output().await.ok()?` yields None).
-        let author = resolve_author(Path::new("/nonexistent-forgeplan-411"), None).await;
-        assert_eq!(author, FALLBACK_AUTHOR);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(env_path)]
-    async fn resolve_author_falls_back_when_git_absent_from_path() {
-        // Clearing PATH no longer disables tier 1 by itself — the env tier
-        // needs no subprocess. Clear it too or this passes for the wrong
-        // reason.
-        let _env = AuthorEnvGuard::cleared();
-        let original = std::env::var_os("PATH");
-        unsafe {
-            std::env::set_var("PATH", "/nonexistent-dir-for-test-isolation-411");
-        }
-
-        let result = resolve_author(Path::new("."), None).await;
-
-        unsafe {
-            match original {
-                Some(v) => std::env::set_var("PATH", v),
-                None => std::env::remove_var("PATH"),
-            }
-        }
-
-        assert_eq!(result, FALLBACK_AUTHOR, "spawn failure must not panic");
     }
 
     #[test]
@@ -612,16 +611,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(env_path)]
     async fn caller_identity_wins_over_fallback_but_unknown_does_not() {
         // Tier 2 is only reachable when tier 1 misses — which now means
         // both the env and the git config must be unable to answer.
-        let _env = AuthorEnvGuard::cleared();
         let missing = Path::new("/nonexistent-forgeplan-411");
 
         let real = AgentIdentity::new("claude-code", "1.0.50").unwrap();
         assert_eq!(
-            resolve_author(missing, Some(&real)).await,
+            resolve_author_with_env(missing, Some(&real), None, None).await,
             "claude-code/1.0.50"
         );
 
@@ -629,7 +626,7 @@ mod tests {
         // would replace "cli" for every CLI write.
         let sentinel = AgentIdentity::unknown();
         assert_eq!(
-            resolve_author(missing, Some(&sentinel)).await,
+            resolve_author_with_env(missing, Some(&sentinel), None, None).await,
             FALLBACK_AUTHOR
         );
     }
@@ -655,19 +652,21 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(env_path)]
     async fn env_author_name_outranks_config_and_mixes_per_field() {
+        if run_in_clean_git_test_process(
+            "git::author::tests::env_author_name_outranks_config_and_mixes_per_field",
+        ) {
+            return;
+        }
         if !git_available() {
             return;
         }
         let tmp = TempDir::new().unwrap();
         init_repo_with(tmp.path(), "Config Human", "config@example.org");
 
-        // Only the NAME is exported — the CI-runner shape.
-        let env = AuthorEnvGuard::cleared();
-        env.set(ENV_AUTHOR_NAME, "CI Bot");
-
-        let author = resolve_author(tmp.path(), None).await;
+        // Only the NAME is supplied — the CI-runner shape.
+        let author =
+            resolve_author_with_env(tmp.path(), None, Some(OsString::from("CI Bot")), None).await;
 
         assert_eq!(
             author, "CI Bot <config@example.org>",

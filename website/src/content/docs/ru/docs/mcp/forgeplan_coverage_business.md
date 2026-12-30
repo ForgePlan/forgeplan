@@ -12,7 +12,7 @@ description: "forgeplan_coverage_business — full MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Issue #287 Phase C — compute extract_score (0.0-1.0) for a Domain Model. Reads the DM's ## Composition section to derive expected counts of glossary / use_cases / invariants / scenarios / hypotheses; counts actuals across the workspace; returns weighted extract_score. Canonical fields (DDL/SDL/pseudo-code) default to 0/false until marketplace#79 Phase E lands.
 
@@ -46,7 +46,6 @@ Issue #287 Phase C — compute extract_score (0.0-1.0) for a Domain Model. Reads
   "required": [
     "domain_model_id"
   ],
-  "title": "CoverageBusinessParams",
   "type": "object"
 }
 ```

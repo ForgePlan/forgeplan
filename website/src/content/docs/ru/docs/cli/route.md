@@ -146,7 +146,7 @@ Rationale:  irreversible, cross-cutting, affects all existing artifacts
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan route --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan route --help`.
 
 ```text
 Suggest depth level and artifact pipeline for a task description
@@ -157,9 +157,10 @@ Arguments:
   <DESCRIPTION>  Task description in natural language
 
 Options:
-      --explain        Optional: use LLM to explain the routing decision (deprecated, use --level 1)
-      --level <LEVEL>  Routing level: 0 = keywords (default), 1 = LLM-classified
-  -h, --help           Print help
-  -V, --version        Print version
+      --explain                 Optional: use LLM to explain the routing decision (deprecated, use --level 1)
+      --json-version <VERSION>  Select the machine-output wire version
+      --level <LEVEL>           Routing level: 0 = keywords (default), 1 = LLM-classified
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

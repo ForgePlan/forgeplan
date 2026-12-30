@@ -109,7 +109,7 @@ F and G are paid for during Shape (`new → validate`). R is paid for during Evi
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan fgr --help`.
+Source: `forgeplan 0.39.6`, `forgeplan fgr --help`.
 
 ```text
 Show F-G-R quality scores (Formality, Granularity, Reliability)
@@ -120,8 +120,9 @@ Arguments:
   [ID]  Artifact ID (scores all if omitted)
 
 Options:
-      --json     Output as JSON for machine consumption
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON for machine consumption
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

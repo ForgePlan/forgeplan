@@ -75,15 +75,16 @@ fpf ingest → fpf status (counts) → inspect/search the intended corpus
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan fpf status --help`.
+Source: `forgeplan 0.39.6`, `forgeplan fpf status --help`.
 
 ```text
 Show FPF knowledge base status — source, ingested count, staleness
 
-Usage: forgeplan fpf status
+Usage: forgeplan fpf status [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

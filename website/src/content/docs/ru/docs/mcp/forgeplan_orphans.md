@@ -10,7 +10,7 @@ description: "forgeplan_orphans — full MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Issue #287 Phase C — surface brownfield orphans: uncovered use cases (no scenario links), unverified invariants (no scenario links), orphan glossary terms (not referenced in any UC/INV body), un-triangulated hypotheses (< 2 evidence refs).
 
@@ -36,7 +36,6 @@ Issue #287 Phase C — surface brownfield orphans: uncovered use cases (no scena
       ]
     }
   },
-  "title": "OrphansParams",
   "type": "object"
 }
 ```

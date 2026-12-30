@@ -4770,7 +4770,34 @@ impl LanceStore {
 
         let mut max_num: u32 = 0;
         let search_prefix = format!("{}-", prefix_upper);
+        let mut memory_ids = std::collections::BTreeMap::<String, (String, String)>::new();
+        let mut memory_keys_in_store = std::collections::BTreeMap::<String, String>::new();
         for summary in &all {
+            if prefix_upper == "MEM" {
+                if summary
+                    .id
+                    .get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mem-"))
+                {
+                    let canonical_key =
+                        if crate::artifact::types::is_canonical_key(&summary.canonical_key) {
+                            summary.canonical_key.as_str()
+                        } else {
+                            summary.id.as_str()
+                        };
+                    crate::artifact::id_alloc::record_memory_identity(
+                        &mut memory_ids,
+                        &mut memory_keys_in_store,
+                        &summary.id,
+                        canonical_key,
+                    )?;
+                }
+                if let Some(num) = crate::artifact::id_alloc::memory_id_number(&summary.id)? {
+                    max_num = max_num.max(num);
+                }
+                continue;
+            }
+
             let id_upper = summary.id.to_uppercase();
             if let Some(rest) = id_upper.strip_prefix(&search_prefix)
                 && let Some(num_str) = rest.split('-').next()
@@ -4781,7 +4808,10 @@ impl LanceStore {
         }
 
         let next = max_num.checked_add(1).ok_or_else(|| {
-            anyhow::anyhow!("display number for kind {prefix_upper} overflows u32")
+            anyhow::anyhow!(
+                "display number for kind {prefix_upper} exhausted at \
+                 {prefix_upper}-{max_num:03} (u32::MAX) — refusing to wrap around"
+            )
         })?;
         Ok(format!("{}-{:03}", prefix_upper, next))
     }
@@ -7768,6 +7798,47 @@ mod tests {
 
         let stale_results = store.find_stale(&guard).await.unwrap();
         assert!(stale_results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn next_memory_id_uses_resolver_normalized_aliases() {
+        let tmp = TempDir::new().unwrap();
+        let (store, guard) = make_store(&tmp).await;
+        for (id, canonical_key) in [("MEM-007", "mem-first"), ("mem-7", "mem-second")] {
+            let mut artifact = sample_artifact(id);
+            artifact.kind = "memory".to_string();
+            artifact.canonical_key = canonical_key.to_string();
+            store.create_artifact(&guard, &artifact).await.unwrap();
+        }
+
+        let error = store
+            .next_id(&guard, "MEM")
+            .await
+            .expect_err("numeric aliases with different canonical keys are ambiguous");
+        let message = error.to_string();
+        assert!(message.contains("MEM-007"), "{message}");
+        assert!(message.contains("mem-7"), "{message}");
+        assert!(message.contains("distinct canonical keys"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn next_memory_id_rejects_exhausted_max_without_wrapping() {
+        let tmp = TempDir::new().unwrap();
+        let (store, guard) = make_store(&tmp).await;
+        let mut artifact = sample_artifact("MEM-4294967295");
+        artifact.id = "MEM-4294967295".to_string();
+        artifact.kind = "memory".to_string();
+        artifact.canonical_key = "mem-at-max".to_string();
+        store.create_artifact(&guard, &artifact).await.unwrap();
+
+        let error = store
+            .next_id(&guard, "MEM")
+            .await
+            .expect_err("u32::MAX is exhaustion, not a wrapped allocation");
+        let message = error.to_string();
+        assert!(message.contains("MEM-4294967295"), "{message}");
+        assert!(message.contains("exhausted at"), "{message}");
+        assert!(message.contains("u32::MAX"), "{message}");
     }
 
     #[tokio::test]

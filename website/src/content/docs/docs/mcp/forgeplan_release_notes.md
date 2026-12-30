@@ -10,7 +10,7 @@ The table and JSON Schema below come from the live server. They describe the cal
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Auto-generate Keep-a-Changelog–shaped release notes from artifacts that changed between two git refs. Walks `git log` over `.forgeplan/{prds, problems, evidence, rfcs, adrs, specs, epics, solutions}/`, classifies each touched artifact (PRD→Added, PROB→Fixed, EVID-on-security→Security, RFC/ADR→Changed) and emits the structured payload. Quality gate (default): only artifacts with status==active or r_eff_score > 0 are included. Pass `draft: true` to waive the gate. `since` defaults to the latest git tag, `until` defaults to HEAD. Example: `{since: "v0.30.0", draft: false}`.
 
@@ -57,7 +57,6 @@ Auto-generate Keep-a-Changelog–shaped release notes from artifacts that change
       ]
     }
   },
-  "title": "ReleaseNotesParams",
   "type": "object"
 }
 ```

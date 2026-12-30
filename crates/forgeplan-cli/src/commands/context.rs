@@ -112,7 +112,15 @@ pub async fn run(id: &str, json: bool) -> anyhow::Result<()> {
 
     // 5. Validation (catch errors, don't propagate)
     let fm = read.frontmatter_map_with_links(record);
-    let val_result = validation::validate(&record.id, &record.body, &fm, &kind, &depth);
+    let val_result = validation::validate_with_workspace(
+        &record.id,
+        &record.body,
+        &fm,
+        &kind,
+        &depth,
+        read,
+        &record.canonical_key,
+    );
     let must_errors = val_result.error_count();
     let should_warnings = val_result.warning_count();
     let validation_passed = val_result.passed();

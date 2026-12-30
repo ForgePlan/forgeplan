@@ -89,12 +89,12 @@ JSON-RPC или подключаете `mcp-inspector`.
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan mcp --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan mcp --help`.
 
 ```text
 MCP integration helpers (install config for AI agent clients)
 
-Usage: forgeplan mcp <COMMAND>
+Usage: forgeplan mcp [OPTIONS] <COMMAND>
 
 Commands:
   serve    Start MCP server (alias for `forgeplan serve`)
@@ -102,8 +102,9 @@ Commands:
   help     Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 
 - [`forgeplan mcp serve`](/ru/docs/cli/mcp-serve/)

@@ -159,23 +159,15 @@ impl AgentDispatcher {
     /// var to close CWE-426 (binary-substitution attack surface) per
     /// PROB-050 A-14.
     fn resolve_claude_binary(&self) -> Option<PathBuf> {
-        // PROB-052 Round 7 audit HIGH-1 closure: explicit `claude_binary`
-        // override field MUST go through `resolve_safe_path` so the same
-        // canonicalize + perm gate that closed PATH-search applies here too.
-        // Pre-Round-7 a bare `is_file()` left CWE-426 hijack exploitable
-        // through this branch — operator config supplied a symlink in
-        // group-writable Homebrew dir → bypass.
         if let Some(p) = &self.claude_binary
             && let Ok(Some(real)) = super::helpers::resolve_safe_path(p)
         {
             return Some(real);
         }
-        // PROB-050 A-14 + PROB-052 HIGH-2: test-only env override also
-        // routes through resolve_safe_path so the test surface mirrors
-        // production validation.
         #[cfg(test)]
-        if let Ok(override_path) = std::env::var("FORGEPLAN_CLAUDE_BIN")
-            && let Ok(Some(p)) = super::helpers::resolve_safe_path(&PathBuf::from(override_path))
+        if let Some(override_path) = std::env::var_os("FORGEPLAN_CLAUDE_BIN")
+            && let Ok(Some(p)) =
+                super::helpers::resolve_safe_path(std::path::Path::new(&override_path))
         {
             return Some(p);
         }
@@ -257,13 +249,6 @@ impl Dispatcher for AgentDispatcher {
 mod tests {
     use super::*;
     use crate::playbook::types::{Delegation, OnError};
-
-    /// PROB-050 A-6 closure: serialization lock moved to
-    /// `super::claude_print::DISPATCH_ENV_LOCK` so `helpers::tests` and
-    /// `plugin_dispatcher::tests` share the same guard. This alias keeps
-    /// existing test bodies (`ENV_GUARD.lock().await`) compiling without
-    /// rewrite.
-    use super::claude_print::DISPATCH_ENV_LOCK as ENV_GUARD;
 
     fn make_step(id: &str, delegation: Delegation) -> Step {
         Step {
@@ -365,15 +350,16 @@ mod tests {
     }
 
     /// Missing claude binary → DelegateMissing carrying step.fallback_hint.
-    #[allow(clippy::await_holding_lock)] // ENV_GUARD pins env vars across spawn for test isolation
     #[tokio::test]
     async fn dispatch_emits_delegate_missing_when_tool_absent() {
-        let _guard = ENV_GUARD.lock().await;
-        // Isolate from real PATH so `which_in_path("claude")` is None.
-        let original_path = std::env::var_os("PATH");
-        unsafe {
-            std::env::set_var("PATH", "/nonexistent-dir-for-test-isolation");
-            std::env::remove_var("FORGEPLAN_CLAUDE_BIN");
+        if super::super::helpers::run_isolated_test(
+            "playbook::dispatch::agent_dispatcher::tests::dispatch_emits_delegate_missing_when_tool_absent",
+            &[(
+                "PATH",
+                std::ffi::OsStr::new("/nonexistent-dir-for-test-isolation"),
+            )],
+        ) {
+            return;
         }
 
         let d = AgentDispatcher::new(PathBuf::from("."))
@@ -386,16 +372,10 @@ mod tests {
         );
         step.fallback_hint = Some("brew install claude-code".to_string());
 
-        let result = d.dispatch(&step).await;
-
-        unsafe {
-            match original_path {
-                Some(v) => std::env::set_var("PATH", v),
-                None => std::env::remove_var("PATH"),
-            }
-        }
-
-        let err = result.expect_err("must surface DelegateMissing");
+        let err = d
+            .dispatch(&step)
+            .await
+            .expect_err("must surface DelegateMissing");
         match err {
             DispatchError::DelegateMissing { delegate, reason } => {
                 assert_eq!(delegate, "agent:auditor");
@@ -409,14 +389,16 @@ mod tests {
     }
 
     /// Default fallback hint when step did not provide one.
-    #[allow(clippy::await_holding_lock)] // ENV_GUARD pins env vars across spawn for test isolation
     #[tokio::test]
     async fn dispatch_uses_default_hint_when_step_omits_one() {
-        let _guard = ENV_GUARD.lock().await;
-        let original_path = std::env::var_os("PATH");
-        unsafe {
-            std::env::set_var("PATH", "/nonexistent-dir-for-test-isolation-2");
-            std::env::remove_var("FORGEPLAN_CLAUDE_BIN");
+        if super::super::helpers::run_isolated_test(
+            "playbook::dispatch::agent_dispatcher::tests::dispatch_uses_default_hint_when_step_omits_one",
+            &[(
+                "PATH",
+                std::ffi::OsStr::new("/nonexistent-dir-for-test-isolation-2"),
+            )],
+        ) {
+            return;
         }
 
         let d = AgentDispatcher::new(PathBuf::from("."))
@@ -428,16 +410,10 @@ mod tests {
             },
         );
 
-        let result = d.dispatch(&step).await;
-
-        unsafe {
-            match original_path {
-                Some(v) => std::env::set_var("PATH", v),
-                None => std::env::remove_var("PATH"),
-            }
-        }
-
-        let err = result.expect_err("must surface DelegateMissing");
+        let err = d
+            .dispatch(&step)
+            .await
+            .expect_err("must surface DelegateMissing");
         match err {
             DispatchError::DelegateMissing { delegate, reason } => {
                 assert_eq!(delegate, "agent:reviewer");
@@ -473,29 +449,33 @@ mod tests {
     /// — there is no runtime test we can write that exercises a release
     /// binary without orchestrating an external `cargo build --release`,
     /// which is too expensive for unit tests.
-    #[tokio::test]
-    async fn resolve_claude_binary_honours_env_override_in_test_builds() {
-        let _guard = ENV_GUARD.lock().await;
-        let cargo_path = super::super::helpers::which_in_path("cargo");
-        let Some(cargo) = cargo_path else {
-            return; // CI without cargo on PATH — skip rather than fail.
-        };
-        // Isolate from any developer-shell-exported var, then set ours.
-        // SAFETY: ENV_GUARD serialises tests that mutate process-global env.
-        unsafe {
-            std::env::set_var("FORGEPLAN_CLAUDE_BIN", cargo.as_os_str());
+    #[test]
+    fn resolve_claude_binary_honours_env_override_in_test_builds() {
+        if super::super::helpers::run_isolated_test(
+            "playbook::dispatch::agent_dispatcher::tests::resolve_claude_binary_honours_env_override_in_test_builds",
+            &[
+                (
+                    "PATH",
+                    std::ffi::OsStr::new("/nonexistent-dir-for-test-isolation"),
+                ),
+                (
+                    "FORGEPLAN_CLAUDE_BIN",
+                    std::env::current_exe()
+                        .expect("current test executable")
+                        .as_os_str(),
+                ),
+            ],
+        ) {
+            return;
         }
+
+        let binary = std::env::var_os("FORGEPLAN_CLAUDE_BIN").expect("isolated binary override");
         let d = AgentDispatcher::new(PathBuf::from("."));
         let resolved = d.resolve_claude_binary();
-        // SAFETY: cleanup before any other test runs; mirrors the pattern
-        // at lines ~502/~545 where remove_var defends against pollution.
-        unsafe {
-            std::env::remove_var("FORGEPLAN_CLAUDE_BIN");
-        }
         assert_eq!(
             resolved.as_deref(),
-            Some(cargo.as_path()),
-            "cfg(test) gate must keep env override reachable in test builds"
+            Some(std::path::Path::new(&binary)),
+            "test override must beat the deliberately unusable PATH"
         );
     }
 
@@ -533,10 +513,9 @@ mod tests {
 
     /// AC: argv carries `--print --agent <name> --output-format json
     /// --max-budget-usd <N> --allowedTools <T>...`.
-    #[allow(clippy::await_holding_lock)] // ENV_GUARD pins env vars across spawn for test isolation
+
     #[tokio::test]
     async fn dispatch_uses_claude_print_argv() {
-        let _guard = ENV_GUARD.lock().await;
         let tmp = tempfile::tempdir().expect("tmpdir");
         let argv_out = tmp.path().join("argv.txt");
         let stdin_out = tmp.path().join("stdin.txt");
@@ -603,10 +582,9 @@ printf '%s' '{json}'
     }
 
     /// AC: when `produces_at` is set, argv must contain `--add-dir <abs>`.
-    #[allow(clippy::await_holding_lock)] // ENV_GUARD pins env vars across spawn for test isolation
+
     #[tokio::test]
     async fn dispatch_with_produces_at_includes_add_dir() {
-        let _guard = ENV_GUARD.lock().await;
         let tmp = tempfile::tempdir().expect("tmpdir");
         let argv_out = tmp.path().join("argv.txt");
         let script = format!(
@@ -660,10 +638,9 @@ printf '{json}'
     }
 
     /// AC: stdout JSON envelope with `is_error: false` → success.
-    #[allow(clippy::await_holding_lock)] // ENV_GUARD pins env vars across spawn for test isolation
+
     #[tokio::test]
     async fn dispatch_parses_success_json() {
-        let _guard = ENV_GUARD.lock().await;
         let tmp = tempfile::tempdir().expect("tmpdir");
         let script = r#"#!/bin/sh
 cat > /dev/null
@@ -688,10 +665,9 @@ printf '{"is_error": false, "result": "all good", "total_cost_usd": 0.01, "durat
 
     /// AC: `is_error: true` with `api_error_status: rate_limited` → failure;
     /// stderr must mention `rate_limited`.
-    #[allow(clippy::await_holding_lock)] // ENV_GUARD pins env vars across spawn for test isolation
+
     #[tokio::test]
     async fn dispatch_classifies_api_error_as_failure() {
-        let _guard = ENV_GUARD.lock().await;
         let tmp = tempfile::tempdir().expect("tmpdir");
         let script = r#"#!/bin/sh
 cat > /dev/null

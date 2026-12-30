@@ -109,18 +109,19 @@ Shape → Validate → Reason → [decompose] → Code → Evidence → Activate
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan decompose --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan decompose --help`.
 
 ```text
 Decompose a PRD into RFC tasks using AI
 
-Usage: forgeplan decompose <ID>
+Usage: forgeplan decompose [OPTIONS] <ID>
 
 Arguments:
   <ID>  PRD artifact ID to decompose
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

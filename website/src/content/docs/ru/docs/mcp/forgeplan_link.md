@@ -65,7 +65,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::LinkParams`_
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Link two artifacts with a typed relationship. Valid types: informs, based_on, supersedes, contradicts, refines.
 
@@ -134,7 +134,6 @@ Link two artifacts with a typed relationship. Valid types: informs, based_on, su
     "source",
     "target"
   ],
-  "title": "LinkParams",
   "type": "object"
 }
 ```

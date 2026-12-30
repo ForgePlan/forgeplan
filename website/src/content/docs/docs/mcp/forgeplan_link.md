@@ -65,7 +65,7 @@ With typical agent context:
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Link two artifacts with a typed relationship. Valid types: informs, based_on, supersedes, contradicts, refines.
 
@@ -134,7 +134,6 @@ Link two artifacts with a typed relationship. Valid types: informs, based_on, su
     "source",
     "target"
   ],
-  "title": "LinkParams",
   "type": "object"
 }
 ```

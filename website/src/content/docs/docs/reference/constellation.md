@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-This reference describes the local **`0.39.0+constellation.s1.1`** interface. It is not a published `0.38.0` feature list or a claim of full S1-G/S2 acceptance. For a runnable sequence, use [the two-project guide](/docs/guides/constellation/). Compatibility observations apply only to the binary and scenarios actually exercised; a changed source snapshot requires its own compilation and runtime evidence.
+This reference describes the Constellation interface and its documented limits, not a release-specific feature list or a claim of full S1-G/S2 acceptance. For a runnable sequence, use [the two-project guide](/docs/guides/constellation/). Check the selected binary's help before relying on an operation. Compatibility observations apply only to the binary and scenarios actually exercised; a changed source snapshot requires its own compilation and runtime evidence.
 
 Recorded compatibility checks exercised existing CLI names and argument forms, including CLI validation, on legacy and Constellation-managed layouts. Command, tool and skill names remain unchanged. This does not establish every handler's behavior or semantic readiness.
 
@@ -59,7 +59,9 @@ Live and Git-pinned source IDs may differ. After selecting a snapshot, search in
 
 ## MCP profiles and workspace selection
 
-| Profile | Registered tools in this build | Purpose |
+The counts below were observed in `tools/list` from Homebrew ForgePlan `0.39.6`; they do not guarantee runtime success or availability in another binary or workspace.
+
+| Profile | `tools/list` count (Homebrew 0.39.6) | Purpose |
 |---|---:|---|
 | `full` (default) | 76 | Ordinary artifact operations, including writes, and local published-index reads. Registration is not runtime acceptance for every tool or workspace layout. |
 | `constellation-read` | 9 | Registry-bound scope/snapshot reads; no artifact write tools and no arbitrary workspace path argument. |

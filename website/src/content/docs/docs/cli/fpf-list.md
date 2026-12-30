@@ -65,15 +65,16 @@ cycle in current upstream FPF; ForgePlan's F-G-R metric is a separate adaptation
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan fpf list --help`.
+Source: `forgeplan 0.39.6`, `forgeplan fpf list --help`.
 
 ```text
 List all FPF sections
 
-Usage: forgeplan fpf list
+Usage: forgeplan fpf list [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

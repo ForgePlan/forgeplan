@@ -10,7 +10,7 @@ description: "forgeplan_plugins_info — full MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Show details for a single plugin from the extended registry. Returns the static PluginInfo plus, if installed, the InstalledPlugin runtime record (detected path + version). PRD-067.
 
@@ -26,7 +26,6 @@ Show details for a single plugin from the extended registry. Returns the static 
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Params for `forgeplan_plugins_info`.",
   "properties": {
     "name": {
       "description": "Plugin name (kebab-case) as registered in the extended registry.",
@@ -36,7 +35,6 @@ Show details for a single plugin from the extended registry. Returns the static 
   "required": [
     "name"
   ],
-  "title": "PluginsInfoParams",
   "type": "object"
 }
 ```

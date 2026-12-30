@@ -53,12 +53,12 @@ HTTP/SSE-настройки, не считайте их автоматическ
 
 ### Профили, workspace и обслуживание
 
-В локальной `0.39.0+constellation.s1.1` (не опубликованной 0.38.0) `serve`
-по умолчанию использует `--profile full`, включая запись.
-`--profile constellation-read` - отдельный registry/handle интерфейс чтения,
-не полное пространство имён с отключённой записью. `forgeplan mcp serve`
-и отдельный `forgeplan-mcp` принимают `--auto-index` и `--workspace`,
-но не `--profile`.
+Перед настройкой MCP-клиента проверьте выбранный бинарник командой
+`forgeplan serve --help`. Команда `serve` по умолчанию использует
+`--profile full`, включая запись. `--profile constellation-read` —
+отдельный registry/handle интерфейс чтения, а не полное пространство имён
+с отключённой записью. `forgeplan mcp serve` и отдельный `forgeplan-mcp`
+принимают `--auto-index` и `--workspace`, но не `--profile`.
 
 Для явной full-profile цели используйте такой пример списка аргументов
 в записи сервера клиента:

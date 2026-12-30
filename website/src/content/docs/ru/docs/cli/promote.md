@@ -91,19 +91,20 @@ forgeplan promote mem-017 --kind adr
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan promote --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan promote --help`.
 
 ```text
 Promote a memory to a full artifact (e.g., forgeplan promote mem-xxx --kind prd)
 
-Usage: forgeplan promote --kind <KIND> <MEMORY_ID>
+Usage: forgeplan promote [OPTIONS] --kind <KIND> <MEMORY_ID>
 
 Arguments:
   <MEMORY_ID>  Memory ID to promote (e.g., mem-auth-decisions)
 
 Options:
-      --kind <KIND>  Target artifact kind: prd, rfc, adr, note, problem, etc
-  -h, --help         Print help
-  -V, --version      Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --kind <KIND>             Target artifact kind: prd, rfc, adr, note, problem, etc
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

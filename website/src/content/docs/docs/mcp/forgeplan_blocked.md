@@ -76,9 +76,9 @@ forgeplan blocked RFC-006
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
-Show blocked artifacts and their unmet dependencies. Only draft artifacts block — deprecated and superseded are considered resolved. Uses structural relations only (based_on, refines, supersedes, contradicts).
+Show blocked artifacts and their unresolved direct dependencies. Active, deprecated, and superseded prerequisites are resolved; every other status remains unresolved. Uses structural relations only (based_on, refines, supersedes, contradicts).
 
 ### Input parameters
 
@@ -110,7 +110,6 @@ Show blocked artifacts and their unmet dependencies. Only draft artifacts block 
       ]
     }
   },
-  "title": "BlockedParams",
   "type": "object"
 }
 ```

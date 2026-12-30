@@ -95,7 +95,7 @@ memories    →  remember, recall
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan recall --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan recall --help`.
 
 ```text
 Recall memories — search, filter, list
@@ -106,10 +106,11 @@ Arguments:
   [QUERY]  Search query (substring match in title/body)
 
 Options:
-  -c, --category <CATEGORY>  Filter by category
-  -n, --limit <LIMIT>        Max results (default: 10) [default: 10]
-      --json                 Output as JSON for machine consumption
-  -h, --help                 Print help
-  -V, --version              Print version
+  -c, --category <CATEGORY>     Filter by category
+      --json-version <VERSION>  Select the machine-output wire version
+  -n, --limit <LIMIT>           Max results (default: 10) [default: 10]
+      --json                    Output as JSON for machine consumption
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

@@ -65,7 +65,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::InitParams`_
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Initialize a new .forgeplan/ workspace. Creates LanceDB tables, config, and artifact subdirectories.
 
@@ -73,7 +73,7 @@ Initialize a new .forgeplan/ workspace. Creates LanceDB tables, config, and arti
 
 | Имя | Обязателен | Тип | Описание |
 |---|---|---|---|
-| `force` | нет | boolean \| null | Force reinitialize even if workspace exists |
+| `force` | нет | boolean \| null | Existing workspaces cannot be reinitialized, even with force. |
 
 <details>
 <summary>JSON Schema</summary>
@@ -84,14 +84,13 @@ Initialize a new .forgeplan/ workspace. Creates LanceDB tables, config, and arti
   "properties": {
     "force": {
       "default": null,
-      "description": "Force reinitialize even if workspace exists",
+      "description": "Existing workspaces cannot be reinitialized, even with force.",
       "type": [
         "boolean",
         "null"
       ]
     }
   },
-  "title": "InitParams",
   "type": "object"
 }
 ```

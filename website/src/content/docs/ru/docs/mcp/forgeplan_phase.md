@@ -78,7 +78,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::PhaseReadPara
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Read advisory phase state for an artifact. Returns current_phase, workflow_type, timestamps, and the full append-only transition history from `.forgeplan/state/<id>.yaml`. If no state file exists yet (pre-PRD-056 artifact or phase tracking was disabled), returns `current_phase: unknown` — never an error. Phase tracking is advisory and never blocks other tools.
 
@@ -112,7 +112,6 @@ Read advisory phase state for an artifact. Returns current_phase, workflow_type,
   "required": [
     "id"
   ],
-  "title": "PhaseReadParams",
   "type": "object"
 }
 ```

@@ -546,45 +546,151 @@ fn check_body_links_drift(body: &str, fm: &Frontmatter) -> Option<String> {
     let link_targets: std::collections::BTreeSet<String> =
         checks::extract_frontmatter_link_targets(fm)
             .into_iter()
-            .map(|s| s.to_uppercase())
+            .map(|target| target.to_uppercase())
             .collect();
     let self_id = fm
         .get("id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_uppercase())
+        .and_then(|value| value.as_str())
+        .map(str::to_uppercase)
         .unwrap_or_default();
-    let mut missing: Vec<String> = Vec::new();
+    let missing: Vec<String> = body_ids
+        .into_iter()
+        .filter(|id| !id.eq_ignore_ascii_case(&self_id))
+        .filter(|id| !link_targets.contains(&id.to_uppercase()))
+        .collect();
+    body_links_drift_message(&missing, &[], &[], &[], None, true)
+}
+
+pub(crate) fn check_body_links_drift_captured(
+    body: &str,
+    fm: &Frontmatter,
+    read: &crate::constellation::workspace_read::WorkspaceRead,
+    source_key: &str,
+) -> Option<String> {
+    let body_ids = checks::extract_related_artifacts_table_ids(body);
+    if body_ids.is_empty() {
+        return None;
+    }
+    let complete_capture = read.is_complete_capture();
+    let linked_keys: std::collections::BTreeSet<&str> =
+        read.resolved_outgoing_keys_by_key(source_key).collect();
+    let declared_links = checks::extract_frontmatter_link_targets(fm);
+    let mut missing = Vec::new();
+    let mut unknown = Vec::new();
+    let mut ambiguous = Vec::new();
+    let mut unverifiable = Vec::new();
+
     for id in &body_ids {
-        let id_upper = id.to_uppercase();
-        if id_upper == self_id {
-            continue;
-        }
-        if !link_targets.contains(&id_upper) {
-            missing.push(id.clone());
+        match read.resolve_artifact(id) {
+            Ok(Some(resolved)) => {
+                let key = resolved.identity.canonical_key;
+                if key == source_key || linked_keys.contains(key.as_str()) {
+                    continue;
+                }
+                missing.push(id.clone());
+            }
+            Ok(None) => {
+                if declared_links
+                    .iter()
+                    .any(|target| target.eq_ignore_ascii_case(id))
+                {
+                    continue;
+                }
+                unknown.push(id.clone());
+            }
+            Err(crate::artifact::canonical_key::ResolveError::Ambiguous { .. })
+            | Err(crate::artifact::canonical_key::ResolveError::ConflictingCanonicalKey {
+                ..
+            }) => {
+                ambiguous.push(id.clone());
+            }
+            Err(crate::artifact::canonical_key::ResolveError::IncompleteCapture { .. }) => {
+                unverifiable.push(id.clone());
+            }
+            Err(_) => unverifiable.push(id.clone()),
         }
     }
-    if missing.is_empty() {
-        None
+
+    let source_is_uniquely_mutable = complete_capture
+        && matches!(
+            read.resolve_artifact(source_key),
+            Ok(Some(source)) if source.identity.canonical_key == source_key
+        )
+        && read
+            .get_record_by_key(source_key)
+            .is_some_and(|record| !crate::lifecycle::transitions::is_terminal(&record.status));
+    let suggestion = if source_is_uniquely_mutable {
+        missing.first().map(|target| (source_key, target.as_str()))
     } else {
-        // #446 — the ids are known here, so name them instead of shipping
-        // `<this-id>` and `<target>` for the reader to substitute. The
-        // relation is left as a choice because it genuinely is one: only the
-        // author knows whether the edge is `informs` or `based_on`.
-        let self_ref = if self_id.is_empty() {
-            "<this-id>".to_string()
-        } else {
-            self_id.clone()
-        };
-        Some(format!(
-            "Body's `## Related Artifacts` table mentions {} but the artifact is not linked to \
-             them. Run: forgeplan link {} {} --relation <informs|based_on|refines> — pick the \
-             relation, the ids are already correct. Or remove the table row if the mention is \
-             incidental.",
-            missing.join(", "),
-            self_ref,
-            missing[0],
-        ))
+        None
+    };
+
+    body_links_drift_message(
+        &missing,
+        &unknown,
+        &ambiguous,
+        &unverifiable,
+        suggestion,
+        complete_capture,
+    )
+}
+
+fn body_links_drift_message(
+    missing: &[String],
+    unknown: &[String],
+    ambiguous: &[String],
+    unverifiable: &[String],
+    suggestion: Option<(&str, &str)>,
+    read_is_complete: bool,
+) -> Option<String> {
+    if missing.is_empty() && unknown.is_empty() && ambiguous.is_empty() && unverifiable.is_empty() {
+        return None;
     }
+    let mut message = String::new();
+    if !missing.is_empty() {
+        message.push_str(&format!(
+            "Body's `## Related Artifacts` table mentions {} without a corresponding outgoing link.",
+            missing.join(", "),
+        ));
+    }
+    if !unknown.is_empty() {
+        if !message.is_empty() {
+            message.push(' ');
+        }
+        let qualifier = if read_is_complete {
+            "the complete capture"
+        } else {
+            "the captured documents (identity conflicts are present)"
+        };
+        message.push_str(&format!(
+            "Artifact ID(s) {} do not resolve in {qualifier}; no link command is suggested.",
+            unknown.join(", "),
+        ));
+    }
+    if !ambiguous.is_empty() {
+        if !message.is_empty() {
+            message.push(' ');
+        }
+        message.push_str(&format!(
+            "Cannot verify link identity for ambiguous artifact ID(s): {}. Resolve the duplicate IDs before changing links.",
+            ambiguous.join(", "),
+        ));
+    }
+    if !unverifiable.is_empty() {
+        if !message.is_empty() {
+            message.push(' ');
+        }
+        message.push_str(&format!(
+            "Cannot verify artifact identity for ID(s) {} because the capture is incomplete or the selector is invalid; no link command is suggested.",
+            unverifiable.join(", "),
+        ));
+    }
+    if let Some((source, target)) = suggestion {
+        message.push_str(&format!(
+            " Suggested command: `forgeplan link {source} {target} --relation <informs|based_on|refines>`; choose the relation or remove the table row if incidental."
+        ));
+    }
+    Some(message)
 }
 
 fn check_meta_status(_body: &str, fm: &Frontmatter) -> Option<String> {
@@ -2933,6 +3039,109 @@ How our solution is different
         assert!(
             check_stub(body, &fm).is_some(),
             "3 consecutive '...' sections + 2 phrases must trigger"
+        );
+    }
+
+    #[tokio::test]
+    async fn body_link_drift_distinguishes_absence_from_incomplete_capture() {
+        use crate::constellation::capture::{CaptureLimits, CaptureRequest, capture_source};
+        use crate::constellation::view::ReadView;
+        use crate::constellation::workspace_read::WorkspaceRead;
+        use crate::workspace::ARTIFACT_DIRS;
+        use std::path::Path;
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        async fn read_of(root: &Path) -> WorkspaceRead {
+            let captured = Arc::new(
+                capture_source(
+                    &CaptureRequest::new(root),
+                    CaptureLimits {
+                        budget: std::time::Duration::from_secs(60),
+                        ..CaptureLimits::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            WorkspaceRead::from_parts(
+                root,
+                ReadView::from_capture(Arc::clone(&captured)),
+                captured,
+            )
+        }
+
+        let collision = TempDir::new().unwrap();
+        for directory in ARTIFACT_DIRS {
+            std::fs::create_dir_all(collision.path().join(directory)).unwrap();
+        }
+        for (name, title) in [("alpha", "Alpha"), ("beta", "Beta")] {
+            std::fs::write(
+                collision.path().join(format!("prds/PRD-001-{name}.md")),
+                format!(
+                    "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: {title}\nslug: prd-shared\n---\n\n{title}\n"
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            collision.path().join("prds/PRD-010-source.md"),
+            "---\nid: PRD-010\nkind: prd\nstatus: draft\ntitle: Source\nslug: prd-source\n---\n\nSource.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            collision.path().join("notes/NOTE-999-existing.md"),
+            "---\nid: NOTE-999\nkind: note\nstatus: draft\ntitle: Existing target\nslug: note-existing\n---\n\nExisting.\n",
+        )
+        .unwrap();
+        let read = read_of(collision.path()).await;
+        let fm = make_fm("PRD-010", "draft");
+        let body = "## Related Artifacts\n\n| Artifact | Relation |\n| --- | --- |\n| NOTE-999 | based_on |\n| NOTE-998 | based_on |\n";
+        let message = check_body_links_drift_captured(body, &fm, &read, "prd-source")
+            .expect("linked mentions should be diagnosed with unrelated identity collisions");
+        assert!(
+            message.contains("NOTE-999 without a corresponding outgoing link"),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "NOTE-998 do not resolve in the captured documents (identity conflicts are present)"
+            ),
+            "{message}"
+        );
+        assert!(
+            !message.contains("Suggested command: `forgeplan link"),
+            "{message}"
+        );
+
+        let incomplete = TempDir::new().unwrap();
+        for directory in ARTIFACT_DIRS {
+            std::fs::create_dir_all(incomplete.path().join(directory)).unwrap();
+        }
+        std::fs::write(
+            incomplete.path().join("prds/PRD-001-auth.md"),
+            "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Auth\nslug: prd-auth\n---\n\nAuth\n",
+        )
+        .unwrap();
+        std::fs::write(
+            incomplete.path().join("prds/PRD-002-broken.md"),
+            "---\nid: [unclosed\n",
+        )
+        .unwrap();
+        let read = read_of(incomplete.path()).await;
+        let incomplete_fm = make_fm("PRD-001", "draft");
+        let incomplete_body = "## Related Artifacts\n\n| Artifact | Relation |\n| --- | --- |\n| NOTE-999 | based_on |\n";
+        let message =
+            check_body_links_drift_captured(incomplete_body, &incomplete_fm, &read, "prd-auth")
+                .expect("incomplete capture should retain a diagnostic");
+        assert!(
+            message.contains("Cannot verify artifact identity for ID(s) NOTE-999"),
+            "{message}"
+        );
+        assert!(!message.contains("NOTE-999 do not resolve"), "{message}");
+        assert!(
+            !message.contains("Suggested command: `forgeplan link"),
+            "{message}"
         );
     }
 }

@@ -81,7 +81,7 @@ discover_start → …many discover_finding calls… → discover_complete
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Complete a discovery session. Generates a summary report with findings per phase/tier, runs forgeplan health, and marks the session as completed.
 
@@ -115,7 +115,6 @@ Complete a discovery session. Generates a summary report with findings per phase
   "required": [
     "session_id"
   ],
-  "title": "DiscoverCompleteParams",
   "type": "object"
 }
 ```

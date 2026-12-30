@@ -64,7 +64,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::GenerateParam
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Generate an artifact using AI from a natural language description. Requires an LLM provider in .forgeplan/config.yaml. Supports OpenAI-compatible HTTP providers, Claude, Gemini, Ollama, and explicit subscription-authenticated local CLI providers.
 
@@ -121,7 +121,6 @@ Generate an artifact using AI from a natural language description. Requires an L
     "kind",
     "description"
   ],
-  "title": "GenerateParams",
   "type": "object"
 }
 ```

@@ -91,7 +91,7 @@ This command belongs in the [full artifact lifecycle](/docs/guides/first-artifac
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan activate --help`.
+Source: `forgeplan 0.39.6`, `forgeplan activate --help`.
 
 ```text
 Activate an artifact (draft → active) with validation gate
@@ -102,8 +102,9 @@ Arguments:
   <ID>  Artifact ID
 
 Options:
-      --force    Force activation even if validation has MUST errors
-  -h, --help     Print help
-  -V, --version  Print version
+      --force                   Force activation even if validation has MUST errors
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

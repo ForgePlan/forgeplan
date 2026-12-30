@@ -10,7 +10,7 @@ The exact signature and options of the selected build appear below. Registration
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan constellation sources --help`.
+Source: `forgeplan 0.39.6`, `forgeplan constellation sources --help`.
 
 ```text
 List the sources of a constellation (default: active)
@@ -18,9 +18,10 @@ List the sources of a constellation (default: active)
 Usage: forgeplan constellation sources [OPTIONS]
 
 Options:
-      --of <OF>  Constellation to inspect (default: the active one)
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --of <OF>                 Constellation to inspect (default: the active one)
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

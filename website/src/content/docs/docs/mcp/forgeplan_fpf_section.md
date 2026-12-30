@@ -60,7 +60,7 @@ forgeplan fpf section B.3
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Get full content of a specific FPF section by ID (e.g. 'B.3', 'C.2.2', 'A.1').
 
@@ -94,7 +94,6 @@ Get full content of a specific FPF section by ID (e.g. 'B.3', 'C.2.2', 'A.1').
   "required": [
     "id"
   ],
-  "title": "FpfSectionParams",
   "type": "object"
 }
 ```

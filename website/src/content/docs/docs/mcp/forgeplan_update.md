@@ -71,7 +71,7 @@ With typical agent context:
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Update artifact metadata (status, title) and/or body. Re-renders markdown projection after update.
 
@@ -146,7 +146,6 @@ Update artifact metadata (status, title) and/or body. Re-renders markdown projec
   "required": [
     "id"
   ],
-  "title": "UpdateParams",
   "type": "object"
 }
 ```

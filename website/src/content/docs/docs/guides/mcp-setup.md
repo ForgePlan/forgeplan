@@ -52,11 +52,12 @@ custom HTTP/SSE settings rather than assuming they become valid stdio config.
 
 ### Profiles, workspaces, and maintenance
 
-In local `0.39.0+constellation.s1.1` (not published 0.38.0), `serve` defaults
-to `--profile full`, including writes. `--profile constellation-read` is a
-separate registry/handle read interface, not the full namespace with writes
-disabled. `forgeplan mcp serve` and standalone `forgeplan-mcp` accept
-`--auto-index` and `--workspace`, but not `--profile`.
+Before configuring an MCP client, verify the selected binary with
+`forgeplan serve --help`. The `serve` command defaults to `--profile full`,
+including writes. `--profile constellation-read` is a separate
+registry/handle read interface, not the full namespace with writes disabled.
+`forgeplan mcp serve` and standalone `forgeplan-mcp` accept `--auto-index`
+and `--workspace`, but not `--profile`.
 
 For an explicit full-profile target, use this illustrative argument list in
 your client's server entry:

@@ -95,7 +95,7 @@ artifacts without evidence.
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan list --help`.
+Source: `forgeplan 0.39.6`, `forgeplan list --help`.
 
 ```text
 List artifacts
@@ -103,11 +103,12 @@ List artifacts
 Usage: forgeplan list [OPTIONS]
 
 Options:
-  -t, --type <TYPE>      Filter by kind (prd, epic, spec, rfc, adr, etc.)
-  -s, --status <STATUS>  Filter by status (draft, active, etc.)
-      --tag <TAG>        Filter by tag. Supports "key=value" or bare "key" (matches any value). Examples: --tag source=code, --tag legacy
-      --json             Output as JSON for machine consumption
-  -h, --help             Print help
-  -V, --version          Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -t, --type <TYPE>             Filter by kind (prd, epic, spec, rfc, adr, etc.)
+  -s, --status <STATUS>         Filter by status (draft, active, etc.)
+      --tag <TAG>               Filter by tag. Supports "key=value" or bare "key" (matches any value). Examples: --tag source=code, --tag legacy
+      --json                    Output as JSON for machine consumption
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

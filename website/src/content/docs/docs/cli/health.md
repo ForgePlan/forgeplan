@@ -185,7 +185,7 @@ session start                                                             end of
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan health --help`.
+Source: `forgeplan 0.39.6`, `forgeplan health --help`.
 
 ```text
 Show project health dashboard — gaps, risks, blind spots, next actions
@@ -193,12 +193,13 @@ Show project health dashboard — gaps, risks, blind spots, next actions
 Usage: forgeplan health [OPTIONS]
 
 Options:
-      --compact            Compact one-line output for hooks/scripts
-      --json               Output as JSON for machine consumption
-      --ci                 CI mode: exit code 1 if issues found (for pipeline gates)
-      --fail-on <FAIL_ON>  Fail thresholds for --ci (e.g., "orphans=5,blind_spots=3,stale=2")
-      --strict             Strict mode: exit 1 if verdict is NeedsAttention/Unhealthy or any of {orphans, blind_spots, active_stubs, at_risk} > 0. Designed for CI gates that want a single boolean signal. Empty workspaces and advisory-only signals (e.g. phase mismatches) keep exit 0
-  -h, --help               Print help
-  -V, --version            Print version
+      --compact                 Compact one-line output for hooks/scripts
+      --json-version <VERSION>  Select the machine-output wire version
+      --json                    Output as JSON for machine consumption
+      --ci                      CI mode: exit code 1 if issues found (for pipeline gates)
+      --fail-on <FAIL_ON>       Fail thresholds for --ci (e.g., "orphans=5,blind_spots=3,stale=2")
+      --strict                  Strict mode: exit 1 if verdict is NeedsAttention/Unhealthy or any of {orphans, blind_spots, active_stubs, at_risk} > 0. Designed for CI gates that want a single boolean signal. Empty workspaces and advisory-only signals (e.g. phase mismatches) keep exit 0
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

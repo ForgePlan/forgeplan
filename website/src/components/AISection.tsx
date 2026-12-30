@@ -49,8 +49,7 @@ export default function AISection() {
                 AI Amplifies,<br />Doesn't Replace
               </h2>
               <p className="text-sm text-forge-dim max-w-[400px]" style={{ opacity: fade(0.08) }}>
-                The selected 0.39.0+constellation.s1.1 build registers 76 full-profile MCP tools and a separate 9-tool read profile.
-                Registration is not end-to-end acceptance. Decisions remain yours.
+                ForgePlan offers a full MCP profile by default and a separate read-only constellation-read profile for read-only access. Profile registration describes the available tools, not end-to-end acceptance or complete coverage. Decisions remain yours.
               </p>
             </div>
 

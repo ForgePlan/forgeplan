@@ -92,19 +92,20 @@ forgeplan deprecate ADR-009 --reason "valid_until expired 2026-03; architecture 
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan deprecate --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan deprecate --help`.
 
 ```text
 Deprecate an artifact (active/stale → deprecated) with reason
 
-Usage: forgeplan deprecate --reason <REASON> <ID>
+Usage: forgeplan deprecate [OPTIONS] --reason <REASON> <ID>
 
 Arguments:
   <ID>  Artifact ID
 
 Options:
-      --reason <REASON>  Reason for deprecation
-  -h, --help             Print help
-  -V, --version          Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --reason <REASON>         Reason for deprecation
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

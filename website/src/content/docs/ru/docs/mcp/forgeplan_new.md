@@ -86,7 +86,7 @@ JSON-RPC. Поля успешного ответа определены в sourc
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Create a new artifact from template. Generates a sequential ID (e.g., PRD-001), renders the template, and writes the canonical markdown projection. On a workspace whose index is owned by the Constellation protocol the derived row is published by the reconcile pass reported as `index_pending` in the response; elsewhere it also takes the legacy projection.
 
@@ -152,7 +152,6 @@ Create a new artifact from template. Generates a sequential ID (e.g., PRD-001), 
     "kind",
     "title"
   ],
-  "title": "NewParams",
   "type": "object"
 }
 ```

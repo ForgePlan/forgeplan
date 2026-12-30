@@ -91,19 +91,20 @@ forgeplan untag PRD-001 wip
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan untag --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan untag --help`.
 
 ```text
 Remove tags from an artifact
 
-Usage: forgeplan untag <ID> <TAGS>...
+Usage: forgeplan untag [OPTIONS] <ID> <TAGS>...
 
 Arguments:
   <ID>       Artifact ID
   <TAGS>...  Tags to remove
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

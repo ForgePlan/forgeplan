@@ -76,7 +76,7 @@ forgeplan fpf search "uncertainty" --semantic
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Search FPF (First Principles Framework) knowledge base. Default is keyword search. Pass `semantic: true` for vector similarity search via BGE-M3 embeddings (requires the `semantic-search` build feature). When `semantic: true` but the feature is not compiled in, the query gracefully falls back to keyword search and the response includes a `warning` field. Note: the first invocation with `semantic: true` may take several minutes if the BGE-M3 model needs to be downloaded (~2.1 GB). Params: query (required, 1..=8192 chars), limit (default 5, max 50), semantic (default false).
 
@@ -95,7 +95,6 @@ Search FPF (First Principles Framework) knowledge base. Default is keyword searc
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Exposed for integration test harness in tests/fpf_search_handler.rs.\nFields remain pub(crate) — only the struct itself is visible externally.\n`#[doc(hidden)]` because this is unstable test infrastructure, not a\nsupported public API (Sprint 13.7 hotfix re-audit M3).",
   "properties": {
     "limit": {
       "default": null,
@@ -131,7 +130,6 @@ Search FPF (First Principles Framework) knowledge base. Default is keyword searc
   "required": [
     "query"
   ],
-  "title": "FpfSearchParams",
   "type": "object"
 }
 ```

@@ -80,7 +80,7 @@ Pair with [`forgeplan activity`](/docs/cli/activity/) for a two-step investigati
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan activity-stats --help`.
+Source: `forgeplan 0.39.6`, `forgeplan activity-stats --help`.
 
 ```text
 Aggregate statistics from the activity log grouped by tool name: count, error count, p50/p95 duration, total time. Use to attribute LLM-token spend and identify slow tools
@@ -88,9 +88,12 @@ Aggregate statistics from the activity log grouped by tool name: count, error co
 Usage: forgeplan activity-stats [OPTIONS]
 
 Options:
-      --since-hours <SINCE_HOURS>  Time window in hours (1..=720, default 24) [default: 24]
-      --json                       Output as JSON for machine consumption
-  -h, --help                       Print help
-  -V, --version                    Print version
+      --json-version <VERSION>         Select the machine-output wire version
+      --since-hours <SINCE_HOURS>      Time window in hours (1..=720, default 24) [default: 24]
+      --constellation <CONSTELLATION>  Query the journal for a named constellation instead of a project
+      --server                         Query the server-wide journal
+      --json                           Output as JSON for machine consumption
+  -h, --help                           Print help
+  -V, --version                        Print version
 ```
 <!-- forgeplan-runtime:end -->

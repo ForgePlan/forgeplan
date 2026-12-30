@@ -98,7 +98,7 @@ discover_start → (many) discover_finding → discover_complete
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Report a discovery finding. The agent calls this after analyzing a file/module/git-log during a phase. ForgePlan creates an artifact (note/prd/rfc/problem/evidence) with the finding content, tags it with the source tier, and links it to the discovery session.
 
@@ -174,7 +174,6 @@ Report a discovery finding. The agent calls this after analyzing a file/module/g
     "title",
     "body"
   ],
-  "title": "DiscoverFindingParams",
   "type": "object"
 }
 ```

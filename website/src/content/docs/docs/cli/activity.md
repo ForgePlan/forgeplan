@@ -80,7 +80,7 @@ Use [`forgeplan activity-stats`](/docs/cli/activity-stats/) to spot slow or fail
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan activity --help`.
+Source: `forgeplan 0.39.6`, `forgeplan activity --help`.
 
 ```text
 Query the activity log — append-only JSONL record of every MCP tool invocation at .forgeplan/logs/tools-YYYY-MM-DD.jsonl. Use this to reconstruct what the agent did over a time window, attribute LLM-token spend, or audit destructive operations
@@ -88,12 +88,15 @@ Query the activity log — append-only JSONL record of every MCP tool invocation
 Usage: forgeplan activity [OPTIONS]
 
 Options:
-      --since-hours <SINCE_HOURS>  Time window in hours back from now (1..=720, default 24) [default: 24]
-      --tool <TOOL>                Filter by tool name. Comma-separated for multiple: "forgeplan_score,forgeplan_activate"
-      --status <STATUS>            Filter by status: ok, tool_err, or rpc_err. Omit for all
-      --limit <LIMIT>              Cap result set (most recent N). 1..=5000, default 500 [default: 500]
-      --json                       Output as JSON for machine consumption
-  -h, --help                       Print help
-  -V, --version                    Print version
+      --json-version <VERSION>         Select the machine-output wire version
+      --since-hours <SINCE_HOURS>      Time window in hours back from now (1..=720, default 24) [default: 24]
+      --tool <TOOL>                    Filter by tool name. Comma-separated for multiple: "forgeplan_score,forgeplan_activate"
+      --status <STATUS>                Filter by status: ok, tool_err, or rpc_err. Omit for all
+      --limit <LIMIT>                  Cap result set (most recent N). 1..=5000, default 500 [default: 500]
+      --constellation <CONSTELLATION>  Query the journal for a named constellation instead of a project
+      --server                         Query the server-wide journal
+      --json                           Output as JSON for machine consumption
+  -h, --help                           Print help
+  -V, --version                        Print version
 ```
 <!-- forgeplan-runtime:end -->

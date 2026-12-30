@@ -88,7 +88,7 @@ For migration:
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Export all artifacts and relations to a JSON bundle. Returns the exported data directly for programmatic use, or writes to a file path.
 
@@ -123,7 +123,6 @@ Export all artifacts and relations to a JSON bundle. Returns the exported data d
       ]
     }
   },
-  "title": "ExportParams",
   "type": "object"
 }
 ```

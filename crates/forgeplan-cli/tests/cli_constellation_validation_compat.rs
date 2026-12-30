@@ -20,7 +20,8 @@ const VALIDATION_ARTIFACTS: &[(&str, &str)] = &[
          depth: tactical\nlinks:\n  - target: NOTE-002\n    relation: based_on\n---\n\n\
          ## Summary\n\nThe note records the chosen publication format.\n\n\
          ## Related Artifacts\n\n| Artifact | Role |\n| --- | --- |\n\
-         | NOTE-002 | Publication decision |\n",
+         | NOTE-002 | Publication decision |\n| NOTE-003 | Missing outgoing edge |\n\
+         | NOTE-001 | Self reference |\n| FR-1 | Functional requirement |\n| I-3 | Invariant |\n",
     ),
     (
         "notes/NOTE-002-ordinary-note.md",
@@ -343,7 +344,18 @@ async fn validate_resolves_ids_slugs_and_uppercase_fallback() {
             assert_code(&out, 0);
             let value = payload(&out);
             assert_eq!(result_ids(&value), ["NOTE-001"]);
-            assert_eq!(value["results"][0]["findings"], serde_json::json!([]));
+            let findings = value["results"][0]["findings"]
+                .as_array()
+                .expect("findings");
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0]["rule_id"], "body-links-drift");
+            assert_eq!(findings[0]["severity"], "Should");
+            assert!(
+                findings[0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("NOTE-003")
+            );
             assert_eq!(value["results"][0]["errors"], 0);
             assert_eq!(value["results"][0]["passed"], true);
             assert_eq!(
@@ -725,6 +737,60 @@ async fn evidence_less_prd_score_uses_canonical_primary_action() {
             "forgeplan get prd-evidence-less-score"
         );
         assert!(!value["_next_action"].as_str().unwrap().contains("EVID-NNN"));
+    }
+}
+
+#[tokio::test]
+async fn validation_resolves_links_by_canonical_identity_without_hiding_missing_edges() {
+    let fixtures = paired(VALIDATION_ARTIFACTS).await;
+    for fixture in &fixtures {
+        let selected = payload(&fixture.run(&["validate", "NOTE-001", "--json"]));
+        let finding = selected["results"][0]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["rule_id"] == "body-links-drift")
+            .expect("the existing, truly missing outgoing edge remains visible");
+        let message = finding["message"].as_str().unwrap();
+        assert!(message.contains("NOTE-003"), "{message}");
+        assert!(!message.contains("NOTE-001"), "{message}");
+        assert!(!message.contains("NOTE-002"), "{message}");
+        assert!(!message.contains("FR-1"), "{message}");
+        assert!(!message.contains("I-3"), "{message}");
+        assert!(
+            message.contains("Suggested command: `forgeplan link note-linked-check NOTE-003"),
+            "{message}"
+        );
+
+        let all = payload(&fixture.run(&["validate", "--json"]));
+        let selected_result = all["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|result| result["id"] == "NOTE-001")
+            .unwrap();
+        let finding = selected_result["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["rule_id"] == "body-links-drift")
+            .expect("all-artifact validation uses the same captured relation view");
+        let message = finding["message"].as_str().unwrap();
+        assert!(message.contains("NOTE-003"), "{message}");
+        assert!(!message.contains("NOTE-001"), "{message}");
+        assert!(!message.contains("NOTE-002"), "{message}");
+        assert!(!message.contains("FR-1"), "{message}");
+        assert!(!message.contains("I-3"), "{message}");
+        assert!(
+            message.contains("Suggested command: `forgeplan link note-linked-check NOTE-003"),
+            "{message}"
+        );
+
+        let context = fixture.run(&["context", "NOTE-001", "--json"]);
+        assert_code(&context, 0);
+        let context = payload(&context);
+        assert_eq!(context["validation"]["should_warnings"], 1, "{context}");
+        fixture.assert_read_only();
     }
 }
 

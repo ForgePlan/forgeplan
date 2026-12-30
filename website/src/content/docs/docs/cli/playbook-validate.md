@@ -10,7 +10,7 @@ The exact signature and options of the selected build appear below. Registration
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan playbook validate --help`.
+Source: `forgeplan 0.39.6`, `forgeplan playbook validate --help`.
 
 ```text
 Validate playbook YAML against SPEC-003 schema
@@ -21,9 +21,10 @@ Arguments:
   <TARGET>  Playbook name (e.g. brownfield-code) or path to .yaml file
 
 Options:
-      --json     Output as JSON
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

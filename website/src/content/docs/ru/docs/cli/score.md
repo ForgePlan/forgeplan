@@ -117,7 +117,7 @@ code → new evidence → link → score → review → activate
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan score --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan score --help`.
 
 ```text
 Compute R_eff quality score for decisions with evidence
@@ -128,9 +128,10 @@ Arguments:
   [ID]  Artifact ID (omit with --all to score everything)
 
 Options:
-      --all      Score all active decision artifacts and update cached R_eff
-      --json     Output as JSON for machine consumption
-  -h, --help     Print help
-  -V, --version  Print version
+      --all                     Score all active decision artifacts and update cached R_eff
+      --json-version <VERSION>  Select the machine-output wire version
+      --json                    Output as JSON for machine consumption
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

@@ -80,7 +80,7 @@ forgeplan_fpf_check { id: "PRD-X" } ← какая рекомендуемая к
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Check which FPF rules match a given artifact, showing all matched rules, the winning rule (first in priority order, same as runtime), and rules that did not match. Use this to understand FPF engine behavior for a specific artifact before acting on it.
 
@@ -114,7 +114,6 @@ Check which FPF rules match a given artifact, showing all matched rules, the win
   "required": [
     "id"
   ],
-  "title": "FpfCheckParams",
   "type": "object"
 }
 ```

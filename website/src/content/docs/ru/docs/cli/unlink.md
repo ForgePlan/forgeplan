@@ -106,7 +106,7 @@ forgeplan get PRD-001 --json     # проверить links в ответе ар
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan unlink --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan unlink --help`.
 
 ```text
 Remove a relation between two artifacts
@@ -118,8 +118,9 @@ Arguments:
   <TARGET>  Target artifact ID
 
 Options:
-      --relation <RELATION>  Relationship type to remove [default: informs]
-  -h, --help                 Print help
-  -V, --version              Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --relation <RELATION>     Relationship type to remove [default: informs]
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

@@ -77,7 +77,7 @@ payload. Успех - `ArtifactRecordDto` с `_next_action`, не envelope `arti
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Read a full artifact by ID. Returns all metadata and body content.
 
@@ -111,7 +111,6 @@ Read a full artifact by ID. Returns all metadata and body content.
   "required": [
     "id"
   ],
-  "title": "GetParams",
   "type": "object"
 }
 ```

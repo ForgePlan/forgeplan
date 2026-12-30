@@ -8,8 +8,9 @@ schema fields from settings consumed by current CLI/MCP paths; a field or
 environment helper in the schema is not a promise that every command uses it.
 The schema supplies defaults for metadata as well as optional sections.
 
-Constellation notes below describe the local `0.39.0+constellation.s1.1`
-build, not the published 0.38.0. See the
+Constellation notes below describe the documented interface and its limits;
+they do not assert full S1-G/S2 readiness. Check the selected binary's help
+before relying on a command or option. See the
 [guide](/docs/guides/constellation/) and [reference](/docs/reference/constellation/).
 
 ## Workspace Structure

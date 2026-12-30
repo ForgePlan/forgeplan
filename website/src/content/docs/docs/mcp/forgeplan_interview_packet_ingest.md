@@ -12,7 +12,7 @@ The table and JSON Schema below come from the live server. They describe the cal
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 experimental: ingest a completed interview transcript and propose HYP / UC / INV artifacts. STUB — the full implementation ships with the `forgeplan-brownfield-pack` plugin (marketplace issue #79). Stub returns a `not_implemented` envelope so agents can detect the gap and surface the install hint.
 
@@ -29,7 +29,6 @@ experimental: ingest a completed interview transcript and propose HYP / UC / INV
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Params for `forgeplan_interview_packet_ingest` (stub — see\n`InterviewPacketDraftParams`). Accepts the path to a completed\ninterview transcript, which the plugin parses into HYP / UC / INV\nproposals.",
   "properties": {
     "transcript_path": {
       "default": null,
@@ -48,7 +47,6 @@ experimental: ingest a completed interview transcript and propose HYP / UC / INV
       ]
     }
   },
-  "title": "InterviewPacketIngestParams",
   "type": "object"
 }
 ```

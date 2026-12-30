@@ -76,12 +76,49 @@ pub fn validate(
     kind: &ArtifactKind,
     depth: &Mode,
 ) -> ValidationResult {
+    validate_inner(artifact_id, body, fm, kind, depth, None)
+}
+
+/// Validate with the already-open workspace capture used to read the artifact.
+///
+/// Only body-links-drift consumes the capture; all other rules retain the
+/// context-free validation path.
+pub fn validate_with_workspace(
+    artifact_id: &str,
+    body: &str,
+    fm: &Frontmatter,
+    kind: &ArtifactKind,
+    depth: &Mode,
+    read: &crate::constellation::workspace_read::WorkspaceRead,
+    source_key: &str,
+) -> ValidationResult {
+    validate_inner(artifact_id, body, fm, kind, depth, Some((read, source_key)))
+}
+
+fn validate_inner(
+    artifact_id: &str,
+    body: &str,
+    fm: &Frontmatter,
+    kind: &ArtifactKind,
+    depth: &Mode,
+    workspace: Option<(&crate::constellation::workspace_read::WorkspaceRead, &str)>,
+) -> ValidationResult {
     let rule_set = rules::rules_for(kind, depth);
     let total_rules_checked = rule_set.len();
     let mut findings = Vec::new();
 
     for (rule_id, severity, description, check_fn) in &rule_set {
-        if let Some(message) = check_fn(body, fm) {
+        let finding = if *rule_id == "body-links-drift" {
+            workspace.map_or_else(
+                || check_fn(body, fm),
+                |(read, source_key)| {
+                    rules::check_body_links_drift_captured(body, fm, read, source_key)
+                },
+            )
+        } else {
+            check_fn(body, fm)
+        };
+        if let Some(message) = finding {
             findings.push(Finding {
                 rule_id: rule_id.to_string(),
                 severity: *severity,

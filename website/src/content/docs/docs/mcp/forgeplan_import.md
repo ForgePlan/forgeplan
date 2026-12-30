@@ -104,7 +104,7 @@ Recovery after an accident:
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Import artifacts and relations from a JSON export bundle. Set force=true to overwrite existing artifacts.
 
@@ -147,7 +147,6 @@ Import artifacts and relations from a JSON export bundle. Set force=true to over
   "required": [
     "data"
   ],
-  "title": "ImportParams",
   "type": "object"
 }
 ```

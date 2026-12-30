@@ -119,7 +119,7 @@ LLM-driven orchestrators use the MCP tool.
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Compute a parallel-safe work plan for N sub-agents. Returns buckets (one per agent), a serial queue for leftover work, and human-readable reasoning for every placement decision. Skips artifacts already claimed, defers artifacts with file-overlap >= threshold (default Jaccard 0.3), and when agent_skills is provided routes by domain match. Read-only — does not mutate workspace state.
 
@@ -199,7 +199,6 @@ Compute a parallel-safe work plan for N sub-agents. Returns buckets (one per age
   "required": [
     "agents"
   ],
-  "title": "DispatchParams",
   "type": "object"
 }
 ```

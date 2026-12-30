@@ -18,7 +18,7 @@ use crate::config::LlmConfig;
 use crate::config::types::{LocalCliProvider, ReasoningEffort};
 use crate::playbook::dispatch::helpers::{
     MAX_OUTPUT_BYTES, SubprocessSpec, build_env_allowlist, current_workspace_root,
-    filtered_path_outside, run_subprocess, which_in_path_outside,
+    filtered_path_outside, run_subprocess,
 };
 
 use super::LOCAL_LLM_PROVIDER_ACTIVE_ENV;
@@ -116,6 +116,27 @@ pub(super) async fn generate(
             provider.config_name()
         );
     }
+
+    let parent_env = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    generate_with_env(config, provider, prompt, system, &parent_env, true).await
+}
+
+async fn generate_with_env(
+    config: &LlmConfig,
+    provider: LocalCliProvider,
+    prompt: &str,
+    system: Option<&str>,
+    parent_env: &HashMap<String, String>,
+    process_env: bool,
+) -> Result<String> {
+    if parent_env.contains_key(LOCAL_LLM_PROVIDER_ACTIVE_ENV) {
+        bail!(
+            "{} provider: nested local LLM generation is blocked ({LOCAL_LLM_PROVIDER_ACTIVE_ENV} is set). Use an HTTP provider or `ollama` for nested use.",
+            provider.config_name()
+        );
+    }
     if !provider.supported_on_current_platform() {
         bail!(
             "{} provider: unsupported on Windows because the stock Devin CLI rejects its required `--sandbox` safety mode; use another local provider, an HTTP provider, or `ollama`.",
@@ -135,7 +156,8 @@ pub(super) async fn generate(
         })?
     };
     let model = validated_model(provider, config.local_cli_model())?;
-    let binary = resolve_binary(provider, &caller_workspace).ok_or_else(|| {
+    let binary = resolve_binary(provider, &caller_workspace, parent_env, process_env)
+        .ok_or_else(|| {
         anyhow!(
             "{} provider: `{}` was not found as a safe stock binary outside the current workspace; install it and {}. For shared/CI use, configure an API provider or `ollama`.",
             provider.config_name(),
@@ -177,14 +199,14 @@ pub(super) async fn generate(
     }
 
     let args = build_args(provider, model, config.effort, &prompt_path, &output_path);
-    let env = build_environment(provider, workspace.path(), &caller_workspace);
+    let env = build_environment(provider, workspace.path(), &caller_workspace, parent_env);
     let stdin_data = match provider {
         LocalCliProvider::Codex | LocalCliProvider::Gemini | LocalCliProvider::Cursor => {
             Some(combined_prompt.as_bytes())
         }
         LocalCliProvider::Devin => None,
     };
-    let timeout = config_timeout(config);
+    let timeout = config_timeout(config, parent_env);
     let spec = SubprocessSpec {
         program: binary_str,
         args: &args,
@@ -400,9 +422,9 @@ fn build_environment(
     provider: LocalCliProvider,
     workspace: &Path,
     caller_workspace: &Path,
+    base: &HashMap<String, String>,
 ) -> HashMap<String, String> {
-    let base: HashMap<String, String> = std::env::vars().collect();
-    let mut env = build_env_allowlist(provider.extra_env_keys(), &base);
+    let mut env = build_env_allowlist(provider.extra_env_keys(), base);
     env.insert(LOCAL_LLM_PROVIDER_ACTIVE_ENV.into(), "1".into());
 
     if let Some(path) = base
@@ -436,14 +458,36 @@ fn build_environment(
     env
 }
 
-fn resolve_binary(provider: LocalCliProvider, caller_workspace: &Path) -> Option<PathBuf> {
+fn resolve_binary(
+    provider: LocalCliProvider,
+    caller_workspace: &Path,
+    env: &HashMap<String, String>,
+    process_env: bool,
+) -> Option<PathBuf> {
     #[cfg(test)]
-    if let Ok(path) = std::env::var(provider.binary_override_env())
-        && !path.is_empty()
+    if let Some(path) = if process_env {
+        std::env::var_os(provider.binary_override_env())
+    } else {
+        env.get(provider.binary_override_env())
+            .map(std::ffi::OsString::from)
+    }
+    .filter(|path| !path.is_empty())
     {
         return Some(PathBuf::from(path));
     }
-    which_in_path_outside(provider.binary_name(), caller_workspace)
+    if process_env {
+        crate::playbook::dispatch::helpers::which_in_path_outside(
+            provider.binary_name(),
+            caller_workspace,
+        )
+    } else {
+        let excluded_root = std::fs::canonicalize(caller_workspace).ok();
+        crate::playbook::dispatch::helpers::which_in_path_excluding_from_env(
+            provider.binary_name(),
+            excluded_root.as_deref(),
+            env,
+        )
+    }
 }
 
 fn parse_final_response(
@@ -535,9 +579,9 @@ fn read_bounded_output_file(provider: LocalCliProvider, path: &Path) -> Result<S
     })
 }
 
-fn config_timeout(config: &LlmConfig) -> Duration {
+fn config_timeout(config: &LlmConfig, _env: &HashMap<String, String>) -> Duration {
     #[cfg(test)]
-    if let Ok(milliseconds) = std::env::var("FORGEPLAN_LOCAL_CLI_TIMEOUT_MS")
+    if let Some(milliseconds) = _env.get("FORGEPLAN_LOCAL_CLI_TIMEOUT_MS")
         && let Ok(milliseconds) = milliseconds.parse::<u64>()
     {
         return Duration::from_millis(milliseconds);
@@ -840,18 +884,23 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(env_path)]
     fn environments_set_one_guard_and_keep_provider_homes_separate() {
         let workspace = tempfile::tempdir().unwrap();
-        let previous_codex_home = std::env::var_os("CODEX_HOME");
-        unsafe { std::env::set_var("CODEX_HOME", "/private/codex-test-home") };
+        let base = HashMap::from([
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            ("HOME".to_string(), "/private/home".to_string()),
+            (
+                "CODEX_HOME".to_string(),
+                "/private/codex-test-home".to_string(),
+            ),
+        ]);
         for provider in [
             LocalCliProvider::Codex,
             LocalCliProvider::Devin,
             LocalCliProvider::Gemini,
             LocalCliProvider::Cursor,
         ] {
-            let env = build_environment(provider, workspace.path(), workspace.path());
+            let env = build_environment(provider, workspace.path(), workspace.path(), &base);
             assert_eq!(
                 env.get(LOCAL_LLM_PROVIDER_ACTIVE_ENV).map(String::as_str),
                 Some("1")
@@ -869,52 +918,17 @@ mod tests {
                 provider == LocalCliProvider::Codex
             );
         }
-        unsafe {
-            match previous_codex_home {
-                Some(value) => std::env::set_var("CODEX_HOME", value),
-                None => std::env::remove_var("CODEX_HOME"),
-            }
-        }
-
-        let codex_env =
-            build_environment(LocalCliProvider::Codex, workspace.path(), workspace.path());
+        let codex_env = build_environment(
+            LocalCliProvider::Codex,
+            workspace.path(),
+            workspace.path(),
+            &base,
+        );
         let expected_home = workspace.path().join("home");
         assert_eq!(
             codex_env.get("HOME").map(Path::new),
             Some(expected_home.as_path())
         );
-    }
-    #[cfg(unix)]
-    struct ScopedEnv {
-        key: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    #[cfg(unix)]
-    impl ScopedEnv {
-        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
-            let previous = std::env::var_os(key);
-            unsafe { std::env::set_var(key, value) };
-            Self { key, previous }
-        }
-
-        fn remove(key: &'static str) -> Self {
-            let previous = std::env::var_os(key);
-            unsafe { std::env::remove_var(key) };
-            Self { key, previous }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for ScopedEnv {
-        fn drop(&mut self) {
-            unsafe {
-                match self.previous.take() {
-                    Some(value) => std::env::set_var(self.key, value),
-                    None => std::env::remove_var(self.key),
-                }
-            }
-        }
     }
 
     #[cfg(unix)]
@@ -994,21 +1008,45 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(env_path)]
     async fn every_profile_delivers_untrusted_prompt_as_data_and_parses_final_text() {
-        let _lock = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
-        let _active = ScopedEnv::remove(LOCAL_LLM_PROVIDER_ACTIVE_ENV);
-        let _openai = ScopedEnv::set("OPENAI_API_KEY", "SECRET_MARKER_OPENAI");
-        let _anthropic = ScopedEnv::set("ANTHROPIC_API_KEY", "SECRET_MARKER_ANTHROPIC");
-        let _gemini = ScopedEnv::set("GEMINI_API_KEY", "SECRET_MARKER_GEMINI");
-        let _cursor = ScopedEnv::set("CURSOR_API_KEY", "SECRET_MARKER_CURSOR");
-        let _unrelated = ScopedEnv::set("UNRELATED_SECRET", "SECRET_MARKER_UNRELATED");
-        let _codex_home = ScopedEnv::set("CODEX_HOME", "/private/codex-auth-home");
-        let _xdg_config = ScopedEnv::set("XDG_CONFIG_HOME", "/private/xdg-config-marker");
-        let _xdg_data = ScopedEnv::set("XDG_DATA_HOME", "/private/xdg-data-marker");
-        let _xdg_runtime = ScopedEnv::set("XDG_RUNTIME_DIR", "/private/xdg-runtime-marker");
+        let mut base_env = HashMap::from([
+            (
+                "OPENAI_API_KEY".to_string(),
+                "SECRET_MARKER_OPENAI".to_string(),
+            ),
+            (
+                "ANTHROPIC_API_KEY".to_string(),
+                "SECRET_MARKER_ANTHROPIC".to_string(),
+            ),
+            (
+                "GEMINI_API_KEY".to_string(),
+                "SECRET_MARKER_GEMINI".to_string(),
+            ),
+            (
+                "CURSOR_API_KEY".to_string(),
+                "SECRET_MARKER_CURSOR".to_string(),
+            ),
+            (
+                "UNRELATED_SECRET".to_string(),
+                "SECRET_MARKER_UNRELATED".to_string(),
+            ),
+            (
+                "CODEX_HOME".to_string(),
+                "/private/codex-auth-home".to_string(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                "/private/xdg-config-marker".to_string(),
+            ),
+            (
+                "XDG_DATA_HOME".to_string(),
+                "/private/xdg-data-marker".to_string(),
+            ),
+            (
+                "XDG_RUNTIME_DIR".to_string(),
+                "/private/xdg-runtime-marker".to_string(),
+            ),
+        ]);
         let selected_workspace = tempfile::tempdir().unwrap();
         let selected_workspace_dir = selected_workspace.path().join(".forgeplan");
         std::fs::create_dir(&selected_workspace_dir).unwrap();
@@ -1021,7 +1059,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             Path::new("/bin"),
         ])
         .unwrap();
-        let _path = ScopedEnv::set("PATH", &child_path);
+        base_env.insert("PATH".into(), child_path.to_string_lossy().into_owned());
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("caller-marker"), "must not be visible").unwrap();
         let prompt = "--dangerously-bypass-approvals-and-sandbox; rm -rf /";
@@ -1045,7 +1083,11 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 &env_capture,
                 &cwd_capture,
             );
-            let _binary = ScopedEnv::set(provider.binary_override_env(), binary.as_os_str());
+            let mut provider_env = base_env.clone();
+            provider_env.insert(
+                provider.binary_override_env().to_string(),
+                binary.to_string_lossy().into_owned(),
+            );
             let config = LlmConfig {
                 provider: provider.config_name().into(),
                 model: String::new(),
@@ -1055,10 +1097,16 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             }
             .with_workspace_dir(selected_workspace_dir.clone());
 
-            let response = super::super::LlmClient::new(config)
-                .generate(prompt, Some("Return one token"))
-                .await
-                .unwrap_or_else(|error| panic!("{} failed: {error}", provider.config_name()));
+            let response = generate_with_env(
+                &config,
+                provider,
+                prompt,
+                Some("Return one token"),
+                &provider_env,
+                false,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{} failed: {error}", provider.config_name()));
             assert_eq!(response, expected);
 
             let captured_prompt = std::fs::read_to_string(&prompt_capture).unwrap();
@@ -1124,12 +1172,8 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(env_path)]
     async fn recursion_guard_fires_for_every_profile_before_binary_resolution() {
-        let _lock = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
-        let _active = ScopedEnv::set(LOCAL_LLM_PROVIDER_ACTIVE_ENV, "1");
+        let parent_env = HashMap::from([(LOCAL_LLM_PROVIDER_ACTIVE_ENV.to_string(), "1".into())]);
         for provider in [
             LocalCliProvider::Codex,
             LocalCliProvider::Devin,
@@ -1142,7 +1186,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 api_key_env: None,
                 ..Default::default()
             };
-            let error = generate(&config, provider, "hello", None)
+            let error = generate_with_env(&config, provider, "hello", None, &parent_env, false)
                 .await
                 .expect_err("nested local provider must be rejected");
             assert!(error.to_string().contains("nested local LLM generation"));
@@ -1152,30 +1196,24 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(env_path)]
     async fn missing_binary_names_every_provider_and_login_command() {
-        let _lock = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
-        let _active = ScopedEnv::remove(LOCAL_LLM_PROVIDER_ACTIVE_ENV);
-        let empty_path = tempfile::tempdir().unwrap();
-        let _path = ScopedEnv::set("PATH", empty_path.path().as_os_str());
+        let parent_env = HashMap::from([("PATH".to_string(), String::new())]);
         for provider in [
             LocalCliProvider::Codex,
             LocalCliProvider::Devin,
             LocalCliProvider::Gemini,
             LocalCliProvider::Cursor,
         ] {
-            let _binary = ScopedEnv::remove(provider.binary_override_env());
             let config = LlmConfig {
                 provider: provider.config_name().into(),
                 model: String::new(),
                 api_key_env: None,
                 ..Default::default()
             };
-            let error = generate(&config, provider, "hello", None)
+            let error = generate_with_env(&config, provider, "hello", None, &parent_env, false)
                 .await
                 .expect_err("missing binary must be reported");
+
             let message = error.to_string();
             assert!(message.contains(provider.config_name()));
             assert!(message.contains("was not found"));
@@ -1185,15 +1223,11 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(env_path)]
     async fn non_zero_exit_withholds_stderr_and_names_every_provider_recovery() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _lock = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
-        let _active = ScopedEnv::remove(LOCAL_LLM_PROVIDER_ACTIVE_ENV);
         let root = tempfile::tempdir().unwrap();
+        let mut parent_env = HashMap::from([("PATH".to_string(), "/bin:/usr/bin".to_string())]);
         for provider in [
             LocalCliProvider::Codex,
             LocalCliProvider::Devin,
@@ -1209,7 +1243,10 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             let mut permissions = std::fs::metadata(&script).unwrap().permissions();
             permissions.set_mode(0o755);
             std::fs::set_permissions(&script, permissions).unwrap();
-            let _binary = ScopedEnv::set(provider.binary_override_env(), script.as_os_str());
+            parent_env.insert(
+                provider.binary_override_env().to_string(),
+                script.to_string_lossy().into_owned(),
+            );
             let config = LlmConfig {
                 provider: provider.config_name().into(),
                 model: String::new(),
@@ -1217,9 +1254,10 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 ..Default::default()
             };
 
-            let error = generate(&config, provider, "secret prompt", None)
-                .await
-                .expect_err("non-zero child must be reported");
+            let error =
+                generate_with_env(&config, provider, "secret prompt", None, &parent_env, false)
+                    .await
+                    .expect_err("non-zero child must be reported");
             let message = error.to_string();
             assert!(message.contains(provider.config_name()));
             assert!(message.contains("Some(23)"));
@@ -1232,15 +1270,16 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(env_path)]
     async fn timeout_is_reported_for_every_provider() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _lock = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
-        let _active = ScopedEnv::remove(LOCAL_LLM_PROVIDER_ACTIVE_ENV);
-        let _timeout = ScopedEnv::set("FORGEPLAN_LOCAL_CLI_TIMEOUT_MS", "20");
+        let mut parent_env = HashMap::from([
+            ("PATH".to_string(), "/bin:/usr/bin".to_string()),
+            (
+                "FORGEPLAN_LOCAL_CLI_TIMEOUT_MS".to_string(),
+                "20".to_string(),
+            ),
+        ]);
         let root = tempfile::tempdir().unwrap();
         for provider in [
             LocalCliProvider::Codex,
@@ -1253,7 +1292,10 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             let mut permissions = std::fs::metadata(&script).unwrap().permissions();
             permissions.set_mode(0o755);
             std::fs::set_permissions(&script, permissions).unwrap();
-            let _binary = ScopedEnv::set(provider.binary_override_env(), script.as_os_str());
+            parent_env.insert(
+                provider.binary_override_env().to_string(),
+                script.to_string_lossy().into_owned(),
+            );
             let config = LlmConfig {
                 provider: provider.config_name().into(),
                 model: String::new(),
@@ -1262,7 +1304,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
                 ..Default::default()
             };
 
-            let error = generate(&config, provider, "hello", None)
+            let error = generate_with_env(&config, provider, "hello", None, &parent_env, false)
                 .await
                 .expect_err("slow child must time out");
             let message = error.to_string();

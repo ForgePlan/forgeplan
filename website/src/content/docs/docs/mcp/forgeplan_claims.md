@@ -84,7 +84,7 @@ poll this command.
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 List live claims in the workspace, sorted by expiry ascending. Skips expired claims (they're considered practically released). Used by orchestrators to build dispatch plans and by sub-agents to avoid double-claiming.
 
@@ -115,7 +115,6 @@ List live claims in the workspace, sorted by expiry ascending. Skips expired cla
       ]
     }
   },
-  "title": "ClaimsListParams",
   "type": "object"
 }
 ```

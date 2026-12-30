@@ -95,7 +95,7 @@ Multi-agent работа - это четырёхшаговый цикл: `dispat
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan dispatch --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan dispatch --help`.
 
 ```text
 Compute a parallel-safe work plan for N sub-agents (PRD-057 dispatcher)
@@ -103,6 +103,8 @@ Compute a parallel-safe work plan for N sub-agents (PRD-057 dispatcher)
 Usage: forgeplan dispatch [OPTIONS] --agents <AGENTS>
 
 Options:
+      --json-version <VERSION>
+          Select the machine-output wire version
   -n, --agents <AGENTS>
           Number of sub-agents the orchestrator can hand work to (>=1, max 64)
       --epic <EPIC>

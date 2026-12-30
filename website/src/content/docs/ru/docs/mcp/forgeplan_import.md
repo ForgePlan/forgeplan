@@ -104,7 +104,7 @@ forgeplan_health                  ← подтверждает форму раб
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Import artifacts and relations from a JSON export bundle. Set force=true to overwrite existing artifacts.
 
@@ -147,7 +147,6 @@ Import artifacts and relations from a JSON export bundle. Set force=true to over
   "required": [
     "data"
   ],
-  "title": "ImportParams",
   "type": "object"
 }
 ```

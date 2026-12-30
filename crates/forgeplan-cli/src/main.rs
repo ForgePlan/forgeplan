@@ -346,7 +346,7 @@ enum Commands {
     Claim {
         /// Artifact ID to claim (e.g. PRD-057)
         id: String,
-        /// Agent identity ("name/version"). Defaults to `cli/<version>`.
+        /// Agent identity (printable non-path name). Defaults to `cli-<version>`.
         #[arg(long)]
         agent: Option<String>,
         /// Time-to-live in minutes (default 30, max 1440 = 24h, min 1)
@@ -523,7 +523,8 @@ enum Commands {
     Release {
         /// Artifact ID to release
         id: String,
-        /// Agent identity. Defaults to `cli/<version>` (or empty when --force).
+        /// Agent identity. Defaults to `cli-<version>` (or empty when --force);
+        /// use the exact name that holds the claim, including MCP `name/version`.
         #[arg(long)]
         agent: Option<String>,
         /// Force-release regardless of holder (orchestrator escape hatch)
@@ -882,8 +883,11 @@ enum Commands {
     /// drift categories (filename mismatch, missing `predicted_number`,
     /// body-links drift, duplicate `assigned_number`), and either
     /// reports (`--check-only`) or auto-fixes the safe categories.
-    /// LanceDB is never touched; run `forgeplan scan-import` afterwards
-    /// if the index needs to be rebuilt.
+    /// `--reconcile-index` can access the legacy index when retrying
+    /// owner-specific reconciliation for a pending repair. To rebuild the
+    /// index from canonical artifacts, use `forgeplan index` for Constellation
+    /// or `forgeplan reindex` for the legacy index; `scan-import` imports
+    /// external Markdown.
     ReconcileIds(commands::reconcile_ids::ReconcileIdsArgs),
     /// Rebuild LanceDB index from .md files (files-first sync)
     Reindex,

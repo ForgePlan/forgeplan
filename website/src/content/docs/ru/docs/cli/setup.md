@@ -112,7 +112,7 @@ forgeplan setup --skip-alias --skip-hooks
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan setup --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan setup --help`.
 
 ```text
 One-time per-machine preparation: `fpl` alias + embedding model
@@ -124,6 +124,12 @@ Idempotent, and neither step is required for ForgePlan to work.
 Usage: forgeplan setup [OPTIONS]
 
 Options:
+      --json-version <VERSION>
+          Select the machine-output wire version
+
+      --semantic
+          Explicitly authorize semantic access for this workspace and prepare its configured model
+
       --skip-model
           Skip the embedding-model download
 

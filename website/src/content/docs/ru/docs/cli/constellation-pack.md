@@ -35,7 +35,7 @@ description: "Stage 6 — build a budgeted ContextPack for a task: lexical ranki
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan constellation pack --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan constellation pack --help`.
 
 ```text
 Stage 6 — build a budgeted ContextPack for a task: lexical ranking, evidence units with roles, omissions and a spend receipt
@@ -48,6 +48,8 @@ Arguments:
 Options:
       --budget <BUDGET>
           Estimated token allowance for the complete response (UTF-8 bytes / 4) [default: 8000]
+      --json-version <VERSION>
+          Select the machine-output wire version
       --byte-cap <BYTE_CAP>
           Exact maximum bytes in the complete output [default: 1000000]
       --seed <SEED>

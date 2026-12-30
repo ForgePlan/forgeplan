@@ -53,8 +53,9 @@ derived index; if config is missing and defaults are wanted, deliberately
 use `init -y --force`, then restore custom settings from its backup.
 
 This CLI lifecycle walkthrough is not a claim that every command supports
-a migrated workspace in local `0.39.0+constellation.s1.1`. Use the
-[Constellation guide](/docs/guides/constellation/) for that layout.
+migrated workspaces. Use the [Constellation guide](/docs/guides/constellation/)
+for that layout and check the selected binary's help before relying on its
+commands or options.
 
 ```bash
 forgeplan health

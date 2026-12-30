@@ -302,6 +302,19 @@ where
     }
 }
 
+/// Read only variables forwarded by the base subprocess allow-list. Using
+/// `var_os` prevents unrelated non-Unicode environment entries from panicking.
+pub(crate) fn process_base_env() -> HashMap<String, String> {
+    ["PATH", "HOME", "USER"]
+        .into_iter()
+        .filter_map(|key| {
+            std::env::var_os(key)
+                .and_then(|value| value.into_string().ok())
+                .map(|value| (key.to_string(), value))
+        })
+        .collect()
+}
+
 /// Helper: build env allow-list with `program_specific` keys whitelisted plus
 /// `PATH`, `HOME`, `USER` (always passed). Other dispatchers compose env this way.
 pub fn build_env_allowlist(
@@ -345,34 +358,20 @@ pub(crate) fn current_workspace_root() -> std::io::Result<PathBuf> {
 ///
 /// Returns `None` if not found — dispatcher должен emit `Fix:` hint.
 pub fn resolve_forgeplan_binary(workspace_root: &Path) -> Option<PathBuf> {
-    // PROB-050 A-14 (symmetric fix): removing or widening this
-    // `#[cfg(test)]` would expose CWE-426 (binary substitution) in
-    // release builds, mirroring the AgentDispatcher gate. Do not change
-    // without re-evaluating the security boundary.
-    //
-    // PROB-052 Round 7 audit HIGH-2 closure: route override branches
-    // through `resolve_safe_path` so the gate that closed PATH-search
-    // also covers (a) the test-only `FORGEPLAN_BIN` env override и
-    // (b) the workspace-relative `target/release/forgeplan` fallback.
-    // Pre-Round-7 both branches did bare `is_file()`, leaving the
-    // workspace-relative path exploitable in cloned-hostile-repo flows.
     #[cfg(test)]
-    if let Ok(override_path) = std::env::var("FORGEPLAN_BIN")
-        && let Ok(Some(p)) = resolve_safe_path(&PathBuf::from(override_path))
+    if let Some(override_path) = std::env::var_os("FORGEPLAN_BIN")
+        && let Ok(Some(path)) = resolve_safe_path(Path::new(&override_path))
     {
-        return Some(p);
+        return Some(path);
     }
-    if let Some(p) = which_in_path("forgeplan") {
-        return Some(p);
+    if let Some(path) = which_in_path("forgeplan") {
+        return Some(path);
     }
     let release = workspace_root
         .join("target")
         .join("release")
         .join("forgeplan");
-    if let Ok(Some(p)) = resolve_safe_path(&release) {
-        return Some(p);
-    }
-    None
+    resolve_safe_path(&release).ok().flatten()
 }
 
 /// `which <program>` minimal impl — searches `$PATH`, returns first hit.
@@ -410,6 +409,14 @@ pub fn resolve_forgeplan_binary(workspace_root: &Path) -> Option<PathBuf> {
 /// permission gate is gated по `cfg(unix)`.
 pub(crate) fn which_in_path(program: &str) -> Option<PathBuf> {
     which_in_path_excluding(program, None)
+}
+
+#[cfg(test)]
+pub(super) fn which_in_path_with_env(
+    program: &str,
+    env: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    which_in_path_excluding_from_env(program, None, env)
 }
 
 /// Resolve a stock binary while rejecting candidates inside an untrusted
@@ -453,7 +460,34 @@ pub(crate) fn filtered_path_outside(path: &str, excluded_roots: &[&Path]) -> Opt
 
 fn which_in_path_excluding(program: &str, excluded_root: Option<&Path>) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
+    #[cfg(windows)]
+    let pathext = std::env::var_os("PATHEXT");
+    #[cfg(not(windows))]
+    let pathext: Option<std::ffi::OsString> = None;
+    which_in_path_search(program, excluded_root, &path, pathext.as_deref())
+}
+
+pub(crate) fn which_in_path_excluding_from_env(
+    program: &str,
+    excluded_root: Option<&Path>,
+    env: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    let path = env.get("PATH")?;
+    which_in_path_search(
+        program,
+        excluded_root,
+        std::ffi::OsStr::new(path),
+        env.get("PATHEXT").map(std::ffi::OsStr::new),
+    )
+}
+
+fn which_in_path_search(
+    program: &str,
+    excluded_root: Option<&Path>,
+    path: &std::ffi::OsStr,
+    _pathext: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path) {
         // Empty and relative entries can resolve from an attacker-controlled
         // repository. Stock CLI discovery accepts absolute install roots only.
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
@@ -466,8 +500,7 @@ fn which_in_path_excluding(program: &str, excluded_root: Option<&Path>) -> Optio
         let candidates = vec![dir.join(program)];
         #[cfg(windows)]
         if Path::new(program).extension().is_none() {
-            let pathext =
-                std::env::var_os("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+            let pathext = _pathext.unwrap_or_else(|| std::ffi::OsStr::new(".COM;.EXE;.BAT;.CMD"));
             for extension in pathext.to_string_lossy().split(';') {
                 let extension = extension.trim();
                 if !extension.is_empty() {
@@ -589,6 +622,34 @@ pub(super) fn resolve_safe_path(candidate: &Path) -> Result<Option<PathBuf>, Str
 }
 
 #[cfg(test)]
+pub(crate) fn run_isolated_test(exact_name: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
+    const CHILD_MARKER: &str = "FORGEPLAN_TEST_ISOLATED_CHILD";
+    if std::env::var(CHILD_MARKER).as_deref() == Ok(exact_name) {
+        return false;
+    }
+
+    let executable = std::env::current_exe().expect("resolve current test executable");
+    let output = std::process::Command::new(executable)
+        .args(["--exact", exact_name])
+        .env_clear()
+        .env(CHILD_MARKER, exact_name)
+        .envs(env.iter().copied())
+        .output()
+        .expect("run isolated test child");
+    assert!(
+        output.status.success(),
+        "isolated test child {exact_name} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(exact_name),
+        "isolated test child did not execute {exact_name}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    true
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -616,63 +677,32 @@ mod tests {
         assert_eq!(env.get("CARGO_HOME"), Some(&"/home/x/.cargo".to_string()));
     }
 
-    // CR-H6 (audit closure): `#[serial_test::serial(env_path)]` adds a
-    // sync, in-process lock keyed by `env_path` that any other test in
-    // this crate (or this crate's test binary) can opt into without
-    // taking the dispatcher-specific async mutex. Defensive supplement
-    // to the existing `DISPATCH_ENV_LOCK` — both keep PATH-mutating
-    // tests sequential. Caveat: serial_test locks are in-process, so
-    // they do not coordinate against the `forgeplan-cli` or
-    // `forgeplan-mcp` test binaries running in parallel. Cargo runs
-    // each crate's tests as a separate binary, so the cross-crate race
-    // risk is bounded by cargo's per-crate parallelism, which is the
-    // pragmatic compromise.
-    #[tokio::test]
-    #[serial_test::serial(env_path)]
-    #[allow(clippy::await_holding_lock)] // DISPATCH_ENV_LOCK pins env vars across spawn for test isolation
-    async fn resolve_forgeplan_binary_respects_env_override() {
-        // PROB-050 A-14 strengthen (Round 3 audit, test-coverage HIGH-1):
-        // pre-PR-B this test asserted only `is_some()`, which any host with
-        // `forgeplan` on PATH would satisfy via the `which_in_path` fallback
-        // — making it insensitive to the cfg-gate. Strengthened to (a) clear
-        // PATH so `which_in_path("forgeplan")` cannot accidentally satisfy
-        // the assertion, and (b) compare exact PathBuf so removing or
-        // widening the `#[cfg(test)]` gate breaks the test. Mirrors the
-        // pattern in `agent_dispatcher::tests::dispatch_emits_delegate_missing_when_tool_absent`.
-        //
-        // PROB-050 A-6 closure (Round 5 LOW-1 race fix): now serialises against
-        // peer dispatcher tests via the shared `DISPATCH_ENV_LOCK` instead of
-        // relying on the (false) assumption that `helpers::tests` has no peer
-        // mutating env. `agent_dispatcher::tests` and `plugin_dispatcher::tests`
-        // share the same lock, eliminating cross-file PATH-mutation flakiness.
-        let _guard = super::super::claude_print::DISPATCH_ENV_LOCK.lock().await;
-        let cargo_path = which_in_path("cargo");
-        let Some(cargo) = cargo_path else {
+    #[test]
+    fn resolve_forgeplan_binary_respects_env_override() {
+        if run_isolated_test(
+            "playbook::dispatch::helpers::tests::resolve_forgeplan_binary_respects_env_override",
+            &[
+                (
+                    "PATH",
+                    std::ffi::OsStr::new("/nonexistent-dir-prob-050-a14-helpers-test"),
+                ),
+                (
+                    "FORGEPLAN_BIN",
+                    std::env::current_exe()
+                        .expect("current test binary")
+                        .as_os_str(),
+                ),
+            ],
+        ) {
             return;
-        };
-        let original_path = std::env::var_os("PATH");
-        // SAFETY: test-local env var manipulation; PATH save/restore guards
-        // against leaking the broken PATH to subsequent tests in the same
-        // `cargo test` process.
-        unsafe {
-            std::env::set_var("PATH", "/nonexistent-dir-prob-050-a14-helpers-test");
-            std::env::set_var("FORGEPLAN_BIN", &cargo);
         }
+
+        let binary = std::env::var_os("FORGEPLAN_BIN").expect("isolated binary override");
         let resolved = resolve_forgeplan_binary(Path::new("/tmp/no-such-workspace"));
-        // SAFETY: cleanup BEFORE the assert so a panic on the assertion does
-        // not poison subsequent tests in the same process.
-        unsafe {
-            std::env::remove_var("FORGEPLAN_BIN");
-            match original_path {
-                Some(v) => std::env::set_var("PATH", v),
-                None => std::env::remove_var("PATH"),
-            }
-        }
         assert_eq!(
             resolved.as_deref(),
-            Some(cargo.as_path()),
-            "cfg(test) gate must keep FORGEPLAN_BIN reachable in test \
-             builds; removing or widening the gate would break this assert"
+            Some(Path::new(&binary)),
+            "the test-only override must win over the deliberately unusable PATH"
         );
     }
 
@@ -924,15 +954,9 @@ mod tests {
     /// `Command::spawn` — once the canonical path is captured, swapping the
     /// symlink target swaps a different file, not the resolved one.
     ///
-    /// Serializes против peer dispatcher tests via `DISPATCH_ENV_LOCK`
-    /// because all PATH-mutating tests in this crate share that mutex.
     #[cfg(unix)]
-    // CR-H6: PATH mutator — locked under `env_path` key.
-    #[tokio::test]
-    #[serial_test::serial(env_path)]
-    #[allow(clippy::await_holding_lock)] // DISPATCH_ENV_LOCK pins env vars across spawn for test isolation
-    async fn which_in_path_canonicalizes_symlink_to_real_target() {
-        let _guard = super::super::claude_print::DISPATCH_ENV_LOCK.lock().await;
+    #[test]
+    fn which_in_path_canonicalizes_symlink_to_real_target() {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");
@@ -947,21 +971,8 @@ mod tests {
         let link = bin_dir.join("link-bin");
         symlink(&real, &link).unwrap();
 
-        // SAFETY: test-local PATH manipulation. helpers::which_in_path reads
-        // PATH on each call; restore at the end so subsequent tests are
-        // unaffected.
-        let original_path = std::env::var_os("PATH");
-        unsafe {
-            std::env::set_var("PATH", &bin_dir);
-        }
-        let resolved = which_in_path("link-bin");
-        unsafe {
-            match original_path {
-                Some(p) => std::env::set_var("PATH", p),
-                None => std::env::remove_var("PATH"),
-            }
-        }
-
+        let env = HashMap::from([("PATH".to_string(), bin_dir.to_string_lossy().into_owned())]);
+        let resolved = which_in_path_with_env("link-bin", &env);
         let resolved = resolved.expect("symlink target must resolve");
         let real_canonical = std::fs::canonicalize(&real).unwrap();
         assert_eq!(
@@ -971,11 +982,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial(env_path)]
-    #[allow(clippy::await_holding_lock)]
-    async fn which_in_path_outside_rejects_workspace_owned_stock_name() {
-        let _guard = super::super::claude_print::DISPATCH_ENV_LOCK.lock().await;
+    #[test]
+    fn which_in_path_outside_rejects_workspace_owned_stock_name() {
         use std::os::unix::fs::PermissionsExt;
 
         let workspace = tempfile::tempdir().unwrap();
@@ -986,15 +994,9 @@ mod tests {
         std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let original_path = std::env::var_os("PATH");
-        unsafe { std::env::set_var("PATH", &bin_dir) };
-        let resolved = which_in_path_outside("codex", workspace.path());
-        unsafe {
-            match original_path {
-                Some(path) => std::env::set_var("PATH", path),
-                None => std::env::remove_var("PATH"),
-            }
-        }
+        let env = HashMap::from([("PATH".to_string(), bin_dir.to_string_lossy().into_owned())]);
+        let excluded_root = std::fs::canonicalize(workspace.path()).unwrap();
+        let resolved = which_in_path_excluding_from_env("codex", Some(&excluded_root), &env);
 
         assert!(
             resolved.is_none(),
@@ -1025,13 +1027,9 @@ mod tests {
     /// AC-2 — Group/world-writable binary MUST be rejected on Unix
     /// (mode bits 0o022 set). Pre-PROB-052 this was a CWE-426 hijack vector
     /// because `is_file()` made no permission distinction.
-    // CR-H6: PATH mutator — locked under `env_path` key.
     #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial(env_path)]
-    #[allow(clippy::await_holding_lock)]
-    async fn which_in_path_rejects_group_writable_binary() {
-        let _guard = super::super::claude_print::DISPATCH_ENV_LOCK.lock().await;
+    #[test]
+    fn which_in_path_rejects_group_writable_binary() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");
@@ -1043,17 +1041,8 @@ mod tests {
         // default on /usr/local/bin under group `admin`.
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775)).unwrap();
 
-        let original_path = std::env::var_os("PATH");
-        unsafe {
-            std::env::set_var("PATH", &bin_dir);
-        }
-        let resolved = which_in_path("hijackable");
-        unsafe {
-            match original_path {
-                Some(p) => std::env::set_var("PATH", p),
-                None => std::env::remove_var("PATH"),
-            }
-        }
+        let env = HashMap::from([("PATH".to_string(), bin_dir.to_string_lossy().into_owned())]);
+        let resolved = which_in_path_with_env("hijackable", &env);
 
         assert!(
             resolved.is_none(),
@@ -1064,36 +1053,20 @@ mod tests {
     /// AC-3 — Cross-platform: on Windows the Unix permission gate is
     /// skipped (Windows ACL is out of PROB-052 scope, documented in PRD).
     /// PATH lookup + canonicalize must still apply.
-    // CR-H6: PATH mutator — locked under `env_path` key.
     #[cfg(not(unix))]
-    #[tokio::test]
-    #[serial_test::serial(env_path)]
-    #[allow(clippy::await_holding_lock)]
-    async fn which_in_path_windows_skips_permission_gate() {
-        let _guard = super::super::claude_print::DISPATCH_ENV_LOCK.lock().await;
+    #[test]
+    fn which_in_path_windows_skips_permission_gate() {
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");
         std::fs::create_dir(&bin_dir).unwrap();
         let bin = bin_dir.join("anybin.exe");
         std::fs::write(&bin, b"stub").unwrap();
 
-        let original_path = std::env::var_os("PATH");
-        let original_pathext = std::env::var_os("PATHEXT");
-        unsafe {
-            std::env::set_var("PATH", &bin_dir);
-            std::env::set_var("PATHEXT", ".EXE;.CMD");
-        }
-        let resolved = which_in_path("anybin");
-        unsafe {
-            match original_path {
-                Some(p) => std::env::set_var("PATH", p),
-                None => std::env::remove_var("PATH"),
-            }
-            match original_pathext {
-                Some(value) => std::env::set_var("PATHEXT", value),
-                None => std::env::remove_var("PATHEXT"),
-            }
-        }
+        let env = HashMap::from([
+            ("PATH".to_string(), bin_dir.to_string_lossy().into_owned()),
+            ("PATHEXT".to_string(), ".EXE;.CMD".to_string()),
+        ]);
+        let resolved = which_in_path_with_env("anybin", &env);
 
         // On Windows the permission gate is a no-op so existing-file
         // resolution still succeeds. Test asserts "found" rather than
@@ -1107,24 +1080,14 @@ mod tests {
     /// Round 7 audit MED-4 — empty PATH entry (POSIX `:` interpreted as `.`)
     /// must be skipped explicitly. Implicit cwd lookup is a hijack vector
     /// when forgeplan is invoked inside a hostile cloned repo.
-    // CR-H6: PATH mutator — locked under `env_path` key.
     #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial(env_path)]
-    #[allow(clippy::await_holding_lock)]
-    async fn which_in_path_skips_empty_path_entries() {
-        let _guard = super::super::claude_print::DISPATCH_ENV_LOCK.lock().await;
-        let original_path = std::env::var_os("PATH");
-        unsafe {
-            std::env::set_var("PATH", ":/nonexistent-dir-prob-052-med-4-test");
-        }
-        let resolved = which_in_path("ls");
-        unsafe {
-            match original_path {
-                Some(p) => std::env::set_var("PATH", p),
-                None => std::env::remove_var("PATH"),
-            }
-        }
+    #[test]
+    fn which_in_path_skips_empty_path_entries() {
+        let env = HashMap::from([(
+            "PATH".to_string(),
+            ":/nonexistent-dir-prob-052-med-4-test".to_string(),
+        )]);
+        let resolved = which_in_path_with_env("ls", &env);
         // Empty entry MUST be skipped (no cwd-relative resolve), and the
         // bogus dir doesn't exist, so result is None.
         assert!(
@@ -1137,18 +1100,10 @@ mod tests {
     /// AgentDispatcher MUST go through `resolve_safe_path`. This test asserts
     /// a group-writable override is rejected just like a PATH-resolved one.
     /// Pre-Round-7 the override branch was unguarded.
-    // CR-H6: this test does NOT mutate PATH directly, but it shares the
-    // `DISPATCH_ENV_LOCK` with the other dispatcher tests so we tag it
-    // under the same `env_path` key for predictable scheduling
-    // (otherwise it could acquire DISPATCH_ENV_LOCK while a peer test
-    // holds it, leaving serial_test queueing behaviour split).
     #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial(env_path)]
-    #[allow(clippy::await_holding_lock)]
-    async fn resolve_safe_path_rejects_group_writable_override() {
+    #[test]
+    fn resolve_safe_path_rejects_group_writable_override() {
         use std::os::unix::fs::PermissionsExt;
-        let _guard = super::super::claude_print::DISPATCH_ENV_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");
         std::fs::create_dir(&bin_dir).unwrap();
@@ -1171,15 +1126,10 @@ mod tests {
     /// canonical path, mirroring the PATH-resolution semantics. Ensures the
     /// dispatcher consumer call sites can rely on a single canonical
     /// PathBuf rather than the original (potentially symlinked) input.
-    // CR-H6: shared DISPATCH_ENV_LOCK acquirer — tagged for predictable
-    // serial_test scheduling alongside peer dispatcher tests.
     #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial(env_path)]
-    #[allow(clippy::await_holding_lock)]
-    async fn resolve_safe_path_canonicalizes_safe_override() {
+    #[test]
+    fn resolve_safe_path_canonicalizes_safe_override() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let _guard = super::super::claude_print::DISPATCH_ENV_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");
         std::fs::create_dir(&bin_dir).unwrap();
@@ -1207,13 +1157,9 @@ mod tests {
     /// covers the default Homebrew posture where `/usr/local/bin` is
     /// 0o775 group=admin and any admin user can plant a binary that the
     /// dispatcher will then run on behalf of the workspace owner.
-    // CR-H6: PATH mutator — locked under `env_path` key.
     #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial(env_path)]
-    #[allow(clippy::await_holding_lock)]
-    async fn which_in_path_rejects_group_writable_parent_dir() {
-        let _guard = super::super::claude_print::DISPATCH_ENV_LOCK.lock().await;
+    #[test]
+    fn which_in_path_rejects_group_writable_parent_dir() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("bin");
@@ -1224,17 +1170,8 @@ mod tests {
         std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let original_path = std::env::var_os("PATH");
-        unsafe {
-            std::env::set_var("PATH", &bin_dir);
-        }
-        let resolved = which_in_path("safe-bin");
-        unsafe {
-            match original_path {
-                Some(p) => std::env::set_var("PATH", p),
-                None => std::env::remove_var("PATH"),
-            }
-        }
+        let env = HashMap::from([("PATH".to_string(), bin_dir.to_string_lossy().into_owned())]);
+        let resolved = which_in_path_with_env("safe-bin", &env);
 
         assert!(
             resolved.is_none(),

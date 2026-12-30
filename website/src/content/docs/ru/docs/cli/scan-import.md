@@ -106,7 +106,7 @@ forgeplan health
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan scan-import --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan scan-import --help`.
 
 ```text
 Scan for existing docs and import as artifacts
@@ -114,9 +114,10 @@ Scan for existing docs and import as artifacts
 Usage: forgeplan scan-import [OPTIONS]
 
 Options:
-      --path <PATH>  Directory to scan (default: standard doc dirs)
-      --dry-run      Preview only, don't actually import
-  -h, --help         Print help
-  -V, --version      Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --path <PATH>             Directory to scan (default: standard doc dirs)
+      --dry-run                 Preview only, don't actually import
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

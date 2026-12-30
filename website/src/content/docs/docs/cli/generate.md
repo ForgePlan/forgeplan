@@ -88,19 +88,20 @@ route  →  generate  →  (review + edit)  →  validate  →  reason  →  cod
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan generate --help`.
+Source: `forgeplan 0.39.6`, `forgeplan generate --help`.
 
 ```text
 Generate an artifact using AI from a natural language description
 
-Usage: forgeplan generate <KIND> <DESCRIPTION>
+Usage: forgeplan generate [OPTIONS] <KIND> <DESCRIPTION>
 
 Arguments:
   <KIND>         Artifact kind: prd, epic, spec, rfc, adr, problem, solution, evidence
   <DESCRIPTION>  Description of what to generate
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

@@ -70,7 +70,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::DeleteParams`
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Delete an artifact: writes a soft-delete receipt, moves its markdown projection into `.forgeplan/trash/`, and drops the legacy projection row on workspaces whose index the legacy store still owns.
 
@@ -104,7 +104,6 @@ Delete an artifact: writes a soft-delete receipt, moves its markdown projection 
   "required": [
     "id"
   ],
-  "title": "DeleteParams",
   "type": "object"
 }
 ```

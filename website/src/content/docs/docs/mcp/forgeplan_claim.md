@@ -90,7 +90,7 @@ use a value such as `worker-1` and pass the matching holder when releasing.
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Claim an artifact for exclusive work. Writes .forgeplan/claims/<id>.yaml with the caller's agent identity, timestamp, and TTL. Fails if a live claim by a different agent exists — same-agent calls renew the TTL. Advisory: other tools do not block on claims, but orchestrators should use `forgeplan_claims --active` to avoid double-assigning work.
 
@@ -149,7 +149,6 @@ Claim an artifact for exclusive work. Writes .forgeplan/claims/<id>.yaml with th
   "required": [
     "id"
   ],
-  "title": "ClaimParams",
   "type": "object"
 }
 ```

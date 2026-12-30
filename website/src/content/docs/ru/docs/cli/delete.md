@@ -101,7 +101,7 @@ cp -r .forgeplan .forgeplan-backup-$(date +%Y%m%d)
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan delete --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan delete --help`.
 
 ```text
 Delete an artifact
@@ -112,8 +112,9 @@ Arguments:
   <ID>  Artifact ID
 
 Options:
-      --yes      Skip confirmation
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --yes                     Skip confirmation
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

@@ -463,9 +463,30 @@ const CLAUDE_CODE_EXTRA_ENV: &[&str] = &[];
 fn build_claude_code_environment(
     caller_workspace: &std::path::Path,
 ) -> std::collections::HashMap<String, String> {
-    let base_env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let base_env = [
+        "PATH",
+        "HOME",
+        "USER",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        std::env::var_os(key)
+            .and_then(|value| value.into_string().ok())
+            .map(|value| (key.to_string(), value))
+    })
+    .collect();
+    build_claude_code_environment_from(caller_workspace, &base_env)
+}
+
+fn build_claude_code_environment_from(
+    caller_workspace: &std::path::Path,
+    base_env: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
     let mut env =
-        crate::playbook::dispatch::helpers::build_env_allowlist(CLAUDE_CODE_EXTRA_ENV, &base_env);
+        crate::playbook::dispatch::helpers::build_env_allowlist(CLAUDE_CODE_EXTRA_ENV, base_env);
     match base_env.get("PATH").and_then(|path| {
         crate::playbook::dispatch::helpers::filtered_path_outside(path, &[caller_workspace])
     }) {
@@ -742,28 +763,9 @@ mod tests {
     }
 }
 
-/// ADR-017 — `claude-code` provider tests.
-///
-/// Hermetic by design: the spawn-path tests point `FORGEPLAN_CLAUDE_BIN`
-/// (the test-only override consulted by `resolve_claude_binary_for_provider`)
-/// at a tiny shell script that echoes a fixed `claude --print` JSON
-/// envelope — no real `claude` install, no network.
-///
-/// **Serial key = `env_path` (NOT a module-local key).** This is
-/// load-bearing: `resolve_claude_binary_for_provider` reads
-/// `FORGEPLAN_CLAUDE_BIN`, then falls through to `which_in_path("claude")`
-/// on `PATH`. The playbook-dispatch tests
-/// (`agent_dispatcher`/`plugin_dispatcher`/`helpers`) ALSO mutate
-/// `FORGEPLAN_CLAUDE_BIN` + `PATH` and serialize under
-/// `#[serial_test::serial(env_path)]`. `serial_test` keys are
-/// process-global by string name, so reusing `env_path` makes these tests
-/// mutually exclusive with the dispatch ones. A module-local key would let
-/// a dispatch test `remove_var("FORGEPLAN_CLAUDE_BIN")` mid-flight between
-/// our `set_var` and the resolver read — on a machine where `claude` is
-/// actually installed, that race resolves to the REAL binary and spawns a
-/// live generation (observed in CI as a real Claude reply leaking into the
-/// "missing binary" assertion). Do not change `env_path` back to a local
-/// key without re-introducing that race.
+/// ADR-017 — `claude-code` provider tests use isolated subprocess environments
+/// for real CLI invocations, so parallel test cases do not mutate the shared
+/// process environment.
 #[cfg(test)]
 mod claude_code_tests {
     use super::*;
@@ -789,7 +791,6 @@ mod claude_code_tests {
     }
 
     #[test]
-    #[serial_test::serial(env_path)]
     fn claude_child_path_excludes_the_explicit_workspace() {
         let selected = tempfile::tempdir().unwrap();
         let workspace_dir = selected.path().join(".forgeplan");
@@ -802,22 +803,15 @@ mod claude_code_tests {
             std::path::Path::new("/bin"),
         ])
         .unwrap();
-        let previous = std::env::var_os("PATH");
-        unsafe { std::env::set_var("PATH", &path) };
-
         let config = LlmConfig::default().with_workspace_dir(workspace_dir);
-        let env = build_claude_code_environment(
-            config
-                .runtime_workspace_root()
-                .expect("selected project root"),
-        );
-
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("PATH", value),
-                None => std::env::remove_var("PATH"),
-            }
-        }
+        let caller_workspace = config
+            .runtime_workspace_root()
+            .expect("selected project root");
+        let base_env = std::collections::HashMap::from([(
+            "PATH".to_string(),
+            path.to_string_lossy().into_owned(),
+        )]);
+        let env = build_claude_code_environment_from(caller_workspace, &base_env);
         let child_path = env.get("PATH").expect("safe PATH remains");
         let entries = std::env::split_paths(std::ffi::OsStr::new(child_path)).collect::<Vec<_>>();
         assert!(entries.iter().all(|entry| entry.is_absolute()));
@@ -950,21 +944,16 @@ mod claude_code_tests {
     // ── Recursion guard (AC-3) ─────────────────────────────────────────
 
     #[tokio::test]
-    #[serial_test::serial(env_path)]
     async fn recursion_guard_errors_without_spawning() {
-        // Share the cross-module env mutex with the dispatch tests so a
-        // concurrent `agent_dispatcher` env test cannot observe our
-        // half-set FORGEPLAN_CLAUDE_BIN (see module doc).
-        let _env = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
-        let prev = std::env::var_os(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-        // Point the binary at something that, if spawned, would clearly
-        // succeed — proving the guard fires BEFORE resolution/spawn.
-        let prev_bin = std::env::var_os("FORGEPLAN_CLAUDE_BIN");
-        unsafe {
-            std::env::set_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV, "1");
-            std::env::set_var("FORGEPLAN_CLAUDE_BIN", "/bin/echo");
+        if crate::playbook::dispatch::helpers::run_isolated_test(
+            "llm::claude_code_tests::recursion_guard_errors_without_spawning",
+            &[
+                (CLAUDE_CODE_PROVIDER_ACTIVE_ENV, std::ffi::OsStr::new("1")),
+                ("FORGEPLAN_CLAUDE_BIN", std::ffi::OsStr::new("/bin/echo")),
+                ("PATH", std::ffi::OsStr::new("")),
+            ],
+        ) {
+            return;
         }
 
         let cfg = LlmConfig {
@@ -975,17 +964,6 @@ mod claude_code_tests {
         };
         let client = LlmClient::new(cfg);
         let result = client.generate("hi", None).await;
-
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV, v),
-                None => std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV),
-            }
-            match prev_bin {
-                Some(v) => std::env::set_var("FORGEPLAN_CLAUDE_BIN", v),
-                None => std::env::remove_var("FORGEPLAN_CLAUDE_BIN"),
-            }
-        }
 
         let err = result.expect_err("recursion guard must error");
         let msg = format!("{err}");
@@ -996,20 +974,18 @@ mod claude_code_tests {
     // ── Missing binary (AC-4 graceful) ─────────────────────────────────
 
     #[tokio::test]
-    #[serial_test::serial(env_path)]
     async fn missing_binary_returns_graceful_error_not_panic() {
-        let _env = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
-        let prev_active = std::env::var_os(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-        let prev_bin = std::env::var_os("FORGEPLAN_CLAUDE_BIN");
-        unsafe {
-            // Ensure no recursion sentinel so we actually reach resolution.
-            std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-            std::env::set_var(
-                "FORGEPLAN_CLAUDE_BIN",
-                "/nonexistent/claude-binary-for-test",
-            );
+        if crate::playbook::dispatch::helpers::run_isolated_test(
+            "llm::claude_code_tests::missing_binary_returns_graceful_error_not_panic",
+            &[
+                (
+                    "FORGEPLAN_CLAUDE_BIN",
+                    std::ffi::OsStr::new("/nonexistent/claude-binary-for-test"),
+                ),
+                ("PATH", std::ffi::OsStr::new("")),
+            ],
+        ) {
+            return;
         }
 
         let cfg = LlmConfig {
@@ -1020,17 +996,6 @@ mod claude_code_tests {
         };
         let client = LlmClient::new(cfg);
         let result = client.generate("hi", None).await;
-
-        unsafe {
-            match prev_active {
-                Some(v) => std::env::set_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV, v),
-                None => std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV),
-            }
-            match prev_bin {
-                Some(v) => std::env::set_var("FORGEPLAN_CLAUDE_BIN", v),
-                None => std::env::remove_var("FORGEPLAN_CLAUDE_BIN"),
-            }
-        }
 
         let err = result.expect_err("missing binary must error gracefully");
         let msg = format!("{err}");
@@ -1059,20 +1024,19 @@ mod claude_code_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(env_path)]
+
     async fn claude_code_returns_result_text_from_mock_envelope() {
-        let _env = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
         let tmp = tempfile::tempdir().unwrap();
         let envelope = r#"{"is_error": false, "result": "ADI hypothesis A is strongest", "total_cost_usd": 0.01, "session_id": "sess-xyz"}"#;
         let script = write_mock_claude(tmp.path(), envelope);
-
-        let prev_active = std::env::var_os(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-        let prev_bin = std::env::var_os("FORGEPLAN_CLAUDE_BIN");
-        unsafe {
-            std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-            std::env::set_var("FORGEPLAN_CLAUDE_BIN", script.as_os_str());
+        if crate::playbook::dispatch::helpers::run_isolated_test(
+            "llm::claude_code_tests::claude_code_returns_result_text_from_mock_envelope",
+            &[
+                ("FORGEPLAN_CLAUDE_BIN", script.as_os_str()),
+                ("PATH", std::ffi::OsStr::new("/bin:/usr/bin")),
+            ],
+        ) {
+            return;
         }
 
         let cfg = LlmConfig {
@@ -1083,17 +1047,6 @@ mod claude_code_tests {
         };
         let client = LlmClient::new(cfg);
         let result = client.generate("route this task", Some("be terse")).await;
-
-        unsafe {
-            match prev_active {
-                Some(v) => std::env::set_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV, v),
-                None => std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV),
-            }
-            match prev_bin {
-                Some(v) => std::env::set_var("FORGEPLAN_CLAUDE_BIN", v),
-                None => std::env::remove_var("FORGEPLAN_CLAUDE_BIN"),
-            }
-        }
 
         let text = result.expect("mock envelope must yield result text");
         assert_eq!(text, "ADI hypothesis A is strongest");
@@ -1107,20 +1060,19 @@ mod claude_code_tests {
     /// auth problem that did not exist.
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(env_path)]
+
     async fn claude_code_accepts_event_array_envelope() {
-        let _env = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
         let tmp = tempfile::tempdir().unwrap();
         let envelope = r#"[{"type": "system", "subtype": "init", "session_id": "sess-xyz"}, {"type": "result", "subtype": "success", "is_error": false, "result": "ADI hypothesis A is strongest", "total_cost_usd": 0.01, "session_id": "sess-xyz"}]"#;
         let script = write_mock_claude(tmp.path(), envelope);
-
-        let prev_active = std::env::var_os(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-        let prev_bin = std::env::var_os("FORGEPLAN_CLAUDE_BIN");
-        unsafe {
-            std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-            std::env::set_var("FORGEPLAN_CLAUDE_BIN", script.as_os_str());
+        if crate::playbook::dispatch::helpers::run_isolated_test(
+            "llm::claude_code_tests::claude_code_accepts_event_array_envelope",
+            &[
+                ("FORGEPLAN_CLAUDE_BIN", script.as_os_str()),
+                ("PATH", std::ffi::OsStr::new("/bin:/usr/bin")),
+            ],
+        ) {
+            return;
         }
 
         let cfg = LlmConfig {
@@ -1132,17 +1084,6 @@ mod claude_code_tests {
         let client = LlmClient::new(cfg);
         let result = client.generate("route this task", Some("be terse")).await;
 
-        unsafe {
-            match prev_active {
-                Some(v) => std::env::set_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV, v),
-                None => std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV),
-            }
-            match prev_bin {
-                Some(v) => std::env::set_var("FORGEPLAN_CLAUDE_BIN", v),
-                None => std::env::remove_var("FORGEPLAN_CLAUDE_BIN"),
-            }
-        }
-
         let text = result.expect("event-array envelope must yield result text");
         assert_eq!(text, "ADI hypothesis A is strongest");
     }
@@ -1151,12 +1092,10 @@ mod claude_code_tests {
     /// surface a graceful error mentioning `claude login` (AC-4).
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(env_path)]
+
     async fn claude_code_non_zero_exit_is_graceful() {
         use std::os::unix::fs::PermissionsExt;
-        let _env = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
+
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("claude");
         std::fs::write(
@@ -1167,12 +1106,14 @@ mod claude_code_tests {
         let mut perms = std::fs::metadata(&script).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
-
-        let prev_active = std::env::var_os(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-        let prev_bin = std::env::var_os("FORGEPLAN_CLAUDE_BIN");
-        unsafe {
-            std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-            std::env::set_var("FORGEPLAN_CLAUDE_BIN", script.as_os_str());
+        if crate::playbook::dispatch::helpers::run_isolated_test(
+            "llm::claude_code_tests::claude_code_non_zero_exit_is_graceful",
+            &[
+                ("FORGEPLAN_CLAUDE_BIN", script.as_os_str()),
+                ("PATH", std::ffi::OsStr::new("/bin:/usr/bin")),
+            ],
+        ) {
+            return;
         }
 
         let cfg = LlmConfig {
@@ -1183,17 +1124,6 @@ mod claude_code_tests {
         };
         let client = LlmClient::new(cfg);
         let result = client.generate("hi", None).await;
-
-        unsafe {
-            match prev_active {
-                Some(v) => std::env::set_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV, v),
-                None => std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV),
-            }
-            match prev_bin {
-                Some(v) => std::env::set_var("FORGEPLAN_CLAUDE_BIN", v),
-                None => std::env::remove_var("FORGEPLAN_CLAUDE_BIN"),
-            }
-        }
 
         let err = result.expect_err("non-zero exit must error");
         let msg = format!("{err}");
@@ -1206,21 +1136,20 @@ mod claude_code_tests {
     /// successful generation even if a partial `result` is present.
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(env_path)]
+
     async fn claude_code_in_band_error_envelope_is_graceful() {
-        let _env = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
         let tmp = tempfile::tempdir().unwrap();
         // Exit 0, but the envelope flags an API error with a partial result.
         let envelope = r#"{"is_error": true, "api_error_status": "rate_limited", "result": "partial...", "total_cost_usd": 0.0}"#;
         let script = write_mock_claude(tmp.path(), envelope);
-
-        let prev_active = std::env::var_os(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-        let prev_bin = std::env::var_os("FORGEPLAN_CLAUDE_BIN");
-        unsafe {
-            std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-            std::env::set_var("FORGEPLAN_CLAUDE_BIN", script.as_os_str());
+        if crate::playbook::dispatch::helpers::run_isolated_test(
+            "llm::claude_code_tests::claude_code_in_band_error_envelope_is_graceful",
+            &[
+                ("FORGEPLAN_CLAUDE_BIN", script.as_os_str()),
+                ("PATH", std::ffi::OsStr::new("/bin:/usr/bin")),
+            ],
+        ) {
+            return;
         }
 
         let cfg = LlmConfig {
@@ -1231,17 +1160,6 @@ mod claude_code_tests {
         };
         let client = LlmClient::new(cfg);
         let result = client.generate("hi", None).await;
-
-        unsafe {
-            match prev_active {
-                Some(v) => std::env::set_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV, v),
-                None => std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV),
-            }
-            match prev_bin {
-                Some(v) => std::env::set_var("FORGEPLAN_CLAUDE_BIN", v),
-                None => std::env::remove_var("FORGEPLAN_CLAUDE_BIN"),
-            }
-        }
 
         let err = result.expect_err("in-band error envelope must error");
         let msg = format!("{err}");
@@ -1314,12 +1232,8 @@ mod claude_code_tests {
     /// the dash-leading prompt on stdin (via the sidecar capture).
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(env_path)]
-    async fn claude_code_dash_leading_prompt_delivered_via_stdin() {
-        let _env = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
 
+    async fn claude_code_dash_leading_prompt_delivered_via_stdin() {
         // (1) argv has no `-p` and does not carry the prompt.
         let dash_prompt = "--foo bar --output-format=evil";
         let argv = build_claude_code_argv(None);
@@ -1333,13 +1247,19 @@ mod claude_code_tests {
         let tmp = tempfile::tempdir().unwrap();
         let sidecar = tmp.path().join("stdin-capture.txt");
         let script = write_mock_claude_capture_stdin(tmp.path(), &sidecar);
-
-        let prev_active = std::env::var_os(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-        let prev_bin = std::env::var_os("FORGEPLAN_CLAUDE_BIN");
-        unsafe {
-            std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-            std::env::set_var("FORGEPLAN_CLAUDE_BIN", script.as_os_str());
+        if crate::playbook::dispatch::helpers::run_isolated_test(
+            "llm::claude_code_tests::claude_code_dash_leading_prompt_delivered_via_stdin",
+            &[
+                ("FORGEPLAN_CLAUDE_BIN", script.as_os_str()),
+                ("FORGEPLAN_TEST_SIDECAR", sidecar.as_os_str()),
+                ("PATH", std::ffi::OsStr::new("/bin:/usr/bin")),
+            ],
+        ) {
+            return;
         }
+        let sidecar = std::env::var_os("FORGEPLAN_TEST_SIDECAR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or(sidecar);
 
         let cfg = LlmConfig {
             provider: "claude-code".into(),
@@ -1349,17 +1269,6 @@ mod claude_code_tests {
         };
         let client = LlmClient::new(cfg);
         let result = client.generate(dash_prompt, None).await;
-
-        unsafe {
-            match prev_active {
-                Some(v) => std::env::set_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV, v),
-                None => std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV),
-            }
-            match prev_bin {
-                Some(v) => std::env::set_var("FORGEPLAN_CLAUDE_BIN", v),
-                None => std::env::remove_var("FORGEPLAN_CLAUDE_BIN"),
-            }
-        }
 
         result.expect("dash-leading prompt must succeed via stdin");
         let captured = std::fs::read_to_string(&sidecar).expect("sidecar must exist");
@@ -1377,18 +1286,16 @@ mod claude_code_tests {
     /// parse error.
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(env_path)]
+
     async fn claude_code_dangerous_model_rejected_before_spawn() {
-        let _env = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
-        let prev_active = std::env::var_os(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-        let prev_bin = std::env::var_os("FORGEPLAN_CLAUDE_BIN");
-        unsafe {
-            std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-            // If the gate failed to fire, /bin/echo would emit empty stdout
-            // and we'd see an envelope-parse error instead of the gate error.
-            std::env::set_var("FORGEPLAN_CLAUDE_BIN", "/bin/echo");
+        if crate::playbook::dispatch::helpers::run_isolated_test(
+            "llm::claude_code_tests::claude_code_dangerous_model_rejected_before_spawn",
+            &[
+                ("FORGEPLAN_CLAUDE_BIN", std::ffi::OsStr::new("/bin/echo")),
+                ("PATH", std::ffi::OsStr::new("/bin:/usr/bin")),
+            ],
+        ) {
+            return;
         }
 
         let cfg = LlmConfig {
@@ -1399,17 +1306,6 @@ mod claude_code_tests {
         };
         let client = LlmClient::new(cfg);
         let result = client.generate("hi", None).await;
-
-        unsafe {
-            match prev_active {
-                Some(v) => std::env::set_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV, v),
-                None => std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV),
-            }
-            match prev_bin {
-                Some(v) => std::env::set_var("FORGEPLAN_CLAUDE_BIN", v),
-                None => std::env::remove_var("FORGEPLAN_CLAUDE_BIN"),
-            }
-        }
 
         let err = result.expect_err("dangerous model must be rejected before spawn");
         let msg = format!("{err}");
@@ -1430,12 +1326,10 @@ mod claude_code_tests {
     /// test fails loudly instead of hanging the suite.
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(env_path)]
+
     async fn claude_code_times_out_with_clear_error() {
         use std::os::unix::fs::PermissionsExt;
-        let _env = crate::playbook::dispatch::claude_print::DISPATCH_ENV_LOCK
-            .lock()
-            .await;
+
         let tmp = tempfile::tempdir().unwrap();
         let script = tmp.path().join("claude");
         // Sleep well past the 150ms test timeout; never emits an envelope.
@@ -1443,14 +1337,18 @@ mod claude_code_tests {
         let mut perms = std::fs::metadata(&script).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
-
-        let prev_active = std::env::var_os(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-        let prev_bin = std::env::var_os("FORGEPLAN_CLAUDE_BIN");
-        let prev_to = std::env::var_os("FORGEPLAN_CLAUDE_CODE_TIMEOUT_MS");
-        unsafe {
-            std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV);
-            std::env::set_var("FORGEPLAN_CLAUDE_BIN", script.as_os_str());
-            std::env::set_var("FORGEPLAN_CLAUDE_CODE_TIMEOUT_MS", "150");
+        if crate::playbook::dispatch::helpers::run_isolated_test(
+            "llm::claude_code_tests::claude_code_times_out_with_clear_error",
+            &[
+                ("FORGEPLAN_CLAUDE_BIN", script.as_os_str()),
+                (
+                    "FORGEPLAN_CLAUDE_CODE_TIMEOUT_MS",
+                    std::ffi::OsStr::new("150"),
+                ),
+                ("PATH", std::ffi::OsStr::new("/bin:/usr/bin")),
+            ],
+        ) {
+            return;
         }
 
         let cfg = LlmConfig {
@@ -1467,21 +1365,6 @@ mod claude_code_tests {
             client.generate("hi", None),
         )
         .await;
-
-        unsafe {
-            match prev_active {
-                Some(v) => std::env::set_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV, v),
-                None => std::env::remove_var(CLAUDE_CODE_PROVIDER_ACTIVE_ENV),
-            }
-            match prev_bin {
-                Some(v) => std::env::set_var("FORGEPLAN_CLAUDE_BIN", v),
-                None => std::env::remove_var("FORGEPLAN_CLAUDE_BIN"),
-            }
-            match prev_to {
-                Some(v) => std::env::set_var("FORGEPLAN_CLAUDE_CODE_TIMEOUT_MS", v),
-                None => std::env::remove_var("FORGEPLAN_CLAUDE_CODE_TIMEOUT_MS"),
-            }
-        }
 
         let inner = outer.expect("provider must not hang past the 150ms timeout (no leak)");
         let err = inner.expect_err("a sleeping child must surface a timeout error");

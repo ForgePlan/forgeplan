@@ -93,7 +93,7 @@ Use it together with:
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan tree --help`.
+Source: `forgeplan 0.39.6`, `forgeplan tree --help`.
 
 ```text
 Show artifact hierarchy as ASCII tree
@@ -104,9 +104,10 @@ Arguments:
   [ID]  Root artifact ID (shows all roots if omitted)
 
 Options:
-      --depth <DEPTH>  Maximum depth (default: unlimited) [default: 99]
-      --json           Output as JSON
-  -h, --help           Print help
-  -V, --version        Print version
+      --depth <DEPTH>           Maximum depth (default: unlimited) [default: 99]
+      --json-version <VERSION>  Select the machine-output wire version
+      --json                    Output as JSON
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

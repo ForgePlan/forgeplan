@@ -93,18 +93,19 @@ From here, the project flows through the standard Shape → Validate → ADI →
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan discover complete --help`.
+Source: `forgeplan 0.39.6`, `forgeplan discover complete --help`.
 
 ```text
 Mark a discovery session as completed
 
-Usage: forgeplan discover complete <SESSION_ID>
+Usage: forgeplan discover complete [OPTIONS] <SESSION_ID>
 
 Arguments:
   <SESSION_ID>  Session ID to complete
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

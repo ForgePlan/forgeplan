@@ -10,7 +10,7 @@ description: "List installed plugins (Claude / agent-skills / Cursor / Forgeplan
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan plugins list --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan plugins list --help`.
 
 ```text
 List installed plugins (Claude / agent-skills / Cursor / Forgeplan)
@@ -18,9 +18,10 @@ List installed plugins (Claude / agent-skills / Cursor / Forgeplan)
 Usage: forgeplan plugins list [OPTIONS]
 
 Options:
-      --json     Output as JSON
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

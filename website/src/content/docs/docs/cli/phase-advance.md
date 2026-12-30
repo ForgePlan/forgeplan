@@ -86,7 +86,7 @@ Phase tracking sits alongside the methodology pipeline (Shape → Validate → C
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan phase-advance --help`.
+Source: `forgeplan 0.39.6`, `forgeplan phase-advance --help`.
 
 ```text
 Manually advance (or set) the advisory phase marker for an artifact. Appends a transition to the history. Does NOT validate phase ordering -- advisory layer allows out-of-order jumps (e.g. direct `done` override). Full phase enforcement lands in a later PRD under EPIC-005. Use when auto-advancement missed a transition or when reclassifying workflow state
@@ -97,10 +97,11 @@ Arguments:
   <ID>  Artifact ID to advance
 
 Options:
-      --to <TO>          Target phase: shape, validate, adi, code, test, audit, evidence, done [possible values: shape, validate, adi, code, test, audit, evidence, done]
-      --reason <REASON>  Optional reason / justification (recorded in history)
-      --json             Output as JSON for machine consumption
-  -h, --help             Print help
-  -V, --version          Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --to <TO>                 Target phase: shape, validate, adi, code, test, audit, evidence, done [possible values: shape, validate, adi, code, test, audit, evidence, done]
+      --reason <REASON>         Optional reason / justification (recorded in history)
+      --json                    Output as JSON for machine consumption
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

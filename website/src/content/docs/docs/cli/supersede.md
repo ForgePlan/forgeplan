@@ -93,19 +93,20 @@ Supersede is the clean exit of the `Shape → Validate → Code → Evidence →
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan supersede --help`.
+Source: `forgeplan 0.39.6`, `forgeplan supersede --help`.
 
 ```text
 Supersede an artifact (active → superseded) with replacement link
 
-Usage: forgeplan supersede --by <BY> <ID>
+Usage: forgeplan supersede [OPTIONS] --by <BY> <ID>
 
 Arguments:
   <ID>  Artifact ID to supersede
 
 Options:
-      --by <BY>  Replacement artifact ID
-  -h, --help     Print help
-  -V, --version  Print version
+      --by <BY>                 Replacement artifact ID
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

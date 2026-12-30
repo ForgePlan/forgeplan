@@ -31,9 +31,10 @@ description: Установите Forgeplan - CLI, AI Skill или MCP Server
 | База знаний FPF | Установить `fpf`, затем `forgeplan fpf ingest` | Корпус FPF недоступен соответствующим поиску и reasoning |
 | Обвязка агентов | Установить нужные плагины клиента | Недоступны команды плагинов и агенты-специалисты |
 
-Инструкции Constellation относятся к локальной
-`0.39.0+constellation.s1.1`, а не опубликованной 0.38.0. Они не заявляют
-готовность S1-G/S2. См. [Constellation](/ru/docs/guides/constellation/).
+Для шагов Constellation проверьте, что выбранный бинарник показывает нужные
+команды и параметры в `forgeplan constellation --help` и `forgeplan serve --help`.
+Эти инструкции не подтверждают готовность S1-G/S2. См.
+[Constellation](/ru/docs/guides/constellation/).
 
 ### 1. Скачать модель эмбеддингов
 
@@ -209,9 +210,9 @@ cargo install forgeplan
 
 ### Первый запуск: скачать модель эмбеддингов
 
-Локальная сборка Constellation использует
-[`tract`](https://github.com/sonos/tract), а не прежний fastembed runtime.
-При установке из исходников feature включают явно:
+Для семантического поиска в сборке из исходников включите feature
+`semantic-search`. Такая сборка использует [`tract`](https://github.com/sonos/tract),
+а не прежний fastembed runtime:
 
 ```bash
 cargo install forgeplan --features semantic-search

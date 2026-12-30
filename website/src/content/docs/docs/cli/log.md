@@ -86,7 +86,7 @@ The current text columns are **TIMESTAMP**, **ARTIFACT**, **ACTION**, **FIELD**,
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan log --help`.
+Source: `forgeplan 0.39.6`, `forgeplan log --help`.
 
 ```text
 Show change log — audit trail of artifact mutations
@@ -97,10 +97,11 @@ Arguments:
   [ID]  Filter by artifact ID
 
 Options:
-  -n, --limit <LIMIT>    Maximum number of entries (default: 20) [default: 20]
-      --source <SOURCE>  Filter by source (cli, file_edit, git_sync, reindex)
-      --json             Output as JSON for machine consumption
-  -h, --help             Print help
-  -V, --version          Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -n, --limit <LIMIT>           Maximum number of entries (default: 20) [default: 20]
+      --source <SOURCE>         Filter by source (cli, file_edit, git_sync, reindex)
+      --json                    Output as JSON for machine consumption
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

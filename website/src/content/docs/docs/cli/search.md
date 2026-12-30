@@ -128,7 +128,7 @@ expansion), see the [Search v2 guide](/docs/guides/search-v2/).
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan search --help`.
+Source: `forgeplan 0.39.6`, `forgeplan search --help`.
 
 ```text
 Search artifacts (smart by default: keyword + semantic + boosters)
@@ -139,18 +139,19 @@ Arguments:
   <QUERY>  Search query
 
 Options:
-  -t, --type <TYPE>      Filter by kind (prd, rfc, adr, note, ...)
-  -s, --status <STATUS>  Filter by status (draft, active, superseded, deprecated, stale)
-      --depth <DEPTH>    Filter by depth (tactical, standard, deep, critical)
-      --with-evidence    Only artifacts with evidence linked (R_eff > 0)
-      --no-evidence      Only artifacts WITHOUT evidence (blind spots)
-      --since <SINCE>    Only artifacts created after this date (YYYY-MM-DD)
-      --no-expand        Disable graph expansion (1-hop neighbors in results)
-      --keyword          Force keyword-only search (substring grep)
-      --semantic         Force semantic-only search (vector similarity)
-  -n, --limit <LIMIT>    Max results to return (default: 20) [default: 20]
-      --json             Output as JSON for machine consumption
-  -h, --help             Print help
-  -V, --version          Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -t, --type <TYPE>             Filter by kind (prd, rfc, adr, note, ...)
+  -s, --status <STATUS>         Filter by status (draft, active, superseded, deprecated, stale)
+      --depth <DEPTH>           Filter by depth (tactical, standard, deep, critical)
+      --with-evidence           Only artifacts with evidence linked (R_eff > 0)
+      --no-evidence             Only artifacts WITHOUT evidence (blind spots)
+      --since <SINCE>           Only artifacts created after this date (YYYY-MM-DD)
+      --no-expand               Disable graph expansion (1-hop neighbors in results)
+      --keyword                 Force keyword-only search (substring grep)
+      --semantic                Force semantic-only search (vector similarity)
+  -n, --limit <LIMIT>           Max results to return (default: 20) [default: 20]
+      --json                    Output as JSON for machine consumption
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

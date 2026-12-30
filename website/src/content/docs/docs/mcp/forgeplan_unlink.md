@@ -7,18 +7,20 @@ description: "forgeplan_unlink — full MCP profile"
 
 The table and JSON Schema below come from the live server. They describe the call contract, not availability on every layout or without a required plugin.
 
+For MCP `forgeplan_unlink`, `relation` accepts only `informs`, `based_on`, `supersedes`, `contradicts`, and `refines`. The CLI accepts six additional relation kinds (`supports`, `demonstrates`, `covers`, `triangulates`, `references`, and `belongs_to`); use the CLI to remove those relations.
+
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
-Remove a typed relation between two artifacts. Mirror of `forgeplan_link` for undoing or fixing mis-typed edges. Issue #286.
+Remove a relation between two artifacts. MCP accepts only `informs`, `based_on`, `supersedes`, `contradicts`, and `refines`; use the CLI to remove other relation kinds. Issue #286.
 
 ### Input parameters
 
 | Name | Required | Type | Description |
 |---|---|---|---|
-| `relation` | no | RelationKind | Relationship type to remove (default: informs) |
+| `relation` | no | RelationKind | Relationship type to remove (default: informs). MCP accepts only<br>informs, based_on, supersedes, contradicts, and refines; use the CLI<br>to unlink other relation kinds. |
 | `source` | yes | string | Source artifact ID |
 | `target` | yes | string | Target artifact ID |
 | `workspace` | no | string \| null | Optional explicit workspace directory for this call. When set, the MCP<br>server resolves the `.forgeplan/` projection from this path instead of<br>the server's startup CWD. Use this when the calling agent is running<br>in a git worktree separate from the MCP server's launch directory.<br>PRD-078 / ADR-015. Accepts an absolute or tilde-expanded path. |
@@ -44,7 +46,7 @@ Remove a typed relation between two artifacts. Mirror of `forgeplan_link` for un
   "properties": {
     "relation": {
       "$ref": "#/$defs/RelationKind",
-      "description": "Relationship type to remove (default: informs)"
+      "description": "Relationship type to remove (default: informs). MCP accepts only\ninforms, based_on, supersedes, contradicts, and refines; use the CLI\nto unlink other relation kinds."
     },
     "source": {
       "description": "Source artifact ID",
@@ -67,7 +69,6 @@ Remove a typed relation between two artifacts. Mirror of `forgeplan_link` for un
     "source",
     "target"
   ],
-  "title": "UnlinkParams",
   "type": "object"
 }
 ```

@@ -79,7 +79,30 @@ Fix: forgeplan list",
         });
         let depth = record.depth.parse::<Mode>().unwrap_or(Mode::Standard);
 
-        let mut result = validation::validate(&record.id, &record.body, &fm, &kind, &depth);
+        let mut result = match &source {
+            ValidationSource::All(common::ReadSource::Captured(read)) => {
+                validation::validate_with_workspace(
+                    &record.id,
+                    &record.body,
+                    &fm,
+                    &kind,
+                    &depth,
+                    read,
+                    &record.canonical_key,
+                )
+            }
+            ValidationSource::One(common::SelectedReadSource::Captured(read)) => {
+                validation::validate_with_workspace(
+                    &record.id,
+                    &record.body,
+                    &fm,
+                    &kind,
+                    &depth,
+                    read.workspace_read(),
+                    read.canonical_key(),
+                )
+            }
+        };
 
         if adversarial {
             let adv_findings = adversarial::adversarial_checks(&record.body, &record.kind);

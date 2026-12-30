@@ -75,7 +75,7 @@ forgeplan journal --type adr --risk
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Show decision journal — chronological timeline of ADR, Note, Problem, Solution artifacts with R_eff scores and evidence status.
 
@@ -133,7 +133,6 @@ Show decision journal — chronological timeline of ADR, Note, Problem, Solution
       ]
     }
   },
-  "title": "JournalParams",
   "type": "object"
 }
 ```

@@ -193,6 +193,11 @@ impl SelectedWorkspaceRead {
         &self.canonical_key
     }
 
+    /// The exact workspace capture that resolved this selection.
+    pub fn workspace_read(&self) -> &WorkspaceRead {
+        &self.read
+    }
+
     pub fn record(&self) -> &ArtifactRecord {
         self.read
             .get_record_by_key(&self.canonical_key)
@@ -766,6 +771,23 @@ impl WorkspaceRead {
             Some(key) => self.get_relations_by_key(&key),
             None => Vec::new(),
         }
+    }
+
+    /// Canonical keys of uniquely resolved outgoing targets for one source.
+    ///
+    /// Unresolved and ambiguous declared targets are deliberately excluded.
+    pub(crate) fn resolved_outgoing_keys_by_key(
+        &self,
+        canonical_key: &str,
+    ) -> impl Iterator<Item = &str> {
+        self.outgoing
+            .get(canonical_key)
+            .into_iter()
+            .flatten()
+            .filter_map(|edge| match &edge.target {
+                EdgeTarget::Key(key) => Some(key.as_str()),
+                EdgeTarget::Unresolved | EdgeTarget::Ambiguous => None,
+            })
     }
 
     /// Outgoing edges of the document with this canonical key:

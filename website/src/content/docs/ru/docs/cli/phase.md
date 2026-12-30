@@ -95,7 +95,7 @@ forgeplan phase PRD-001
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan phase --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan phase --help`.
 
 ```text
 Read advisory phase state for an artifact. Returns current_phase, workflow_type, timestamps, and the full append-only transition history from `.forgeplan/state/<id>.yaml`. If no state file exists yet (pre-PRD-056 artifact or phase tracking was disabled), returns `current_phase: unknown` -- never an error. Phase tracking is advisory and never blocks other tools
@@ -106,8 +106,9 @@ Arguments:
   <ID>  Artifact ID whose phase state to read
 
 Options:
-      --json     Output as JSON for machine consumption
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON for machine consumption
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

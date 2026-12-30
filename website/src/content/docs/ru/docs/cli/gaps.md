@@ -97,15 +97,17 @@ calibrate → (depth may change) → gaps → create missing downstream → vali
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan gaps --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan gaps --help`.
 
 ```text
 Show pipeline compliance gaps by depth
 
-Usage: forgeplan gaps
+Usage: forgeplan gaps [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON for machine consumption
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

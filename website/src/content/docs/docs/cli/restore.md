@@ -90,7 +90,7 @@ support for every recovery tool; see [Constellation](/docs/guides/constellation/
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan restore --help`.
+Source: `forgeplan 0.39.6`, `forgeplan restore --help`.
 
 ```text
 Restore a soft-deleted artifact from the most recent non-consumed receipt in `.forgeplan/trash/`. Works for delete (recreates row + moves projection back), supersede (resets status + drops link), and deprecate (resets status). Refuses if a different artifact with the same ID currently exists. TTL default: 30 days from the destructive op
@@ -101,8 +101,9 @@ Arguments:
   <ID>  Artifact ID to recover from the most recent non-consumed receipt
 
 Options:
-      --json     Output as JSON for machine consumption
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON for machine consumption
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

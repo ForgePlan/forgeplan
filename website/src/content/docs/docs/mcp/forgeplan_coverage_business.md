@@ -12,7 +12,7 @@ The table and JSON Schema below come from the live server. They describe the cal
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Issue #287 Phase C — compute extract_score (0.0-1.0) for a Domain Model. Reads the DM's ## Composition section to derive expected counts of glossary / use_cases / invariants / scenarios / hypotheses; counts actuals across the workspace; returns weighted extract_score. Canonical fields (DDL/SDL/pseudo-code) default to 0/false until marketplace#79 Phase E lands.
 
@@ -46,7 +46,6 @@ Issue #287 Phase C — compute extract_score (0.0-1.0) for a Domain Model. Reads
   "required": [
     "domain_model_id"
   ],
-  "title": "CoverageBusinessParams",
   "type": "object"
 }
 ```

@@ -73,7 +73,7 @@ With typical agent context:
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Validate artifact completeness against schema rules. Checks required sections per artifact kind and depth level. Returns structured findings with severity (MUST/SHOULD/COULD).
 
@@ -108,7 +108,6 @@ Validate artifact completeness against schema rules. Checks required sections pe
       ]
     }
   },
-  "title": "ValidateParams",
   "type": "object"
 }
 ```

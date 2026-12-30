@@ -10,9 +10,9 @@ description: "forgeplan_constellation_get — full MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
-Read ONE artifact at the pinned Constellation generation —                        exact match on `canonical_key` or the human id (`SPEC-001`).                        Returns the stored row verbatim: body, digests, semantic_state.                        A miss is `found: false`, never a substituted row.
+Read one artifact from the selected rooted canonical source. Reports published generation metadata only when it matches that source.
 
 ### Входные параметры
 
@@ -44,7 +44,6 @@ Read ONE artifact at the pinned Constellation generation —                    
   "required": [
     "key"
   ],
-  "title": "ConstellationGetParams",
   "type": "object"
 }
 ```

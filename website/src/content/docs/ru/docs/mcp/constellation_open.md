@@ -10,7 +10,7 @@ description: "constellation_open — constellation-read MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `constellation-read`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `constellation-read`.
 
 Open a read scope: resolve a named (or the active) constellation's                        source list once and return an opaque `scope-…` handle. Later reads                        use the handle — the source set cannot widen mid-session even if                        `constellation use` moves elsewhere.
 
@@ -35,7 +35,6 @@ Open a read scope: resolve a named (or the active) constellation's              
       ]
     }
   },
-  "title": "OpenParams",
   "type": "object"
 }
 ```

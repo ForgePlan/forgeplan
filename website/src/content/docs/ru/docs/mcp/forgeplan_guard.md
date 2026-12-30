@@ -72,7 +72,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::GuardParams`_
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Check if a methodology **session phase** transition is allowed (idle → routing → shaping → coding → evidence → pr). Use before performing session-level actions to avoid blocked operations. Example: can I go from 'shaping' to 'coding'? Returns allowed=true/false with reason. NOTE: this guards the methodology session phase machine, NOT the artifact lifecycle phase machine (shape/validate/adi/code/test/audit/evidence/done) — for that use `forgeplan_phase_advance`. The `target_session_phase` argument is the canonical name; `target_phase` is accepted as a deprecated alias for backward compatibility (PROB-065).
 
@@ -120,7 +120,6 @@ Check if a methodology **session phase** transition is allowed (idle → routing
   "required": [
     "target_session_phase"
   ],
-  "title": "GuardParams",
   "type": "object"
 }
 ```

@@ -70,15 +70,16 @@ discover list → pick an ID → discover show / complete
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan discover list --help`.
+Source: `forgeplan 0.39.6`, `forgeplan discover list --help`.
 
 ```text
 List all discovery sessions in the workspace
 
-Usage: forgeplan discover list
+Usage: forgeplan discover list [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

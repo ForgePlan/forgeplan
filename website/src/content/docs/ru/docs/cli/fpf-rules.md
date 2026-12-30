@@ -83,7 +83,7 @@ forgeplan fpf dashboard
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan fpf rules --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan fpf rules --help`.
 
 ```text
 List active FPF rules grouped by action (EXPLORE/INVESTIGATE/EXPLOIT)
@@ -91,9 +91,10 @@ List active FPF rules grouped by action (EXPLORE/INVESTIGATE/EXPLOIT)
 Usage: forgeplan fpf rules [OPTIONS]
 
 Options:
-      --flat     Flat priority-linear table instead of action-grouped tree
-      --json     Output full rule dump as JSON
-  -h, --help     Print help
-  -V, --version  Print version
+      --flat                    Flat priority-linear table instead of action-grouped tree
+      --json-version <VERSION>  Select the machine-output wire version
+      --json                    Output full rule dump as JSON
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

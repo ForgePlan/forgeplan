@@ -69,7 +69,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::ReasonParams`
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Analyze an artifact using FPF ADI reasoning cycle: Abduction (3+ hypotheses) → Deduction (evaluate each) → Induction (synthesize recommendation). Requires LLM provider.
 
@@ -103,7 +103,6 @@ Analyze an artifact using FPF ADI reasoning cycle: Abduction (3+ hypotheses) →
   "required": [
     "id"
   ],
-  "title": "ReasonParams",
   "type": "object"
 }
 ```

@@ -72,7 +72,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::CaptureParams
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Capture a decision from conversation into a Note or ADR artifact. Auto-detects type: simple decisions become Notes, architectural decisions become ADRs. Requires LLM provider.
 
@@ -115,7 +115,6 @@ Capture a decision from conversation into a Note or ADR artifact. Auto-detects t
   "required": [
     "decision"
   ],
-  "title": "CaptureParams",
   "type": "object"
 }
 ```

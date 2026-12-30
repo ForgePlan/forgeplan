@@ -95,7 +95,7 @@ forgeplan git-sync --since dev
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan git-sync --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan git-sync --help`.
 
 ```text
 Sync artifact changes from git operations (pull/merge) into LanceDB
@@ -103,8 +103,9 @@ Sync artifact changes from git operations (pull/merge) into LanceDB
 Usage: forgeplan git-sync [OPTIONS]
 
 Options:
-      --since <SINCE>  Git ref to diff against (default: ORIG_HEAD from last pull/merge)
-  -h, --help           Print help
-  -V, --version        Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --since <SINCE>           Git ref to diff against (default: ORIG_HEAD from last pull/merge)
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

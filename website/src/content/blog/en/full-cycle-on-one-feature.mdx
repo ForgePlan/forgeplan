@@ -1,6 +1,6 @@
 ---
-title: "The full cycle on a single feature - from a one-liner in chat to a decision that opens itself for review a year later"
-description: "A historical worked narrative follows a streaming feature from a chat message through requirements, alternatives, evidence and review. The example's outputs and measurements are not a verified current CLI transcript."
+title: "The full cycle on a single feature - from a chat message to a decision reviewed six months later"
+description: "A historical worked narrative follows a streaming feature from a chat message through requirements, alternatives, evidence and a manually initiated review six months later. The example's outputs and measurements are not a verified current CLI transcript."
 slug: full-cycle-on-one-feature
 lang: en
 publishedAt: 2026-05-24
@@ -21,9 +21,9 @@ translations:
 
 Six months ago, one message appeared in the Vault team chat: "we need streaming for model responses." The context: users were complaining that LLM responses took 5-10 seconds, and the interface looked dead. Competitors were already streaming tokens as they were generated; we had users staring at a loading spinner.
 
-Today the repository holds a connected set of five artifacts: PRD-018, Spec-012, RFC-007, ADR-012 (DDR-style), and EVID-001. All marked active. Each one has a measured trust score following the logic developed in the previous posts in this series. ADR-012 has an explicit review condition that has already triggered once.
+In the historical story, the repository is described as holding five linked artifacts: PRD-018, Spec-012, RFC-007, ADR-012 (DDR-style), and EVID-001, all marked active. The story also describes trust scores and a review condition that has triggered once; these are not verified repository observations.
 
-I want to walk through this path step by step and show how the methods from the seven previous posts in the series come together into one coherent process on one real task. This isn't theory - it's a breakdown of seven steps and one invisible boundary: the line between "active" and "gone stale."
+I want to walk through this illustrative path step by step and show how the methods from the seven previous posts in the series can fit together on one task. This is a breakdown of seven steps and one boundary: the line between "active" and "gone stale."
 
 ## Step 1. Routing
 
@@ -31,17 +31,17 @@ The project manager picks up the chat message and frames the task: "Add a stream
 
 `forgeplan route "Add streaming endpoint GET /query/stream for model responses, first token under 800ms"`
 
-The command returns: "depth level: deep, need PRD, Spec, RFC, ADR. ADI (three-version analysis) is required."
+The story gives this as an illustrative response, not captured CLI output: "depth level: deep, need PRD, Spec, RFC, ADR. ADI (three-version analysis) is required."
 
-That recommendation takes half a second. Without it, the team would have spent an hour debating "do we need a separate ADR here, or is an RFC enough?" With it - the debate closes and the work moves.
+In the story, that recommendation takes half a second; this is not a measured CLI response time. Without it, the team would have spent an hour debating "do we need a separate ADR here, or is an RFC enough?" With it - the debate closes and the work moves.
 
 Routing is the first step, and it's a short one. Not "an attempt to guess the truth," but "an escape from the argument that doesn't move the work forward."
 
 ## Step 2. Shaping the PRD
 
-`forgeplan new prd "Streaming endpoint for model queries"`. A file `PRD-018` is created with 13 sections and "fill in" placeholders.
+`forgeplan new prd "Streaming endpoint for model queries"`. In the story, this creates `PRD-018` with 13 sections and "fill in" placeholders; the ID and output are illustrative, not captured from a run.
 
-The project manager spends 30-40 minutes filling in:
+The story says the project manager spends 30-40 minutes filling in:
 
 - **Goal**: the first token of a model response reaches the user within 800 ms at the 95th percentile; full response within 5 seconds on average.
 - **Audience**: Vault users making queries to the model through the notes interface.
@@ -61,7 +61,7 @@ The second concern is consistency with existing specifications. A human or a sep
 
 The third - sufficient alternatives (for the ADI step coming next). This check doesn't run yet; it comes at the ADR stage.
 
-The command returns one remark: "PRD-018: functional requirement FR-7 contains the phrase 'handle errors reasonably' without specifying what 'reasonably' means." The project manager opens the section and replaces it with: "on model provider error, return a message to the user - 'Service temporarily unavailable, try again in a minute' - with response code 503."
+The story illustrates a possible finding: "PRD-018: functional requirement FR-7 contains the phrase 'handle errors reasonably' without specifying what 'reasonably' means." The project manager then replaces it with: "on model provider error, return a message to the user - 'Service temporarily unavailable, try again in a minute' - with response code 503." This is not captured CLI output.
 
 In the narrative, the team fixes the ambiguity and repeats validation. Even a result with zero MUST findings is not proof that every ambiguity or behavioral defect has been found.
 
@@ -70,16 +70,16 @@ In the narrative, the team fixes the ambiguity and repeats validation. Even a re
 `forgeplan reason PRD-018` requires a configured LLM provider. **ADI** is **Abduction → Deduction → Induction**: propose rivals, derive testable consequences, then revise using evidence. The product prompt requests three or more approaches; generated text is not itself a measurement or an enforced hypothesis-count guarantee.
 
 - **Version 1**: SSE (Server-Sent Events) over standard HTTP. Testable consequence: if we pick SSE, p95 first-token should be ≤ 800 ms on staging under current load. Measurement: build a 100-line prototype, run a load test.
-- **Version 2**: WebSockets. Testable consequence: if we pick WebSockets, p95 first-token should be comparable to SSE, but connection management (heartbeat, reconnect) adds complexity. Measurement: same prototype, but through a WebSocket library.
+- **Version 2**: WebSockets. Hypothesis: under the same workload, p95 first-token could be comparable to SSE, while connection management (heartbeat, reconnect) could add complexity. Proposed test: build the same prototype through a WebSocket library and compare it under matched conditions.
 - **Historical candidate 3**: HTTP/2 server push. This comparison was technically misleading: [RFC 9113 §8.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.4) concerns promised responses to additional requests, not delivery of tokens in the current response. Do not treat it as a drop-in SSE alternative or infer a 50–100 ms gain.
 
-The original narrative assigned the following numbers to its prototypes. They are retained as uncorroborated illustration, not a reproducible transport benchmark:
+The original narrative assigns these hypothetical figures to its prototypes; no run receipts or raw data are provided, so they are not measurements:
 
 - SSE: p95 first-token 180 ms. Implementation - 80 lines. No additional infrastructure.
 - WebSockets: p95 first-token 170 ms. Implementation - 250 lines (including reconnect logic).
-- HTTP/2 push: p95 first-token 140 ms. But the proxy in front of our servers strips push. No proxy support - no push.
+- HTTP/2 push: p95 first-token 140 ms. The story also claims the proxy strips push.
 
-The narrative chooses SSE for simplicity. Its 180 versus 170 ms numbers do not show equal latency, nor do line counts establish a universal complexity ratio. The HTTP/2 push comparison cannot establish a 40 ms streaming advantage.
+If those figures were independently reproduced under matched conditions, they could inform a comparison. As presented, 180 versus 170 ms does not establish equivalent latency; the line counts do not measure complexity. The HTTP/2 push story does not establish a 40 ms streaming advantage.
 
 ## Step 5. Recording the architectural decision
 
@@ -89,21 +89,21 @@ The narrative chooses SSE for simplicity. Its 180 versus 170 ms numbers do not s
 - **Alternatives considered**: SSE; WebSockets; HTTP/2 server push.
 - **Evidence**: illustrative staging comparisons. Owning a staging environment does not automatically make evidence CL3 for a production claim, and ownership does not eliminate bias. Record workload, environment and claim scope before assigning congruence.
 - **Decision**: use SSE for streaming model responses.
-- **Rejected alternatives**: WebSockets - three times more complex implementation for the same result; HTTP/2 push - requires reworking proxy infrastructure, 40 ms savings not justified.
+- **Rejected alternatives**: the story hypothesizes that WebSockets would add complexity, but provides no reproducible comparison to support rejecting them on that basis. It rejects HTTP/2 push based on an unverified proxy limitation and claimed 40 ms saving.
 - **Conditions for reopening**: reopen if p95 first-token exceeds 600 ms under production load (200 ms margin to the target metric); OR if traffic to the streaming endpoint grows fivefold; OR in 12 months regardless.
 
 ## Step 6. Implementation and evidence collection
 
-The developer picks up ADR-012, RFC-007 (describing the implementation in phases), and Spec-012 (describing endpoint behavior). Over three days: code, tests, API documentation.
+In the story, the developer picks up ADR-012, RFC-007 (describing implementation phases), and Spec-012 (describing endpoint behavior), then spends three days on code, tests and API documentation. The IDs and duration are illustrative.
 
-After going live - a load test in production. Measurements: p95 first-token - 220 ms. p99 - 380 ms. p99.9 - 750 ms. The "abandonment during response wait" metric drops from 12% to 3% over two weeks.
+The story then describes a production load test and assigns it these unverified figures: p95 first-token - 220 ms, p99 - 380 ms, and p99.9 - 750 ms. It also says "abandonment during response wait" fell from 12% to 3% over two weeks. These are illustrative claims, not recorded measurements.
 
 `forgeplan new evidence "SSE streaming endpoint production benchmark"` creates a template. The following 0–9 F/G/R values are the article's teaching rubric, not fields that `new` measures or the R_eff algorithm. Product scoring needs body fields such as `verdict`, `congruence_level` and `evidence_type`, plus actual results and provenance.
 
 - F = 8 (rigorously specified, metrics clearly defined).
 - G = 9 (detailed numbers, percentile breakdown).
-- R = 8 (our own measurement in production, no incentive to inflate).
-- CL3 - no penalty; measurement is in our own production on our own load.
+- R = 8 is an illustrative teaching score, not a verified assessment of actual production data.
+- CL3 is not established by this story. Assigning a context level would require checking the measurement's provenance, workload and representativeness against the claim.
 
 `forgeplan link EVID-001 ADR-012 --relation informs`. The evidence is connected to the decision.
 
@@ -123,17 +123,13 @@ In the story, traffic grows sevenfold and p95 rises from 220 to 580 ms. The five
 
 `forgeplan stale` detects expired `valid_until` dates, not approaching latency thresholds. A person or separately configured monitoring must notice the traffic condition and notify the team; the command does not provide that chat integration.
 
-The team sits down, opens ADR-012, reads the old alternatives. They look different now:
-
-- WebSockets - still more complex, won't help with latency.
-- HTTP/2 push remains a different mechanism from response-body streaming; a proxy upgrade alone does not validate the claimed 40 ms saving.
-- SSE - current option, but needs hot-path optimization.
+In the story, the team initiates a review and revisits the alternatives. Their complexity and latency under the new workload have not been re-tested, so the narrative does not establish that WebSockets are more complex or would not improve latency. It does not record a verified replacement decision; SSE remains the earlier choice pending evidence for any revision.
 
 Review is explicit. For an active decision, `forgeplan reopen ADR-012 --reason "Traffic exceeded the recorded fivefold threshold"` creates a **new draft** with lineage and deprecates the old record. Alternatively, once a separately prepared replacement exists, `forgeplan supersede ADR-012 --by ADR-019` records that replacement; it does not create ADR-019.
 
 The story's revised SSE result of 280 ms and proposed 700 ms threshold remain illustrative and require fresh evidence. `renew` extends `valid_until` with `--reason` and `--until` under its stored-status transition guard; detecting an overdue active record does not make active→active renewal legal, and renewing is not a code change or a new measurement.
 
-The cycle closes. The decision made six months ago didn't turn into a monument. It opened itself for review, was updated, and is alive again.
+In the story, the team revisits the decision six months later. The record did not open itself: a person or separately configured monitoring has to notice the trigger and initiate review. The revised result remains illustrative, not verified evidence.
 
 ## What stayed off-screen
 

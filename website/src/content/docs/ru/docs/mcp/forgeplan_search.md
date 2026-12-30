@@ -94,7 +94,7 @@ Constellation search по умолчанию даёт 10. См. [настрой�
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Smart search across artifacts: BM25 keyword + optional semantic + graph expansion. Supports filters by kind/status/depth/evidence/since and graph expansion toggle.
 
@@ -199,7 +199,6 @@ Smart search across artifacts: BM25 keyword + optional semantic + graph expansio
   "required": [
     "query"
   ],
-  "title": "SearchParams",
   "type": "object"
 }
 ```

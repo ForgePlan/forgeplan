@@ -12,7 +12,7 @@ description: "forgeplan_contradictions — full MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Issue #287 Phase C — detect cross-artifact contradictions (v1: hypothesis_duplicate via Jaccard ≥ 0.6 on titles). Three other classes (invariant_conflict, glossary_divergence, scenario_vs_invariant) require LLM judgement and are deferred — buckets included in response with empty arrays + limitations list.
 
@@ -38,7 +38,6 @@ Issue #287 Phase C — detect cross-artifact contradictions (v1: hypothesis_dupl
       ]
     }
   },
-  "title": "ContradictionsParams",
   "type": "object"
 }
 ```

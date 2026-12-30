@@ -83,7 +83,7 @@ Stop the watcher with `Ctrl-C`.
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan watch --help`.
+Source: `forgeplan 0.39.6`, `forgeplan watch --help`.
 
 ```text
 Watch .forgeplan/ files and sync changes to LanceDB in real time
@@ -91,8 +91,9 @@ Watch .forgeplan/ files and sync changes to LanceDB in real time
 Usage: forgeplan watch [OPTIONS]
 
 Options:
-      --constellation  Also run a Constellation maintenance pass after each change batch: the corrected 0A/0B index stays fresh alongside the legacy sync
-  -h, --help           Print help
-  -V, --version        Print version
+      --constellation           Also run a Constellation maintenance pass after each change batch: the corrected 0A/0B index stays fresh alongside the legacy sync
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

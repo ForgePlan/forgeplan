@@ -10,7 +10,7 @@ description: "Run a playbook — sequential step execution with delegations"
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: кандидат 0.39.5, `forgeplan playbook run --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan playbook run --help`.
 
 ```text
 Run a playbook — sequential step execution with delegations

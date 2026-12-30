@@ -10,7 +10,7 @@ description: "Generate Keep-a-Changelog–shaped release notes from artifacts th
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan release-notes --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan release-notes --help`.
 
 ```text
 Generate Keep-a-Changelog–shaped release notes from artifacts that changed between two git refs. Walks `git log` over `.forgeplan/{prds,problems,evidence,rfcs,adrs,specs,epics,solutions}/` and categorises each touched artifact: PRD→Added, PROB→Fixed, EVID-on-security→Security, RFC/ADR→Changed. Quality gate: only artifacts with `status==active` or `r_eff_score > 0` are emitted (override with `--draft`)
@@ -18,12 +18,13 @@ Generate Keep-a-Changelog–shaped release notes from artifacts that changed bet
 Usage: forgeplan release-notes [OPTIONS]
 
 Options:
-      --since <SINCE>    Git ref to start from (default: latest tag)
-      --until <UNTIL>    Git ref to end at (default: HEAD)
-      --output <OUTPUT>  Output format: text, markdown (alias md), json. Default: markdown [default: markdown]
-      --draft            Disable the quality gate — include active artifacts without evidence and drafts with r_eff_score=0
-  -h, --help             Print help
-  -V, --version          Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --since <SINCE>           Git ref to start from (default: latest tag)
+      --until <UNTIL>           Git ref to end at (default: HEAD)
+      --output <OUTPUT>         Output format: text, markdown (alias md), json. Default: markdown [default: markdown]
+      --draft                   Disable the quality gate — include active artifacts without evidence and drafts with r_eff_score=0
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

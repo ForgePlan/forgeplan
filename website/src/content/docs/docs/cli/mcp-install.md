@@ -111,7 +111,7 @@ Windsurf has no per-project config; pass `--scope user` (the default).
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan mcp install --help`.
+Source: `forgeplan 0.39.6`, `forgeplan mcp install --help`.
 
 ```text
 Install forgeplan MCP config into a client (Claude / Cursor / Windsurf).
@@ -123,6 +123,9 @@ Usage: forgeplan mcp install [OPTIONS] --client <CLIENT>
 Options:
   -c, --client <CLIENT>
           Target client: claude, cursor, or windsurf
+
+      --json-version <VERSION>
+          Select the machine-output wire version
 
   -s, --scope <SCOPE>
           Config scope: user (global) or project (local). Default: user

@@ -10,7 +10,7 @@ The exact signature and options of the selected build appear below. Registration
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: 0.39.5 development candidate, `forgeplan playbook run --help`.
+Source: `forgeplan 0.39.6`, `forgeplan playbook run --help`.
 
 ```text
 Run a playbook — sequential step execution with delegations

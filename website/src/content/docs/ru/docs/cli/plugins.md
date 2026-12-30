@@ -10,12 +10,12 @@ description: "Plugin detection + recommendations (PRD-067) — list installed pl
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan plugins --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan plugins --help`.
 
 ```text
 Plugin detection + recommendations (PRD-067) — list installed plugins, doctor health-check, info on specific plugin
 
-Usage: forgeplan plugins <COMMAND>
+Usage: forgeplan plugins [OPTIONS] <COMMAND>
 
 Commands:
   list    List installed plugins (Claude / agent-skills / Cursor / Forgeplan)
@@ -24,8 +24,9 @@ Commands:
   help    Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 
 - [`forgeplan plugins list`](/ru/docs/cli/plugins-list/)

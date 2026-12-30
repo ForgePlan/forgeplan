@@ -65,7 +65,7 @@ JSON-текст payload содержит `superseded`, `replacement`,
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Supersede an artifact (active → superseded). Creates link to replacement and notifies dependents.
 
@@ -105,7 +105,6 @@ Supersede an artifact (active → superseded). Creates link to replacement and n
     "id",
     "by"
   ],
-  "title": "SupersedeParams",
   "type": "object"
 }
 ```

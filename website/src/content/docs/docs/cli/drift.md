@@ -104,7 +104,7 @@ have ADRs?" and `drift` asks "do those ADRs still match the code?"
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan drift --help`.
+Source: `forgeplan 0.39.6`, `forgeplan drift --help`.
 
 ```text
 Check for drifted decisions (affected files changed after decision)
@@ -112,8 +112,9 @@ Check for drifted decisions (affected files changed after decision)
 Usage: forgeplan drift [OPTIONS]
 
 Options:
-      --json     Output as JSON for machine consumption
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON for machine consumption
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

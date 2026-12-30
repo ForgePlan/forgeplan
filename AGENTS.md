@@ -4,6 +4,19 @@ Instructions for AI coding agents (Claude Code, Aider, Cursor, Continue, etc.) w
 
 This file is the **entry point**. For full details, read the files it points to.
 
+## Keep the next task ready
+
+While one agent implements or tests a change, have other agents prepare
+independent upcoming tasks in parallel. For each task, check what already
+works, identify affected files and callers, and hand off the remaining work,
+risks, dependencies, acceptance criteria and targeted checks. Start the next
+ready task as soon as its prerequisites and file ownership allow. Review
+frozen changes independently while unrelated work continues.
+
+**One Cargo build owner at a time.** Keep the build tree frozen during checks.
+Other agents can research and review read-only or work in an isolated tree.
+See [Parallel agents and the build directory](#parallel-agents-and-the-build-directory).
+
 ## Start here
 
 1. **`CLAUDE.md`** — complete project instructions: methodology, git workflow, commit conventions, storage model, quality gates, and hard rules. **Read this first.**
@@ -589,11 +602,16 @@ things, two different audiences.
   absolute path, so set it explicitly or the run aborts on a clean machine.
 - All three emit **EN only**. RU comes from `scripts/translate-batch.mjs` /
   `translate-page.mjs` (Gemini, term glossary `src/i18n/glossary-ru.yaml`).
-- Health checks: `check-dead-links.mjs` (needs a built `dist/`),
-  `check-translation-drift.mjs` (stale RU), `check-content-completeness.mjs`.
-- Only `copy-changelog` is wired into npm scripts (as `prebuild`). The rest are
-  run by hand — nothing regenerates the CLI/MCP/marketplace reference
-  automatically when the surface changes.
+- From `website/`, run the read-only health checks with
+  `npm run check:content -- --binary <path-to-forgeplan>`,
+  `npm run check:translations` and `npm run check:links`. The content check
+  accepts the same `--binary <path>` as its generator; pass script options
+  after npm's `--`, for example `npm run check:content -- --binary "$FPL"`.
+  Translation checking detects stale or missing RU pairs. Link checking
+  requires the built `dist/` from `npm run build`. Use each npm command's exit
+  code as the result; matching code text in `grep` is not a successful check.
+- Only `copy-changelog` is wired into npm scripts as `prebuild`; the three
+  health checks are exposed as npm scripts and are not implicitly run by build.
 
 ### Build verify
 

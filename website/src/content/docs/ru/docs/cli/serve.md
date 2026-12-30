@@ -121,7 +121,7 @@ forgeplan serve
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan serve --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan serve --help`.
 
 ```text
 Start MCP server (stdio transport) for AI agent integration
@@ -131,6 +131,9 @@ Usage: forgeplan serve [OPTIONS]
 Options:
       --auto-index
           Run a Constellation maintenance pass + embedding-queue drain in the background while serving (explicit opt-in; the index itself is never required for reads)
+
+      --json-version <VERSION>
+          Select the machine-output wire version
 
       --profile <PROFILE>
           Server profile: `full` (default — all tools) or `constellation-read` (stage-5 read profile — only scope/snapshot handle reads; no write tools, no raw paths accepted)

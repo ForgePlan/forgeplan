@@ -96,7 +96,7 @@ Use it to tell the decision story; use `health` to see where you are now.
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan journal --help`.
+Source: `forgeplan 0.39.6`, `forgeplan journal --help`.
 
 ```text
 Show decision journal — chronological timeline with R_eff scores
@@ -104,9 +104,11 @@ Show decision journal — chronological timeline with R_eff scores
 Usage: forgeplan journal [OPTIONS]
 
 Options:
-  -t, --type <TYPE>  Filter by kind (adr, note, problem, solution)
-      --risk         Show only at-risk decisions (no evidence, stale, low R_eff)
-  -h, --help         Print help
-  -V, --version      Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -t, --type <TYPE>             Filter by kind (adr, note, problem, solution)
+      --risk                    Show only at-risk decisions (no evidence, stale, low R_eff)
+      --json                    Output as JSON for machine consumption
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

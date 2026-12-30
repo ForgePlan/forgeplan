@@ -64,7 +64,7 @@ forgeplan graph
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Generate a mermaid dependency graph of all linked artifacts. Includes explicit links and parent_epic belongs_to edges. Issue #287 Phase F: pass `brownfield_only: true` to filter to UC/GLOS/INV/SCEN/HYP/DM edges only.
 
@@ -81,7 +81,6 @@ Generate a mermaid dependency graph of all linked artifacts. Includes explicit l
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Issue #287 Phase F (W4): optional filter for the `forgeplan_graph`\nMCP tool. When `brownfield_only` is `true`, the rendered mermaid\ngraph drops edges whose endpoints aren't both brownfield kinds\n(UC/GLOS/INV/SCEN/HYP/DM). Pipeline-only callers (no params, or\n`brownfield_only: false`) get the legacy full-graph rendering.\n\nDefault value is `false`; zero-arg callers (existing JSON-RPC\nclients that pass `{}`) stay valid via `#[serde(default)]`.",
   "properties": {
     "brownfield_only": {
       "default": null,
@@ -100,7 +99,6 @@ Generate a mermaid dependency graph of all linked artifacts. Includes explicit l
       ]
     }
   },
-  "title": "GraphParams",
   "type": "object"
 }
 ```

@@ -68,7 +68,7 @@ Full cycle: `forgeplan_new` → `forgeplan_update` → `forgeplan_validate` PASS
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Activate an artifact (draft → active). Requires all MUST validation rules to pass.
 
@@ -108,7 +108,6 @@ Activate an artifact (draft → active). Requires all MUST validation rules to p
   "required": [
     "id"
   ],
-  "title": "ActivateParams",
   "type": "object"
 }
 ```

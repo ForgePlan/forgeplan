@@ -77,15 +77,16 @@ forgeplan blocked
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan fpf dashboard --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan fpf dashboard --help`.
 
 ```text
 Show FPF dashboard — bounded contexts, quality scores, explore-exploit actions
 
-Usage: forgeplan fpf dashboard
+Usage: forgeplan fpf dashboard [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

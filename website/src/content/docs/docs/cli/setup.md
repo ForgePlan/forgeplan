@@ -117,7 +117,7 @@ The alias step lives only here, not in `init`, because it is a machine-level con
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan setup --help`.
+Source: `forgeplan 0.39.6`, `forgeplan setup --help`.
 
 ```text
 One-time per-machine preparation: `fpl` alias + embedding model
@@ -129,6 +129,12 @@ Idempotent, and neither step is required for ForgePlan to work.
 Usage: forgeplan setup [OPTIONS]
 
 Options:
+      --json-version <VERSION>
+          Select the machine-output wire version
+
+      --semantic
+          Explicitly authorize semantic access for this workspace and prepare its configured model
+
       --skip-model
           Skip the embedding-model download
 

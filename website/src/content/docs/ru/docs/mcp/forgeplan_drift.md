@@ -61,7 +61,7 @@ forgeplan drift
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Check for drifted decisions — affected files that changed after ADR/RFC was created.
 

@@ -69,7 +69,7 @@ With typical agent context:
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Analyze an artifact using FPF ADI reasoning cycle: Abduction (3+ hypotheses) → Deduction (evaluate each) → Induction (synthesize recommendation). Requires LLM provider.
 
@@ -103,7 +103,6 @@ Analyze an artifact using FPF ADI reasoning cycle: Abduction (3+ hypotheses) →
   "required": [
     "id"
   ],
-  "title": "ReasonParams",
   "type": "object"
 }
 ```

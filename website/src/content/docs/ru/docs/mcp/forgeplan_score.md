@@ -73,7 +73,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::ScoreParams`_
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Compute R_eff quality score for an artifact based on linked evidence. R_eff uses the weakest-link principle: score = min(evidence_scores) over the artifact's CURRENT evidence — packs with a terminal status (superseded/deprecated) are excluded from the min (ADR-020) but stay listed with `excluded: true`. An active refutes pack still zeroes the score.
 
@@ -107,7 +107,6 @@ Compute R_eff quality score for an artifact based on linked evidence. R_eff uses
   "required": [
     "id"
   ],
-  "title": "ScoreParams",
   "type": "object"
 }
 ```

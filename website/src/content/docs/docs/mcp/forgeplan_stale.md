@@ -76,7 +76,7 @@ forgeplan stale
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Detect stale artifacts with expired valid_until dates. Returns the list of expired artifacts with days since expiry.
 

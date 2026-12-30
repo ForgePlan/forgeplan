@@ -12,7 +12,7 @@ description: "constellation_sources — constellation-read MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `constellation-read`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `constellation-read`.
 
 List the sources bound to a scope handle.
 
@@ -37,7 +37,6 @@ List the sources bound to a scope handle.
   "required": [
     "handle"
   ],
-  "title": "HandleParams",
   "type": "object"
 }
 ```

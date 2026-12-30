@@ -101,7 +101,7 @@ human-readable as a fallback.
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Query the activity log — append-only JSONL record of every MCP tool invocation at .forgeplan/logs/tools-YYYY-MM-DD.jsonl. Use this to reconstruct what the agent did over a time window, attribute LLM-token spend, or audit destructive operations. Params: since_hours (default 24, max 720), tool (comma-separated names to filter), status (ok/tool_err/rpc_err), limit (default 500, max 5000 — keeps most recent).
 
@@ -109,7 +109,9 @@ Query the activity log — append-only JSONL record of every MCP tool invocation
 
 | Name | Required | Type | Description |
 |---|---|---|---|
+| `constellation` | no | string \| null | Query a named constellation journal. |
 | `limit` | no | integer \| null | Cap result set (most recent N). Default 500, max 5000. |
+| `server` | no | boolean | Query the server-wide journal. |
 | `since_hours` | no | integer \| null | Time window in hours back from now (e.g. 1 = last hour, 24 = last day).<br>Omit for today-only scope. Values 1..=720 (30 days). |
 | `status` | no | string \| null | Filter by status: `ok`, `tool_err`, or `rpc_err`. Omit for all. |
 | `tool` | no | string \| null | Filter by tool name. Repeat with comma to match multiple:<br>`"forgeplan_score,forgeplan_activate"`. |
@@ -122,6 +124,14 @@ Query the activity log — append-only JSONL record of every MCP tool invocation
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "constellation": {
+      "default": null,
+      "description": "Query a named constellation journal.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "limit": {
       "default": null,
       "description": "Cap result set (most recent N). Default 500, max 5000.",
@@ -131,6 +141,11 @@ Query the activity log — append-only JSONL record of every MCP tool invocation
         "integer",
         "null"
       ]
+    },
+    "server": {
+      "default": false,
+      "description": "Query the server-wide journal.",
+      "type": "boolean"
     },
     "since_hours": {
       "default": null,
@@ -167,7 +182,6 @@ Query the activity log — append-only JSONL record of every MCP tool invocation
       ]
     }
   },
-  "title": "ActivityQueryParams",
   "type": "object"
 }
 ```

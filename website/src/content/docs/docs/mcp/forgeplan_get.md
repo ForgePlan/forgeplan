@@ -78,7 +78,7 @@ With typical agent context:
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Read a full artifact by ID. Returns all metadata and body content.
 
@@ -112,7 +112,6 @@ Read a full artifact by ID. Returns all metadata and body content.
   "required": [
     "id"
   ],
-  "title": "GetParams",
   "type": "object"
 }
 ```

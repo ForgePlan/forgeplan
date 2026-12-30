@@ -89,7 +89,7 @@ Wider search after an idle period:
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Reverse the most recent destructive operation (delete, supersede, or deprecate) by reading the soft-delete trash and applying forgeplan_restore to the most recently written non-consumed receipt. Params: within_hours (default 24, max 720). If no matching receipt is found, returns an error with guidance; the tool never guesses.
 
@@ -126,7 +126,6 @@ Reverse the most recent destructive operation (delete, supersede, or deprecate) 
       ]
     }
   },
-  "title": "UndoLastParams",
   "type": "object"
 }
 ```

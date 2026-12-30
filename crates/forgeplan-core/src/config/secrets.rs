@@ -176,6 +176,14 @@ pub fn load_secrets_env(workspace: &Path) -> Result<HashMap<String, String>> {
 /// in their logs; a follow-up `forgeplan health` will report the same
 /// file (PRD-077 FR-006).
 pub fn resolve_api_key(workspace: &Path, env_var_name: &str) -> Option<String> {
+    resolve_api_key_with_value(workspace, env_var_name, std::env::var(env_var_name).ok())
+}
+
+pub(super) fn resolve_api_key_with_value(
+    workspace: &Path,
+    env_var_name: &str,
+    env_value: Option<String>,
+) -> Option<String> {
     // (1) Process env — wins. Empty AND whitespace-only values are treated
     // as unset (see fn docs).
     //
@@ -185,7 +193,7 @@ pub fn resolve_api_key(workspace: &Path, env_var_name: &str) -> Option<String> {
     // LLM provider then surfaced an opaque 401, masking the real cause.
     // `.trim().is_empty()` matches the same trim-first semantics used by
     // `forgeplan-cli/commands/migrate_secrets::inspect_canonical_keys`.
-    if let Ok(v) = std::env::var(env_var_name)
+    if let Some(v) = env_value
         && !v.trim().is_empty()
     {
         return Some(v);
@@ -487,19 +495,13 @@ mod tests {
         let (td, fp) = setup_workspace();
         write_secrets(&fp, "FORGEPLAN_TEST_WINS=from-file\n");
 
-        // SAFETY: tests run single-threaded per process; env var is
-        // unique to this test (`FORGEPLAN_TEST_WINS`) to avoid cross-test
-        // contention with the file-only test below.
-        unsafe {
-            std::env::set_var("FORGEPLAN_TEST_WINS", "from-env");
-        }
-
-        let result = resolve_api_key(td.path(), "FORGEPLAN_TEST_WINS");
+        let env = HashMap::from([("FORGEPLAN_TEST_WINS".to_string(), "from-env".to_string())]);
+        let result = resolve_api_key_with_value(
+            td.path(),
+            "FORGEPLAN_TEST_WINS",
+            env.get("FORGEPLAN_TEST_WINS").cloned(),
+        );
         assert_eq!(result, Some("from-env".to_string()));
-
-        unsafe {
-            std::env::remove_var("FORGEPLAN_TEST_WINS");
-        }
     }
 
     #[test]
@@ -507,23 +509,15 @@ mod tests {
         let (td, fp) = setup_workspace();
         write_secrets(&fp, "FORGEPLAN_TEST_FILE_ONLY=from-file\n");
 
-        // Ensure env var is unset so file path is exercised.
-        unsafe {
-            std::env::remove_var("FORGEPLAN_TEST_FILE_ONLY");
-        }
-
-        let result = resolve_api_key(td.path(), "FORGEPLAN_TEST_FILE_ONLY");
+        let result = resolve_api_key_with_value(td.path(), "FORGEPLAN_TEST_FILE_ONLY", None);
         assert_eq!(result, Some("from-file".to_string()));
     }
 
     #[test]
     fn resolve_returns_none_when_neither_env_nor_file_has_key() {
         let (td, _fp) = setup_workspace();
-        unsafe {
-            std::env::remove_var("FORGEPLAN_TEST_ABSENT_VAR");
-        }
         assert_eq!(
-            resolve_api_key(td.path(), "FORGEPLAN_TEST_ABSENT_VAR"),
+            resolve_api_key_with_value(td.path(), "FORGEPLAN_TEST_ABSENT_VAR", None),
             None
         );
     }
@@ -533,17 +527,14 @@ mod tests {
         let (td, fp) = setup_workspace();
         write_secrets(&fp, "FORGEPLAN_TEST_EMPTY=from-file\n");
 
-        unsafe {
-            std::env::set_var("FORGEPLAN_TEST_EMPTY", "");
-        }
-
-        let result = resolve_api_key(td.path(), "FORGEPLAN_TEST_EMPTY");
+        let env = HashMap::from([("FORGEPLAN_TEST_EMPTY".to_string(), String::new())]);
+        let result = resolve_api_key_with_value(
+            td.path(),
+            "FORGEPLAN_TEST_EMPTY",
+            env.get("FORGEPLAN_TEST_EMPTY").cloned(),
+        );
         // Empty env should fall through to file.
         assert_eq!(result, Some("from-file".to_string()));
-
-        unsafe {
-            std::env::remove_var("FORGEPLAN_TEST_EMPTY");
-        }
     }
 
     /// L3 audit closure regression — whitespace-only env value falls
@@ -554,20 +545,17 @@ mod tests {
         let (td, fp) = setup_workspace();
         write_secrets(&fp, "FORGEPLAN_TEST_WS=from-file\n");
 
-        unsafe {
-            std::env::set_var("FORGEPLAN_TEST_WS", "   ");
-        }
-
-        let result = resolve_api_key(td.path(), "FORGEPLAN_TEST_WS");
+        let env = HashMap::from([("FORGEPLAN_TEST_WS".to_string(), "   ".to_string())]);
+        let result = resolve_api_key_with_value(
+            td.path(),
+            "FORGEPLAN_TEST_WS",
+            env.get("FORGEPLAN_TEST_WS").cloned(),
+        );
         assert_eq!(
             result,
             Some("from-file".to_string()),
             "whitespace-only env must fall through to file value"
         );
-
-        unsafe {
-            std::env::remove_var("FORGEPLAN_TEST_WS");
-        }
     }
 
     #[test]

@@ -61,7 +61,7 @@ forgeplan coverage
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Show decision coverage per code module — which modules have architectural decisions and which are blind spots.
 

@@ -67,7 +67,7 @@ With typical agent context:
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Decompose a PRD into RFC tasks using AI. Analyzes functional requirements and suggests 3-7 RFCs with titles, descriptions, scope, and dependencies. Requires LLM provider.
 
@@ -101,7 +101,6 @@ Decompose a PRD into RFC tasks using AI. Analyzes functional requirements and su
   "required": [
     "id"
   ],
-  "title": "DecomposeParams",
   "type": "object"
 }
 ```

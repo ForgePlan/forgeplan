@@ -90,7 +90,7 @@ trace. Захват — рекомендательный маркер, не бл
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Release an active claim. Refuses if the claim is held by a different agent (use `force: true` to override — the orchestrator's escape hatch for a crashed sub-agent). Missing claim is a no-op (idempotent).
 
@@ -136,7 +136,6 @@ Release an active claim. Refuses if the claim is held by a different agent (use 
   "required": [
     "id"
   ],
-  "title": "ReleaseParams",
   "type": "object"
 }
 ```

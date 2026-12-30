@@ -100,7 +100,7 @@ This command belongs in the [full artifact lifecycle](/docs/guides/first-artifac
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan reason --help`.
+Source: `forgeplan 0.39.6`, `forgeplan reason --help`.
 
 ```text
 Analyze an artifact using FPF ADI reasoning cycle (Abduction→Deduction→Induction)
@@ -122,6 +122,9 @@ Arguments:
 Options:
       --json
           Output structured JSON instead of markdown
+
+      --json-version <VERSION>
+          Select the machine-output wire version
 
       --save
           Save ADI analysis as a Note artifact linked to the source

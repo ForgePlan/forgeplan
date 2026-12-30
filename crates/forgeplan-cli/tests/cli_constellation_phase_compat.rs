@@ -29,13 +29,13 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(migrated: bool) -> Self {
+    fn empty_workspace() -> Self {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("project");
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&home).unwrap();
-        let mut fixture = Self {
+        let fixture = Self {
             _tmp: tmp,
             root,
             home,
@@ -44,6 +44,11 @@ impl Fixture {
             current: None,
         };
         historical_lance::init_legacy_workspace(&fixture.root, "Phase compatibility fixture");
+        fixture
+    }
+
+    fn new(migrated: bool) -> Self {
+        let mut fixture = Self::empty_workspace();
         let prose = "## Summary\n\nTrack advisory phase history.\n";
         let content = format!(
             "---\nid: PRD-001\nkind: prd\nstatus: draft\ntitle: Phase repair\n\
@@ -231,6 +236,206 @@ fn transitions(payload: &Value) -> Value {
             })
             .collect(),
     )
+}
+
+#[test]
+fn cli_health_reports_exact_shared_phase_advisories() {
+    use forgeplan_core::phase::Phase;
+
+    let fixture = Fixture::empty_workspace();
+    let workspace = fixture.workspace();
+    let prd_path = workspace.join(DOCUMENT);
+    std::fs::write(
+        &prd_path,
+        "---\nid: PRD-001\nkind: prd\nstatus: active\ntitle: Auth system PRD\nslug: prd-auth-system\ndepth: standard\n---\n\n## Problem\nA real early-phase control.\n",
+    )
+    .unwrap();
+    let evidence_path = workspace.join("evidence/EVID-007-verification.md");
+    std::fs::create_dir_all(evidence_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &evidence_path,
+        "---\nid: EVID-007\nkind: evidence\nstatus: active\ntitle: Verification evidence\nslug: evidence-verification\ndepth: standard\n---\n\n## Structured Fields\n\nverdict: supports\ncongruence_level: 3\nevidence_type: test\n",
+    )
+    .unwrap();
+    let problem_path = workspace.join("problems/PROB-001-startup.md");
+    std::fs::create_dir_all(problem_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &problem_path,
+        "---\nid: PROB-001\nkind: problem\nstatus: active\ntitle: Slow startup PROB\nslug: problem-slow-startup\ndepth: standard\n---\n\n## Problem\nA real early-phase control.\n",
+    )
+    .unwrap();
+
+    let mut evidence_state = None;
+    let mut phase_state_paths = Vec::new();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let lock = forgeplan_core::workspace::acquire_workspace_lock(&workspace)
+                .await
+                .unwrap();
+            let store = LanceStore::open_for_write(&workspace, &lock).await.unwrap();
+            for (id, expected_title, phase) in [
+                ("PRD-001", "Auth system PRD", Phase::Shape),
+                ("PROB-001", "Slow startup PROB", Phase::Validate),
+                ("EVID-007", "Verification evidence", Phase::Validate),
+            ] {
+                let record = store
+                    .get_record(&lock, id)
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("verified import is missing {id}"));
+                assert_eq!(record.title, expected_title);
+                let phase_key = if id == "PRD-001" {
+                    id
+                } else {
+                    record.canonical_key.as_str()
+                };
+                forgeplan_core::phase::store::initialize_phase(
+                    &workspace,
+                    phase_key,
+                    Some("shared phase advisory fixture".into()),
+                )
+                .await
+                .unwrap();
+                if phase != Phase::Shape {
+                    forgeplan_core::phase::store::advance_phase(
+                        &workspace,
+                        phase_key,
+                        phase,
+                        Some("advance shared fixture".into()),
+                    )
+                    .await
+                    .unwrap();
+                }
+                if id == "PRD-001" {
+                    assert_ne!(record.canonical_key, phase_key);
+                    assert!(workspace.join(format!("state/{phase_key}.yaml")).is_file());
+                    assert!(
+                        !workspace
+                            .join(format!("state/{}.yaml", record.canonical_key))
+                            .exists()
+                    );
+                }
+                let state_path = workspace.join(format!("state/{phase_key}.yaml"));
+                if id == "EVID-007" {
+                    evidence_state = Some(state_path.clone());
+                }
+                phase_state_paths.push(state_path);
+            }
+        });
+
+    let run_health = || {
+        let mut command = fixture.command(&["health", "--json"]);
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let expected_advisories = json!([
+        {
+            "id": "PRD-001",
+            "title": "Auth system PRD",
+            "status": "active",
+            "current_phase": "shape",
+            "advisory": "status=active but phase is early-cycle — Code/Evidence likely skipped"
+        },
+        {
+            "id": "PROB-001",
+            "title": "Slow startup PROB",
+            "status": "active",
+            "current_phase": "validate",
+            "advisory": "status=active but phase is early-cycle — Code/Evidence likely skipped"
+        }
+    ]);
+    let sorted_advisories = |payload: &Value, field: &str| {
+        let mut records = payload[field].as_array().unwrap().clone();
+        records.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+        records
+    };
+    let expected_records =
+        sorted_advisories(&json!({"advisories": expected_advisories}), "advisories");
+
+    let phase_bytes_before: Vec<_> = phase_state_paths
+        .iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
+    let index_tables_before = fixture.table_names();
+    let index_current_before = std::fs::read(fixture.workspace().join("lance/CURRENT.json")).ok();
+    let valid_payload = run_health();
+    assert_eq!(
+        valid_payload["phase_mismatches"], valid_payload["advisory_phase_mismatches"],
+        "legacy CLI alias must match before comparison normalization"
+    );
+    assert_eq!(fixture.table_names(), index_tables_before);
+    assert_eq!(
+        std::fs::read(fixture.workspace().join("lance/CURRENT.json")).ok(),
+        index_current_before
+    );
+    assert_eq!(
+        sorted_advisories(&valid_payload, "phase_mismatches"),
+        expected_records
+    );
+    assert_eq!(
+        sorted_advisories(&valid_payload, "advisory_phase_mismatches"),
+        expected_records
+    );
+    assert_eq!(valid_payload["phase_read_errors"], 0);
+    for (path, bytes) in phase_state_paths.iter().zip(&phase_bytes_before) {
+        assert_eq!(
+            std::fs::read(path).unwrap().as_slice(),
+            bytes.as_slice(),
+            "health must not change phase history"
+        );
+    }
+
+    std::fs::write(
+        evidence_state.expect("Evidence state path"),
+        "current_phase: [malformed\n",
+    )
+    .unwrap();
+    let malformed_state = std::fs::read(phase_state_paths.last().unwrap()).unwrap();
+    let index_tables_before_malformed_read = fixture.table_names();
+    let index_current_before_malformed_read =
+        std::fs::read(fixture.workspace().join("lance/CURRENT.json")).ok();
+    let malformed_payload = run_health();
+    assert_eq!(
+        malformed_payload["phase_mismatches"], malformed_payload["advisory_phase_mismatches"],
+        "legacy CLI alias must match before comparison normalization"
+    );
+    assert_eq!(fixture.table_names(), index_tables_before_malformed_read);
+    assert_eq!(
+        std::fs::read(fixture.workspace().join("lance/CURRENT.json")).ok(),
+        index_current_before_malformed_read
+    );
+    assert_eq!(
+        sorted_advisories(&malformed_payload, "phase_mismatches"),
+        expected_records
+    );
+    assert_eq!(
+        sorted_advisories(&malformed_payload, "advisory_phase_mismatches"),
+        expected_records
+    );
+    assert_eq!(malformed_payload["phase_read_errors"], 1);
+    assert_eq!(
+        std::fs::read(phase_state_paths.last().unwrap())
+            .unwrap()
+            .as_slice(),
+        malformed_state.as_slice(),
+        "health must not modify a malformed phase sidecar"
+    );
+    for (path, bytes) in phase_state_paths.iter().zip(&phase_bytes_before) {
+        let expected = if path == phase_state_paths.last().unwrap() {
+            &malformed_state
+        } else {
+            bytes
+        };
+        assert_eq!(
+            std::fs::read(path).unwrap().as_slice(),
+            expected.as_slice(),
+            "health must not modify any phase history after malformed read"
+        );
+    }
 }
 
 #[test]

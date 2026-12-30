@@ -82,7 +82,7 @@ This is the monitoring layer of the multi-agent loop. Between `dispatch` rounds,
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan claims --help`.
+Source: `forgeplan 0.39.6`, `forgeplan claims --help`.
 
 ```text
 List active claims (sorted by expiry, soonest first)
@@ -90,8 +90,9 @@ List active claims (sorted by expiry, soonest first)
 Usage: forgeplan claims [OPTIONS]
 
 Options:
-      --json     Output as JSON for machine consumption
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON for machine consumption
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

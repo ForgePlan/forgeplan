@@ -94,15 +94,16 @@ ls ~/.claude/skills/forge/
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan setup-skill --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan setup-skill --help`.
 
 ```text
 Install /forge skill for Claude Code
 
-Usage: forgeplan setup-skill
+Usage: forgeplan setup-skill [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
