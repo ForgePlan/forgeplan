@@ -92,12 +92,23 @@ semantic search via BGE-M3, typed links, lifecycle with validation gates.
 
 ## Current status
 
-Версия исходников — `0.39.6`. Записи релизов ниже — датированная история,
+Версия исходников — `0.39.7`. Записи релизов ниже — датированная история,
 а не свежий прогон текущего дерева.
 В captured interface этого среза: 120 CLI command paths без root help,
 76 full MCP tools и отдельные 9 constellation-read tools.
 Регистрация не доказывает поддержку каждого handler: совместимость нужно
 проверять реальными сценариями на обоих форматах хранения.
+
+- **v0.39.7** (2026-12-30) — memory-ID allocation supports historical slugless
+  `mem-*` IDs; CLI `claim` and `release` share the `cli-<version>` default
+  without changing MCP defaults. Validation handles Markdown code/comment
+  regions, the pre-PR evidence hook checks selected ranges and intentional
+  references, and health/anomalies exclude EvidencePacks from inapplicable
+  phase-mismatch reports without hiding unreadable sidecars. Link validation,
+  environment handling, docs, and tokenizer metadata reuse are also updated.
+  Dependabot alerts #142–#151 (website) and #3 (Rust) remain scheduled for
+  separate dependency updates; no remediation is claimed here. Details:
+  [CHANGELOG.md](CHANGELOG.md).
 
 - **v0.39.6** (2026-12-28) — the legacy writer rejects an invalid existing
   configuration before preparing identity or history storage; missing-config
