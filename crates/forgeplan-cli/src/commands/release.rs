@@ -11,10 +11,6 @@ use forgeplan_core::workspace;
 
 use crate::commands::common;
 
-fn default_agent() -> String {
-    format!("cli/{}", env!("CARGO_PKG_VERSION"))
-}
-
 pub async fn run(id: &str, agent: Option<&str>, force: bool, json: bool) -> anyhow::Result<()> {
     let cwd = std::env::current_dir()?;
     workspace::find_workspace(&cwd)
@@ -36,7 +32,7 @@ pub async fn run(id: &str, agent: Option<&str>, force: bool, json: bool) -> anyh
     let agent_str = match agent.map(str::trim).filter(|a| !a.is_empty()) {
         Some(a) => a.to_string(),
         None if force => String::new(),
-        None => default_agent(),
+        None => common::default_cli_agent(),
     };
 
     drop(source);
@@ -96,7 +92,7 @@ pub async fn run(id: &str, agent: Option<&str>, force: bool, json: bool) -> anyh
             //
             // The overwhelmingly common cause is far duller: the caller IS the
             // holder and simply did not say so, because `release` defaults to
-            // `cli/<version>` rather than inheriting the `claim --agent`
+            // `cli-<version>` rather than inheriting the `claim --agent`
             // identity. So the primary fix names the holder; force stays
             // reachable as an explicit `Or:` for the orchestrator that really
             // does mean to take it.

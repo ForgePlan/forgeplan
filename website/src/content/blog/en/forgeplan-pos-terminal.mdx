@@ -112,15 +112,15 @@ In this illustrative scenario, Vault adds `GET /query/stream`. The commands name
 
 `forgeplan route "Add streaming endpoint GET /query/stream"` - inspect the recommended depth and pipeline.
 
-`forgeplan new prd "Streaming endpoint for model queries"` - creates PRD-018 with 13 sections, ready to fill. The project manager takes 30 minutes to fill in the goal, audience, metrics (first token in 800ms, total response time in 5 seconds), functional requirements, non-goals (not caching streaming in MVP), risks (a slow model provider delays the first token).
+In the scenario, `forgeplan new prd "Streaming endpoint for model queries"` is shown as creating PRD-018 with 13 sections, ready to fill. The project manager is said to take 30 minutes to add the goal, audience, illustrative metrics (first token in 800ms, total response time in 5 seconds), functional requirements, non-goals (not caching streaming in MVP), and risks (a slow model provider delays the first token). These IDs, timings and outputs are not a captured run.
 
 `forgeplan validate PRD-018` - inspect all real findings and fill the required sections. The earlier three-check/empty-edge-case output was an illustration.
 
 `forgeplan reason PRD-018` - requires a configured LLM provider and asks for competing approaches. For this scenario, compare SSE, WebSockets and chunked HTTP streaming; HTTP/2 server push is not an interchangeable application-response streaming transport.
 
-`forgeplan new rfc "Streaming via SSE"` - creates an RFC template. Explicitly link it to the actual PRD with `forgeplan link RFC-007 PRD-018 --relation based_on`; `new` does not infer `parent: PRD-018`.
+In the scenario, `forgeplan new rfc "Streaming via SSE"` creates an RFC template. The example then explicitly links it to the PRD using `forgeplan link RFC-007 PRD-018 --relation based_on`; `new` does not infer `parent: PRD-018`. The example IDs are not captured output.
 
-`forgeplan new adr "Use SSE for streaming responses"` - fill the real ADR template, alternatives and review conditions, then link its actual dependencies.
+In the scenario, `forgeplan new adr "Use SSE for streaming responses"` is followed by filling an ADR template, alternatives and review conditions, then linking dependencies. This is an illustrative sequence, not a recorded command session.
 
 `forgeplan new evidence "SSE benchmark on staging"` - creates a template, not a benchmark. A p50 first-token of 180ms is an illustrative result here, not a measured observation. Real evidence must record method, environment and results; use scoring body fields such as `verdict: supports`, `congruence_level: 3`, `evidence_type: measurement`, not F=7/G=8/R=8.
 
@@ -136,7 +136,7 @@ Six months later, a human review or separately configured monitor might detect t
 
 This is the seventh post in the series. The previous six are behind us - each one broke down one aspect of working with decisions. Forgeplan is the tool that assembles them into a single workflow.
 
-In the next post (the series capstone) I'll walk through the full cycle on one real task: from a line in chat to a decision record with a reopen condition. Seven steps on one feature - how all the methods from the series fit together.
+In the next post (the series capstone) I'll walk through an illustrative full cycle on one feature: from a line in chat to a decision record with a reopen condition. Seven steps show how the methods from the series can fit together.
 
 ForgePlan is open source: install the `forgeplan` package or use a prebuilt release following the current docs. Canonical Markdown is local and syncs through git. Local search needs compatible build/config/cache; LLM-backed commands need a configured provider and its authentication or subscription. The walkthroughs are at [/guides](/guides).
 

@@ -65,7 +65,7 @@ forgeplan health
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Show project health dashboard — gaps, risks, blind spots, orphans, stale evidence, and recommended next actions. Returns aggregate `verdict` field ("healthy" | "needs_attention" | "unhealthy") + `verdict_summary` for one-line human rendering. Branch on `verdict` for CI gates and agent decision logic. No LLM needed.
 

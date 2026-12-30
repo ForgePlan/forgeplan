@@ -63,7 +63,7 @@ an older layout is rejected.
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `constellation-read`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `constellation-read`.
 
 Build a source-qualified lexical ContextPack with declared relation closure, whole evidence units, bounded delivery and continuation.
 

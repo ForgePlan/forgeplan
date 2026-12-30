@@ -100,7 +100,7 @@ forgeplan reason PRD-001 --json
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan reason --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan reason --help`.
 
 ```text
 Analyze an artifact using FPF ADI reasoning cycle (Abduction→Deduction→Induction)
@@ -122,6 +122,9 @@ Arguments:
 Options:
       --json
           Output structured JSON instead of markdown
+
+      --json-version <VERSION>
+          Select the machine-output wire version
 
       --save
           Save ADI analysis as a Note artifact linked to the source

@@ -98,20 +98,21 @@ Choose a justified future date yourself; do not rely on a nonexistent future-dat
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan renew --help`.
+Source: `forgeplan 0.39.6`, `forgeplan renew --help`.
 
 ```text
 Renew a stale artifact (stale → active) with extended validity
 
-Usage: forgeplan renew --reason <REASON> --until <UNTIL> <ID>
+Usage: forgeplan renew [OPTIONS] --reason <REASON> --until <UNTIL> <ID>
 
 Arguments:
   <ID>  Artifact ID
 
 Options:
-      --reason <REASON>  Reason for renewal
-      --until <UNTIL>    New valid_until date (YYYY-MM-DD)
-  -h, --help             Print help
-  -V, --version          Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --reason <REASON>         Reason for renewal
+      --until <UNTIL>           New valid_until date (YYYY-MM-DD)
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

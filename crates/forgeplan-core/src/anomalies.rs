@@ -2649,55 +2649,125 @@ mod tests {
         );
     }
 
-    /// `phase_mismatch`: active artifact with phase still in early-cycle
-    /// (Shape/Validate/Adi) must be detected via the health bridge.
-    /// Severity=Low, tier=Auto (phase_advance is the auto-fix).
+    /// The anomaly bridge preserves the mixed health result: early PRD and
+    /// PROB are reported, while early Evidence is excluded. PRD's phase state
+    /// is deliberately stored by display ID to cover legacy sidecar lookup.
     #[tokio::test]
     #[cfg(feature = "test-helpers")]
-    async fn phase_mismatch_detected_for_active_artifact_in_early_phase() {
+    async fn phase_mismatch_anomaly_keeps_mixed_kind_controls_and_legacy_sidecar() {
         use crate::phase;
-        let (_tmp, ws, store, guard) = {
-            let (_tmp, ws, store) = fresh_store().await;
-            let guard = crate::workspace::lock::acquire_workspace_lock(&ws)
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join(".forgeplan");
+        for (dir, filename, content) in [
+            (
+                "prds",
+                "PRD-001-auth-system.md",
+                "---\nid: PRD-001\nkind: prd\nstatus: active\ntitle: Auth system PRD\nslug: prd-auth-system\ndepth: standard\n---\n\n## Problem\nbody\n",
+            ),
+            (
+                "problems",
+                "PROB-001-slow-startup.md",
+                "---\nid: PROB-001\nkind: problem\nstatus: active\ntitle: Slow startup PROB\nslug: prob-slow-startup\ndepth: standard\n---\n\n## Problem\nbody\n",
+            ),
+            (
+                "evidence",
+                "EVID-007-verification.md",
+                "---\nid: EVID-007\nkind: evidence\nstatus: active\ntitle: Verification evidence\nslug: evid-verification\ndepth: standard\n---\n\n## Result\nmeasured\n",
+            ),
+        ] {
+            let path = ws.join(dir).join(filename);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let guard = crate::workspace::lock::acquire_workspace_lock(&ws)
+            .await
+            .unwrap();
+        let store = LanceStore::open_for_write(&ws, &guard).await.unwrap();
+        let mut phase_state_paths = Vec::new();
+        for (id, phase) in [
+            ("PRD-001", phase::Phase::Shape),
+            ("PROB-001", phase::Phase::Validate),
+            ("EVID-007", phase::Phase::Validate),
+        ] {
+            let record = store
+                .get_record(&guard, id)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("mixed phase fixture is missing {id}"));
+            let phase_key = if id == "PRD-001" {
+                assert_ne!(record.canonical_key, id);
+                id
+            } else {
+                record.canonical_key.as_str()
+            };
+            phase::store::initialize_phase(&ws, phase_key, Some("mixed phase test".into()))
                 .await
                 .unwrap();
-            (_tmp, ws, store, guard)
-        };
-        store
-            .create_artifact_for_test(
-                &guard,
-                &new_artifact("PRD-001", "prd", "active", "## Problem\nbody\n"),
-            )
+            if phase != phase::Phase::Shape {
+                phase::store::advance_phase(&ws, phase_key, phase, None)
+                    .await
+                    .unwrap();
+            }
+            phase_state_paths.push(ws.join(format!("state/{phase_key}.yaml")));
+        }
+        let prd_record = store.get_record(&guard, "PRD-001").await.unwrap().unwrap();
+        let candidates = crate::artifact::documents::workspace_candidates(&ws)
             .await
             .unwrap();
-        // Seed phase state at Validate (early-cycle).
-        phase::store::initialize_phase(&ws, "PRD-001", Some("seeded for test".into()))
-            .await
-            .unwrap();
-        phase::store::advance_phase(&ws, "PRD-001", phase::Phase::Validate, None)
-            .await
-            .unwrap();
+        let resolved_prd_phase =
+            phase::store::read_phase_from_candidates(&ws, &prd_record.canonical_key, &candidates)
+                .await
+                .unwrap()
+                .expect("legacy display-ID sidecar resolves through the PRD document owner");
+        assert_eq!(resolved_prd_phase.current_phase, phase::Phase::Shape);
+
+        let history_before: Vec<_> = phase_state_paths
+            .iter()
+            .map(|path| std::fs::read(path).unwrap())
+            .collect();
 
         let report = detect_anomalies(&store, &guard, &ws, &AnomalyFilter::default())
             .await
             .unwrap();
-        let mismatch: Vec<_> = report
+        let mut mismatches: Vec<_> = report
             .anomalies
             .iter()
-            .filter(|a| a.kind == AnomalyKind::PhaseMismatch)
+            .filter(|anomaly| anomaly.kind == AnomalyKind::PhaseMismatch)
             .collect();
+        mismatches.sort_by_key(|anomaly| anomaly.affected[0].as_str());
+
         assert_eq!(
-            mismatch.len(),
-            1,
-            "expected phase_mismatch on active+Validate"
+            mismatches
+                .iter()
+                .map(|anomaly| anomaly.affected[0].as_str())
+                .collect::<Vec<_>>(),
+            vec!["PRD-001", "PROB-001"]
         );
-        assert_eq!(mismatch[0].severity, Severity::Low);
-        assert_eq!(mismatch[0].tier, Tier::Auto);
-        let suggestion = mismatch[0].suggested_resolution.as_ref().unwrap();
         assert_eq!(
-            suggestion.action.as_deref(),
-            Some("forgeplan_phase_advance")
+            mismatches
+                .iter()
+                .map(|anomaly| anomaly.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "anom-phase-mismatch-PRD-001",
+                "anom-phase-mismatch-PROB-001"
+            ]
         );
+        assert!(
+            mismatches
+                .iter()
+                .all(|anomaly| anomaly.severity == Severity::Low && anomaly.tier == Tier::Auto)
+        );
+        assert!(mismatches.iter().all(|anomaly| {
+            anomaly
+                .suggested_resolution
+                .as_ref()
+                .and_then(|suggestion| suggestion.action.as_deref())
+                == Some("forgeplan_phase_advance")
+        }));
+        for (path, history) in phase_state_paths.iter().zip(&history_before) {
+            assert_eq!(std::fs::read(path).unwrap(), *history);
+        }
     }
 
     /// `phase_mismatch` does NOT fire when active artifact has advanced

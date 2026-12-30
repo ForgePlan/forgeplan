@@ -12,7 +12,7 @@ description: "Проверка назначения номеров по лока
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.4`, `forgeplan ci-assign-id --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan ci-assign-id --help`.
 
 ```text
 Assign `assigned_number` values to candidates in the checked-out workspace. In apply mode the CLI rewrites frontmatter and renames files to their display-ID-prefixed names. `--dry-run` previews number assignments and checks collisions, but does not report apply-time renames. It reads the local `origin/dev` tracking ref and does not fetch it

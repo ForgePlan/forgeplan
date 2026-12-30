@@ -110,7 +110,7 @@ route → new → validate → estimate → sprint commit → code → calibrate
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan estimate --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan estimate --help`.
 
 ```text
 Estimate effort for an artifact based on FR and Phase items
@@ -122,6 +122,7 @@ Arguments:
 
 Options:
       --grade <GRADE>            Override grade for all items (junior|middle|senior|principal|ai)
+      --json-version <VERSION>   Select the machine-output wire version
       --my-grade                 Use grade profile from config (domain-aware)
       --llm-score                Use LLM-based complexity scoring instead of rule-based heuristics
       --complexity <COMPLEXITY>  Manual complexity overrides: FR-001=5,FR-002=3 (Fibonacci: 1,2,3,5,8,13)

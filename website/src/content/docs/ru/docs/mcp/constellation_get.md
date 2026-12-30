@@ -10,7 +10,7 @@ description: "constellation_get — constellation-read MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `constellation-read`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `constellation-read`.
 
 Fetch one artifact by canonical key or display id. A `key@fragment`                        qualifier narrows the scope first; an unqualified id claimed by                        two sources answers `ambiguous` with the claimers.
 
@@ -57,7 +57,6 @@ Fetch one artifact by canonical key or display id. A `key@fragment`             
   "required": [
     "id"
   ],
-  "title": "GetParams",
   "type": "object"
 }
 ```

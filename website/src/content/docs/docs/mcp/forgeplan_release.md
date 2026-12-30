@@ -89,7 +89,7 @@ Explicit identity for shell-driven orchestrators:
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Release an active claim. Refuses if the claim is held by a different agent (use `force: true` to override — the orchestrator's escape hatch for a crashed sub-agent). Missing claim is a no-op (idempotent).
 
@@ -135,7 +135,6 @@ Release an active claim. Refuses if the claim is held by a different agent (use 
   "required": [
     "id"
   ],
-  "title": "ReleaseParams",
   "type": "object"
 }
 ```

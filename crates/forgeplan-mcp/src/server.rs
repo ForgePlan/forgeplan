@@ -2865,6 +2865,8 @@ async fn maybe_advance_phase(
 // Schema enum types — LLM clients constrain-sample against these, so we get
 // "informs" / "based_on" / etc. verbatim instead of paraphrases like "inform".
 // All are serde lowercase + snake_case to match our markdown schema.
+// RelationKind intentionally exposes only the five relations supported by MCP
+// unlink; use the CLI for the additional relation kinds accepted by the CLI.
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -3228,7 +3230,9 @@ struct UnlinkParams {
     source: String,
     /// Target artifact ID
     target: String,
-    /// Relationship type to remove (default: informs)
+    /// Relationship type to remove (default: informs). MCP accepts only
+    /// informs, based_on, supersedes, contradicts, and refines; use the CLI
+    /// to unlink other relation kinds.
     #[serde(default = "default_relation")]
     relation: RelationKind,
     /// Optional explicit workspace directory for this call. When set, the MCP
@@ -4634,7 +4638,28 @@ impl ForgeplanServer {
                 .unwrap_or(ArtifactKind::Note);
             let depth = record.depth.parse::<Mode>().unwrap_or(Mode::Standard);
 
-            let result = validation::validate(&record.id, &record.body, &fm, &kind, &depth);
+            let result = if let Some(selected) = &selected {
+                validation::validate_with_workspace(
+                    &record.id,
+                    &record.body,
+                    &fm,
+                    &kind,
+                    &depth,
+                    selected.workspace_read(),
+                    selected.canonical_key(),
+                )
+            } else {
+                let read = read.as_ref().expect("unselected read source");
+                validation::validate_with_workspace(
+                    &record.id,
+                    &record.body,
+                    &fm,
+                    &kind,
+                    &depth,
+                    read,
+                    &record.canonical_key,
+                )
+            };
             total_errors += result.error_count();
             total_warnings += result.warning_count();
             if result.passed() {
@@ -5363,7 +5388,7 @@ impl ForgeplanServer {
     }
 
     #[tool(
-        description = "Remove a typed relation between two artifacts. Mirror of `forgeplan_link` for undoing or fixing mis-typed edges. Issue #286.",
+        description = "Remove a relation between two artifacts. MCP accepts only `informs`, `based_on`, `supersedes`, `contradicts`, and `refines`; use the CLI to remove other relation kinds. Issue #286.",
         annotations(
             title = "Unlink Artifacts",
             read_only_hint = false,
@@ -12950,10 +12975,7 @@ impl ForgeplanServer {
     }
 
     #[tool(
-        description = "Plan an ingest run (mapping YAML × source file). Wave 3: dry-run-only — \
-                       returns drafts without writing artifacts. Set `dry_run: false` to indicate \
-                       intent to write, but the MCP surface still defers actual writes to the \
-                       `forgeplan ingest` CLI (Wave 4 will wire artifact::Store). PRD-066 AC-1.",
+        description = "Validate that the mapping and source are regular files under allowed roots and within size limits, then return a `planned` response with empty `drafts`, `skipped`, and `errors`. MCP does not read or parse the files or run the ingest engine, even when `dry_run: true`; `dry_run` and `update` are echoed only. Use `forgeplan ingest` in the CLI for execution. PRD-066 AC-1.",
         annotations(
             title = "Ingest Plan",
             read_only_hint = true,
@@ -12966,12 +12988,6 @@ impl ForgeplanServer {
         &self,
         Parameters(p): Parameters<IngestParams>,
     ) -> Result<CallToolResult, McpError> {
-        // Wave 3 limitation: forgeplan-core does not currently re-export
-        // `serde_yaml::from_str::<Mapping>` and the MCP crate cannot add
-        // a new top-level dep in this wave. Surface a structured response
-        // pointing the agent at the CLI, which has the full pipeline
-        // available (it links serde_yaml directly).
-
         let scope = phase5_scope_for(self, None, DetectionPolicy::SoftFallback)
             .await
             .unwrap_or_default();
@@ -12981,9 +12997,8 @@ impl ForgeplanServer {
             Ok(c) => c,
             Err(_) => {
                 return Ok(err_hinted(
-                    "mapping file not found or outside workspace",
-                    "Verify the mapping path. SPEC-004 mappings live under \
-                     `.forgeplan/mappings/*.yaml` by convention.",
+                    "mapping must be a regular file under an allowed root",
+                    "Provide an existing mapping file under an allowed root. MCP only plans this input; use `forgeplan ingest` in the CLI for execution.",
                 ));
             }
         };
@@ -12991,16 +13006,14 @@ impl ForgeplanServer {
             Ok(c) => c,
             Err(_) => {
                 return Ok(err_hinted(
-                    "source path not found or outside workspace",
-                    "Verify the source path exists under the workspace.",
+                    "source must be a regular file under an allowed root",
+                    "Provide an existing source file under an allowed root. Directory sources require `forgeplan ingest` in the CLI.",
                 ));
             }
         };
 
-        // HIGH-S2: enforce size limits so a hostile mapping or source
-        // cannot OOM the MCP server. Nesting check applies to the YAML
-        // mapping; source files are content-typed (md, etc.) so we only
-        // bound their size.
+        // Enforce size limits before reading input files. This handler
+        // does not read or parse the mapping or source contents.
         if let Ok(meta) = tokio::fs::metadata(&mapping_canon).await
             && meta.len() > PHASE5_MAX_MAPPING_SIZE
         {
@@ -13021,13 +13034,9 @@ impl ForgeplanServer {
             ));
         }
 
-        // Document the choice: Wave 3 returns a "planned" view (paths
-        // validated, parameters echoed) and points at the CLI for full
-        // execution. Wave 4 will wire IngestEngine + artifact::Store
-        // here once the YAML loader is re-exported from forgeplan-core.
-        //
-        // HIGH-S6: hint uses redacted paths so the MCP client never sees
-        // the host's absolute filesystem layout.
+        // The MCP response describes validated paths and echoed flags only;
+        // the CLI performs ingest execution. Keep response paths redacted so
+        // the MCP client never sees the host's absolute filesystem layout.
         let mapping_redacted = phase5_redact_path(&mapping_canon, &scope);
         let source_redacted = phase5_redact_path(&source_canon, &scope);
         let next_action = format!(
@@ -13041,9 +13050,7 @@ impl ForgeplanServer {
         hinted_result(
             &serde_json::json!({
                 "wave3_status": "planned",
-                "wave3_note": "Wave 3 MCP surface validates inputs only; full ingest \
-                               execution available via the `forgeplan ingest` CLI. \
-                               Wave 4 will wire IngestEngine + artifact::Store directly.",
+                "wave3_note": "MCP validates regular files under allowed roots for planning only; it does not read or parse them or run ingest. Use the `forgeplan ingest` CLI for execution; directory sources are CLI-only.",
                 "mapping": mapping_redacted,
                 "source": source_redacted,
                 "dry_run": p.dry_run,
@@ -18095,13 +18102,12 @@ steps:
     // -- Group B: Ingest tool ------------------------------------------
 
     #[tokio::test]
-    async fn ingest_dry_run_returns_drafts() {
+    async fn ingest_dry_run_returns_planned_empty_result() {
         let Some((server, root)) = isolated_server().await else {
             return;
         };
-        // Wave 3 ingest is dry-only — minimal mapping + source files
-        // need to exist; the tool surfaces a planned response. HIGH-S1
-        // requires the files to live under the workspace.
+        // MCP validates regular files under allowed roots and returns a
+        // planned-only response; it does not execute the CLI ingest engine.
         let mapping = root.join(".forgeplan").join("mapping.yaml");
         let source = root.join(".forgeplan").join("source.md");
         tokio::fs::write(&mapping, "schema_version: \"1.0\"\n")
@@ -18122,17 +18128,37 @@ steps:
             .unwrap();
         assert_ne!(r.is_error, Some(true));
         let body = body_of(&r);
-        // Wave 3 contract: drafts/skipped/errors arrays present (empty).
-        assert!(body["drafts"].is_array());
-        assert!(body["skipped"].is_array());
-        assert!(body["errors"].is_array());
+        assert_eq!(body["wave3_status"], "planned");
+        assert!(body["drafts"].as_array().unwrap().is_empty());
+        assert!(body["skipped"].as_array().unwrap().is_empty());
+        assert!(body["errors"].as_array().unwrap().is_empty());
         assert!(body["dry_run"].as_bool().unwrap());
-        // Hint must point at the CLI per documented Wave 3 deferral.
+
+        let note = body["wave3_note"].as_str().unwrap();
+        assert!(note.contains("CLI"));
+        assert!(!note.contains("Wave 4"));
         let next = body["_next_action"].as_str().unwrap();
-        assert!(
-            next.contains("forgeplan ingest"),
-            "_next_action should point to CLI, got: {next}"
-        );
+        assert!(next.contains("forgeplan ingest"));
+
+        let source_dir = root.join(".forgeplan").join("source-dir");
+        tokio::fs::create_dir(&source_dir).await.unwrap();
+        let rejected = server
+            .forgeplan_ingest(Parameters(IngestParams {
+                mapping,
+                source: source_dir,
+                dry_run: true,
+                update: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rejected.is_error, Some(true));
+        let refusal = match &rejected.content[0] {
+            rmcp::model::ContentBlock::Text(text) => &text.text,
+            _ => panic!("expected text content"),
+        };
+        assert!(refusal.contains("regular file"));
+        assert!(refusal.contains("forgeplan ingest"));
+        assert!(!refusal.contains(root.to_str().unwrap()));
     }
 
     // -- Group C: Plugins tools ----------------------------------------

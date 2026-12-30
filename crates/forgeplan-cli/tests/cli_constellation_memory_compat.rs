@@ -131,6 +131,52 @@ fn read_state(workspace: &Workspace) -> (Option<Vec<u8>>, Vec<String>) {
     };
     (current, table_inventory(workspace))
 }
+type MemoryDocumentSnapshot = Vec<(String, Vec<u8>)>;
+type MemoryLayoutSnapshot = Option<(Option<Vec<u8>>, Vec<String>)>;
+type AllocationStateSnapshot = (
+    MemoryDocumentSnapshot,
+    Option<Vec<u8>>,
+    MemoryLayoutSnapshot,
+);
+
+fn read_allocation_state(workspace: &Workspace) -> AllocationStateSnapshot {
+    let memory_dir = workspace.ws().join("memory");
+    let mut documents = Vec::new();
+    if memory_dir.exists() {
+        for entry in std::fs::read_dir(memory_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "md") {
+                documents.push((
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    std::fs::read(path).unwrap(),
+                ));
+            }
+        }
+        documents.sort_by(|left, right| left.0.cmp(&right.0));
+    }
+    let ledger = match std::fs::read(workspace.ws().join("id-MEM.json")) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("could not read memory ledger: {error}"),
+    };
+    let lance_dir = workspace.ws().join("lance");
+    let layout = if lance_dir.exists() {
+        let current = match std::fs::read(lance_dir.join("CURRENT.json")) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("could not read CURRENT.json: {error}"),
+        };
+        let mut inventory: Vec<_> = std::fs::read_dir(lance_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        inventory.sort();
+        Some((current, inventory))
+    } else {
+        None
+    };
+    (documents, ledger, layout)
+}
 
 fn assert_migrated_reads_unchanged(workspace: &Workspace, before: &(Option<Vec<u8>>, Vec<String>)) {
     if before.0.is_some() {
@@ -558,6 +604,344 @@ fn corrupt_current_is_an_error_not_an_empty_memory_result() {
         assert!(!output.stderr.is_empty(), "{args:?} failed silently");
     }
     assert_migrated_reads_unchanged(&workspace, &before);
+}
+
+#[test]
+fn imported_historical_memory_keeps_identity_link_and_next_number_on_both_layouts() {
+    for migrated in [false, true] {
+        let source_workspace = Workspace::new(false);
+        let seed = source_workspace._temp.path().join("seed.json");
+        std::fs::write(
+            &seed,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "artifacts": [
+                    {
+                        "id": "mem-2024-review",
+                        "kind": "memory",
+                        "status": "active",
+                        "title": "Historical review",
+                        "body": "Keep this old record intact.",
+                        "depth": "tactical",
+                        "author": AUTHOR,
+                        "tags": []
+                    },
+                    {
+                        "id": "NOTE-001",
+                        "kind": "note",
+                        "status": "draft",
+                        "title": "Target note",
+                        "body": "A relation target.",
+                        "depth": "tactical",
+                        "tags": []
+                    }
+                ],
+                "relations": [{
+                    "source": "mem-2024-review",
+                    "target": "NOTE-001",
+                    "relation": "informs"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        source_workspace.ok(&["import", seed.to_str().unwrap()]);
+        let bundle = source_workspace._temp.path().join("historical-export.json");
+        source_workspace.ok(&["export", "--output", bundle.to_str().unwrap()]);
+
+        let workspace = Workspace::new(migrated);
+        workspace.ok(&["import", bundle.to_str().unwrap()]);
+        let fetched = workspace.json(&["get", "mem-2024-review", "--json"]);
+        assert_eq!(fetched["id"], "mem-2024-review");
+        let canonical_key = fetched["canonical_key"].as_str().unwrap();
+        let target_key = workspace.json(&["get", "NOTE-001", "--json"])["canonical_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let historical = workspace
+            .ws()
+            .join("memory")
+            .join(format!("{canonical_key}.md"));
+        let before = std::fs::read_to_string(&historical).unwrap();
+
+        let before_export = workspace._temp.path().join("before-remember.json");
+        workspace.ok(&["export", "--output", before_export.to_str().unwrap()]);
+        let prior_relations: Value =
+            serde_json::from_slice(&std::fs::read(&before_export).unwrap()).unwrap();
+        let prior_relations = prior_relations["relations"].clone();
+        assert_eq!(
+            prior_relations,
+            json!([{
+                "source": "mem-2024-review",
+                "target": "NOTE-001",
+                "relation": "informs",
+                "source_key": canonical_key,
+                "target_key": target_key
+            }])
+        );
+
+        workspace.ok(&["remember", "New memory after imported slug"]);
+        assert_eq!(std::fs::read_to_string(&historical).unwrap(), before);
+        assert_eq!(
+            workspace.json(&["recall", "--json"])["memories"][0]["id"],
+            "MEM-001"
+        );
+
+        let after_export = workspace._temp.path().join("after-remember.json");
+        workspace.ok(&["export", "--output", after_export.to_str().unwrap()]);
+        let after: Value = serde_json::from_slice(&std::fs::read(&after_export).unwrap()).unwrap();
+        assert_eq!(after["relations"], prior_relations);
+    }
+}
+
+#[test]
+fn numeric_historical_memory_ids_keep_allocator_floor_on_both_layouts() {
+    for migrated in [false, true] {
+        let workspace = Workspace::new(false);
+        workspace.write(
+            "memory/mem-2024-review.md",
+            "---\nid: mem-2024-review\nkind: memory\nstatus: active\ndepth: tactical\ntitle: Review\n---\n\nOld slug.\n",
+        );
+        workspace.write(
+            "memory/mem-001.md",
+            "---\nid: mem-001\nkind: memory\nstatus: active\ndepth: tactical\ntitle: Numeric alias\n---\n\nOld number.\n",
+        );
+        workspace.ok(&["reindex"]);
+        if migrated {
+            workspace.migrate();
+        }
+        workspace.ok(&["remember", "next memory"]);
+        assert_eq!(
+            workspace.json(&["recall", "--json"])["memories"][0]["id"],
+            "MEM-002"
+        );
+    }
+}
+
+#[test]
+fn empty_historical_memory_id_is_refused_by_import_on_both_layouts() {
+    for migrated in [false, true] {
+        let workspace = Workspace::new(migrated);
+        let bundle = workspace._temp.path().join("empty-suffix.json");
+        std::fs::write(
+            &bundle,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "artifacts": [{
+                    "id": "mem-",
+                    "kind": "memory",
+                    "status": "active",
+                    "title": "Punctuation-only historical memory",
+                    "body": "This ID came from the historical slugifier.",
+                    "depth": "tactical",
+                    "tags": []
+                }],
+                "relations": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let output = workspace.output(&["import", bundle.to_str().unwrap()]);
+        assert_eq!(output.status.code(), Some(1));
+        assert_empty_recall(&workspace.json(&["recall", "--json"]));
+    }
+}
+
+#[test]
+fn memory_ledger_floor_and_invalid_imports_fail_closed_on_both_layouts() {
+    for migrated in [false, true] {
+        let workspace = Workspace::new(false);
+        workspace.write(
+            "memory/mem-001.md",
+            "---\nid: mem-001\nkind: memory\nstatus: active\ndepth: tactical\ntitle: Existing numbered memory\n---\n\nExisting.\n",
+        );
+        workspace.ok(&["reindex"]);
+        if migrated {
+            workspace.migrate();
+        }
+        workspace.write(
+            "id-MEM.json",
+            "{\n  \"schema_version\": 1,\n  \"high_watermark\": 7\n}\n",
+        );
+        workspace.ok(&["remember", "above documents and ledger"]);
+        assert_eq!(
+            workspace.json(&["recall", "--json"])["memories"][0]["id"],
+            "MEM-008"
+        );
+        let ledger: Value =
+            serde_json::from_slice(&std::fs::read(workspace.ws().join("id-MEM.json")).unwrap())
+                .unwrap();
+        assert_eq!(ledger["high_watermark"], 8);
+
+        for (case, artifacts) in [
+            (
+                "overflow",
+                vec![json!({
+                    "id":"mem-4294967296", "kind":"memory", "status":"active",
+                    "title":"Overflow", "body":"Overflow control", "depth":"tactical", "tags":[]
+                })],
+            ),
+            (
+                "malformed",
+                vec![json!({
+                    "id":"mem-foo--bar", "kind":"memory", "status":"active",
+                    "title":"Malformed", "body":"Malformed control", "depth":"tactical", "tags":[]
+                })],
+            ),
+            (
+                "ambiguous",
+                vec![
+                    json!({
+                        "id":"mem-001", "canonical_key":"mem-first",
+                        "kind":"memory", "status":"active", "title":"First",
+                        "body":"First duplicate", "depth":"tactical", "tags":[]
+                    }),
+                    json!({
+                        "id":"mem-001", "canonical_key":"mem-second",
+                        "kind":"memory", "status":"active", "title":"Second",
+                        "body":"Second duplicate", "depth":"tactical", "tags":[]
+                    }),
+                ],
+            ),
+        ] {
+            let invalid = Workspace::new(false);
+            if migrated {
+                invalid.migrate();
+            }
+            let bundle = invalid._temp.path().join(format!("{case}.json"));
+            std::fs::write(
+                &bundle,
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "artifacts": artifacts,
+                    "relations": []
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let output = invalid.output(&["import", bundle.to_str().unwrap()]);
+            if !output.status.success() {
+                assert_eq!(
+                    output.status.code(),
+                    Some(1),
+                    "{case}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_empty_recall(&invalid.json(&["recall", "--json"]));
+                continue;
+            }
+
+            let memory_dir = invalid.ws().join("memory");
+            let files_before_remember = std::fs::read_dir(&memory_dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "md"))
+                        .count()
+                })
+                .unwrap_or(0);
+            let remember = invalid.output(&["remember", "must not allocate"]);
+            assert_eq!(
+                remember.status.code(),
+                Some(1),
+                "{case}: remember stdout={} stderr={} before_files={files_before_remember}",
+                String::from_utf8_lossy(&remember.stdout),
+                String::from_utf8_lossy(&remember.stderr)
+            );
+            let files_after_remember = std::fs::read_dir(&memory_dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "md"))
+                        .count()
+                })
+                .unwrap_or(0);
+            assert_eq!(files_after_remember, files_before_remember, "{case}");
+        }
+    }
+}
+
+#[test]
+fn remember_rejects_invalid_persisted_memory_ids_without_changes_on_both_layouts() {
+    let cases = [
+        (
+            "parse-overflow",
+            vec![(
+                "mem-overflow.md",
+                "---\nid: mem-4294967296\nkind: memory\nstatus: active\n---\n\nOverflow.\n",
+            )],
+            &[
+                "mem-4294967296",
+                "could not account for memory ID",
+                "malformed or overflowing number",
+            ][..],
+        ),
+        (
+            "u32-exhaustion",
+            vec![(
+                "mem-max.md",
+                "---\nid: mem-4294967295\nkind: memory\nstatus: active\n---\n\nMaximum valid number.\n",
+            )],
+            &["MEM-4294967295", "exhausted at", "u32::MAX"][..],
+        ),
+        (
+            "malformed",
+            vec![(
+                "mem-malformed.md",
+                "---\nid: mem-foo--bar\nkind: memory\nstatus: active\n---\n\nMalformed.\n",
+            )],
+            &[
+                "mem-foo--bar",
+                "could not account for memory ID",
+                "malformed or overflowing number",
+            ][..],
+        ),
+        (
+            "ambiguous-invalid-slug-numeric-aliases",
+            vec![
+                (
+                    "mem-first.md",
+                    "---\nid: MEM-007\nkind: memory\nstatus: active\nslug: INVALID\n---\n\nFirst.\n",
+                ),
+                (
+                    "mem-second.md",
+                    "---\nid: mem-7\nkind: memory\nstatus: active\nslug: INVALID\n---\n\nSecond.\n",
+                ),
+            ],
+            &[
+                "MEM-007",
+                "mem-7",
+                "normalize to 'MEM-007'",
+                "distinct canonical keys",
+            ][..],
+        ),
+    ];
+
+    for migrated in [false, true] {
+        for (case, documents, reason) in &cases {
+            let workspace = Workspace::new(migrated);
+            for (file, content) in documents {
+                workspace.write(&format!("memory/{file}"), content);
+            }
+            let before = read_allocation_state(&workspace);
+            let output = workspace.output(&["remember", "must not allocate"]);
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{case}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            for expected in *reason {
+                assert!(
+                    stderr.contains(expected),
+                    "{case}: expected diagnostic {expected:?}, got {stderr}"
+                );
+            }
+            assert_eq!(read_allocation_state(&workspace), before, "{case}");
+        }
+    }
 }
 
 #[test]

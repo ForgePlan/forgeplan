@@ -10,7 +10,7 @@ description: "forgeplan_hypothesis_promote — full MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Promote a hypothesis along the verification state machine (parked → inferred → strong-inferred → verified; or any → refuted; or any → parked). Mutates the artifact body via file-first projection: updates the `hypothesis_state:` frontmatter field and appends an audit entry to the `## Lifecycle State` section. Returns a list of artifacts that informs / based_on the hypothesis (cascade) — informational only, not auto-bumped. Rejects illegal transitions with a structured error enumerating the allowed next states.
 
@@ -30,7 +30,6 @@ Promote a hypothesis along the verification state machine (parked → inferred �
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Params for `forgeplan_hypothesis_promote` — moves a HYP- artifact along\nthe verification state machine (parked → inferred → strong-inferred →\nverified | refuted). See `forgeplan_core::hypothesis` for the full\ntransition matrix and rejection rules.",
   "properties": {
     "evidence_refs": {
       "default": [],
@@ -66,7 +65,6 @@ Promote a hypothesis along the verification state machine (parked → inferred �
     "new_state",
     "rationale"
   ],
-  "title": "HypothesisPromoteParams",
   "type": "object"
 }
 ```

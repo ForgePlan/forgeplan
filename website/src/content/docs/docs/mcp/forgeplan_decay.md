@@ -72,7 +72,7 @@ forgeplan decay
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Show evidence decay impact on R_eff scores. Lists artifacts where expired evidence has degraded quality scores, with current vs fresh R_eff comparison.
 

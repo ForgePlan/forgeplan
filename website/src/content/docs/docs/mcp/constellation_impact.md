@@ -10,7 +10,7 @@ The table and JSON Schema below come from the live server. They describe the cal
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `constellation-read`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `constellation-read`.
 
 Explainable impact: who depends on the artifact, by which                        relation path, and where the bounded walk stopped. `based_on`                        and friends propagate transitively; `references`/`informs`                        only mark the direct neighbor.
 
@@ -77,7 +77,6 @@ Explainable impact: who depends on the artifact, by which                       
   "required": [
     "id"
   ],
-  "title": "ImpactParams",
   "type": "object"
 }
 ```

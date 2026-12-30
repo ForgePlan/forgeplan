@@ -99,12 +99,12 @@ Ingest reads installed FPF sections or an explicit `--path` and stores a derived
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan fpf --help`.
+Source: `forgeplan 0.39.6`, `forgeplan fpf --help`.
 
 ```text
 FPF Knowledge Base — dashboard, ingest, search, sections
 
-Usage: forgeplan fpf <COMMAND>
+Usage: forgeplan fpf [OPTIONS] <COMMAND>
 
 Commands:
   dashboard  Show FPF dashboard — bounded contexts, quality scores, explore-exploit actions
@@ -118,8 +118,9 @@ Commands:
   help       Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 
 - [`forgeplan fpf dashboard`](/docs/cli/fpf-dashboard/)

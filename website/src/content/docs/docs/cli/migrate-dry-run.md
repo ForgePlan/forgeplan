@@ -10,7 +10,7 @@ The exact signature and options of the selected build appear below. Registration
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan migrate-dry-run --help`.
+Source: `forgeplan 0.39.6`, `forgeplan migrate-dry-run --help`.
 
 ```text
 PROB-060 Phase 0b — EVID-C migration dry-run. Scans all artifacts in `.forgeplan/`, computes the slug each would receive under SPEC-005 rules, and detects per-kind collisions before Phase 4 migration. Read-only — never mutates `.md` files.
@@ -20,6 +20,9 @@ Hybrid resolution: default = fail-and-list (exit 1 on collisions); `--auto-suffi
 Usage: forgeplan migrate-dry-run [OPTIONS]
 
 Options:
+      --json-version <VERSION>
+          Select the machine-output wire version
+
       --workspace <WORKSPACE>
           Workspace root containing `.forgeplan/`. Default: current working dir (walk-up search like other commands)
 

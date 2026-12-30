@@ -91,12 +91,12 @@ forgeplan discover list
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan discover --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan discover --help`.
 
 ```text
 Start brownfield discovery — creates session, prints protocol for agent
 
-Usage: forgeplan discover <COMMAND>
+Usage: forgeplan discover [OPTIONS] <COMMAND>
 
 Commands:
   start     Start a new discovery session — prints protocol for AI agent
@@ -106,8 +106,9 @@ Commands:
   help      Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 
 - [`forgeplan discover start`](/ru/docs/cli/discover-start/)

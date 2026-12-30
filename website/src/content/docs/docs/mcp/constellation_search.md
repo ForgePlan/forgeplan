@@ -14,7 +14,7 @@ This is lexical search, not semantic search. A source appearing here does not pr
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `constellation-read`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `constellation-read`.
 
 Lexical search across the scope's live sources or a snapshot's                        pinned revisions. Each hit names its source and the version it                        was read at.
 
@@ -70,7 +70,6 @@ Lexical search across the scope's live sources or a snapshot's                  
   "required": [
     "query"
   ],
-  "title": "SearchParams",
   "type": "object"
 }
 ```

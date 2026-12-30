@@ -105,7 +105,7 @@ FPF command is supported there.
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan fpf ingest --help`.
+Source: `forgeplan 0.39.6`, `forgeplan fpf ingest --help`.
 
 ```text
 Ingest FPF spec into knowledge base
@@ -113,8 +113,9 @@ Ingest FPF spec into knowledge base
 Usage: forgeplan fpf ingest [OPTIONS]
 
 Options:
-      --path <PATH>  Path to FPF sections directory
-  -h, --help         Print help
-  -V, --version      Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --path <PATH>             Path to FPF sections directory
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

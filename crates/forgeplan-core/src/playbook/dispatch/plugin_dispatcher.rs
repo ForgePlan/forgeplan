@@ -246,20 +246,6 @@ mod tests {
     #[cfg(unix)]
     use std::path::Path;
 
-    /// PROB-050 A-6 closure (HIGH-1 audit fix on PR-E):
-    /// previously `plugin_dispatcher::tests` had its OWN local ENV_LOCK
-    /// while `agent_dispatcher::tests` and `helpers::tests` shared
-    /// `claude_print::DISPATCH_ENV_LOCK`. The PR-E commit message claimed
-    /// the cross-dispatcher race was closed; actually only agent ↔ helpers
-    /// were unified, leaving plugin tests racing against the other two.
-    /// All three now share the SAME mutex — true cross-dispatcher
-    /// serialization, not three private cliques.
-    use super::claude_print::DISPATCH_ENV_LOCK as ENV_GUARD;
-
-    async fn env_guard() -> tokio::sync::MutexGuard<'static, ()> {
-        ENV_GUARD.lock().await
-    }
-
     fn plugin_step(id: &str, name: &str, target: &str) -> Step {
         Step {
             id: id.to_string(),
@@ -399,23 +385,14 @@ mod tests {
         );
     }
 
-    /// AC-2 PRD-072: when no `claude` binary is available on PATH and no
-    /// override is set, dispatcher returns `DelegateMissing` with the
-    /// step's `fallback_hint` surfaced as the reason.
-    // CR-H6: this test calls `remove_var("PATH")` / `set_var("PATH", ...)`
-    // — full PATH mutator. The internal `env_guard()` mutex coordinates
-    // within this module; `#[serial_test::serial(env_path)]` extends the
-    // serialization to peer tests in other modules via the shared lock
-    // key. Defensive supplement: both mechanisms must be honoured by
-    // every PATH-mutating test so the workspace-wide invariant holds.
+    /// AC-2 PRD-072: absent Claude CLI yields a delegate-missing diagnostic.
     #[tokio::test]
-    #[serial_test::serial(env_path)]
     async fn plugin_dispatcher_returns_delegate_missing_when_claude_absent() {
-        let _guard = env_guard().await;
-        let saved_path = std::env::var_os("PATH");
-        // SAFETY: serialized via ENV_LOCK; restored before the guard drops.
-        unsafe {
-            std::env::remove_var("PATH");
+        if super::super::helpers::run_isolated_test(
+            "playbook::dispatch::plugin_dispatcher::tests::plugin_dispatcher_returns_delegate_missing_when_claude_absent",
+            &[("PATH", std::ffi::OsStr::new(""))],
+        ) {
+            return;
         }
 
         let dispatcher = PluginDispatcher::new(PathBuf::from("/tmp"));
@@ -423,13 +400,6 @@ mod tests {
         step.fallback_hint = Some("install xyz via brew install xyz".to_string());
 
         let err = dispatcher.dispatch(&step).await.expect_err("must fail");
-
-        // Restore PATH before any assertion that could panic.
-        unsafe {
-            if let Some(p) = saved_path {
-                std::env::set_var("PATH", p);
-            }
-        }
 
         match err {
             DispatchError::DelegateMissing { delegate, reason } => {
@@ -443,28 +413,20 @@ mod tests {
         }
     }
 
-    /// Default install message when step omits `fallback_hint`. Must
-    /// mention `claude` so the user knows which binary to install.
-    // CR-H6: PATH mutator — locked under `env_path` key.
+    /// Default install message when step omits `fallback_hint`.
     #[tokio::test]
-    #[serial_test::serial(env_path)]
     async fn plugin_dispatcher_default_missing_message_when_no_fallback_hint() {
-        let _guard = env_guard().await;
-        let saved_path = std::env::var_os("PATH");
-        unsafe {
-            std::env::remove_var("PATH");
+        if super::super::helpers::run_isolated_test(
+            "playbook::dispatch::plugin_dispatcher::tests::plugin_dispatcher_default_missing_message_when_no_fallback_hint",
+            &[("PATH", std::ffi::OsStr::new(""))],
+        ) {
+            return;
         }
 
         let dispatcher = PluginDispatcher::new(PathBuf::from("/tmp"));
         let step = plugin_step("plug-2", "autoresearch", "scan");
 
         let err = dispatcher.dispatch(&step).await.expect_err("must fail");
-
-        unsafe {
-            if let Some(p) = saved_path {
-                std::env::set_var("PATH", p);
-            }
-        }
 
         match err {
             DispatchError::DelegateMissing { delegate, reason } => {

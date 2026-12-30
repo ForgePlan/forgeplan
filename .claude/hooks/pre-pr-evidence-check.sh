@@ -8,7 +8,7 @@
 #
 # Exit codes:
 #   0 — proceed (not a pr-create, bypass active, evidence present, or no artifact ref)
-#   2 — block (artifact refs present but no linked evidence)
+#   2 — block (evidence missing or the local PR base..head range is unresolved)
 #
 # Bypass paths (all give exit 0):
 #   - FORGEPLAN_SKIP_EVIDENCE=1 in env passed to gh
@@ -41,87 +41,526 @@ if command -v jq &>/dev/null; then
 else
   command_str=$(echo "$payload" | grep -oE '"command"[[:space:]]*:[[:space:]]*"[^"]+"' | head -1 | sed 's/.*"command"[[:space:]]*:[[:space:]]*"//;s/"$//' || true)
 fi
+# Read argv tokens only; command text is never evaluated. The token reader
+# below recognizes quote, escape, and line-continuation boundaries and stops
+# at the first unquoted shell separator.
+read_pr_create_args() {
+  local input="$1" token="" quote="" started=0 i char next
+  pr_arg_count=0
+  pr_args[0]=""
+  for ((i = 0; i < ${#input}; i++)); do
+    char="${input:i:1}"
+    if [[ "$quote" == "'" ]]; then
+      if [[ "$char" == "'" ]]; then
+        quote=""
+      else
+        token+="$char"
+      fi
+      started=1
+      continue
+    fi
+    if [[ "$quote" == '"' ]]; then
+      if [[ "$char" == "\\" ]] && (( i + 1 < ${#input} )); then
+        next="${input:i+1:1}"
+        if [[ "$next" == '"' || "$next" == "\\" || "$next" == '$' || "$next" == '`' ]]; then
+          token+="$next"
+          i=$((i + 1))
+          started=1
+          continue
+        fi
+        if [[ "$next" == $'\n' ]]; then
+          i=$((i + 1))
+          continue
+        fi
+        if [[ "$next" == $'\r' ]] && (( i + 2 < ${#input} )) && [[ "${input:i+2:1}" == $'\n' ]]; then
+          i=$((i + 2))
+          continue
+        fi
+        token+="\\$next"
+        i=$((i + 1))
+        started=1
+        continue
+      fi
+      if [[ "$char" == '"' ]]; then
+        quote=""
+      else
+        if [[ "$char" == '$' || "$char" == '`' ]]; then
+          options_error="unsupported shell expansion or syntax"
+        fi
+        token+="$char"
+      fi
+      started=1
+      continue
+    fi
+    if [[ "$char" == "\\" ]] && (( i + 1 < ${#input} )); then
+      next="${input:i+1:1}"
+      if [[ "$next" == $'\n' ]]; then
+        i=$((i + 1))
+        continue
+      fi
+      if [[ "$next" == $'\r' ]] && (( i + 2 < ${#input} )) && [[ "${input:i+2:1}" == $'\n' ]]; then
+        i=$((i + 2))
+        continue
+      fi
+      token+="$next"
+      i=$((i + 1))
+      started=1
+    elif [[ "$char" == "'" || "$char" == '"' ]]; then
+      quote="$char"
+      started=1
+    elif [[ "$char" == ";" || "$char" == "|" || "$char" == "&" || "$char" == $'\n' ]]; then
+      if (( started )); then
+        pr_args[pr_arg_count]="$token"
+        pr_arg_count=$((pr_arg_count + 1))
+        started=0
+      fi
+      break
+    elif [[ "$char" == "#" && "$started" -eq 0 ]]; then
+      break
+    elif [[ "$char" == '$' || "$char" == '`' || "$char" == '<' || "$char" == '>' ||
+            "$char" == '(' || "$char" == ')' || "$char" == '{' || "$char" == '}' ||
+            "$char" == '*' || "$char" == '?' || "$char" == '[' || "$char" == ']' || "$char" == '~' ]]; then
+      options_error="unsupported shell expansion or syntax"
+      token+="$char"
+      started=1
+    elif [[ "$char" == " " || "$char" == $'\t' ]]; then
+      if (( started )); then
+        pr_args[pr_arg_count]="$token"
+        pr_arg_count=$((pr_arg_count + 1))
+        token=""
+        started=0
+      fi
+    else
+      token+="$char"
+      started=1
+    fi
+  done
+  if [[ -n "$quote" ]]; then
+    options_error="Unterminated quoted gh pr create argument"
+  elif (( started )); then
+    pr_args[pr_arg_count]="$token"
+    pr_arg_count=$((pr_arg_count + 1))
+  fi
+}
 
-# Narrow to `gh pr create` ONLY — and only when it is the actual command
-# being executed, NOT when the literal string appears inside an argument
-# of another command (e.g. a `git commit -m '... gh pr create ...'`
-# whose commit message documents the command in prose).
-#
-# S3 audit closure follow-on: the previous regex accepted `gh pr create`
-# anywhere it was preceded by `(^|space|;|&|\|)`, which fires false-
-# positively whenever the literal text appears inside a quoted heredoc
-# or string argument. To narrow correctly we must look at the FIRST
-# real command in the line, after stripping leading env-var assignments
-# (FOO=bar BAZ=1) and whitespace. That command must literally be
-# `gh pr create`.
+read_pr_create_args "$command_str"
+options_error="${options_error:-}"
 if [[ -z "$command_str" ]]; then
   exit 0
 fi
 
-stripped="$command_str"
-# Drop leading whitespace.
-stripped="${stripped#"${stripped%%[![:space:]]*}"}"
-# Strip any number of leading SHELLVAR=value assignments (with their
-# trailing whitespace). The regex matches one assignment + its trailing
-# whitespace; loop until none remain.
-while [[ "$stripped" =~ ^[A-Za-z_][A-Za-z_0-9]*=[^[:space:]]*[[:space:]]+ ]]; do
-  stripped="${stripped#"${BASH_REMATCH[0]}"}"
+inline_gh_repo_set=0
+inline_gh_repo=""
+inline_gh_host_set=0
+inline_gh_host=""
+command_index=0
+while (( command_index < pr_arg_count )) &&
+      [[ "${pr_args[command_index]}" =~ ^[A-Za-z_][A-Za-z_0-9]*= ]]; do
+  assignment="${pr_args[command_index]}"
+  case "$assignment" in
+    FORGEPLAN_SKIP_EVIDENCE=1) exit 0 ;;
+    GH_REPO=*)
+      inline_gh_repo_set=1
+      inline_gh_repo="${assignment#GH_REPO=}"
+      ;;
+    GH_HOST=*)
+      inline_gh_host_set=1
+      inline_gh_host="${assignment#GH_HOST=}"
+      ;;
+  esac
+  command_index=$((command_index + 1))
 done
-
-# The first command tokens must be `gh pr create` (with any whitespace).
-if ! [[ "$stripped" =~ ^gh[[:space:]]+pr[[:space:]]+create([[:space:]]|$) ]]; then
+if (( command_index + 2 >= pr_arg_count )) ||
+   [[ "${pr_args[command_index]}" != "gh" ]] ||
+   [[ "${pr_args[command_index + 1]}" != "pr" ]] ||
+   [[ "${pr_args[command_index + 2]}" != "create" ]]; then
   exit 0
 fi
-
-# S3 audit closure: split the command around the `gh pr create` token so we
-# can apply bypass detection token-aware-ly instead of substring-naive-ly.
-#
-# Previously both bypass tokens were matched against the entire reconstructed
-# command string. Anything containing the literal substring — including the
-# value of `--body "..."`, `--title "..."`, or label content — triggered a
-# silent bypass. Concrete repros from the security audit:
-#   gh pr create --body "see --no-evidence-check ADR"     → silent bypass
-#   gh pr create --body "FORGEPLAN_SKIP_EVIDENCE=1 hack"  → silent bypass
-#
-# The two regions we care about:
-#   ENV_PREFIX — everything BEFORE the first `gh ` token. This is where shell
-#                env-var assignments live syntactically (`FOO=1 gh ...`).
-#   ARGV_HEAD  — everything AFTER `gh pr create` up to the FIRST quote
-#                character. This is the unquoted flag region; quoted argument
-#                values (--body, --title) are excluded by construction.
-env_prefix="${command_str%%gh pr create*}"
-post_gh="${command_str#*gh pr create}"
-argv_head="${post_gh%%[\"\']*}"
-
-# --no-evidence-check flag → bypass. Must be a standalone token in argv_head
-# (the unquoted flag region), not buried in a quoted body or title.
-if [[ "$argv_head" =~ (^|[[:space:]])--no-evidence-check([[:space:]]|$) ]]; then
-  exit 0
-fi
-
-# Env-var bypass (must be exported before the gh call, e.g.
-# `FORGEPLAN_SKIP_EVIDENCE=1 gh pr create ...` — Claude Code propagates env)
 if [[ "${FORGEPLAN_SKIP_EVIDENCE:-}" == "1" ]]; then
   exit 0
 fi
-# Also detect inline env-var assignment, but ONLY in the env-prefix region
-# (before `gh pr create`). A mention of the var inside --body is prose,
-# not a bypass.
-if [[ "$env_prefix" =~ (^|[[:space:]\;\&\|])FORGEPLAN_SKIP_EVIDENCE=1([[:space:]]|$) ]]; then
-  exit 0
+if (( inline_gh_repo_set )); then
+  gh_repo_hint="$inline_gh_repo"
+else
+  gh_repo_hint="${GH_REPO:-}"
+fi
+if (( inline_gh_host_set )); then
+  gh_host_hint="$inline_gh_host"
+else
+  gh_host_hint="${GH_HOST:-}"
 fi
 
-# Branch-pattern bypass.
-branch=$(git branch --show-current 2>/dev/null || echo "")
-case "$branch" in
+base_ref=""
+head_ref=""
+repo_ref=""
+no_evidence_check=0
+help_requested=0
+
+parse_short_group() {
+  local group="$1" index=0 flag remainder
+  short_value=""
+  short_error=""
+  while (( index < ${#group} )); do
+    flag="${group:index:1}"
+    case "$flag" in
+      d|f|w)
+        index=$((index + 1))
+        ;;
+      h)
+        help_requested=1
+        index=$((index + 1))
+        ;;
+      B|H|R|a|b|F|l|m|p|r|t)
+        remainder="${group:$((index + 1))}"
+        if [[ "$remainder" == "=" ]]; then
+          short_error="Missing value for -$flag"
+          break
+        fi
+        short_value="${remainder#=}"
+        if [[ -z "$short_value" ]]; then
+          if (( i + 1 >= pr_arg_count )); then
+            short_error="Missing value for -$flag"
+            break
+          fi
+          short_value="${pr_args[i + 1]}"
+          if [[ "$flag" == "B" || "$flag" == "H" || "$flag" == "R" ]] &&
+             [[ -z "$short_value" || "$short_value" == -* ]]; then
+            short_error="Missing value for -$flag"
+            break
+          fi
+          i=$((i + 1))
+        fi
+        case "$flag" in
+          B) base_ref="$short_value" ;;
+          H) head_ref="$short_value" ;;
+          R) repo_ref="$short_value" ;;
+        esac
+        break
+        ;;
+      *)
+        short_error="Unknown or unsupported short option '-$flag' in '-$group'"
+        break
+        ;;
+    esac
+  done
+}
+
+i=$((command_index + 3))
+while (( i < pr_arg_count )); do
+  arg="${pr_args[i]}"
+  case "$arg" in
+    --base|-B|--head|-H|--repo|-R)
+      option="$arg"
+      if (( i + 1 >= pr_arg_count )) || [[ -z "${pr_args[i + 1]}" ]] || [[ "${pr_args[i + 1]}" == -* ]]; then
+        options_error="Missing value for $option"
+        break
+      fi
+      i=$((i + 1))
+      case "$option" in
+        --base|-B) base_ref="${pr_args[i]}" ;;
+        --head|-H) head_ref="${pr_args[i]}" ;;
+        --repo|-R) repo_ref="${pr_args[i]}" ;;
+      esac
+      ;;
+    --base=*)
+      base_ref="${arg#--base=}"
+      [[ -n "$base_ref" ]] || options_error="Missing value for --base"
+      ;;
+    --head=*)
+      head_ref="${arg#--head=}"
+      [[ -n "$head_ref" ]] || options_error="Missing value for --head"
+      ;;
+    --repo=*)
+      repo_ref="${arg#--repo=}"
+      [[ -n "$repo_ref" ]] || options_error="Missing value for --repo"
+      ;;
+    --assignee|--body|--body-file|--label|--milestone|--project|--recover|--reviewer|--title|--template)
+      if (( i + 1 >= pr_arg_count )); then
+        options_error="Missing value for $arg"
+        break
+      fi
+      i=$((i + 1))
+      ;;
+    --assignee=*|--body=*|--body-file=*|--label=*|--milestone=*|--project=*|--recover=*|--reviewer=*|--title=*|--template=*)
+      ;;
+    --draft|--dry-run|--fill|--fill-first|--no-maintainer-edit|--web)
+      ;;
+    --help)
+      help_requested=1
+      ;;
+    --no-evidence-check)
+      no_evidence_check=1
+      ;;
+    --*)
+      options_error="Unknown or unsupported gh pr create option '$arg'"
+      break
+      ;;
+    -*)
+      parse_short_group "${arg#-}"
+      if [[ -n "$short_error" ]]; then
+        options_error="$short_error"
+        break
+      fi
+      ;;
+    *)
+      ;;
+  esac
+  i=$((i + 1))
+done
+if [[ -n "$options_error" ]]; then
+  echo "Cannot verify PR evidence: $options_error." >&2
+  exit 2
+fi
+if (( help_requested )); then
+  exit 0
+fi
+if (( no_evidence_check )); then
+  exit 0
+fi
+head_explicit=0
+if [[ -n "$head_ref" ]]; then
+  head_explicit=1
+  head_branch="$head_ref"
+  if [[ "$head_ref" == *:* ]]; then
+    head_branch="${head_ref#*:}"
+  fi
+  head_branch="${head_branch#refs/heads/}"
+else
+  head_branch=$(git branch --show-current 2>/dev/null || true)
+fi
+
+# Branch exemptions apply to the requested PR head, not the checked-out branch.
+case "$head_branch" in
   docs/*|chore/sync-*|chore/dependabot-*|release/v*|hotfix/*)
     exit 0
     ;;
 esac
+if [[ -z "$repo_ref" && -n "$gh_repo_hint" ]]; then
+  echo "Cannot verify PR evidence: GH_REPO is set; pass --repo HOST/OWNER/REPO explicitly so the checked range matches gh's target." >&2
+  exit 2
+fi
 
-# Collect artifact IDs referenced in branch + last 20 commits.
-branch_ids=$(echo "$branch" | grep -oE '(PRD|RFC|ADR|EPIC|SPEC|PROB|EVID|NOTE)-[0-9]+' || true)
-commit_ids=$(git log -20 --pretty='%s%n%b' 2>/dev/null | grep -oE '(PRD|RFC|ADR|EPIC|SPEC|PROB|EVID|NOTE)-[0-9]+' || true)
+
+# Without network access a fork-qualified head cannot be proven to match its
+# local commit. Refuse rather than silently checking a same-named local branch.
+if [[ "$head_ref" == *:* ]]; then
+  echo "Cannot verify PR evidence: fork-qualified head '$head_ref' cannot be resolved locally without fetching; use a local --head branch." >&2
+  exit 2
+fi
+if [[ "$base_ref" == *:* ]]; then
+  echo "Cannot verify PR evidence: fork-qualified base '$base_ref' cannot be resolved locally without fetching." >&2
+  exit 2
+fi
+branch="$head_branch"
+
+remote_identity_from_url() {
+  local url="$1" remainder authority host path
+  case "$url" in
+    *://*)
+      remainder="${url#*://}"
+      if [[ "$remainder" != */* ]]; then
+        return 1
+      fi
+      authority="${remainder%%/*}"
+      host="${authority##*@}"
+      path="${remainder#*/}"
+      ;;
+    *@*:*)
+      remainder="${url#*@}"
+      host="${remainder%%:*}"
+      path="${remainder#*:}"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  path="${path%.git}"
+  path="${path%/}"
+  if ! [[ "$path" =~ ^[^/]+/[^/]+$ ]]; then
+    return 1
+  fi
+  printf '%s/%s\n' "$host" "$path" | tr '[:upper:]' '[:lower:]'
+}
+
+# Bind the PR target to an unambiguous local remote. --repo is matched against
+# the exact host/owner/name in its remote URL; otherwise require a sole remote
+# rather than mistaking a fork's branch-tracking remote for its PR target.
+remote_names=$(git remote 2>/dev/null || true)
+target_remote=""
+remote_count=0
+if [[ -n "$repo_ref" ]]; then
+  if ! [[ "$repo_ref" =~ ^[^/]+/[^/]+/[^/]+$ ]]; then
+    echo "Cannot verify PR evidence: --repo must be HOST/OWNER/REPO." >&2
+    exit 2
+  fi
+  repo_ref=$(printf '%s' "${repo_ref%.git}" | tr '[:upper:]' '[:lower:]')
+  matching_remote=""
+  matching_count=0
+  for remote_name in $remote_names; do
+    remote_urls=$(git config --get-all "remote.$remote_name.url" 2>/dev/null || true)
+    if [[ "$remote_urls" == *$'\n'* ]]; then
+      continue
+    fi
+    remote_identity=$(remote_identity_from_url "$remote_urls" || true)
+    if [[ "$remote_identity" == "$repo_ref" ]]; then
+      matching_remote="$remote_name"
+      matching_count=$((matching_count + 1))
+    fi
+  done
+  if (( matching_count != 1 )); then
+    echo "Cannot verify PR evidence: --repo '$repo_ref' must match exactly one configured local remote; configure that remote or choose another local repository ref." >&2
+    exit 2
+  fi
+  target_remote="$matching_remote"
+else
+  for remote_name in $remote_names; do
+    target_remote="$remote_name"
+    remote_count=$((remote_count + 1))
+  done
+  if (( remote_count != 1 )); then
+    echo "Cannot verify PR evidence: no unambiguous local PR remote; pass --repo HOST/OWNER/REPO or configure exactly one target remote." >&2
+    exit 2
+  fi
+fi
+
+if [[ -n "$gh_host_hint" ]]; then
+  gh_host_hint=$(printf '%s' "$gh_host_hint" | tr '[:upper:]' '[:lower:]')
+  if [[ -n "$repo_ref" ]]; then
+    selected_remote_host="${repo_ref%%/*}"
+  else
+    remote_urls=$(git config --get-all "remote.$target_remote.url" 2>/dev/null || true)
+    remote_identity=$(remote_identity_from_url "$remote_urls" || true)
+    selected_remote_host="${remote_identity%%/*}"
+  fi
+  selected_remote_host=$(printf '%s' "$selected_remote_host" | tr '[:upper:]' '[:lower:]')
+  if [[ -z "$selected_remote_host" || "$gh_host_hint" != "$selected_remote_host" ]]; then
+    echo "Cannot verify PR evidence: GH_HOST '$gh_host_hint' does not match selected PR remote host '${selected_remote_host:-unknown}'; align GH_HOST or pass --repo HOST/OWNER/REPO." >&2
+    exit 2
+  fi
+fi
+
+if (( head_explicit )); then
+  local_head_ref="refs/heads/$head_branch"
+  remote_head_ref="refs/remotes/$target_remote/$head_branch"
+  if ! git check-ref-format "$local_head_ref" >/dev/null 2>&1; then
+    echo "Cannot verify PR evidence: selected head '$head_branch' is not a valid literal branch ref." >&2
+    exit 2
+  fi
+  local_head_oid=""
+  remote_head_oid=""
+  if git rev-parse --verify --quiet "${local_head_ref}^{commit}" >/dev/null 2>&1; then
+    local_head_oid=$(git rev-parse --verify "${local_head_ref}^{commit}" 2>/dev/null)
+  fi
+  if git rev-parse --verify --quiet "${remote_head_ref}^{commit}" >/dev/null 2>&1; then
+    remote_head_oid=$(git rev-parse --verify "${remote_head_ref}^{commit}" 2>/dev/null)
+  fi
+  if [[ -n "$local_head_oid" && -n "$remote_head_oid" && "$local_head_oid" != "$remote_head_oid" ]]; then
+    echo "Cannot verify PR evidence: local head '$head_branch' differs from '$target_remote/$head_branch'; synchronize the local branch and remote tracking ref, then retry." >&2
+    exit 2
+  fi
+  if [[ -n "$local_head_oid" ]]; then
+    head_commit_ref="$local_head_ref"
+  elif [[ -n "$remote_head_oid" ]]; then
+    head_commit_ref="$remote_head_ref"
+  else
+    echo "Cannot verify PR evidence: selected head '$head_branch' is not available locally on '$target_remote'; create or resolve the local branch without fetching." >&2
+    exit 2
+  fi
+else
+  head_commit_ref="HEAD"
+  if ! git rev-parse --verify --quiet 'HEAD^{commit}' >/dev/null 2>&1; then
+    echo "Cannot verify PR evidence: current local HEAD is not a commit." >&2
+    exit 2
+  fi
+fi
+
+if [[ -z "$base_ref" ]]; then
+  if [[ -n "$head_branch" ]]; then
+    base_ref=$(git config --get "branch.$head_branch.gh-merge-base" 2>/dev/null || true)
+  fi
+fi
+if [[ -z "$base_ref" ]]; then
+  remote_head_ref=$(git symbolic-ref --quiet "refs/remotes/$target_remote/HEAD" 2>/dev/null || true)
+  remote_head_prefix="refs/remotes/$target_remote/"
+  if [[ "$remote_head_ref" == "$remote_head_prefix"* ]]; then
+    base_ref="$remote_head_ref"
+  fi
+fi
+if [[ -z "$base_ref" ]]; then
+  echo "Cannot verify PR evidence: no local default base for remote '$target_remote'; pass --base or configure branch.$head_branch.gh-merge-base (no fetch is performed)." >&2
+  exit 2
+fi
+if [[ "$base_ref" == *:* ]]; then
+  echo "Cannot verify PR evidence: fork-qualified base ref '$base_ref' cannot be resolved locally without fetching." >&2
+  exit 2
+fi
+
+case "$base_ref" in
+  "refs/remotes/$target_remote/"*)
+    base_commit_ref="$base_ref"
+    ;;
+  refs/remotes/*)
+    echo "Cannot verify PR evidence: base ref '$base_ref' is not on selected remote '$target_remote'." >&2
+    exit 2
+    ;;
+  refs/heads/*)
+    base_branch="${base_ref#refs/heads/}"
+    base_commit_ref="refs/remotes/$target_remote/$base_branch"
+    ;;
+  refs/*)
+    echo "Cannot verify PR evidence: unsupported base ref namespace '$base_ref'; use a branch name." >&2
+    exit 2
+    ;;
+  *)
+    base_commit_ref="refs/remotes/$target_remote/$base_ref"
+    ;;
+esac
+if ! git check-ref-format "$base_commit_ref" >/dev/null 2>&1; then
+  echo "Cannot verify PR evidence: base '$base_ref' is not a valid literal branch ref." >&2
+  exit 2
+fi
+if ! git rev-parse --verify --quiet "${base_commit_ref}^{commit}" >/dev/null 2>&1; then
+  echo "Cannot verify PR evidence: base '$base_ref' is not a locally available branch of remote '$target_remote'." >&2
+  exit 2
+fi
+base_ref="$base_commit_ref"
+if ! git rev-list --topo-order "$base_ref..$head_commit_ref" >/dev/null 2>&1; then
+  echo "Cannot verify PR evidence: could not resolve local PR range ($base_ref..$head_commit_ref)." >&2
+  exit 2
+fi
+
+# Preserve branch-name references, but take commit references only from explicit
+# Refs trailers in the local base..head range. Subject/body prose is not a ref.
+branch_ids=$(printf '%s\n' "$branch" | grep -oE '(PRD|RFC|ADR|EPIC|SPEC|PROB|EVID|NOTE)-[0-9]+' || true)
+if ! commit_refs=$(git log --format='%(trailers:key=Refs,valueonly,separator=%x0a)' "$base_ref..$head_commit_ref" 2>/dev/null); then
+  echo "Cannot verify PR evidence: git log failed for local PR range ($base_ref..$head_branch)." >&2
+  exit 2
+fi
+commit_ids=$(printf '%s\n' "$commit_refs" |
+  awk '
+    {
+      text = tolower($0)
+      ref_pattern = "(prd|rfc|adr|epic|spec|prob|evid|note)-([0-9]+|[a-z][a-z0-9-]*)"
+      position = 1
+      while (position <= length(text)) {
+        remainder = substr(text, position)
+        if (!match(remainder, ref_pattern)) break
+        start = position + RSTART - 1
+        token = substr(text, start, RLENGTH)
+        before = (start > 1) ? substr(text, start - 1, 1) : ""
+        after = substr(text, start + RLENGTH, 1)
+        if ((before == "" || before !~ /[[:alnum:]_-]/) &&
+            (after == "" || after !~ /[[:alnum:]_-]/)) {
+          if (token ~ /^(prd|rfc|adr|epic|spec|prob|evid|note)-[0-9]+$/) {
+            print toupper(token)
+          } else {
+            print token
+          }
+        }
+        position = start + RLENGTH
+      }
+    }
+  ' || true)
 artifact_ids=$(printf '%s\n%s\n' "$branch_ids" "$commit_ids" | sort -u | grep -v '^$' || true)
 
 # No artifacts referenced → can't enforce evidence; pass.
@@ -146,14 +585,18 @@ fi
 
 # Use the artifact catalog to resolve display IDs and canonical graph
 # endpoints. A name prefix or a prose mention is not a typed evidence link.
-refs=()
+refs_count=0
+refs[0]=""
 for artifact_id in $artifact_ids; do
   case "$artifact_id" in
-    EVID-*|NOTE-*) continue ;;
-    *) refs+=("$artifact_id") ;;
+    [Ee][Vv][Ii][Dd]-*|[Nn][Oo][Tt][Ee]-*) continue ;;
+    *)
+      refs[refs_count]="$artifact_id"
+      refs_count=$((refs_count + 1))
+      ;;
   esac
 done
-[[ ${#refs[@]} -gt 0 ]] || exit 0
+(( refs_count > 0 )) || exit 0
 
 if ! command -v jq &>/dev/null; then
   echo "Cannot verify PR evidence: install jq." >&2
@@ -205,17 +648,22 @@ if ! missing_ids=$(printf '%s\n%s\n' "$catalog_json" "$graph_json" |
   exit 2
 fi
 
-missing_artifacts=()
+missing_count=0
+missing_artifacts[0]=""
 while IFS= read -r artifact_id; do
-  [[ -z "$artifact_id" ]] || missing_artifacts+=("$artifact_id")
+  if [[ -n "$artifact_id" ]]; then
+    missing_artifacts[missing_count]="$artifact_id"
+    missing_count=$((missing_count + 1))
+  fi
 done <<< "$missing_ids"
 
 # Decision.
-if (( ${#missing_artifacts[@]} > 0 )); then
+if (( missing_count > 0 )); then
   {
     echo ""
     echo -e "${RED}❌ Cannot create PR — evidence missing for:${NC}"
-    for id in "${missing_artifacts[@]}"; do
+    for ((i = 0; i < missing_count; i++)); do
+      id="${missing_artifacts[i]}"
       echo "   - $id"
     done
     echo ""

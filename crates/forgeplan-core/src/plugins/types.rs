@@ -63,14 +63,18 @@ impl PluginSource {
     /// path is returned with the literal tilde (Wave 2 scanner handles the
     /// "no HOME" case as a non-fatal skip).
     pub fn default_search_paths(&self) -> Vec<PathBuf> {
+        self.default_search_paths_with_home(std::env::var("HOME").ok().as_deref())
+    }
+
+    fn default_search_paths_with_home(&self, home: Option<&str>) -> Vec<PathBuf> {
         match self {
             Self::ClaudePlugin => vec![
-                expand_home("~/.claude/plugins/cache"),
+                expand_home("~/.claude/plugins/cache", home),
                 PathBuf::from(".claude/plugins/"),
             ],
             Self::AgentSkills => vec![
                 PathBuf::from(".agentskills/"),
-                expand_home("~/.agentskills/"),
+                expand_home("~/.agentskills/", home),
             ],
             Self::Cursor => vec![PathBuf::from(".cursor/skills/")],
             Self::Forgeplan | Self::Manual => Vec::new(),
@@ -80,9 +84,9 @@ impl PluginSource {
 
 /// Expand a leading `~/` to `$HOME`. If `$HOME` is unset, returns the path
 /// unchanged (caller is expected to skip / log).
-fn expand_home(p: &str) -> PathBuf {
+fn expand_home(p: &str, home: Option<&str>) -> PathBuf {
     if let Some(rest) = p.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
+        && let Some(home) = home
     {
         return PathBuf::from(home).join(rest);
     }
@@ -534,24 +538,12 @@ mod tests {
 
     // ── PluginSource paths ─────────────────────────────────────────────────
 
-    // CR-H6 (audit closure): HOME mutator — locked under `env_home`
-    // key so this test cannot run in parallel with any other HOME
-    // mutator in this crate's test binary. The function-internal
-    // comment about "single-threaded for env" is now enforced by the
-    // serial_test macro rather than left to convention; the assertion
-    // about restore-after-test still applies.
+    // Search paths are tested with explicit HOME input so the test is
+    // independent of the process environment.
     #[test]
-    #[serial_test::serial(env_home)]
     fn plugin_source_default_paths_expand_tilde() {
-        // SAFETY: tests are single-threaded for env in this module; we set
-        // and read HOME consistently. Restore after.
-        let prev = std::env::var("HOME").ok();
-        // SAFETY: setting test-only env var, restored at end of test.
-        unsafe {
-            std::env::set_var("HOME", "/tmp/forgeplan-test-home");
-        }
-
-        let claude_paths = PluginSource::ClaudePlugin.default_search_paths();
+        let claude_paths = PluginSource::ClaudePlugin
+            .default_search_paths_with_home(Some("/tmp/forgeplan-test-home"));
         assert_eq!(claude_paths.len(), 2);
         assert_eq!(
             claude_paths[0],
@@ -559,7 +551,8 @@ mod tests {
         );
         assert_eq!(claude_paths[1], PathBuf::from(".claude/plugins/"));
 
-        let agentskills = PluginSource::AgentSkills.default_search_paths();
+        let agentskills = PluginSource::AgentSkills
+            .default_search_paths_with_home(Some("/tmp/forgeplan-test-home"));
         assert_eq!(agentskills.len(), 2);
         assert_eq!(agentskills[0], PathBuf::from(".agentskills/"));
         assert_eq!(
@@ -573,15 +566,6 @@ mod tests {
         );
         assert!(PluginSource::Forgeplan.default_search_paths().is_empty());
         assert!(PluginSource::Manual.default_search_paths().is_empty());
-
-        // Restore HOME.
-        // SAFETY: restoring previous env state.
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-        }
     }
 
     // ── ProjectSignals ────────────────────────────────────────────────────

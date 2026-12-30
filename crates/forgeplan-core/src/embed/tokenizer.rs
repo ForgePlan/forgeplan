@@ -53,7 +53,7 @@
 #[cfg(any(test, all(feature = "test-helpers", debug_assertions)))]
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -729,6 +729,98 @@ impl LayoutResolution {
     }
 }
 
+/// A bounded process cache for the successfully parsed tokenizer metadata.
+#[derive(Default)]
+struct MetadataTokenizerCache {
+    current: Mutex<Option<Arc<MetadataTokenizerCacheEntry>>>,
+}
+
+struct MetadataTokenizerCacheEntry {
+    key: MetadataTokenizerCacheKey,
+    parsed: OnceLock<std::result::Result<Arc<MetadataTokenizer>, String>>,
+}
+
+struct MetadataTokenizerCacheKey {
+    snapshot_root: PathBuf,
+    checksums: [[u8; 32]; 3],
+}
+
+impl MetadataTokenizerCacheKey {
+    fn matches(&self, snapshot_root: &Path, checksums: &[[u8; 32]; 3]) -> bool {
+        self.snapshot_root.as_os_str() == snapshot_root.as_os_str() && self.checksums == *checksums
+    }
+}
+
+impl MetadataTokenizerCache {
+    fn load(
+        &self,
+        snapshot: &Path,
+        files: MetadataFiles,
+        prepared: Option<&Arc<MetadataTokenizer>>,
+    ) -> std::result::Result<Arc<MetadataTokenizer>, String> {
+        if let Some(tokenizer) = prepared
+            && tokenizer.snapshot_root() == snapshot
+            && files.matches(tokenizer.layout())
+        {
+            return Ok(Arc::clone(tokenizer));
+        }
+
+        let selection = {
+            let mut current = self
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = current
+                .as_ref()
+                .filter(|entry| entry.key.matches(snapshot, &files.checksums))
+            {
+                (Arc::clone(entry), None)
+            } else {
+                let entry = Arc::new(MetadataTokenizerCacheEntry {
+                    key: MetadataTokenizerCacheKey {
+                        snapshot_root: snapshot.to_path_buf(),
+                        checksums: files.checksums,
+                    },
+                    parsed: OnceLock::new(),
+                });
+                let displaced = current.replace(Arc::clone(&entry));
+                (entry, displaced)
+            }
+        };
+        let (entry, displaced) = selection;
+        drop(displaced);
+
+        let result = entry.parsed.get_or_init(|| {
+            MetadataTokenizer::from_metadata_files(snapshot, files)
+                .map(Arc::new)
+                .map_err(|error| format!("{error:#}"))
+        });
+        match result {
+            Ok(tokenizer) => Ok(Arc::clone(tokenizer)),
+            Err(error) => {
+                let mut current = self
+                    .current
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let failed = if current
+                    .as_ref()
+                    .is_some_and(|cached| Arc::ptr_eq(cached, &entry))
+                {
+                    current.take()
+                } else {
+                    None
+                };
+                drop(current);
+                drop(failed);
+                Err(error.clone())
+            }
+        }
+    }
+}
+
+static METADATA_TOKENIZER_CACHE: LazyLock<MetadataTokenizerCache> =
+    LazyLock::new(MetadataTokenizerCache::default);
+
 /// Resolve the layout for `repo` from a local cache directory.
 ///
 /// **Never downloads.** An absent `refs/main`, an absent snapshot, or a
@@ -751,14 +843,18 @@ fn resolve_layout_in_reusing(
             cache_dir.display()
         )));
     };
-    let resolved = MetadataFiles::read(&snapshot).and_then(|files| {
-        if let Some(tokenizer) = prepared
-            && tokenizer.snapshot_root() == snapshot.as_path()
-            && files.matches(tokenizer.layout())
-        {
-            return Ok(Arc::clone(tokenizer));
-        }
-        MetadataTokenizer::from_metadata_files(&snapshot, files).map(Arc::new)
+    resolve_snapshot_with_cache(&snapshot, prepared, &METADATA_TOKENIZER_CACHE)
+}
+
+fn resolve_snapshot_with_cache(
+    snapshot: &Path,
+    prepared: Option<&Arc<MetadataTokenizer>>,
+    cache: &MetadataTokenizerCache,
+) -> LayoutResolution {
+    let resolved = MetadataFiles::read(snapshot).and_then(|files| {
+        cache
+            .load(snapshot, files, prepared)
+            .map_err(anyhow::Error::msg)
     });
     match resolved {
         Ok(tokenizer) => LayoutResolution::Available(tokenizer),
@@ -1469,6 +1565,186 @@ mod tests {
         let layout = resolution.layout();
         assert!(!layout.is_available());
         assert_eq!(layout.fingerprint().len(), 64);
+    }
+
+    fn resolve_with_cache(cache: &MetadataTokenizerCache, snapshot: &Path) -> LayoutResolution {
+        resolve_snapshot_with_cache(snapshot, None, cache)
+    }
+
+    #[test]
+    fn cache_key_preserves_the_exact_snapshot_root_spelling() {
+        let cache = MetadataTokenizerCache::default();
+        let snapshot = tempfile::TempDir::new().unwrap();
+        testing::write_snapshot(snapshot.path(), 128).unwrap();
+        let alias = snapshot.path().join(".");
+        assert_eq!(snapshot.path(), alias.as_path());
+        assert_ne!(snapshot.path().as_os_str(), alias.as_os_str());
+
+        let first = resolve_with_cache(&cache, snapshot.path());
+        let second = resolve_with_cache(&cache, &alias);
+        let first_tokenizer = first.tokenizer().unwrap();
+        let second_tokenizer = second.tokenizer().unwrap();
+        assert!(!Arc::ptr_eq(first_tokenizer, second_tokenizer));
+        assert_eq!(
+            second_tokenizer.snapshot_root().as_os_str(),
+            alias.as_os_str()
+        );
+    }
+
+    #[test]
+    fn successful_tokenizer_reuse_is_keyed_by_snapshot_and_all_metadata_bytes() {
+        let cache = MetadataTokenizerCache::default();
+        let first = tempfile::TempDir::new().unwrap();
+        let other_root = tempfile::TempDir::new().unwrap();
+        testing::write_snapshot(first.path(), 128).unwrap();
+        testing::write_snapshot(other_root.path(), 128).unwrap();
+
+        let original = resolve_with_cache(&cache, first.path());
+        let repeated = resolve_with_cache(&cache, first.path());
+        assert!(Arc::ptr_eq(
+            original.tokenizer().unwrap(),
+            repeated.tokenizer().unwrap()
+        ));
+
+        let other = resolve_with_cache(&cache, other_root.path());
+        assert!(!Arc::ptr_eq(
+            original.tokenizer().unwrap(),
+            other.tokenizer().unwrap()
+        ));
+
+        for relative in REQUIRED_METADATA_FILES {
+            let path = first.path().join(relative);
+            let mut changed = std::fs::read(&path).unwrap();
+            let original_len = changed.len();
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            changed.push(b'\n');
+            std::fs::write(&path, &changed).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+
+            let before = resolve_with_cache(&cache, first.path());
+            *changed.last_mut().unwrap() = b' ';
+            std::fs::write(&path, &changed).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+            let after = resolve_with_cache(&cache, first.path());
+            assert_ne!(before.fingerprint(), after.fingerprint(), "{relative}");
+            assert!(
+                !Arc::ptr_eq(before.tokenizer().unwrap(), after.tokenizer().unwrap()),
+                "{relative}"
+            );
+            assert!(after.tokenizer().is_some(), "{relative}");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().modified().unwrap(),
+                modified,
+                "{relative}"
+            );
+
+            changed.truncate(original_len);
+            std::fs::write(path, changed).unwrap();
+        }
+    }
+
+    #[test]
+    fn concurrent_first_lookup_shares_one_parsed_tokenizer() {
+        let cache = Arc::new(MetadataTokenizerCache::default());
+        let snapshot = tempfile::TempDir::new().unwrap();
+        testing::write_snapshot(snapshot.path(), 128).unwrap();
+        std::thread::scope(|scope| {
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let cache = Arc::clone(&cache);
+                    let snapshot = snapshot.path().to_path_buf();
+                    let barrier = Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        resolve_with_cache(&cache, &snapshot)
+                    })
+                })
+                .collect();
+            let results: Vec<_> = handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect();
+            let first = results[0].tokenizer().unwrap();
+            assert!(
+                results
+                    .iter()
+                    .all(|result| Arc::ptr_eq(first, result.tokenizer().unwrap()))
+            );
+        });
+    }
+
+    #[test]
+    fn unavailable_metadata_is_not_cached_and_recovers_after_repair() {
+        let cache = MetadataTokenizerCache::default();
+        let snapshot = tempfile::TempDir::new().unwrap();
+        let missing = resolve_with_cache(&cache, snapshot.path());
+        assert!(missing.tokenizer().is_none());
+
+        testing::write_snapshot(snapshot.path(), 128).unwrap();
+        let valid = resolve_with_cache(&cache, snapshot.path());
+        assert!(valid.tokenizer().is_some());
+
+        let tokenizer_path = snapshot.path().join("tokenizer.json");
+        let saved = std::fs::read(&tokenizer_path).unwrap();
+        std::fs::remove_file(&tokenizer_path).unwrap();
+        assert!(
+            resolve_with_cache(&cache, snapshot.path())
+                .tokenizer()
+                .is_none()
+        );
+
+        std::fs::write(&tokenizer_path, b"{").unwrap();
+        assert!(
+            resolve_with_cache(&cache, snapshot.path())
+                .tokenizer()
+                .is_none()
+        );
+        assert!(
+            cache
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none(),
+            "a failed parse must not remain in the process cache"
+        );
+
+        std::fs::write(&tokenizer_path, saved).unwrap();
+        let recovered = resolve_with_cache(&cache, snapshot.path());
+        assert!(recovered.tokenizer().is_some());
+        assert_eq!(recovered.fingerprint(), valid.fingerprint());
+    }
+
+    #[test]
+    fn cache_does_not_retain_old_entries_and_a_to_b_to_a_reparses() {
+        let cache = MetadataTokenizerCache::default();
+        let a = tempfile::TempDir::new().unwrap();
+        let b = tempfile::TempDir::new().unwrap();
+        testing::write_snapshot(a.path(), 128).unwrap();
+        testing::write_snapshot(b.path(), 256).unwrap();
+
+        let a_first = resolve_with_cache(&cache, a.path());
+        let b_value = resolve_with_cache(&cache, b.path());
+        let a_again = resolve_with_cache(&cache, a.path());
+        assert!(!Arc::ptr_eq(
+            a_first.tokenizer().unwrap(),
+            b_value.tokenizer().unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            a_first.tokenizer().unwrap(),
+            a_again.tokenizer().unwrap()
+        ));
+        assert_eq!(a_first.fingerprint(), a_again.fingerprint());
     }
 
     #[test]

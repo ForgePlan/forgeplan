@@ -87,7 +87,7 @@ forgeplan link NOTE-NNN ADR-005 --relation informs
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan capture --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan capture --help`.
 
 ```text
 Capture a decision from conversation into a Note or ADR artifact
@@ -98,8 +98,9 @@ Arguments:
   <DECISION>  The decision statement
 
 Options:
-      --context <CONTEXT>  Additional context (optional)
-  -h, --help               Print help
-  -V, --version            Print version
+      --context <CONTEXT>       Additional context (optional)
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

@@ -10,19 +10,20 @@ The exact signature and options of the selected build appear below. Registration
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan constellation create --help`.
+Source: `forgeplan 0.39.6`, `forgeplan constellation create --help`.
 
 ```text
 Create a named constellation. The first one created becomes active
 
-Usage: forgeplan constellation create <NAME>
+Usage: forgeplan constellation create [OPTIONS] <NAME>
 
 Arguments:
   <NAME>  
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

@@ -78,18 +78,19 @@ discover start → [agent appends via MCP] → discover show → discover comple
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan discover show --help`.
+Source: `forgeplan 0.39.6`, `forgeplan discover show --help`.
 
 ```text
 Show status of a discovery session
 
-Usage: forgeplan discover show <SESSION_ID>
+Usage: forgeplan discover show [OPTIONS] <SESSION_ID>
 
 Arguments:
   <SESSION_ID>  Session ID (e.g. disc-20260407-abc)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

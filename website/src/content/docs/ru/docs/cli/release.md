@@ -89,7 +89,7 @@ forgeplan release SPEC-018 --agent worker-2
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan release --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan release --help`.
 
 ```text
 Release a claim (PRD-057). Idempotent — missing claim = success
@@ -100,10 +100,11 @@ Arguments:
   <ID>  Artifact ID to release
 
 Options:
-      --agent <AGENT>  Agent identity. Defaults to `cli/<version>` (or empty when --force)
-      --force          Force-release regardless of holder (orchestrator escape hatch)
-      --json           Output as JSON for machine consumption
-  -h, --help           Print help
-  -V, --version        Print version
+      --agent <AGENT>           Agent identity. Defaults to `cli-<version>` (or empty when --force); use the exact name that holds the claim, including MCP `name/version`
+      --json-version <VERSION>  Select the machine-output wire version
+      --force                   Force-release regardless of holder (orchestrator escape hatch)
+      --json                    Output as JSON for machine consumption
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

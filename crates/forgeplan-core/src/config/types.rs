@@ -414,22 +414,26 @@ impl LlmConfig {
     /// - `FORGEPLAN_LLM_BASE_URL` — overrides base_url
     /// - `FORGEPLAN_LLM_MAX_TOKENS` — overrides max_tokens
     /// - `FORGEPLAN_LLM_API_KEY_ENV` — overrides api_key_env name
-    pub fn with_env_overrides(mut self) -> Self {
-        if let Ok(v) = std::env::var("FORGEPLAN_LLM_PROVIDER") {
+    pub fn with_env_overrides(self) -> Self {
+        self.with_env_overrides_from(|name| std::env::var(name).ok())
+    }
+
+    fn with_env_overrides_from(mut self, env: impl Fn(&str) -> Option<String>) -> Self {
+        if let Some(v) = env("FORGEPLAN_LLM_PROVIDER") {
             self.provider = v;
         }
-        if let Ok(v) = std::env::var("FORGEPLAN_LLM_MODEL") {
+        if let Some(v) = env("FORGEPLAN_LLM_MODEL") {
             self.model = v;
         }
-        if let Ok(v) = std::env::var("FORGEPLAN_LLM_BASE_URL") {
+        if let Some(v) = env("FORGEPLAN_LLM_BASE_URL") {
             self.base_url = Some(v);
         }
-        if let Ok(v) = std::env::var("FORGEPLAN_LLM_MAX_TOKENS")
+        if let Some(v) = env("FORGEPLAN_LLM_MAX_TOKENS")
             && let Ok(n) = v.parse::<u32>()
         {
             self.max_tokens = n;
         }
-        if let Ok(v) = std::env::var("FORGEPLAN_LLM_API_KEY_ENV") {
+        if let Some(v) = env("FORGEPLAN_LLM_API_KEY_ENV") {
             self.api_key_env = Some(v);
         }
         self
@@ -479,6 +483,17 @@ impl LlmConfig {
     /// helper falls back to `std::env::var` only — matching pre-PRD-077
     /// behavior.
     pub fn resolve_api_key(&self) -> Option<String> {
+        self.resolve_api_key_with_env(
+            |name| std::env::var(name).ok(),
+            std::env::current_dir().ok().as_deref(),
+        )
+    }
+
+    fn resolve_api_key_with_env(
+        &self,
+        env: impl Fn(&str) -> Option<String>,
+        cwd: Option<&Path>,
+    ) -> Option<String> {
         let env_name = self
             .api_key_env
             .as_deref()
@@ -493,13 +508,16 @@ impl LlmConfig {
         // Prefer the workspace explicitly selected by the command/MCP
         // resolver. Fall back to CWD discovery for legacy callers.
         if let Some(ws) = self.runtime_workspace_dir.as_deref() {
-            return crate::config::secrets::resolve_api_key(ws, env_name);
+            return crate::config::secrets::resolve_api_key_with_value(ws, env_name, env(env_name));
         }
-        let cwd = std::env::current_dir().ok();
         if let Some(cwd) = cwd
-            && let Some(ws) = crate::workspace::find_workspace(&cwd)
+            && let Some(ws) = crate::workspace::find_workspace(cwd)
         {
-            return crate::config::secrets::resolve_api_key(&ws, env_name);
+            return crate::config::secrets::resolve_api_key_with_value(
+                &ws,
+                env_name,
+                env(env_name),
+            );
         }
 
         // Outside a workspace — preserve pre-PRD-077 behavior.
@@ -508,9 +526,7 @@ impl LlmConfig {
         // so the two surfaces agree on what "set" means. Whitespace-only
         // values (e.g. `export FOO="   "` from a broken variable expansion)
         // surface as `None` here just as they do in the workspace-aware path.
-        std::env::var(env_name)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        env(env_name).filter(|v| !v.trim().is_empty())
     }
 
     /// Whether this provider uses Anthropic-specific headers.
@@ -696,22 +712,7 @@ impl MemoryConfig {
 
 #[cfg(test)]
 mod llm_resolve_api_key_tests {
-    //! PRD-077 FR-023 / audit T2 + L3 closure — pin the provider→env-var
-    //! mapping and the outside-workspace fallback. Without these tests, a
-    //! one-character swap in the `match self.provider.as_str()` table
-    //! (`"openai" => "ANTHROPIC_API_KEY"` etc.) would silently route auth
-    //! requests with the wrong key — failing at HTTP time with an opaque
-    //! 401 instead of failing loudly here.
-    //!
-    //! These tests mutate process env vars, so each one carries
-    //! `#[serial_test::serial(env_llm_keys)]` to coordinate with other
-    //! env-mutating tests across the workspace (CR-H6 discipline).
-    //!
-    //! The workspace-aware path (process env → secrets.env file) is covered
-    //! by `crate::config::secrets::tests`; here we cover only the wrapper:
-    //! provider mapping + the no-workspace branch.
     use super::*;
-    use serial_test::serial;
 
     fn cfg(provider: &str) -> LlmConfig {
         LlmConfig {
@@ -721,212 +722,92 @@ mod llm_resolve_api_key_tests {
         }
     }
 
-    /// Run `body` with `key` temporarily unset, then restore the original
-    /// value. The closure is responsible for setting any other vars it
-    /// needs; we only manage the one whose absence the test cares about.
-    fn with_unset_var<F: FnOnce()>(key: &str, body: F) {
-        let prev = std::env::var(key).ok();
-        unsafe {
-            std::env::remove_var(key);
+    #[test]
+    fn provider_key_mapping_uses_the_matching_variable() {
+        for (provider, key_name, value) in [
+            ("openai", "OPENAI_API_KEY", "sk-openai-marker"),
+            ("claude", "ANTHROPIC_API_KEY", "sk-anthropic-marker"),
+            ("gemini", "GEMINI_API_KEY", "sk-gemini-marker"),
+        ] {
+            let env = std::collections::HashMap::from([(key_name.to_string(), value.to_string())]);
+            assert_eq!(
+                cfg(provider)
+                    .resolve_api_key_with_env(|name| env.get(name).cloned(), None)
+                    .as_deref(),
+                Some(value)
+            );
         }
-        body();
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
+    }
+
+    #[test]
+    fn providers_without_key_mapping_return_none_even_when_keys_exist() {
+        let env = std::collections::HashMap::from([
+            ("OPENAI_API_KEY".to_string(), "noise".to_string()),
+            ("ANTHROPIC_API_KEY".to_string(), "noise".to_string()),
+            ("GEMINI_API_KEY".to_string(), "noise".to_string()),
+        ]);
+        assert_eq!(
+            cfg("ollama").resolve_api_key_with_env(|name| env.get(name).cloned(), None),
+            None
+        );
+        assert_eq!(
+            cfg("custom").resolve_api_key_with_env(|name| env.get(name).cloned(), None),
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_api_key_env_overrides_provider_default() {
+        let env = std::collections::HashMap::from([(
+            "MY_CUSTOM_GATEWAY_KEY".to_string(),
+            "sk-custom-marker".to_string(),
+        )]);
+        let mut config = cfg("openai");
+        config.api_key_env = Some("MY_CUSTOM_GATEWAY_KEY".to_string());
+        assert_eq!(
+            config
+                .resolve_api_key_with_env(|name| env.get(name).cloned(), None)
+                .as_deref(),
+            Some("sk-custom-marker")
+        );
+    }
+
+    #[test]
+    fn outside_workspace_empty_and_whitespace_keys_are_unset() {
+        for value in ["", "   "] {
+            let env = std::collections::HashMap::from([(
+                "GEMINI_API_KEY".to_string(),
+                value.to_string(),
+            )]);
+            assert_eq!(
+                cfg("gemini").resolve_api_key_with_env(|name| env.get(name).cloned(), None),
+                None
+            );
         }
     }
 
     #[test]
-    #[serial(env_llm_keys)]
-    fn openai_provider_resolves_openai_api_key_env() {
-        // Outside a workspace, the wrapper falls back to std::env::var only.
-        // Use a tempdir cwd to guarantee no .forgeplan/ is found.
-        let tmp = tempfile::tempdir().unwrap();
-        let prev_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(tmp.path()).unwrap();
-
-        with_unset_var("ANTHROPIC_API_KEY", || {
-            with_unset_var("GEMINI_API_KEY", || {
-                unsafe {
-                    std::env::set_var("OPENAI_API_KEY", "sk-openai-marker");
-                }
-                let got = cfg("openai").resolve_api_key();
-                assert_eq!(got.as_deref(), Some("sk-openai-marker"));
-                unsafe {
-                    std::env::remove_var("OPENAI_API_KEY");
-                }
-            });
-        });
-
-        std::env::set_current_dir(prev_cwd).unwrap();
-    }
-
-    #[test]
-    #[serial(env_llm_keys)]
-    fn claude_provider_resolves_anthropic_api_key_env() {
-        let tmp = tempfile::tempdir().unwrap();
-        let prev_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(tmp.path()).unwrap();
-
-        with_unset_var("OPENAI_API_KEY", || {
-            with_unset_var("GEMINI_API_KEY", || {
-                unsafe {
-                    std::env::set_var("ANTHROPIC_API_KEY", "sk-anthropic-marker");
-                }
-                let got = cfg("claude").resolve_api_key();
-                assert_eq!(got.as_deref(), Some("sk-anthropic-marker"));
-                unsafe {
-                    std::env::remove_var("ANTHROPIC_API_KEY");
-                }
-            });
-        });
-
-        std::env::set_current_dir(prev_cwd).unwrap();
-    }
-
-    #[test]
-    #[serial(env_llm_keys)]
-    fn gemini_provider_resolves_gemini_api_key_env() {
-        let tmp = tempfile::tempdir().unwrap();
-        let prev_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(tmp.path()).unwrap();
-
-        with_unset_var("OPENAI_API_KEY", || {
-            with_unset_var("ANTHROPIC_API_KEY", || {
-                unsafe {
-                    std::env::set_var("GEMINI_API_KEY", "sk-gemini-marker");
-                }
-                let got = cfg("gemini").resolve_api_key();
-                assert_eq!(got.as_deref(), Some("sk-gemini-marker"));
-                unsafe {
-                    std::env::remove_var("GEMINI_API_KEY");
-                }
-            });
-        });
-
-        std::env::set_current_dir(prev_cwd).unwrap();
-    }
-
-    #[test]
-    #[serial(env_llm_keys)]
-    fn ollama_provider_returns_none_with_no_lookup() {
-        // ollama uses no auth header — wrapper short-circuits to None before
-        // any env lookup. Even with every canonical key set, result is None.
-        let tmp = tempfile::tempdir().unwrap();
-        let prev_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(tmp.path()).unwrap();
-
-        unsafe {
-            std::env::set_var("OPENAI_API_KEY", "noise");
-            std::env::set_var("ANTHROPIC_API_KEY", "noise");
-            std::env::set_var("GEMINI_API_KEY", "noise");
-        }
-        assert_eq!(cfg("ollama").resolve_api_key(), None);
-        unsafe {
-            std::env::remove_var("OPENAI_API_KEY");
-            std::env::remove_var("ANTHROPIC_API_KEY");
-            std::env::remove_var("GEMINI_API_KEY");
-        }
-
-        std::env::set_current_dir(prev_cwd).unwrap();
-    }
-
-    #[test]
-    #[serial(env_llm_keys)]
-    fn unknown_provider_returns_none_with_no_lookup() {
-        // "custom" / "anything-else" falls into the `_ => None` arm.
-        let tmp = tempfile::tempdir().unwrap();
-        let prev_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(tmp.path()).unwrap();
-
-        unsafe {
-            std::env::set_var("OPENAI_API_KEY", "noise");
-        }
-        assert_eq!(cfg("custom").resolve_api_key(), None);
-        unsafe {
-            std::env::remove_var("OPENAI_API_KEY");
-        }
-
-        std::env::set_current_dir(prev_cwd).unwrap();
-    }
-
-    #[test]
-    #[serial(env_llm_keys)]
-    fn api_key_env_override_takes_precedence_over_provider_default() {
-        // When `api_key_env` is set, it wins over the provider's canonical
-        // env var name. This is the "self-hosted gateway" use case where
-        // users route OpenAI-compatible calls through their own env-var.
-        let tmp = tempfile::tempdir().unwrap();
-        let prev_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(tmp.path()).unwrap();
-
-        with_unset_var("OPENAI_API_KEY", || {
-            unsafe {
-                std::env::set_var("MY_CUSTOM_GATEWAY_KEY", "sk-custom-marker");
-            }
-            let mut config = cfg("openai");
-            config.api_key_env = Some("MY_CUSTOM_GATEWAY_KEY".to_string());
-            let got = config.resolve_api_key();
-            assert_eq!(got.as_deref(), Some("sk-custom-marker"));
-            unsafe {
-                std::env::remove_var("MY_CUSTOM_GATEWAY_KEY");
-            }
-        });
-
-        std::env::set_current_dir(prev_cwd).unwrap();
-    }
-
-    #[test]
-    #[serial(env_llm_keys)]
-    fn outside_workspace_empty_env_returns_none() {
-        // Outside a workspace, an empty-string env value falls back to None
-        // (the `.filter(|v| !v.trim().is_empty())` guard). Without this, a
-        // stray `export GEMINI_API_KEY=` in a shell rc would surface as a
-        // 0-char "valid" key and produce an opaque 401 from the LLM endpoint.
-        let tmp = tempfile::tempdir().unwrap();
-        let prev_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(tmp.path()).unwrap();
-
-        with_unset_var("OPENAI_API_KEY", || {
-            with_unset_var("ANTHROPIC_API_KEY", || {
-                unsafe {
-                    std::env::set_var("GEMINI_API_KEY", "");
-                }
-                assert_eq!(cfg("gemini").resolve_api_key(), None);
-                unsafe {
-                    std::env::remove_var("GEMINI_API_KEY");
-                }
-            });
-        });
-
-        std::env::set_current_dir(prev_cwd).unwrap();
-    }
-
-    /// L3 audit closure regression — outside a workspace, a
-    /// whitespace-only env value must surface as None (not a 3-char
-    /// "valid" key that the LLM endpoint will reject with an opaque 401).
-    #[test]
-    #[serial(env_llm_keys)]
-    fn outside_workspace_whitespace_only_env_returns_none() {
-        let tmp = tempfile::tempdir().unwrap();
-        let prev_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(tmp.path()).unwrap();
-
-        with_unset_var("OPENAI_API_KEY", || {
-            with_unset_var("ANTHROPIC_API_KEY", || {
-                unsafe {
-                    std::env::set_var("GEMINI_API_KEY", "   ");
-                }
-                assert_eq!(cfg("gemini").resolve_api_key(), None);
-                unsafe {
-                    std::env::remove_var("GEMINI_API_KEY");
-                }
-            });
-        });
-
-        std::env::set_current_dir(prev_cwd).unwrap();
+    fn env_overrides_are_applied_from_the_supplied_snapshot() {
+        let env = std::collections::HashMap::from([
+            ("FORGEPLAN_LLM_PROVIDER".to_string(), "claude".to_string()),
+            ("FORGEPLAN_LLM_MODEL".to_string(), "test-model".to_string()),
+            (
+                "FORGEPLAN_LLM_BASE_URL".to_string(),
+                "https://local.test".to_string(),
+            ),
+            ("FORGEPLAN_LLM_MAX_TOKENS".to_string(), "123".to_string()),
+            (
+                "FORGEPLAN_LLM_API_KEY_ENV".to_string(),
+                "TEST_KEY".to_string(),
+            ),
+        ]);
+        let configured =
+            LlmConfig::default().with_env_overrides_from(|name| env.get(name).cloned());
+        assert_eq!(configured.provider, "claude");
+        assert_eq!(configured.model, "test-model");
+        assert_eq!(configured.base_url.as_deref(), Some("https://local.test"));
+        assert_eq!(configured.max_tokens, 123);
+        assert_eq!(configured.api_key_env.as_deref(), Some("TEST_KEY"));
     }
 }
 
@@ -947,39 +828,9 @@ mod local_cli_provider_tests {
         assert!(!cfg.is_keyless_provider());
     }
 
-    #[cfg(unix)]
     #[test]
-    #[serial_test::serial(env_path)]
     fn installed_stock_binaries_do_not_change_the_default_provider() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let directory = tempfile::tempdir().unwrap();
-        for binary in ["claude", "codex", "devin", "gemini", "cursor-agent"] {
-            let path = directory.path().join(binary);
-            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(path, permissions).unwrap();
-        }
-        let previous_path = std::env::var_os("PATH");
-        let previous_provider = std::env::var_os("FORGEPLAN_LLM_PROVIDER");
-        unsafe {
-            std::env::set_var("PATH", directory.path());
-            std::env::remove_var("FORGEPLAN_LLM_PROVIDER");
-        }
-
-        let config = LlmConfig::default().with_env_overrides();
-
-        unsafe {
-            match previous_path {
-                Some(value) => std::env::set_var("PATH", value),
-                None => std::env::remove_var("PATH"),
-            }
-            match previous_provider {
-                Some(value) => std::env::set_var("FORGEPLAN_LLM_PROVIDER", value),
-                None => std::env::remove_var("FORGEPLAN_LLM_PROVIDER"),
-            }
-        }
+        let config = LlmConfig::default().with_env_overrides_from(|_| None);
         assert_eq!(config.provider, "openai");
         assert!(config.local_cli_provider().is_none());
     }

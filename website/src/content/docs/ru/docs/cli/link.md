@@ -117,7 +117,7 @@ forgeplan link EVID-001 PRD-001 --relation informs   # правильно
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan link --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan link --help`.
 
 ```text
 Link two artifacts with a typed relationship
@@ -129,6 +129,7 @@ Arguments:
   <TARGET>  Target artifact ID
 
 Options:
+      --json-version <VERSION>  Select the machine-output wire version
       --relation <RELATION>     Relationship type: informs, based_on, supersedes, contradicts, refines [default: informs]
       --replace                 Issue #286: if an edge already exists between source and target with a DIFFERENT relation, replace it (idempotent upsert). Without this flag, an existing edge with a different relation surfaces as an error and the call fails — matching the pre-issue-#286 behaviour. Used to fix mis-typed `based_on` / `informs` choices without destroying the artifact via `forgeplan delete`
       --auto-activate-complete  Issue #288 Part A: when the link source is a complete evidence artifact (kind=evidence + status=draft + body has verdict + congruence_level), silently activate it draft → active in the same call. Mirrors `auto_activate_source_if_complete` on the MCP `forgeplan_link` tool. No-op when the source doesn't meet the criteria

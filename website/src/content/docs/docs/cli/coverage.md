@@ -119,7 +119,7 @@ from vibes into a prioritized list.
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: 0.39.5 development candidate, `forgeplan coverage --help`.
+Source: `forgeplan 0.39.6`, `forgeplan coverage --help`.
 
 ```text
 Show decision coverage per code module

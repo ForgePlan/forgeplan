@@ -592,6 +592,15 @@ fn local_preview_git_command(repo_root: &Path) -> Command {
     ] {
         command.env_remove(variable);
     }
+    for (key, _) in std::env::vars_os() {
+        if key == "GIT_CONFIG_COUNT"
+            || key == "GIT_CONFIG_PARAMETERS"
+            || key.to_string_lossy().starts_with("GIT_CONFIG_KEY_")
+            || key.to_string_lossy().starts_with("GIT_CONFIG_VALUE_")
+        {
+            command.env_remove(key);
+        }
+    }
     command
 }
 
@@ -1103,10 +1112,39 @@ mod tests {
     /// from a vendored source tree or a scratch dir, not only inside the
     /// ForgePlan checkout (the old `Path::new(".")` form flaked when the
     /// build ran outside a repo).
+    fn fixture_git() -> Command {
+        let mut command = Command::new("git");
+        command.env("GIT_CONFIG_NOSYSTEM", "1").env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        );
+        for variable in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG",
+        ] {
+            command.env_remove(variable);
+        }
+        for (key, _) in std::env::vars_os() {
+            if key == "GIT_CONFIG_COUNT"
+                || key == "GIT_CONFIG_PARAMETERS"
+                || key.to_string_lossy().starts_with("GIT_CONFIG_KEY_")
+                || key.to_string_lossy().starts_with("GIT_CONFIG_VALUE_")
+            {
+                command.env_remove(key);
+            }
+        }
+        command
+    }
+
     fn temp_repo() -> TempDir {
         let tmp = TempDir::new().unwrap();
         let run = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = fixture_git()
                 .args(args)
                 .current_dir(tmp.path())
                 .output()
@@ -1341,17 +1379,134 @@ mod tests {
 
     #[test]
     fn artifact_filenames_in_origin_dev_returns_filenames_from_real_fixture() {
-        // Audit L1 fix — exercise the function end-to-end with a real git
-        // fixture. Set up: bare "origin" repo + working repo + commit a fake
-        // artifact + push to dev + verify ls-tree finds the filename.
         use std::process::Command;
+
+        let stage = std::env::var("FORGEPLAN_GIT_FIXTURE_STAGE").ok();
+        if stage.as_deref() == Some("clean") {
+            // The final test process runs only after a preceding child with
+            // deliberately contaminated Git variables has explicitly
+            // removed them from its Command environment.
+        } else if stage.as_deref() == Some("contaminated") {
+            let output = Command::new(std::env::current_exe().expect("current test executable"))
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+                .env("TMPDIR", std::env::var_os("TMPDIR").unwrap_or_default())
+                .args([
+                    "--exact",
+                    "git::tests::artifact_filenames_in_origin_dev_returns_filenames_from_real_fixture",
+                    "--nocapture",
+                ])
+                .env("FORGEPLAN_GIT_FIXTURE_STAGE", "clean")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .output()
+                .expect("run clean isolated fixture test");
+            assert!(
+                output.status.success(),
+                "clean fixture child failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "clean fixture child did not run exactly one test: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        } else {
+            let tmp = TempDir::new().unwrap();
+            let decoy_dir = tmp.path().join("decoy.git");
+            let decoy_work = tmp.path().join("decoy-work");
+            let global_config = tmp.path().join("global.gitconfig");
+            let st = fixture_git()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_OBJECT_DIRECTORY")
+                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                .args(["init", "--bare", "--quiet"])
+                .arg(&decoy_dir)
+                .status()
+                .expect("initialize decoy git repository");
+            assert!(st.success(), "initialize decoy git repository");
+            std::fs::create_dir(&decoy_work).unwrap();
+            std::fs::write(&global_config, "[core]\n\tquotePath = true\n").unwrap();
+
+            let output = Command::new(std::env::current_exe().expect("current test executable"))
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+                .env("TMPDIR", std::env::var_os("TMPDIR").unwrap_or_default())
+                .args([
+                    "--exact",
+                    "git::tests::artifact_filenames_in_origin_dev_returns_filenames_from_real_fixture",
+                    "--nocapture",
+                ])
+                .env("FORGEPLAN_GIT_FIXTURE_STAGE", "contaminated")
+                .env("FORGEPLAN_GIT_FIXTURE_DECOY_DIR", &decoy_dir)
+                .env("FORGEPLAN_GIT_FIXTURE_DECOY_WORK", &decoy_work)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .env("GIT_DIR", &decoy_dir)
+                .env("GIT_WORK_TREE", &decoy_work)
+                .env("GIT_CONFIG_COUNT", "2")
+                .env("GIT_CONFIG_KEY_0", "core.quotePath")
+                .env("GIT_CONFIG_VALUE_0", "true")
+                .env("GIT_CONFIG_KEY_1", "core.bare")
+                .env("GIT_CONFIG_VALUE_1", "true")
+
+                .env("GIT_CONFIG_PARAMETERS", "'core.filemode=false'")
+                .env("GIT_CONFIG_GLOBAL", &global_config)
+                .output()
+                .expect("run isolated git fixture test");
+            assert!(
+                output.status.success(),
+                "isolated git fixture child failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "contaminated child did not run exactly one test: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
 
         let tmp = TempDir::new().unwrap();
         let origin_dir = tmp.path().join("origin.git");
         let work_dir = tmp.path().join("work");
 
-        // Bare origin.
-        let st = Command::new("git")
+        // Bare origin. Fixture setup and the clean child test process each
+        // receive explicit Git environment rather than mutating this process.
+        let st = fixture_git()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .args(["init", "--bare", "--quiet", "--initial-branch=dev"])
             .arg(&origin_dir)
             .status()
@@ -1359,7 +1514,19 @@ mod tests {
         assert!(st.success(), "init bare");
 
         // Working clone.
-        let st = Command::new("git")
+        let st = fixture_git()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .args(["clone", "--quiet"])
             .arg(&origin_dir)
             .arg(&work_dir)
@@ -1367,9 +1534,25 @@ mod tests {
             .expect("git clone");
         assert!(st.success(), "clone");
 
-        // Configure user (required for commit on most CI systems).
-        for (k, v) in [("user.email", "test@test.local"), ("user.name", "Test")] {
-            Command::new("git")
+        // Configure user and permit only the local file transport needed by
+        // this fixture.
+        for (k, v) in [
+            ("user.email", "test@test.local"),
+            ("user.name", "Test"),
+            ("protocol.file.allow", "always"),
+        ] {
+            fixture_git()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_OBJECT_DIRECTORY")
+                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
                 .args(["config", k, v])
                 .current_dir(&work_dir)
                 .status()
@@ -1386,14 +1569,36 @@ mod tests {
         .unwrap();
         std::fs::write(prds_dir.join("prd-rate-limit.md"), "---\nid: x\n---\n").unwrap();
 
-        let st = Command::new("git")
+        let st = fixture_git()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .args(["add", "."])
             .current_dir(&work_dir)
             .status()
             .unwrap();
         assert!(st.success(), "git add");
 
-        let st = Command::new("git")
+        let st = fixture_git()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .args(["commit", "--quiet", "-m", "fixture"])
             .current_dir(&work_dir)
             .status()
@@ -1401,22 +1606,69 @@ mod tests {
         assert!(st.success(), "git commit");
 
         // Push to dev (origin's HEAD is dev since we set initial-branch).
-        let st = Command::new("git")
+        let st = fixture_git()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .args(["push", "--quiet", "origin", "dev"])
             .current_dir(&work_dir)
             .status()
             .unwrap();
         assert!(st.success(), "git push");
 
-        // Now pull origin/dev ref locally so ls-tree can resolve it.
-        let st = Command::new("git")
-            .args(["fetch", "--quiet", "origin", "dev"])
+        // `git push` updates origin/dev locally through the fetch refspec, so
+        // delete that tracking ref and prove the tested call must fetch it.
+        let st = fixture_git()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .args(["update-ref", "-d", "refs/remotes/origin/dev"])
             .current_dir(&work_dir)
             .status()
             .unwrap();
-        assert!(st.success(), "git fetch");
+        assert!(st.success(), "delete origin/dev after the fixture push");
 
-        // Exercise the function under test.
+        let st = fixture_git()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .args(["show-ref", "--verify", "--quiet", "refs/remotes/origin/dev"])
+            .current_dir(&work_dir)
+            .status()
+            .unwrap();
+        assert_eq!(
+            st.code(),
+            Some(1),
+            "origin/dev must be absent before the tested call fetches it"
+        );
+
+        // Exercise the function under test. Its fetch is necessary to resolve
+        // origin/dev and produce these two filenames.
         let files = artifact_filenames_in_origin_dev(&work_dir, "prds");
         assert!(
             files.iter().any(|f| f == "PRD-074-auth-system.md"),
@@ -1426,6 +1678,7 @@ mod tests {
             files.iter().any(|f| f == "prd-rate-limit.md"),
             "expected prd-rate-limit in result, got {files:?}"
         );
+
         assert_eq!(files.len(), 2, "expected exactly 2 files, got {files:?}");
 
         // And the slug check works on this real result.

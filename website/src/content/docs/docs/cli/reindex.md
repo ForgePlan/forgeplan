@@ -135,15 +135,16 @@ Removal reasons reported in the output:
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan reindex --help`.
+Source: `forgeplan 0.39.6`, `forgeplan reindex --help`.
 
 ```text
 Rebuild LanceDB index from .md files (files-first sync)
 
-Usage: forgeplan reindex
+Usage: forgeplan reindex [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

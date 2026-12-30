@@ -65,7 +65,7 @@ On a new workspace: `forgeplan_init` → `forgeplan_list` or `forgeplan_health` 
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Initialize a new .forgeplan/ workspace. Creates LanceDB tables, config, and artifact subdirectories.
 
@@ -73,7 +73,7 @@ Initialize a new .forgeplan/ workspace. Creates LanceDB tables, config, and arti
 
 | Name | Required | Type | Description |
 |---|---|---|---|
-| `force` | no | boolean \| null | Force reinitialize even if workspace exists |
+| `force` | no | boolean \| null | Existing workspaces cannot be reinitialized, even with force. |
 
 <details>
 <summary>JSON Schema</summary>
@@ -84,14 +84,13 @@ Initialize a new .forgeplan/ workspace. Creates LanceDB tables, config, and arti
   "properties": {
     "force": {
       "default": null,
-      "description": "Force reinitialize even if workspace exists",
+      "description": "Existing workspaces cannot be reinitialized, even with force.",
       "type": [
         "boolean",
         "null"
       ]
     }
   },
-  "title": "InitParams",
   "type": "object"
 }
 ```

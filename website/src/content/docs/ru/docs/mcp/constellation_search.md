@@ -14,7 +14,7 @@ description: "constellation_search — constellation-read MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `constellation-read`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `constellation-read`.
 
 Lexical search across the scope's live sources or a snapshot's                        pinned revisions. Each hit names its source and the version it                        was read at.
 
@@ -70,7 +70,6 @@ Lexical search across the scope's live sources or a snapshot's                  
   "required": [
     "query"
   ],
-  "title": "SearchParams",
   "type": "object"
 }
 ```

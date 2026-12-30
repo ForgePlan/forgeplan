@@ -104,18 +104,19 @@ Use it when something feels off, or as a scheduled monthly health pass.
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan calibrate --help`.
+Source: `forgeplan 0.39.6`, `forgeplan calibrate --help`.
 
 ```text
 Suggest depth level (Tactical/Standard/Deep/Critical) based on artifact content
 
-Usage: forgeplan calibrate [ID]
+Usage: forgeplan calibrate [OPTIONS] [ID]
 
 Arguments:
   [ID]  Artifact ID (checks all if omitted)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

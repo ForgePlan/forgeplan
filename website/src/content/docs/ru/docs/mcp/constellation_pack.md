@@ -36,31 +36,31 @@ JSON-RPC framing в него не входит. Вложенный пакет и
 начните новый пакет.
 
 <!-- forgeplan-runtime:start -->
-## Captured tools/list
+## Снимок tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `constellation-read`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `constellation-read`.
 
 Build a source-qualified lexical ContextPack with declared relation closure, whole evidence units, bounded delivery and continuation.
 
-### Input parameters
+### Входные параметры
 
-| Name | Required | Type | Description |
+| Имя | Обязателен | Тип | Описание |
 |---|---|---|---|
-| `budget` | no | integer \| null | Estimated full-result allowance (UTF-8 bytes divided by four, rounded up). |
-| `byte_cap` | no | integer \| null | Exact cap on serialized MCP tool result bytes. |
-| `cursor` | no | string \| null | Continuation from the previous response with unchanged inputs. |
-| `max_depth` | no | integer \| null | Maximum relation depth (default 4, maximum 64). |
-| `max_edges` | no | integer \| null | Maximum declared edges (default 1024, maximum 16384). |
-| `max_millis` | no | integer \| null | Maximum traversal milliseconds (default 5000, maximum 60000). |
-| `max_nodes` | no | integer \| null | Maximum visited artifacts (default 256, maximum 4096). |
-| `mermaid` | no | boolean \| null | Include Mermaid navigation for the declared graph. |
-| `require_complete` | no | boolean \| null | Require complete sources, traversal and delivery in one result. |
-| `retrieval_mode` | no | string \| null | Retrieval mode; only `lexical` is supported. |
-| `scope_handle` | no | string \| null |  |
-| `seeds` | no | array \| null | Explicit source-qualified artifact selectors. |
-| `snapshot_handle` | no | string \| null |  |
-| `strict` | no | boolean \| null | Strict reads (default) fail with `source_unavailable` when a<br>required source cannot answer; `false` accepts a partial answer. |
-| `task` | yes | string | What the agent must do — ranking terms come from this text. |
+| `budget` | нет | integer \| null | Estimated full-result allowance (UTF-8 bytes divided by four, rounded up). |
+| `byte_cap` | нет | integer \| null | Exact cap on serialized MCP tool result bytes. |
+| `cursor` | нет | string \| null | Continuation from the previous response with unchanged inputs. |
+| `max_depth` | нет | integer \| null | Maximum relation depth (default 4, maximum 64). |
+| `max_edges` | нет | integer \| null | Maximum declared edges (default 1024, maximum 16384). |
+| `max_millis` | нет | integer \| null | Maximum traversal milliseconds (default 5000, maximum 60000). |
+| `max_nodes` | нет | integer \| null | Maximum visited artifacts (default 256, maximum 4096). |
+| `mermaid` | нет | boolean \| null | Include Mermaid navigation for the declared graph. |
+| `require_complete` | нет | boolean \| null | Require complete sources, traversal and delivery in one result. |
+| `retrieval_mode` | нет | string \| null | Retrieval mode; only `lexical` is supported. |
+| `scope_handle` | нет | string \| null |  |
+| `seeds` | нет | array \| null | Explicit source-qualified artifact selectors. |
+| `snapshot_handle` | нет | string \| null |  |
+| `strict` | нет | boolean \| null | Strict reads (default) fail with `source_unavailable` when a<br>required source cannot answer; `false` accepts a partial answer. |
+| `task` | да | string | What the agent must do — ranking terms come from this text. |
 
 <details>
 <summary>JSON Schema</summary>

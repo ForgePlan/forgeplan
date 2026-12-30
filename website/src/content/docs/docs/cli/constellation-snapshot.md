@@ -10,16 +10,17 @@ The exact signature and options of the selected build appear below. Registration
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan constellation snapshot --help`.
+Source: `forgeplan 0.39.6`, `forgeplan constellation snapshot --help`.
 
 ```text
 Pin every source of the active constellation at its current Git HEAD and write the lockfile to `~/.forgeplan/snapshots/`. Sources that are not git checkouts are reported, not pinned
 
-Usage: forgeplan constellation snapshot
+Usage: forgeplan constellation snapshot [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

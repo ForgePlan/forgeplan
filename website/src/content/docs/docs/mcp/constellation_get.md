@@ -10,7 +10,7 @@ The table and JSON Schema below come from the live server. They describe the cal
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `constellation-read`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `constellation-read`.
 
 Fetch one artifact by canonical key or display id. A `key@fragment`                        qualifier narrows the scope first; an unqualified id claimed by                        two sources answers `ambiguous` with the claimers.
 
@@ -57,7 +57,6 @@ Fetch one artifact by canonical key or display id. A `key@fragment`             
   "required": [
     "id"
   ],
-  "title": "GetParams",
   "type": "object"
 }
 ```

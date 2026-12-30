@@ -10,7 +10,7 @@ The table and JSON Schema below come from the live server. They describe the cal
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Show full details of a single playbook (resolved by name or path). Returns the parsed Playbook struct + source path. PRD-065 AC-1.
 
@@ -26,7 +26,6 @@ Show full details of a single playbook (resolved by name or path). Returns the p
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Params for `forgeplan_playbook_show` — accepts either a kebab-case\nplaybook name or a path to a `.yaml` file.",
   "properties": {
     "target": {
       "description": "Playbook name (matches discovery results) or path to a YAML file.",
@@ -36,7 +35,6 @@ Show full details of a single playbook (resolved by name or path). Returns the p
   "required": [
     "target"
   ],
-  "title": "PlaybookShowParams",
   "type": "object"
 }
 ```

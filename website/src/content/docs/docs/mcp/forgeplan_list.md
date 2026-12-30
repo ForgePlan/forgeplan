@@ -65,7 +65,7 @@ Usually the second or third call of a session - after `forgeplan_init`/`forgepla
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 List artifacts with optional kind/status filters. Returns ID, kind, status, and title for each artifact.
 
@@ -109,7 +109,6 @@ List artifacts with optional kind/status filters. Returns ID, kind, status, and 
       ]
     }
   },
-  "title": "ListParams",
   "type": "object"
 }
 ```

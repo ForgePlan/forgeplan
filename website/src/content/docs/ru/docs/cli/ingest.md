@@ -10,7 +10,7 @@ description: "Ingest engine (PRD-066 / SPEC-004) — apply mapping YAML to plugi
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan ingest --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan ingest --help`.
 
 ```text
 Ingest engine (PRD-066 / SPEC-004) — apply mapping YAML to plugin outputs, generate forge artifacts with file:line source refs
@@ -18,13 +18,14 @@ Ingest engine (PRD-066 / SPEC-004) — apply mapping YAML to plugin outputs, gen
 Usage: forgeplan ingest [OPTIONS] --mapping <MAPPING> --source <SOURCE>
 
 Options:
-      --mapping <MAPPING>  Path to mapping YAML file
-      --source <SOURCE>    Source path (file or dir to ingest)
-      --dry-run            Print drafts without writing
-      --update             Allow update of existing artifacts (vs skip on hash match)
-      --json               Output as JSON
-  -h, --help               Print help
-  -V, --version            Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --mapping <MAPPING>       Path to mapping YAML file
+      --source <SOURCE>         Source path (file or dir to ingest)
+      --dry-run                 Print drafts without writing
+      --update                  Allow update of existing artifacts (vs skip on hash match)
+      --json                    Output as JSON
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

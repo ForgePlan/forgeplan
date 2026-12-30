@@ -749,7 +749,7 @@ async fn health_report_with_phase_from_records(
         // await point — closure-lifetime constraints от buffer_unordered
         // require 'static-ish bodies.
         use crate::phase::Phase;
-        let active_records: Vec<(String, String, String, String)> = all
+        let active_records: Vec<(String, String, String, String, bool)> = all
             .iter()
             .filter(|r| r.status == "active")
             .map(|r| {
@@ -761,7 +761,13 @@ async fn health_report_with_phase_from_records(
                 } else {
                     r.canonical_key.clone()
                 };
-                (r.id.clone(), key, r.title.clone(), r.status.clone())
+                (
+                    r.id.clone(),
+                    key,
+                    r.title.clone(),
+                    r.status.clone(),
+                    r.kind == "evidence",
+                )
             })
             .collect();
         // Resolving every phase separately re-captures every Markdown file for
@@ -778,7 +784,7 @@ async fn health_report_with_phase_from_records(
         }
         let workspace_owned = workspace.to_path_buf();
         let results: Vec<(Option<PhaseMismatch>, bool)> = futures::stream::iter(active_records)
-            .map(|(id, canonical_key, title, status)| {
+            .map(|(id, canonical_key, title, status, is_evidence)| {
                 let ws = workspace_owned.clone();
                 let candidates = &candidates;
                 async move {
@@ -798,7 +804,7 @@ async fn health_report_with_phase_from_records(
                                 Phase::Shape | Phase::Validate | Phase::Adi
                             );
                             (
-                                early.then(|| PhaseMismatch {
+                                (early && !is_evidence).then(|| PhaseMismatch {
                                     id,
                                     title,
                                     status,

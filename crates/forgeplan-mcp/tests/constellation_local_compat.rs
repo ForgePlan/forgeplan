@@ -673,6 +673,271 @@ async fn health_reports_the_same_corpus_on_a_migrated_workspace() {
     );
 }
 
+/// Early-cycle Evidence is exempt from the skipped-Code/Evidence advisory on a
+/// managed workspace. PRD and PROB remain controls, and a damaged Evidence
+/// sidecar still contributes to phase-read errors.
+#[tokio::test]
+#[serial_test::serial(env_model_cache)]
+async fn managed_health_exempts_early_evidence_but_keeps_controls_and_read_errors() {
+    use forgeplan_core::phase::{Phase, store as phase_store};
+
+    let (_tmp, root, ws, _) = migrated_workspace().await;
+    let prd_path = ws.join("prds/PRD-001-auth.md");
+    let prd = std::fs::read_to_string(&prd_path).expect("read PRD");
+    std::fs::write(
+        &prd_path,
+        prd.replace("status: draft", "status: active\nslug: prd-auth-rewrite"),
+    )
+    .expect("activate PRD fixture with a distinct canonical slug");
+    let problem_path = ws.join("problems/PROB-491-phase.md");
+    std::fs::create_dir_all(problem_path.parent().unwrap()).expect("create problems dir");
+    std::fs::write(
+        problem_path,
+        "---\nid: PROB-491\nkind: problem\nstatus: active\ntitle: Phase advisory control\nslug: prob-phase-advisory-control\ndepth: standard\n---\n\n## Problem\nA real early-phase control.\n",
+    )
+    .expect("write PROB fixture");
+    let evidence_path = ws.join("evidence/EVID-003-load.md");
+    let evidence = std::fs::read_to_string(&evidence_path).expect("read Evidence fixture");
+    std::fs::write(
+        &evidence_path,
+        evidence.replace(
+            "title: Load run 2026-01",
+            "title: Load run 2026-01\nslug: evid-load-run-2026-01",
+        ),
+    )
+    .expect("write Evidence fixture with a distinct canonical slug");
+    publish(&ws).await;
+
+    let server = server_at(&root).await;
+    let listed = server
+        .call_tool_json("forgeplan_list", json!({}))
+        .await
+        .assert_ok()
+        .clone();
+    for id in ["PRD-001", "PROB-491", "EVID-003"] {
+        let record = listed["artifacts"]
+            .as_array()
+            .expect("artifact list")
+            .iter()
+            .find(|record| record["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        let key = record["canonical_key"].as_str().expect("canonical key");
+        let phase_key = if id == "PRD-001" { id } else { key };
+        let phase = if id == "PRD-001" {
+            Phase::Shape
+        } else {
+            Phase::Validate
+        };
+        phase_store::initialize_phase(&ws, phase_key, Some("managed phase advisory test".into()))
+            .await
+            .expect("initialize phase");
+        if phase != Phase::Shape {
+            phase_store::advance_phase(&ws, phase_key, phase, Some("advance fixture".into()))
+                .await
+                .expect("advance phase");
+        }
+    }
+
+    let expected_advisories = json!([
+        {
+            "id": "PRD-001",
+            "title": "Auth rewrite",
+            "status": "active",
+            "current_phase": "shape",
+            "advisory": "status=active but phase is early-cycle — Code/Evidence likely skipped"
+        },
+        {
+            "id": "PROB-491",
+            "title": "Phase advisory control",
+            "status": "active",
+            "current_phase": "validate",
+            "advisory": "status=active but phase is early-cycle — Code/Evidence likely skipped"
+        }
+    ]);
+    let managed_index_before = snapshot_workspace(&root, true);
+    assert!(
+        ws.join("state/PRD-001.yaml").is_file(),
+        "legacy display-id sidecar must exist"
+    );
+    let prd = listed["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == "PRD-001")
+        .expect("PRD record");
+    let prd_key = prd["canonical_key"].as_str().expect("PRD canonical key");
+    assert_eq!(prd_key, "prd-auth-rewrite");
+    assert_ne!(prd_key, "PRD-001");
+    assert!(
+        !ws.join(format!("state/{prd_key}.yaml")).exists(),
+        "only the legacy display-id sidecar should exist for PRD"
+    );
+    let response = server.call_tool_json("forgeplan_health", json!({})).await;
+    let payload = response.assert_ok();
+    assert_eq!(
+        snapshot_workspace(&root, true),
+        managed_index_before,
+        "health alone must not modify phase history or the managed index"
+    );
+    assert_eq!(
+        payload["phase_mismatches"], payload["advisory_phase_mismatches"],
+        "legacy MCP alias must match before comparison normalization"
+    );
+    let mut health_mismatches = payload["phase_mismatches"].as_array().unwrap().clone();
+    health_mismatches.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+    assert_eq!(&health_mismatches, expected_advisories.as_array().unwrap());
+    assert_eq!(payload["phase_read_errors"], 0);
+    let anomaly_response = server
+        .call_tool_json("forgeplan_anomalies", json!({}))
+        .await;
+    let anomaly_payload = anomaly_response.assert_ok();
+    let mut phase_anomalies: Vec<_> = anomaly_payload["anomalies"]
+        .as_array()
+        .expect("anomalies array")
+        .iter()
+        .filter(|anomaly| anomaly["kind"] == "phase_mismatch")
+        .map(|anomaly| {
+            json!({
+                "kind": anomaly["kind"],
+                "affected": anomaly["affected"],
+                "severity": anomaly["severity"],
+                "description": anomaly["description"],
+                "tier": anomaly["tier"],
+                "evidence": anomaly["evidence"],
+                "suggested_resolution": anomaly["suggested_resolution"],
+            })
+        })
+        .collect();
+    phase_anomalies.sort_by(|left, right| {
+        left["affected"][0]
+            .as_str()
+            .cmp(&right["affected"][0].as_str())
+    });
+    assert_eq!(
+        phase_anomalies,
+        vec![
+            json!({
+                "kind": "phase_mismatch",
+                "affected": ["PRD-001"],
+                "severity": "low",
+                "description": "PRD-001: status=active but phase=shape; Code/Evidence likely skipped",
+                "tier": "auto",
+                "evidence": {"current_phase": "shape", "status": "active"},
+                "suggested_resolution": {
+                    "tier": "auto",
+                    "action": "forgeplan_phase_advance",
+                    "target": "PRD-001",
+                    "rationale": "Advance phase to evidence/done if all FRs are checked"
+                }
+            }),
+            json!({
+                "kind": "phase_mismatch",
+                "affected": ["PROB-491"],
+                "severity": "low",
+                "description": "PROB-491: status=active but phase=validate; Code/Evidence likely skipped",
+                "tier": "auto",
+                "evidence": {"current_phase": "validate", "status": "active"},
+                "suggested_resolution": {
+                    "tier": "auto",
+                    "action": "forgeplan_phase_advance",
+                    "target": "PROB-491",
+                    "rationale": "Advance phase to evidence/done if all FRs are checked"
+                }
+            })
+        ]
+    );
+    let journal_path = ws.join("anomalies-journal.jsonl");
+    let journal_bytes = std::fs::read(&journal_path).expect("anomalies read writes its journal");
+    let journal_ids: Vec<String> = std::str::from_utf8(&journal_bytes)
+        .expect("anomaly journal UTF-8")
+        .lines()
+        .map(|line| {
+            let entry: serde_json::Value =
+                serde_json::from_str(line).expect("valid anomaly journal JSONL entry");
+            let id = entry["id"].as_str().expect("journal entry ID");
+            assert!(entry["observed_at"].as_str().is_some(), "journal timestamp");
+            id.to_string()
+        })
+        .collect();
+    assert!(
+        journal_ids
+            .iter()
+            .any(|id| id == "anom-phase-mismatch-PRD-001"),
+        "journal must record the PRD phase mismatch"
+    );
+    assert!(
+        journal_ids
+            .iter()
+            .any(|id| id == "anom-phase-mismatch-PROB-491"),
+        "journal must record the PROB phase mismatch"
+    );
+    assert!(
+        journal_ids
+            .iter()
+            .all(|id| id != "anom-phase-mismatch-EVID-003"),
+        "journal must not record an exempt Evidence phase mismatch"
+    );
+
+    let mut expected_after_anomalies = managed_index_before;
+    assert!(
+        expected_after_anomalies
+            .insert(
+                journal_path
+                    .strip_prefix(&root)
+                    .expect("journal under fixture root")
+                    .to_path_buf(),
+                journal_bytes,
+            )
+            .is_none(),
+        "the anomaly journal must not exist before the first anomaly scan"
+    );
+    assert_eq!(
+        snapshot_workspace(&root, true),
+        expected_after_anomalies,
+        "anomalies may add only its valid phase mismatch journal"
+    );
+
+    let evidence = listed["artifacts"]
+        .as_array()
+        .expect("artifact list")
+        .iter()
+        .find(|record| record["id"] == "EVID-003")
+        .expect("Evidence record");
+    assert_eq!(
+        evidence["canonical_key"], "evid-load-run-2026-01",
+        "the managed Evidence fixture must retain its real canonical slug"
+    );
+    let evidence_key = evidence["canonical_key"]
+        .as_str()
+        .expect("Evidence canonical key");
+    std::fs::write(
+        ws.join(format!("state/{evidence_key}.yaml")),
+        "current_phase: [malformed\n",
+    )
+    .expect("corrupt Evidence phase sidecar");
+
+    let after_corruption = snapshot_workspace(&root, true);
+    let response = server.call_tool_json("forgeplan_health", json!({})).await;
+    let payload = response.assert_ok();
+    assert_eq!(
+        payload["phase_mismatches"], payload["advisory_phase_mismatches"],
+        "legacy MCP alias must match before comparison normalization"
+    );
+    let mut health_mismatches = payload["phase_mismatches"].as_array().unwrap().clone();
+    health_mismatches.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+    assert_eq!(&health_mismatches, expected_advisories.as_array().unwrap());
+    assert_eq!(payload["phase_read_errors"], 1);
+    assert_eq!(
+        snapshot_workspace(&root, true),
+        after_corruption,
+        "health must not modify phase history or the managed index"
+    );
+    assert_eq!(
+        payload["phase_mismatches"],
+        payload["advisory_phase_mismatches"]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 2. blindspots / journal / decay — real rows on both layouts
 // ---------------------------------------------------------------------------

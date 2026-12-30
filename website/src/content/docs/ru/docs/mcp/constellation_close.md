@@ -10,7 +10,7 @@ description: "constellation_close — constellation-read MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `constellation-read`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `constellation-read`.
 
 Close a scope or snapshot handle. After closing, reads through                        it answer `snapshot_expired`/`unknown_handle` — there is no way                        to re-read fresh bytes under a dead handle.
 
@@ -35,7 +35,6 @@ Close a scope or snapshot handle. After closing, reads through                  
   "required": [
     "handle"
   ],
-  "title": "HandleParams",
   "type": "object"
 }
 ```

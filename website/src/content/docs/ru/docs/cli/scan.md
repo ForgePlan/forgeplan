@@ -91,7 +91,7 @@ scan → coverage (modules ↔ artifacts) → drift (artifacts ↔ git history) 
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan scan --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan scan --help`.
 
 ```text
 Scan codebase for source modules
@@ -99,8 +99,9 @@ Scan codebase for source modules
 Usage: forgeplan scan [OPTIONS]
 
 Options:
-      --path <PATH>  Path to project root (default: current dir)
-  -h, --help         Print help
-  -V, --version      Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --path <PATH>             Path to project root (default: current dir)
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

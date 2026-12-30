@@ -10,7 +10,7 @@ The exact signature and options of the selected build appear below. Registration
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan constellation graph --help`.
+Source: `forgeplan 0.39.6`, `forgeplan constellation graph --help`.
 
 ```text
 The relation graph of the active constellation (or a recorded snapshot): every artifact as a source-qualified node, every declared link as a typed edge with its provenance
@@ -18,12 +18,13 @@ The relation graph of the active constellation (or a recorded snapshot): every a
 Usage: forgeplan constellation graph [OPTIONS]
 
 Options:
-      --limit <LIMIT>        Maximum nodes and edges each (default 500) [default: 500]
-      --snapshot <SNAPSHOT>  Read at a recorded snapshot instead of the live sources
-      --allow-partial        Tolerate dead sources: even a required source's outage becomes a `failures` entry on a partial answer instead of an error
-      --json                 Output as JSON
-  -h, --help                 Print help
-  -V, --version              Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --limit <LIMIT>           Maximum nodes and edges each (default 500) [default: 500]
+      --snapshot <SNAPSHOT>     Read at a recorded snapshot instead of the live sources
+      --allow-partial           Tolerate dead sources: even a required source's outage becomes a `failures` entry on a partial answer instead of an error
+      --json                    Output as JSON
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

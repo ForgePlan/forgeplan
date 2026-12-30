@@ -125,7 +125,7 @@ Shape → Validate → Reason → Code → Evidence → Activate
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan context --help`.
+Source: `forgeplan 0.39.6`, `forgeplan context --help`.
 
 ```text
 Single-call reasoning context — artifact + graph + validation + scoring
@@ -136,8 +136,9 @@ Arguments:
   <ID>  Artifact ID
 
 Options:
-      --json     Output as JSON for machine consumption (primary mode for AI agents)
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON for machine consumption (primary mode for AI agents)
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

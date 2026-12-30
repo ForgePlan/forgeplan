@@ -10,7 +10,7 @@ description: "forgeplan_playbook_validate — full MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Validate a playbook YAML file (parse + structural checks: cycles, unknown step refs, mapping/produces_at consistency). Returns `passed` flag + list of errors. PRD-065 AC-2.
 
@@ -26,7 +26,6 @@ Validate a playbook YAML file (parse + structural checks: cycles, unknown step r
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Params for `forgeplan_playbook_validate`.",
   "properties": {
     "file": {
       "description": "Path to the playbook YAML file to validate.",
@@ -36,7 +35,6 @@ Validate a playbook YAML file (parse + structural checks: cycles, unknown step r
   "required": [
     "file"
   ],
-  "title": "PlaybookValidateParams",
   "type": "object"
 }
 ```

@@ -72,7 +72,7 @@ Conversation → `forgeplan_capture` → `forgeplan_get` and correct the draft �
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Capture a decision from conversation into a Note or ADR artifact. Auto-detects type: simple decisions become Notes, architectural decisions become ADRs. Requires LLM provider.
 
@@ -115,7 +115,6 @@ Capture a decision from conversation into a Note or ADR artifact. Auto-detects t
   "required": [
     "decision"
   ],
-  "title": "CaptureParams",
   "type": "object"
 }
 ```

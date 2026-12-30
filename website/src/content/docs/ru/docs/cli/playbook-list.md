@@ -10,7 +10,7 @@ description: "List available playbooks (built-in + installed packs) with applica
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan playbook list --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan playbook list --help`.
 
 ```text
 List available playbooks (built-in + installed packs) with applicable recommendations based on project signals
@@ -18,9 +18,10 @@ List available playbooks (built-in + installed packs) with applicable recommenda
 Usage: forgeplan playbook list [OPTIONS]
 
 Options:
-      --json     Output as JSON
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

@@ -117,7 +117,7 @@ done
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan calibrate-estimate --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan calibrate-estimate --help`.
 
 ```text
 Compare estimated vs actual hours — calibrate estimation accuracy
@@ -129,6 +129,7 @@ Arguments:
 
 Options:
       --actual-hours <ACTUAL_HOURS>  Actual hours spent
+      --json-version <VERSION>       Select the machine-output wire version
       --grade <GRADE>                Grade to compare (junior, mid, senior). Defaults to total score
   -h, --help                         Print help
   -V, --version                      Print version

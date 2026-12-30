@@ -61,7 +61,7 @@ forgeplan drift
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Check for drifted decisions — affected files that changed after ADR/RFC was created.
 

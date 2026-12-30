@@ -106,7 +106,7 @@ for captured versus published reads and migrated-layout limitations.
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan update --help`.
+Source: `forgeplan 0.39.6`, `forgeplan update --help`.
 
 ```text
 Update artifact metadata or body
@@ -117,11 +117,12 @@ Arguments:
   <ID>  Artifact ID
 
 Options:
-      --status <STATUS>  New status (draft, active, superseded, deprecated)
-      --title <TITLE>    New title
-      --depth <DEPTH>    New depth (tactical, standard, deep)
-      --body <BODY>      New body content (use @filepath to read from file)
-  -h, --help             Print help
-  -V, --version          Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --status <STATUS>         New status (draft, active, superseded, deprecated)
+      --title <TITLE>           New title
+      --depth <DEPTH>           New depth (tactical, standard, deep)
+      --body <BODY>             New body content (use @filepath to read from file)
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

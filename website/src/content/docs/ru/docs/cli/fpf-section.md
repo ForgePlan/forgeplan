@@ -75,7 +75,7 @@ forgeplan new adr "Evidence grading policy"
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan fpf section --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan fpf section --help`.
 
 ```text
 Show a specific FPF section
@@ -86,8 +86,9 @@ Arguments:
   <ID>  Section ID (e.g. "B.3", "C.2.2")
 
 Options:
-      --summary  Show summary only (first 500 chars)
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --summary                 Show summary only (first 500 chars)
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

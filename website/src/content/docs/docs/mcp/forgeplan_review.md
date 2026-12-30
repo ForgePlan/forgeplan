@@ -60,7 +60,7 @@ forgeplan review PRD-042
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Review an artifact — run validation and show lifecycle checklist. Shows MUST/SHOULD findings and whether artifact can be activated.
 
@@ -94,7 +94,6 @@ Review an artifact — run validation and show lifecycle checklist. Shows MUST/S
   "required": [
     "id"
   ],
-  "title": "ReviewParams",
   "type": "object"
 }
 ```

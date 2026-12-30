@@ -3,9 +3,7 @@ title: "CLI Reference"
 description: "Commands and nested commands in the selected Forgeplan build."
 ---
 
-Interface snapshot: `forgeplan 0.39.0+constellation.s1.1`. **84 top-level commands; 120 command paths in total**.
-
-The `ci-assign-id` row is an exception captured from a preview-branch build reporting version `0.39.4` (not a published v0.39.4). The remaining rows and counts retain this snapshot; the generator output also has unrelated +2-command and `constellation rebind` drift, intentionally excluded here.
+Interface snapshot: `forgeplan 0.39.6`. **86 top-level commands; 122 command paths in total**.
 
 This is an inventory of CLI help, not a full runtime acceptance claim. New-layout limitations are documented in the [Constellation reference](/docs/reference/constellation/).
 
@@ -67,6 +65,8 @@ This is an inventory of CLI help, not a full runtime acceptance claim. New-layou
 | [`forgeplan drift`](/docs/cli/drift/) | Check for drifted decisions (affected files changed after decision) |
 | [`forgeplan blocked`](/docs/cli/blocked/) | Show blocked artifacts and their dependencies |
 | [`forgeplan blindspots`](/docs/cli/blindspots/) | Show blind spots — decisions without evidence, orphan artifacts |
+| [`forgeplan orphans`](/docs/cli/orphans/) | Issue #287 Phase C — surface brownfield orphans: uncovered use cases, unverified invariants, orphan glossary terms, untriangulated hypotheses |
+| [`forgeplan contradictions`](/docs/cli/contradictions/) | Issue #287 Phase C — detect cross-artifact contradictions (v1: hypothesis_duplicate via Jaccard on titles) |
 | [`forgeplan anomalies`](/docs/cli/anomalies/) | Issue #289 — detect pipeline anomalies (stuck drafts, orphan links, mis-typed based_on, etc.). Each entry carries severity + tier + suggested_resolution so orchestrators can dispatch fixes |
 | [`forgeplan journal`](/docs/cli/journal/) | Show decision journal — chronological timeline with R_eff scores |
 | [`forgeplan health`](/docs/cli/health/) | Show project health dashboard — gaps, risks, blind spots, next actions |
@@ -82,7 +82,7 @@ This is an inventory of CLI help, not a full runtime acceptance claim. New-layou
 | [`forgeplan ci-assign-id`](/docs/cli/ci-assign-id/) | Assign `assigned_number` values to candidates in the checked-out workspace. In apply mode the CLI rewrites frontmatter and renames files to their display-ID-prefixed names. `--dry-run` previews number assignments and checks collisions, but does not report apply-time renames. It reads the local `origin/dev` tracking ref and does not fetch it |
 | [`forgeplan migrate-dry-run`](/docs/cli/migrate-dry-run/) | PROB-060 Phase 0b — EVID-C migration dry-run. Scans all artifacts in `.forgeplan/`, computes the slug each would receive under SPEC-005 rules, and detects per-kind collisions before Phase 4 migration. Read-only — never mutates `.md` files |
 | [`forgeplan migrate-secrets`](/docs/cli/migrate-secrets/) | PRD-077 FR-023 Part B — import known API-key env vars (GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY) from the process environment into `.forgeplan/secrets.env` so keys live project-local instead of in your shell rc. Default is dry-run; pass `--apply` to write |
-| [`forgeplan reconcile-ids`](/docs/cli/reconcile-ids/) | PROB-060 Phase 2.4 (W2.C) — manual cleanup tool for post-merge identity drift. Scans `.forgeplan/&lt;kind&gt;/*.md`, detects four drift categories (filename mismatch, missing `predicted_number`, body-links drift, duplicate `assigned_number`), and either reports (`--check-only`) or auto-fixes the safe categories. LanceDB is never touched; run `forgeplan scan-import` afterwards if the index needs to be rebuilt |
+| [`forgeplan reconcile-ids`](/docs/cli/reconcile-ids/) | PROB-060 Phase 2.4 (W2.C) — manual cleanup tool for post-merge identity drift. Scans `.forgeplan/&lt;kind&gt;/*.md`, detects four drift categories (filename mismatch, missing `predicted_number`, body-links drift, duplicate `assigned_number`), and either reports (`--check-only`) or auto-fixes the safe categories. `--reconcile-index` can access the legacy index when retrying owner-specific reconciliation for a pending repair. To rebuild the index from canonical artifacts, use `forgeplan index` for Constellation or `forgeplan reindex` for the legacy index; `scan-import` imports external Markdown |
 | [`forgeplan reindex`](/docs/cli/reindex/) | Rebuild LanceDB index from .md files (files-first sync) |
 | [`forgeplan index`](/docs/cli/index-command/) | Run one Constellation index maintenance pass (capture → reconcile → publish, verified), optionally draining the embedding queue |
 | [`forgeplan embed`](/docs/cli/embed/) | Generate embeddings for all artifacts (semantic search) |
@@ -126,7 +126,7 @@ This is an inventory of CLI help, not a full runtime acceptance claim. New-layou
 | [`forgeplan constellation create`](/docs/cli/constellation-create/) | Create a named constellation. The first one created becomes active |
 | [`forgeplan constellation add`](/docs/cli/constellation-add/) | Add a `.forgeplan` directory as a source. Rejects symlinks and non-workspaces at registration. Live reads recheck the registered source boundary |
 | [`forgeplan constellation remove`](/docs/cli/constellation-remove/) | Remove a source from a constellation |
-| [`forgeplan constellation rebind`](/docs/cli/constellation-rebind/) | Rebind a source after its checkout moved. Source identity is path-derived, so a moved checkout is a new source: this rewrites the registry path and, by default, the index's path-bound marker so `forgeplan index` answers at the new location. References qualified by the old `src:` id stop resolving — that is the contract |
+| [`forgeplan constellation rebind`](/docs/cli/constellation-rebind/) | Rebind a source after its checkout moved. Source identity is path-derived, so a moved checkout is a new source. Rebind updates the registry and, by default, publishes a generation bound to the new location if an index exists. The old `src:` id stops resolving |
 | [`forgeplan constellation list`](/docs/cli/constellation-list/) | List all constellations and which is active |
 | [`forgeplan constellation use`](/docs/cli/constellation-use/) | Select the active constellation for `search`/`get` |
 | [`forgeplan constellation sources`](/docs/cli/constellation-sources/) | List the sources of a constellation (default: active) |

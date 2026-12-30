@@ -81,7 +81,7 @@ Use after a destructive operation goes wrong (`delete`, `supersede`, or `depreca
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan undo-last --help`.
+Source: `forgeplan 0.39.6`, `forgeplan undo-last --help`.
 
 ```text
 Reverse the most recent destructive operation (delete, supersede, or deprecate) by reading the soft-delete trash and applying restore to the most recently written non-consumed receipt. If no matching receipt is found, returns an error with guidance; the tool never guesses
@@ -89,6 +89,7 @@ Reverse the most recent destructive operation (delete, supersede, or deprecate) 
 Usage: forgeplan undo-last [OPTIONS]
 
 Options:
+      --json-version <VERSION>       Select the machine-output wire version
       --within-hours <WITHIN_HOURS>  Time window (hours) to search for the last destructive op (1..=720, default 24) [default: 24]
       --json                         Output as JSON for machine consumption
   -h, --help                         Print help

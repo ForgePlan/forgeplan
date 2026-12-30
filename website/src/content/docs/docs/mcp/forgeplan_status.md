@@ -67,7 +67,7 @@ forgeplan status
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Show project status dashboard — total artifacts, counts by kind and status.
 

@@ -70,7 +70,7 @@ With typical agent context:
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Delete an artifact: writes a soft-delete receipt, moves its markdown projection into `.forgeplan/trash/`, and drops the legacy projection row on workspaces whose index the legacy store still owns.
 
@@ -104,7 +104,6 @@ Delete an artifact: writes a soft-delete receipt, moves its markdown projection 
   "required": [
     "id"
   ],
-  "title": "DeleteParams",
   "type": "object"
 }
 ```

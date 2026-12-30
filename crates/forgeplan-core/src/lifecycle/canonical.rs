@@ -71,10 +71,24 @@ fn split_findings(
     artifact_id: &str,
     record: &crate::db::store::ArtifactRecord,
     fm: &crate::artifact::frontmatter::Frontmatter,
+    workspace: Option<&WorkspaceRead>,
 ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let kind = record.kind.parse()?;
     let depth = record.depth.parse().unwrap_or(Mode::Standard);
-    let result = validation::validate(artifact_id, &record.body, fm, &kind, &depth);
+    let result = workspace.map_or_else(
+        || validation::validate(artifact_id, &record.body, fm, &kind, &depth),
+        |read| {
+            validation::validate_with_workspace(
+                artifact_id,
+                &record.body,
+                fm,
+                &kind,
+                &depth,
+                read,
+                &record.canonical_key,
+            )
+        },
+    );
     let must = result
         .findings
         .iter()
@@ -115,7 +129,7 @@ pub fn collect_activation_gates_captured(
 pub fn review_captured(read: &WorkspaceRead, artifact_id: &str) -> anyhow::Result<ReviewResult> {
     let record = resolve(read, artifact_id)?;
     let fm = read.frontmatter_map_with_links(record);
-    let (must_findings, should_findings) = split_findings(&record.id, record, &fm)?;
+    let (must_findings, should_findings) = split_findings(&record.id, record, &fm, Some(read))?;
 
     let mut warnings = Vec::new();
     for (target_id, _relation) in read.get_relations_by_key(&record.canonical_key) {
@@ -185,7 +199,7 @@ pub async fn activate_captured(
     let mut must_errors = Vec::new();
     if super::supports_lifecycle(&record.kind) {
         let fm = read.frontmatter_map_with_links(&record);
-        let (must, _should) = split_findings(&record.id, &record, &fm)?;
+        let (must, _should) = split_findings(&record.id, &record, &fm, Some(read))?;
         if !must.is_empty() && !force {
             let mut msg = format!(
                 "Validation failed ({} MUST error{}):",

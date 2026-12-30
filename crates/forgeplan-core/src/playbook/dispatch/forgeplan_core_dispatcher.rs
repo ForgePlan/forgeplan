@@ -887,7 +887,8 @@ async fn run_new(
 async fn run_validate(workspace_root: &Path, id: &str) -> Result<DispatchOutcome, DispatchError> {
     let validate_record =
         |record: &crate::db::store::ArtifactRecord,
-         fm: &crate::artifact::frontmatter::Frontmatter| {
+         fm: &crate::artifact::frontmatter::Frontmatter,
+         read: Option<&crate::constellation::workspace_read::WorkspaceRead>| {
             let kind = record
                 .kind
                 .parse::<ArtifactKind>()
@@ -896,7 +897,20 @@ async fn run_validate(workspace_root: &Path, id: &str) -> Result<DispatchOutcome
                 .depth
                 .parse()
                 .unwrap_or(crate::artifact::types::Mode::Standard);
-            validation::validate(&record.id, &record.body, fm, &kind, &depth)
+            read.map_or_else(
+                || validation::validate(&record.id, &record.body, fm, &kind, &depth),
+                |read| {
+                    validation::validate_with_workspace(
+                        &record.id,
+                        &record.body,
+                        fm,
+                        &kind,
+                        &depth,
+                        read,
+                        &record.canonical_key,
+                    )
+                },
+            )
         };
     let lock = acquire_workspace_lock(workspace_root)
         .await
@@ -908,7 +922,13 @@ async fn run_validate(workspace_root: &Path, id: &str) -> Result<DispatchOutcome
         match read.resolve_artifact(id) {
             Ok(Some(resolved)) => read
                 .get_record_by_key(&resolved.identity.canonical_key)
-                .map(|record| validate_record(record, &read.frontmatter_map_with_links(record))),
+                .map(|record| {
+                    validate_record(
+                        record,
+                        &read.frontmatter_map_with_links(record),
+                        Some(&read),
+                    )
+                }),
             Ok(None) => None,
             Err(error) => return Ok(DispatchOutcome::failure(format!("validate: {error}"))),
         }
@@ -926,7 +946,7 @@ async fn run_validate(workspace_root: &Path, id: &str) -> Result<DispatchOutcome
                     .frontmatter_map_with_links(&lock, &record)
                     .await
                     .map_err(|e| DispatchError::Transport(format!("frontmatter: {e}")))?;
-                Some(validate_record(&record, &fm))
+                Some(validate_record(&record, &fm, None))
             }
             None => None,
         }

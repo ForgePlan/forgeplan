@@ -15,19 +15,6 @@ use crate::commands::common;
 
 const MAX_TTL_MINUTES: u32 = 1440; // 24 h — matches claim::MAX_TTL.
 
-/// Default agent identity when caller omits `--agent`. Uses `cli-<crate
-/// version>` so each release has a stable signature while still being
-/// distinguishable from an MCP sub-agent.
-///
-/// **Must use `-` not `/`**: the CLI surface runs the *strict*
-/// [`claim::validate_agent_id`] which rejects `/` (it would let an operator
-/// enshrine the canonical MCP `name/version` path-shape as a CLI argument).
-/// A `cli/<version>` default therefore made bare `forgeplan claim <id>`
-/// (no `--agent`) always fail validation — the dogfood v0.32.1 HIGH bug.
-fn default_agent() -> String {
-    format!("cli-{}", env!("CARGO_PKG_VERSION"))
-}
-
 pub async fn run(
     id: &str,
     agent: Option<&str>,
@@ -49,7 +36,7 @@ pub async fn run(
 
     let agent_str = match agent.map(str::trim).filter(|a| !a.is_empty()) {
         Some(a) => a.to_string(),
-        None => default_agent(),
+        None => common::default_cli_agent(),
     };
 
     // PROB-066: early CLI-side validation so the operator sees a typed
@@ -214,7 +201,7 @@ mod tests {
     /// `forgeplan claim <id>` always errored before this fix.
     #[test]
     fn default_agent_passes_strict_validator() {
-        let agent = default_agent();
+        let agent = common::default_cli_agent();
         assert!(
             !agent.contains('/'),
             "default agent must not contain '/': {agent}"
@@ -225,7 +212,7 @@ mod tests {
 
     #[test]
     fn default_agent_has_cli_prefix_and_version() {
-        let agent = default_agent();
+        let agent = common::default_cli_agent();
         assert!(agent.starts_with("cli-"), "expected cli- prefix: {agent}");
         assert!(
             agent.len() > "cli-".len(),

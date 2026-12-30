@@ -92,19 +92,20 @@ Deprecation retires the decision without a successor and preserves the reason. I
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan deprecate --help`.
+Source: `forgeplan 0.39.6`, `forgeplan deprecate --help`.
 
 ```text
 Deprecate an artifact (active/stale → deprecated) with reason
 
-Usage: forgeplan deprecate --reason <REASON> <ID>
+Usage: forgeplan deprecate [OPTIONS] --reason <REASON> <ID>
 
 Arguments:
   <ID>  Artifact ID
 
 Options:
-      --reason <REASON>  Reason for deprecation
-  -h, --help             Print help
-  -V, --version          Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --reason <REASON>         Reason for deprecation
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

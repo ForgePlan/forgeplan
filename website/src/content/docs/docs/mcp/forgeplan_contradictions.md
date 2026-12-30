@@ -12,7 +12,7 @@ Implementation boundary: the response has a flat `contradictions` list and a `li
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Issue #287 Phase C — detect cross-artifact contradictions (v1: hypothesis_duplicate via Jaccard ≥ 0.6 on titles). Three other classes (invariant_conflict, glossary_divergence, scenario_vs_invariant) require LLM judgement and are deferred — buckets included in response with empty arrays + limitations list.
 
@@ -38,7 +38,6 @@ Issue #287 Phase C — detect cross-artifact contradictions (v1: hypothesis_dupl
       ]
     }
   },
-  "title": "ContradictionsParams",
   "type": "object"
 }
 ```

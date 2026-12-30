@@ -70,7 +70,7 @@ forgeplan estimate PRD-039 --grade ai
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Estimate effort for an artifact based on FR and Phase items. Returns multi-grade breakdown (Junior/Middle/Senior/Principal/AI) with confidence scoring.
 
@@ -155,7 +155,6 @@ Estimate effort for an artifact based on FR and Phase items. Returns multi-grade
   "required": [
     "id"
   ],
-  "title": "EstimateParams",
   "type": "object"
 }
 ```

@@ -105,7 +105,7 @@ F и G оплачиваются во время Shape (`new → validate`). R о
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan fgr --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan fgr --help`.
 
 ```text
 Show F-G-R quality scores (Formality, Granularity, Reliability)
@@ -116,8 +116,9 @@ Arguments:
   [ID]  Artifact ID (scores all if omitted)
 
 Options:
-      --json     Output as JSON for machine consumption
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON for machine consumption
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

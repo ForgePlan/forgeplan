@@ -164,19 +164,20 @@ for how this interacts with R_eff scoring after upgrade.
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan tag --help`.
+Source: `forgeplan 0.39.6`, `forgeplan tag --help`.
 
 ```text
 Add tags to an artifact
 
-Usage: forgeplan tag <ID> <TAGS>...
+Usage: forgeplan tag [OPTIONS] <ID> <TAGS>...
 
 Arguments:
   <ID>       Artifact ID (e.g. PRD-001)
   <TAGS>...  Tags to add (e.g. source=code layer=auth legacy)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

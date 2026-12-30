@@ -12,7 +12,7 @@ description: "forgeplan_playbook_run — full MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Run a playbook end-to-end. Wave 4 wires the production plugin/agent/skill/command/forgeplan_core dispatchers via `RoutingDispatcher`. Refuses without `yes: true` (ADR-009 security gate). Playbooks containing `Delegation::Command` (shell-exec) steps additionally require `allow_shell: true` (PRD-074 / PROB-053, default-deny). Workspaces can pre-approve trusted-local shell exec via `[playbook] allow_shell = true` in `.forgeplan/config.yaml`. Use `dry_run: true` to enumerate steps without invoking dispatchers.
 
@@ -33,7 +33,6 @@ Run a playbook end-to-end. Wave 4 wires the production plugin/agent/skill/comman
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Params for `forgeplan_playbook_run`.",
   "properties": {
     "allow_shell": {
       "default": false,
@@ -74,7 +73,6 @@ Run a playbook end-to-end. Wave 4 wires the production plugin/agent/skill/comman
   "required": [
     "target"
   ],
-  "title": "PlaybookRunParams",
   "type": "object"
 }
 ```

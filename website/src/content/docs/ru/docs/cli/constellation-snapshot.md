@@ -10,16 +10,17 @@ description: "Pin every source of the active constellation at its current Git HE
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan constellation snapshot --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan constellation snapshot --help`.
 
 ```text
 Pin every source of the active constellation at its current Git HEAD and write the lockfile to `~/.forgeplan/snapshots/`. Sources that are not git checkouts are reported, not pinned
 
-Usage: forgeplan constellation snapshot
+Usage: forgeplan constellation snapshot [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

@@ -96,7 +96,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::RestoreParams
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Restore a soft-deleted artifact from the most recent non-consumed receipt in `.forgeplan/trash/`. Works for delete (recreates row + moves projection back), supersede (resets status + drops link), and deprecate (resets status). Refuses if a different artifact with the same ID currently exists (manual resolution required). TTL default: 30 days from the destructive op.
 
@@ -139,7 +139,6 @@ Restore a soft-deleted artifact from the most recent non-consumed receipt in `.f
   "required": [
     "id"
   ],
-  "title": "RestoreParams",
   "type": "object"
 }
 ```

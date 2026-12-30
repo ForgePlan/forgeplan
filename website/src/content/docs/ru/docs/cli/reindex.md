@@ -134,15 +134,16 @@ Reindex complete: 147 artifacts, 3 removed (corrupt kind), 5 orphan relations tr
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan reindex --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan reindex --help`.
 
 ```text
 Rebuild LanceDB index from .md files (files-first sync)
 
-Usage: forgeplan reindex
+Usage: forgeplan reindex [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

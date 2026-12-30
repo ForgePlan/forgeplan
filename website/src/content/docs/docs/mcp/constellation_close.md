@@ -10,7 +10,7 @@ The table and JSON Schema below come from the live server. They describe the cal
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `constellation-read`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `constellation-read`.
 
 Close a scope or snapshot handle. After closing, reads through                        it answer `snapshot_expired`/`unknown_handle` — there is no way                        to re-read fresh bytes under a dead handle.
 
@@ -35,7 +35,6 @@ Close a scope or snapshot handle. After closing, reads through                  
   "required": [
     "handle"
   ],
-  "title": "HandleParams",
   "type": "object"
 }
 ```

@@ -10,18 +10,18 @@ The exact signature and options of the selected build appear below. Registration
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan constellation --help`.
+Source: `forgeplan 0.39.6`, `forgeplan constellation --help`.
 
 ```text
 Constellation registry — named sets of `.forgeplan` sources that `search`/`get` fan out over. The registry lives in `~/.forgeplan/constellations.yaml`: per-user, shared by every ForgePlan instance on the machine
 
-Usage: forgeplan constellation <COMMAND>
+Usage: forgeplan constellation [OPTIONS] <COMMAND>
 
 Commands:
   create    Create a named constellation. The first one created becomes active
   add       Add a `.forgeplan` directory as a source. Rejects symlinks and non-workspaces at registration. Live reads recheck the registered source boundary
   remove    Remove a source from a constellation
-  rebind    Rebind a source after its checkout moved. Source identity is path-derived, so a moved checkout is a new source: this rewrites the registry path and, by default, the index's path-bound marker so `forgeplan index` answers at the new location. References qualified by the old `src:` id stop resolving — that is the contract
+  rebind    Rebind a source after its checkout moved. Source identity is path-derived, so a moved checkout is a new source. Rebind updates the registry and, by default, publishes a generation bound to the new location if an index exists. The old `src:` id stops resolving
   list      List all constellations and which is active
   use       Select the active constellation for `search`/`get`
   sources   List the sources of a constellation (default: active)
@@ -36,8 +36,9 @@ Commands:
   help      Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 
 - [`forgeplan constellation create`](/docs/cli/constellation-create/)

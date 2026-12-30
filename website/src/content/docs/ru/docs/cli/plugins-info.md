@@ -10,7 +10,7 @@ description: "Show details for a specific plugin (path, version, description)"
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan plugins info --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan plugins info --help`.
 
 ```text
 Show details for a specific plugin (path, version, description)
@@ -21,9 +21,10 @@ Arguments:
   <NAME>  Plugin name (e.g. c4-architecture)
 
 Options:
-      --json     Output as JSON
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

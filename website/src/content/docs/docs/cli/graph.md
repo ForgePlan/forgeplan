@@ -126,7 +126,7 @@ blocked →  unresolved dependencies (planning)
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan graph --help`.
+Source: `forgeplan 0.39.6`, `forgeplan graph --help`.
 
 ```text
 Generate mermaid dependency graph of linked artifacts
@@ -134,9 +134,10 @@ Generate mermaid dependency graph of linked artifacts
 Usage: forgeplan graph [OPTIONS]
 
 Options:
-      --json             Output as JSON for machine consumption
-      --brownfield-only  Issue #287 Phase F: filter edges to brownfield kinds only (UC / GLOS / INV / SCEN / HYP / DM). Pipeline edges (PRD / RFC / ADR / EPIC / SPEC) are dropped from output. Domain-model subgraph clusters are preserved
-  -h, --help             Print help
-  -V, --version          Print version
+      --json                    Output as JSON for machine consumption
+      --json-version <VERSION>  Select the machine-output wire version
+      --brownfield-only         Issue #287 Phase F: filter edges to brownfield kinds only (UC / GLOS / INV / SCEN / HYP / DM). Pipeline edges (PRD / RFC / ADR / EPIC / SPEC) are dropped from output. Domain-model subgraph clusters are preserved
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

@@ -103,7 +103,7 @@ forgeplan_fpf_section { id: "<returned-section-id>" } ← прочитать с�
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 List active FPF rules from the workspace. By default returns all rules with full condition trees and messages. Parameters allow filtering: `action` (EXPLORE/INVESTIGATE/EXPLOIT) to show only rules for that action category; `name` to fetch a single rule by name; `summary: true` to return only name/priority/action without condition details (useful for quick overviews); `source` (config/default) for debugging which rule source is active. If workspace has user-defined rules in .forgeplan/config.yaml under fpf.rules, those take precedence; otherwise built-in defaults are returned.
 
@@ -165,7 +165,6 @@ List active FPF rules from the workspace. By default returns all rules with full
       ]
     }
   },
-  "title": "FpfRulesParams",
   "type": "object"
 }
 ```

@@ -95,15 +95,16 @@ forgeplan search "trust calculus" --semantic
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan embed --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan embed --help`.
 
 ```text
 Generate embeddings for all artifacts (semantic search)
 
-Usage: forgeplan embed
+Usage: forgeplan embed [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

@@ -32,7 +32,6 @@ use std::time::Duration;
 
 use anyhow::Context;
 
-use crate::artifact::frontmatter::parse_frontmatter;
 use crate::artifact::types::ArtifactKind;
 use crate::db::store::{LanceStore, NewArtifact};
 use crate::projection::{self, MutationContext};
@@ -570,19 +569,29 @@ pub async fn compute_max_display_number(
     permit.matches_workspace(workspace)?;
     let prefix = kind.prefix().trim_end_matches('-').to_uppercase();
     let mut max_num: u32 = 0;
+    let mut memory_ids = std::collections::BTreeMap::<String, (String, String)>::new();
 
     if let Some(ledger) = load_id_ledger(workspace, kind).await? {
         max_num = max_num.max(ledger.high_watermark);
     }
 
-    max_num = max_num.max(max_number_in_tree(&workspace.join(kind.dir_name()), kind).await?);
+    max_num = max_num.max(
+        max_number_in_tree_with_memory_ids(&workspace.join(kind.dir_name()), kind, &mut memory_ids)
+            .await?,
+    );
 
     for root in linked_worktree_roots(workspace).await? {
         let other_workspace = root.join(".forgeplan");
         match tokio::fs::metadata(&other_workspace).await {
             Ok(_) => {
-                max_num = max_num
-                    .max(max_number_in_tree(&other_workspace.join(kind.dir_name()), kind).await?);
+                max_num = max_num.max(
+                    max_number_in_tree_with_memory_ids(
+                        &other_workspace.join(kind.dir_name()),
+                        kind,
+                        &mut memory_ids,
+                    )
+                    .await?,
+                );
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
@@ -614,9 +623,21 @@ pub async fn compute_max_display_number(
 ///
 /// The frontmatter scan is what keeps the maximum honest once documents
 /// are published under their canonical key instead of a numbered file name.
+#[cfg(test)]
 async fn max_number_in_tree(dir: &Path, kind: &ArtifactKind) -> anyhow::Result<u32> {
+    let mut memory_ids: std::collections::BTreeMap<String, (String, String)> =
+        std::collections::BTreeMap::new();
+    max_number_in_tree_with_memory_ids(dir, kind, &mut memory_ids).await
+}
+
+async fn max_number_in_tree_with_memory_ids(
+    dir: &Path,
+    kind: &ArtifactKind,
+    memory_ids: &mut std::collections::BTreeMap<String, (String, String)>,
+) -> anyhow::Result<u32> {
     let prefix = kind.prefix().trim_end_matches('-').to_uppercase();
     let mut max_num: u32 = 0;
+    let mut memory_keys_in_tree = std::collections::BTreeMap::<String, String>::new();
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
         let mut entries = match tokio::fs::read_dir(&current).await {
@@ -643,21 +664,79 @@ async fn max_number_in_tree(dir: &Path, kind: &ArtifactKind) -> anyhow::Result<u
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(num) = number_from_file_name(&name, &prefix) {
-                max_num = max_num.max(num);
-            }
             let content = tokio::fs::read_to_string(&path).await.with_context(|| {
                 format!("could not read {} for number accounting", path.display())
             })?;
-            let num = number_from_frontmatter(&content, &prefix).with_context(|| {
-                format!("could not account for frontmatter in {}", path.display())
+            if let Some(num) = number_from_file_name(&name, &prefix) {
+                max_num = max_num.max(num);
+            }
+            let (frontmatter, _) = crate::artifact::frontmatter::parse_frontmatter_borrowed(
+                &content,
+            )
+            .with_context(|| format!("could not account for frontmatter in {}", path.display()))?;
+            let num = number_from_frontmatter(&frontmatter, &prefix).map_err(|error| {
+                let id = frontmatter.get("id").and_then(serde_yaml::Value::as_str);
+                match id {
+                    Some(id) if prefix == "MEM" => anyhow::anyhow!(
+                        "could not account for memory ID '{id}' in {}: {error}",
+                        path.display()
+                    ),
+                    _ => anyhow::anyhow!(
+                        "could not account for frontmatter in {}: {error}",
+                        path.display()
+                    ),
+                }
             })?;
+            if prefix == "MEM"
+                && let Some(id) = frontmatter.get("id").and_then(|value| value.as_str())
+                && id
+                    .get(..4)
+                    .is_some_and(|id_prefix| id_prefix.eq_ignore_ascii_case("mem-"))
+            {
+                let canonical_key =
+                    crate::artifact::canonical_key::canonical_key_from_document(id, &content);
+                record_memory_identity(memory_ids, &mut memory_keys_in_tree, id, &canonical_key)?;
+            }
             if let Some(num) = num {
                 max_num = max_num.max(num);
             }
         }
     }
     Ok(max_num)
+}
+
+pub(crate) fn record_memory_identity(
+    identities_across_trees: &mut std::collections::BTreeMap<String, (String, String)>,
+    keys_in_tree: &mut std::collections::BTreeMap<String, String>,
+    display_id: &str,
+    canonical_key: &str,
+) -> anyhow::Result<()> {
+    if let Some(first_display_id) =
+        keys_in_tree.insert(canonical_key.to_owned(), display_id.to_owned())
+    {
+        anyhow::bail!(
+            "duplicate canonical memory key '{canonical_key}' in one workspace tree \
+             for display IDs '{first_display_id}' and '{display_id}'"
+        );
+    }
+
+    let normalized_id = crate::artifact::canonical_key::normalize_display_id(display_id)
+        .unwrap_or_else(|| display_id.to_owned());
+    if let Some((first_display_id, first_key)) = identities_across_trees.get(&normalized_id) {
+        if first_key != canonical_key {
+            anyhow::bail!(
+                "memory IDs '{first_display_id}' and '{display_id}' normalize to \
+                 '{normalized_id}' but resolve to distinct canonical keys \
+                 '{first_key}' and '{canonical_key}'"
+            );
+        }
+    } else {
+        identities_across_trees.insert(
+            normalized_id,
+            (display_id.to_owned(), canonical_key.to_owned()),
+        );
+    }
+    Ok(())
 }
 
 /// The number encoded in a legacy file name (`PRD-074-title.md`).
@@ -676,13 +755,55 @@ async fn max_number_in_tree(dir: &Path, kind: &ArtifactKind) -> anyhow::Result<u
 fn number_from_file_name(name: &str, prefix: &str) -> Option<u32> {
     let stem = name.strip_suffix(".md").unwrap_or(name);
     let rest = stem.strip_prefix(&format!("{prefix}-"))?;
+    if prefix == "MEM" {
+        return memory_id_number(&format!("mem-{rest}")).ok().flatten();
+    }
     let num_str = rest.split('-').next()?;
     num_str.parse::<u32>().ok()
 }
 
+/// Classify a memory ID's suffix using the historical `remember` grammar.
+///
+/// Fully numeric suffixes reserve their number. Historical slugs contain
+/// lowercase ASCII alphanumeric segments separated by single hyphens; they
+/// remain literal IDs and do not consume a numeric slot. Other forms are
+/// malformed, and numeric overflow remains an error.
+pub(crate) fn memory_id_number(id: &str) -> anyhow::Result<Option<u32>> {
+    let Some(prefix) = id.get(..4) else {
+        return Ok(None);
+    };
+    if !prefix.eq_ignore_ascii_case("mem-") {
+        return Ok(None);
+    }
+    let suffix = &id[4..];
+    if suffix.is_empty() {
+        anyhow::bail!("id {id:?} has a malformed or overflowing number");
+    }
+    if suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return suffix
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("id {id:?} has a malformed or overflowing number"));
+    }
+    let valid_slug = id.starts_with("mem-")
+        && suffix.split('-').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        });
+    if valid_slug {
+        Ok(None)
+    } else {
+        anyhow::bail!("id {id:?} has a malformed or overflowing number")
+    }
+}
+
 /// The number a document's canonical frontmatter claims.
-fn number_from_frontmatter(content: &str, prefix: &str) -> anyhow::Result<Option<u32>> {
-    let (fm, _body) = parse_frontmatter(content)?;
+fn number_from_frontmatter(
+    fm: &crate::artifact::frontmatter::Frontmatter,
+    prefix: &str,
+) -> anyhow::Result<Option<u32>> {
     let mut max_num: Option<u32> = None;
     let mut take = |n: u32| {
         max_num = Some(match max_num {
@@ -709,12 +830,18 @@ fn number_from_frontmatter(content: &str, prefix: &str) -> anyhow::Result<Option
         let id = value
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("id must be a string"))?;
-        let upper = id.to_uppercase();
-        if let Some(rest) = upper.strip_prefix(&format!("{prefix}-")) {
-            let number = rest
-                .parse::<u32>()
-                .map_err(|_| anyhow::anyhow!("id {id:?} has a malformed or overflowing number"))?;
-            take(number);
+        if prefix == "MEM" {
+            if let Some(number) = memory_id_number(id)? {
+                take(number);
+            }
+        } else {
+            let upper = id.to_uppercase();
+            if let Some(rest) = upper.strip_prefix(&format!("{prefix}-")) {
+                let number = rest.parse::<u32>().map_err(|_| {
+                    anyhow::anyhow!("id {id:?} has a malformed or overflowing number")
+                })?;
+                take(number);
+            }
         }
     }
     Ok(max_num)
@@ -1151,7 +1278,10 @@ async fn compute_next_id(
 
     // A `u32` overflow is an error, never a wrap.
     let next = max_num.checked_add(1).ok_or_else(|| {
-        anyhow::anyhow!("display number for kind {prefix} overflows u32 — refusing to wrap around")
+        anyhow::anyhow!(
+            "display number for kind {prefix} exhausted at {prefix}-{max_num:03} \
+             (u32::MAX) — refusing to wrap around"
+        )
     })?;
     let id = format!("{}-{:0>width$}", prefix, next, width = digits as usize);
     Ok((id, next))
@@ -1685,6 +1815,162 @@ mod tests {
         assert!(IdLedger::from_json(r#"{"schema_version": 1}"#).is_err());
     }
 
+    #[test]
+    fn historical_memory_ids_only_reserve_fully_numeric_suffixes() {
+        for (id, expected) in [
+            ("mem-001", Some(1)),
+            ("MEM-001", Some(1)),
+            ("mem-12x", None),
+            ("mem-2024-review", None),
+            ("mem-12-34", None),
+            ("mem-postgresql-for-concurrent-writes", None),
+        ] {
+            assert_eq!(memory_id_number(id).unwrap(), expected, "{id}");
+        }
+        for id in [
+            "mem-",
+            "MEM-",
+            "mem-ABC",
+            "mem-foo--bar",
+            "mem-foo_bar",
+            "mem-4294967296",
+        ] {
+            assert!(memory_id_number(id).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn memory_filename_with_literal_numeric_prefix_does_not_consume_a_number() {
+        assert_eq!(number_from_file_name("MEM-2024-review.md", "MEM"), None);
+        assert_eq!(number_from_file_name("MEM-001.md", "MEM"), Some(1));
+        assert_eq!(
+            number_from_file_name(
+                "mem-2024-review-k0123456789abcdef0123456789abcdef.md",
+                "MEM"
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn historical_memory_filename_with_literal_id_does_not_consume_tree_number() {
+        let tmp = TempDir::new().unwrap();
+        let ws = ws(&tmp);
+        let memory_dir = ws.join("memory");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        std::fs::write(
+            memory_dir.join("MEM-2024-review.md"),
+            "---\nid: mem-2024-review\nkind: memory\n---\n\nHistorical.\n",
+        )
+        .unwrap();
+        let guard = crate::workspace::acquire_workspace_lock(&ws).await.unwrap();
+        assert_eq!(
+            compute_max_display_number(&ws, &guard, None, &ArtifactKind::Memory)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_identity_uses_resolver_slug_rules_across_trees() {
+        let tmp = TempDir::new().unwrap();
+        let left = tmp.path().join("left/memory");
+        let right = tmp.path().join("right/memory");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let left_path = left.join("one.md");
+        let right_path = right.join("two.md");
+        let write_pair = |slug: &str, right_id: &str| {
+            std::fs::write(
+                &left_path,
+                format!("---\nid: MEM-007\nkind: memory\nslug: {slug}\n---\n\nOne.\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                &right_path,
+                format!("---\nid: {right_id}\nkind: memory\nslug: {slug}\n---\n\nTwo.\n"),
+            )
+            .unwrap();
+        };
+
+        write_pair("mem-shared", "mem-7");
+        let mut identities = std::collections::BTreeMap::new();
+        assert_eq!(
+            max_number_in_tree_with_memory_ids(&left, &ArtifactKind::Memory, &mut identities)
+                .await
+                .unwrap(),
+            7
+        );
+        assert_eq!(
+            max_number_in_tree_with_memory_ids(&right, &ArtifactKind::Memory, &mut identities)
+                .await
+                .unwrap(),
+            7
+        );
+
+        write_pair("INVALID", "mem-7");
+        let mut identities = std::collections::BTreeMap::new();
+        max_number_in_tree_with_memory_ids(&left, &ArtifactKind::Memory, &mut identities)
+            .await
+            .unwrap();
+        let error =
+            max_number_in_tree_with_memory_ids(&right, &ArtifactKind::Memory, &mut identities)
+                .await
+                .expect_err("invalid slugs must resolve to display IDs, not merge");
+        let message = error.to_string();
+        assert!(message.contains("MEM-007"), "{message}");
+        assert!(message.contains("mem-7"), "{message}");
+        assert!(message.contains("normalize to 'MEM-007'"), "{message}");
+        assert!(message.contains("distinct canonical keys"), "{message}");
+
+        let same_tree = tmp.path().join("same-tree/memory");
+        std::fs::create_dir_all(&same_tree).unwrap();
+        std::fs::write(
+            same_tree.join("copy-one.md"),
+            "---\nid: MEM-007\nkind: memory\nslug: mem-shared\n---\n\nOne.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            same_tree.join("copy-two.md"),
+            "---\nid: mem-7\nkind: memory\nslug: mem-shared\n---\n\nTwo.\n",
+        )
+        .unwrap();
+        let error = max_number_in_tree(&same_tree, &ArtifactKind::Memory)
+            .await
+            .expect_err("duplicate canonical keys in one tree must be rejected");
+        assert!(error.to_string().contains("duplicate canonical memory key"));
+
+        write_pair("mem-shared", "mem-7");
+        let mut identities = std::collections::BTreeMap::new();
+        max_number_in_tree_with_memory_ids(&left, &ArtifactKind::Memory, &mut identities)
+            .await
+            .unwrap();
+        max_number_in_tree_with_memory_ids(&right, &ArtifactKind::Memory, &mut identities)
+            .await
+            .expect("identical canonical copies between trees must remain valid");
+    }
+
+    #[tokio::test]
+    async fn malformed_memory_id_frontmatter_remains_an_error() {
+        let tmp = TempDir::new().unwrap();
+        let ws = ws(&tmp);
+        let memory_dir = ws.join("memory");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        std::fs::write(
+            memory_dir.join("mem-malformed.md"),
+            "---\nid: mem-bad_slug\nkind: memory\n---\n\nHistorical.\n",
+        )
+        .unwrap();
+        let guard = crate::workspace::acquire_workspace_lock(&ws).await.unwrap();
+        assert!(
+            compute_max_display_number(&ws, &guard, None, &ArtifactKind::Memory)
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn damaged_ledger_is_an_error_not_a_skipped_maximum() {
         let tmp = TempDir::new().unwrap();
@@ -1853,10 +2139,10 @@ mod tests {
         let err = reserve_display_number(&ws, &guard, None, &ArtifactKind::Prd, 3)
             .await
             .expect_err("an overflow must be an error, never a wrap");
-        assert!(
-            format!("{err:#}").contains("overflow"),
-            "unexpected error: {err:#}"
-        );
+        let message = format!("{err:#}");
+        assert!(message.contains("exhausted at PRD-4294967295"), "{message}");
+        assert!(message.contains("u32::MAX"), "{message}");
+        assert!(message.contains("refusing to wrap around"), "{message}");
     }
 
     #[tokio::test]

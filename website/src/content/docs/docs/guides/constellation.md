@@ -7,8 +7,8 @@ sidebar:
 
 Constellation searches engineering artifacts from several `.forgeplan/` workspaces together. It does **not** automatically index every source-code file in those repositories. Each project keeps its own canonical Markdown and derived index; the user registry connects them.
 
-:::caution[Unreleased interface]
-This guide targets the local `0.39.0+constellation.s1.1` build, not the published `0.38.0`. Select a binary built from the Constellation checkout. For a source build, enable `semantic-search` if you want vectors. The walkthrough is a scoped check, not acceptance of every runtime, platform or migration scenario.
+:::caution[Interface and scope]
+Use a binary whose `forgeplan constellation --help` and `forgeplan serve --help` expose the commands and options used here. For a source build, enable `semantic-search` if you want vectors. This walkthrough checks a limited set of operations; it does not establish full runtime, platform, migration or S1-G/S2 acceptance.
 :::
 
 ## 1. Check the selected binary
@@ -19,7 +19,7 @@ forgeplan constellation --help
 forgeplan serve --help
 ```
 
-The server help must contain `--profile`, `--auto-index` and `--workspace`. Installing the stable release is not a way to obtain an unpublished feature.
+The server help must expose `--profile` with `full` and `constellation-read`, plus `--auto-index` and `--workspace`.
 
 For keyword search, no LLM key or model download is needed. For vectors, prepare a complete BGE-M3 cache first. For model-only preparation, use `forgeplan setup --skip-alias --skip-hooks` so setup does not also create a command alias or Git hooks. On a **new** workspace, `forgeplan init -y --with-model` explicitly permits the approximately 2.1 GB download. Plain `init -y` never downloads it. Do not use `init --force` just to obtain a model: it resets the active configuration.
 
@@ -85,13 +85,13 @@ Inspect the decoded JSON, not only exit code:
 
 Qualify the ID with a `source_id` from that response, for example `NOTE-001@src:<returned-hash>`. A unique path segment such as `@alpha` can also select the corresponding source; do not assume a segment is unique in a real constellation.
 
-For a local exact-file check, use ordinary `get` inside the project:
+To inspect the parsed body from an ordinary local read, use `get` inside the project:
 
 ```bash
 (cd "$DEMO/alpha" && forgeplan get NOTE-001 --json)
 ```
 
-Its `body` contains the **whole canonical Markdown**, including frontmatter. Pinned federation responses have a different body contract; see the [read matrix](/docs/reference/constellation/#read-contracts).
+On migrated workspaces, its `body` contains captured Markdown after the outer frontmatter; legacy reads use the stored body. `persisted` reports publication freshness, not body encoding. The parsed body may itself contain a frontmatter-looking block. This is not an exact full-file check: read the canonical source directly to include its outer frontmatter, or use Git snapshot get for the complete committed file. See the [read matrix](/docs/reference/constellation/#read-contracts).
 
 ## 4. Keep write-enabled MCP and automatic embeddings
 

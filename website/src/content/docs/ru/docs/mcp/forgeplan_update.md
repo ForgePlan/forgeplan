@@ -71,7 +71,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::UpdateParams`
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Update artifact metadata (status, title) and/or body. Re-renders markdown projection after update.
 
@@ -146,7 +146,6 @@ Update artifact metadata (status, title) and/or body. Re-renders markdown projec
   "required": [
     "id"
   ],
-  "title": "UpdateParams",
   "type": "object"
 }
 ```

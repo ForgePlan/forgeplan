@@ -96,15 +96,16 @@ If migration fails, preserve the workspace and backup. Reinitialization is not a
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan migrate --help`.
+Source: `forgeplan 0.39.6`, `forgeplan migrate --help`.
 
 ```text
 Run schema migrations on existing workspace
 
-Usage: forgeplan migrate
+Usage: forgeplan migrate [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

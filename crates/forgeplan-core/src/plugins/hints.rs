@@ -128,7 +128,14 @@ pub fn build_recommendations(
 /// correct place to check `IsTerminal` on stderr before calling the
 /// formatter — see the Wave 3 integration note at the module level.
 pub fn format_recommendations(hints: &[RecommendedPlaybookHint]) -> String {
-    if std::env::var("FORGEPLAN_HINTS").as_deref() == Ok("0") {
+    format_recommendations_with_enabled(
+        hints,
+        std::env::var("FORGEPLAN_HINTS").as_deref() != Ok("0"),
+    )
+}
+
+fn format_recommendations_with_enabled(hints: &[RecommendedPlaybookHint], enabled: bool) -> String {
+    if !enabled {
         return String::new();
     }
     render_recommendations(hints)
@@ -409,29 +416,13 @@ mod tests {
 
     #[test]
     fn format_respects_forgeplan_hints_disabled() {
-        // The only test that mutates `FORGEPLAN_HINTS`. All other format-shape
-        // tests use `render_recommendations` to stay deterministic across the
-        // shared process env.
-        let prev = std::env::var("FORGEPLAN_HINTS").ok();
-        // SAFETY: single mutation point in tests; restored before exit.
-        unsafe {
-            std::env::set_var("FORGEPLAN_HINTS", "0");
-        }
         let hints = vec![RecommendedPlaybookHint {
             playbook_name: "x".to_string(),
             reason: "r".to_string(),
             install_hints: Vec::new(),
         }];
-        let out = format_recommendations(&hints);
+        let out = format_recommendations_with_enabled(&hints, false);
         assert!(out.is_empty());
-
-        // SAFETY: restoring prior state.
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("FORGEPLAN_HINTS", v),
-                None => std::env::remove_var("FORGEPLAN_HINTS"),
-            }
-        }
     }
 
     #[test]

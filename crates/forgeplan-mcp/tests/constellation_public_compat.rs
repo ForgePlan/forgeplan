@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use forgeplan_core::constellation::capture::CaptureLimits;
-use forgeplan_core::constellation::facade::{MaintainCapability, maintain_index};
+use forgeplan_core::constellation::facade::{
+    MaintainCapability, maintain_index, open_workspace_read,
+};
 use forgeplan_core::constellation::storage::CURRENT_FILE_NAME;
 use forgeplan_core::db::auxiliary::AuxiliaryStore;
 use forgeplan_core::db::store::{LanceStore, NewArtifact};
@@ -20,7 +22,7 @@ use tempfile::TempDir;
 mod common;
 use common::McpFixture;
 
-const NOTE_BODY: &str = "## Summary\n\nKeep credential rotation compatible with the recorded product requirement.\n\n## Related Artifacts\n\n| Artifact | Relation | Purpose |\n| --- | --- | --- |\n| PRD-002 | based_on | Product requirement |\n";
+const NOTE_BODY: &str = "## Summary\n\nKeep credential rotation compatible with the recorded product requirement.\n\n## Related Artifacts\n\n| Artifact | Relation | Purpose |\n| --- | --- | --- |\n| PRD-002 | based_on | Product requirement |\n| EVID-003 | informs | Existing artifact without an outgoing edge |\n| NOTE-999 | based_on | Unknown target |\n";
 const PRD_BODY: &str = "## Problem Statement\n\nCredentials currently remain valid after rotation.\n\n## Goals\n\nInvalidate the previous credential only after the replacement is confirmed.\n\n## Functional Requirements\n\n- FR-001: Confirm replacement before retiring the previous credential.\n\n## Acceptance Criteria\n\n- A confirmed replacement invalidates the previous credential.\n";
 const EVIDENCE_BODY: &str = "## Structured Fields\n\nverdict: supports\ncongruence_level: 3\nevidence_type: test\n\n## Result\n\nThe real credential rotation checks passed against the product requirement.\n";
 
@@ -90,10 +92,11 @@ impl Corpus {
         };
         let ctx = MutationContext::new(&ws, &guard, legacy.as_ref());
         let mut paths = BTreeMap::new();
-        for artifact in [
-            artifact("NOTE-001", "note", "Rotation rationale", NOTE_BODY),
-            artifact("PRD-002", "prd", "Rotation requirement", PRD_BODY),
-        ] {
+        let mut note = artifact("NOTE-001", "note", "Rotation rationale", NOTE_BODY);
+        note.canonical_key = "note-rotation-rationale".into();
+        let mut requirement = artifact("PRD-002", "prd", "Rotation requirement", PRD_BODY);
+        requirement.canonical_key = "prd-rotation-requirement".into();
+        for artifact in [note, requirement] {
             let path = projection::create_artifact_with_projection(&ctx, &artifact)
                 .await
                 .expect("create the canonical artifact");
@@ -106,6 +109,9 @@ impl Corpus {
             "EVID-003".into(),
             add_expired_evidence(&ctx, "EVID-003").await,
         );
+        projection::add_link_with_projection(&ctx, "EVID-003", "NOTE-001", "informs")
+            .await
+            .expect("fixture incoming edge must not count as NOTE-001's outgoing link");
         drop(guard);
         if migrated {
             let deadline = Instant::now() + Duration::from_secs(120);
@@ -185,6 +191,203 @@ fn journal(ws: &Path) -> BTreeMap<String, String> {
 
 #[tokio::test]
 #[serial_test::serial(env_model_cache)]
+async fn validation_does_not_choose_a_winner_for_ambiguous_link_aliases() {
+    for migrated in [false, true] {
+        let corpus = Corpus::new(migrated).await;
+        let guard = workspace::acquire_workspace_lock(&corpus.ws)
+            .await
+            .expect("fixture lock");
+        let ctx = MutationContext::new(&corpus.ws, &guard, corpus.legacy.as_ref());
+        let mut duplicate = artifact("PRD-002", "prd", "Conflicting requirement alias", PRD_BODY);
+        duplicate.canonical_key = "prd-duplicate-requirement".into();
+        projection::create_artifact_with_projection(&ctx, &duplicate)
+            .await
+            .expect("create a second document with the repeated display alias");
+        drop(guard);
+
+        let fx = McpFixture::new_rooted(corpus.root.clone()).await;
+        let response = fx
+            .call_tool_json("forgeplan_validate", corpus.args(json!({"id": "NOTE-001"})))
+            .await;
+        let response = response.assert_ok();
+        let message = response["results"][0]["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .find(|finding| finding["rule_id"] == "body-links-drift")
+            .and_then(|finding| finding["message"].as_str())
+            .expect("ambiguous mention warning")
+            .to_string();
+        assert!(message.contains("PRD-002"), "{message}");
+        assert!(message.contains("ambiguous"), "{message}");
+        assert!(
+            message.contains("Artifact ID(s) NOTE-999 do not resolve in the complete capture"),
+            "{message}"
+        );
+        let command = message
+            .split("Suggested command: `")
+            .nth(1)
+            .and_then(|tail| tail.split('`').next())
+            .expect("exact suggested command");
+        assert!(
+            command.starts_with("forgeplan link note-rotation-rationale EVID-003 "),
+            "{message}"
+        );
+        assert!(!command.contains("PRD-002"), "{message}");
+        assert!(!command.contains("NOTE-999"), "{message}");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(env_model_cache)]
+async fn validation_legacy_numeric_canonical_key_conflicts_with_alias() {
+    for migrated in [false, true] {
+        let tempdir = TempDir::new().expect("temporary workspace");
+        let root = tempdir.path().to_path_buf();
+        let ws = workspace::init_workspace(&root, "mcp-public-compat").expect("init workspace");
+        let guard = workspace::acquire_workspace_lock(&ws)
+            .await
+            .expect("fixture lock");
+        let legacy = if migrated {
+            None
+        } else {
+            Some(
+                LanceStore::init_new(&ws, &guard)
+                    .await
+                    .expect("init legacy projection"),
+            )
+        };
+        let ctx = MutationContext::new(&ws, &guard, legacy.as_ref());
+        let mut note = artifact("NOTE-001", "note", "Rotation rationale", NOTE_BODY);
+        note.canonical_key = "note-rotation-rationale".into();
+        projection::create_artifact_with_projection(&ctx, &note)
+            .await
+            .expect("create source note");
+        let mut historical = artifact("PRD-002", "prd", "Historical requirement", PRD_BODY);
+        historical.canonical_key = "PRD-002".into();
+        projection::create_artifact_with_projection(&ctx, &historical)
+            .await
+            .expect("create historical artifact whose canonical key is its display ID");
+        projection::add_link_with_projection(&ctx, "NOTE-001", "PRD-002", "based_on")
+            .await
+            .expect("create outgoing edge before the conflicting alias exists");
+        let evidence = artifact("EVID-003", "evidence", "Unlinked evidence", EVIDENCE_BODY);
+        projection::create_artifact_with_projection(&ctx, &evidence)
+            .await
+            .expect("create separate unlinked known target");
+        let mut duplicate = artifact("PRD-002", "prd", "Aliased requirement", PRD_BODY);
+        duplicate.canonical_key = "prd-duplicate-requirement".into();
+        projection::create_artifact_with_projection(&ctx, &duplicate)
+            .await
+            .expect("a second display alias with a distinct canonical key is supported");
+        drop(guard);
+        if migrated {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let capability = opened_maintenance_capability(&ws, deadline);
+            maintain_index(&capability, CaptureLimits::default(), deadline)
+                .await
+                .expect("publish conflicted canonical source inventory");
+        }
+        let corpus = Corpus {
+            _tempdir: tempdir,
+            root: root.clone(),
+            ws,
+            legacy,
+            paths: BTreeMap::new(),
+        };
+        let read = open_workspace_read(&corpus.ws, None, CaptureLimits::default())
+            .await
+            .expect("capture both conflicting aliases");
+        let source = read
+            .get_record("NOTE-001")
+            .expect("source note in captured corpus");
+        assert!(
+            read.get_relations_by_key(&source.canonical_key)
+                .iter()
+                .any(|(target, relation)| target == "PRD-002" && relation == "based_on"),
+            "fixture must retain the outgoing PRD edge despite its later alias collision"
+        );
+        let fx = McpFixture::new_rooted(root).await;
+        let response = fx
+            .call_tool_json("forgeplan_validate", corpus.args(json!({"id": "NOTE-001"})))
+            .await;
+        let result = response.assert_ok();
+        let message = result["results"][0]["findings"]
+            .as_array()
+            .expect("validation findings")
+            .iter()
+            .find(|finding| finding["rule_id"] == "body-links-drift")
+            .and_then(|finding| finding["message"].as_str())
+            .expect("conflicted target identity warning");
+        assert!(message.contains("PRD-002"), "{message}");
+        assert!(message.contains("ambiguous"), "{message}");
+        assert!(
+            message.contains("Artifact ID(s) NOTE-999 do not resolve in the complete capture"),
+            "{message}"
+        );
+        let command = message
+            .split("Suggested command: `")
+            .nth(1)
+            .and_then(|tail| tail.split('`').next())
+            .expect("exact suggested command");
+        assert!(
+            command.starts_with("forgeplan link note-rotation-rationale EVID-003 "),
+            "{message}"
+        );
+        assert!(!command.contains("PRD-002"), "{message}");
+        assert!(!command.contains("NOTE-999"), "{message}");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(env_model_cache)]
+async fn validation_reports_terminal_source_drift_without_mutation_advice() {
+    for migrated in [false, true] {
+        let corpus = Corpus::new(migrated).await;
+        let guard = workspace::acquire_workspace_lock(&corpus.ws)
+            .await
+            .expect("fixture lock");
+        let ctx = corpus.context(&guard);
+        let mut terminal = artifact(
+            "NOTE-090",
+            "note",
+            "Terminal source",
+            r#"## Related Artifacts
+
+| Artifact | Relation |
+| --- | --- |
+| PRD-002 | based_on |
+"#,
+        );
+        terminal.canonical_key = "note-terminal-source".into();
+        terminal.status = "deprecated".into();
+        projection::create_artifact_with_projection(&ctx, &terminal)
+            .await
+            .expect("create terminal source with a known unlinked target");
+        drop(guard);
+
+        let fx = McpFixture::new_rooted(corpus.root.clone()).await;
+        let response = fx
+            .call_tool_json("forgeplan_validate", corpus.args(json!({"id": "NOTE-090"})))
+            .await;
+        let result = response.assert_ok();
+        let message = result["results"][0]["findings"]
+            .as_array()
+            .expect("validation findings")
+            .iter()
+            .find(|finding| finding["rule_id"] == "body-links-drift")
+            .and_then(|finding| finding["message"].as_str())
+            .expect("terminal-source drift diagnostic");
+        assert!(message.contains("PRD-002"), "{message}");
+        assert!(
+            !message.contains("Suggested command: `forgeplan link"),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(env_model_cache)]
 async fn validation_uses_real_outgoing_links_and_still_detects_a_missing_link() {
     for migrated in [false, true] {
         let corpus = Corpus::new(migrated).await;
@@ -196,9 +399,51 @@ async fn validation_uses_real_outgoing_links_and_still_detects_a_missing_link() 
         assert_eq!(valid["total_artifacts"], 1);
         assert_eq!(valid["total_errors"], 0, "{valid}");
         assert_eq!(
-            valid["total_warnings"], 0,
-            "the real edge is not body-link drift: {valid}"
+            valid["total_warnings"], 1,
+            "only the existing artifact without an outgoing edge is body-link drift: {valid}"
         );
+        let findings = valid["results"][0]["findings"]
+            .as_array()
+            .expect("findings");
+        let finding = findings
+            .iter()
+            .find(|finding| finding["rule_id"] == "body-links-drift")
+            .expect("the unlinked row is reported");
+        let message = finding["message"].as_str().expect("message");
+        assert!(message.contains("EVID-003"), "{message}");
+        assert!(message.contains("NOTE-999 do not resolve"), "{message}");
+        let command = message
+            .split("Suggested command: `")
+            .nth(1)
+            .and_then(|tail| tail.split('`').next())
+            .expect("exact suggested command");
+        assert!(
+            command.starts_with("forgeplan link note-rotation-rationale EVID-003 "),
+            "{message}"
+        );
+        assert!(!command.contains("NOTE-999"), "{message}");
+        let all = fx
+            .call_tool_json("forgeplan_validate", corpus.args(json!({})))
+            .await;
+        let all = all.assert_ok();
+        let note = all["results"]
+            .as_array()
+            .expect("all validation results")
+            .iter()
+            .find(|result| result["id"] == "NOTE-001")
+            .expect("source in all-artifact validation");
+        assert_eq!(note["warning_count"], 1, "{note}");
+        let all_message = note["findings"]
+            .as_array()
+            .expect("all findings")
+            .iter()
+            .find(|finding| finding["rule_id"] == "body-links-drift")
+            .and_then(|finding| finding["message"].as_str())
+            .expect("missing outgoing link warning");
+        assert!(all_message.contains("EVID-003"), "{all_message}");
+        assert!(!all_message.contains("PRD-002"), "{all_message}");
+
+        assert!(!message.contains("PRD-002"), "{message}");
 
         let removed = fx
             .call_tool_json(
@@ -220,12 +465,9 @@ async fn validation_uses_real_outgoing_links_and_still_detects_a_missing_link() 
             .iter()
             .find(|finding| finding["rule_id"] == "body-links-drift")
             .expect("removing the actual edge must reveal the still-present body mention");
-        assert!(
-            finding["message"]
-                .as_str()
-                .expect("message")
-                .contains("PRD-002")
-        );
+        let message = finding["message"].as_str().expect("message");
+        assert!(message.contains("PRD-002"), "{message}");
+        assert!(message.contains("EVID-003"), "{message}");
         corpus.assert_retired_tables_stay_retired();
     }
 }

@@ -33,12 +33,13 @@ This is an agent integration contract, not a guarantee for every installed host 
 
 ### Layer 2: Pre-PR Hook (FR-014, this document)
 When wired into Claude Code PreToolUse, `.claude/hooks/pre-pr-evidence-check.sh` inspects a proposed `gh pr create` command:
-1. Parses branch name and last 20 commits for artifact IDs (PRD-NNN, RFC-NNN, etc.)
-2. For each detected artifact except EVID and NOTE, queries graph evidence edges, with a heuristic Related/Links/Relations body fallback
-3. **Blocks PR creation** (exit code 2) if evidence is missing
-4. Provides clear bypass instructions for legitimate exceptions
+1. Reads recognized `gh pr create` options from the proposed argv without evaluating it. Short-option groups are processed left-to-right: booleans continue through the group and the first value-taking option consumes its attached remainder or next token. Unknown options, ambiguous values, shell expansion/substitution, and unsupported shell syntax block with a diagnostic; an unquoted comment-start `#` ends argv parsing, while `#` inside a word or quotes is literal. Body text cannot masquerade as an option.
+2. Binds explicit `--repo HOST/OWNER/REPO` to exactly one configured remote URL with the same host, owner, and repository name. If `GH_REPO` is inherited or set inline without an explicit `--repo`, the hook blocks and asks for that explicit repository. A set `GH_HOST` must match the selected repository or remote host. Without these overrides it uses the sole configured remote; multiple remotes block because a branch's tracking remote does not establish the PR target.
+3. The default head is the actual local `HEAD`. An explicit `--head` must resolve to a local branch or the selected remote's local tracking ref. If both refs exist and differ, the hook blocks with an instruction to synchronize; a missing remote tracking ref alone does not block a local branch that `gh` can publish. For the base it resolves the explicit literal branch name or full remote-tracking ref, then `branch.<head>.gh-merge-base`, then the selected remote's symbolic local `HEAD` as a full ref. Literal branch refs for explicit heads and bases are checked with `git check-ref-format`; they are not guessed as commit IDs or interpreted as revspecs. It does not fetch. Unknown refs and unresolved fork-qualified `owner:branch` refs block with exit code 2.
+4. Collects commit references only from whole-token IDs in explicit `Refs:` trailers in the resolved `base..head` range; adjacent comma-separated IDs are included, ordinary subject/body prose is not.
+5. **Blocks PR creation** (exit code 2) if evidence is missing, refs are ambiguous/unresolved, or Git cannot read trailers; otherwise it preserves the documented bypasses and evidence-link checks.
 
-This gate is host-local. It does not inspect the PR body, admits documented branch/environment bypasses and exits 0 when no usable binary is found. A linked record alone does not prove its claims.
+This gate is host-local. It does not scan the PR body for artifact references, admits documented branch/environment bypasses and exits 0 when no usable binary is found. A linked record alone does not prove its claims.
 
 ### Layer 3: Health Verdict (post-hoc reporting)
 `forgeplan health` detects `blind_spots` — active artifacts without any linked evidence. This is reported in:
@@ -211,7 +212,7 @@ The honest way to clear a stale weak pack is displacement — link the re-verifi
 
 The hook `.claude/hooks/pre-pr-evidence-check.sh`:
 - Runs before `gh pr create` (if wired into Claude Code hooks system)
-- Scans branch name and last 20 commits for artifact IDs
+- Scans the selected PR head branch name and explicit `Refs:` trailers in the locally resolved `base..head` range for artifact IDs. `EVID-*` and `NOTE-*` references remain exempt.
 - Joins `forgeplan list --json` and `forgeplan graph --json` with `jq`. It requires an unambiguous ID, a source artifact of kind `evidence`, and a directed evidence link. Prose mentions do not count.
 - Exit codes:
   - **0** = proceed (evidence found or bypassed)
@@ -222,7 +223,7 @@ The hook `.claude/hooks/pre-pr-evidence-check.sh`:
 
 The hook looks for these patterns:
 - Branch name: `feat/PRD-077-something` → detects `PRD-077`
-- Commit message: `feat(prd): implement auth\n\nRefs: PRD-077, FR-001..003` → detects `PRD-077`
+- Commit trailer: `feat(prd): implement auth\n\nRefs: PRD-077, FR-001..003` → detects `PRD-077`; a mention in ordinary prose does not count
 - Also handles: RFC, ADR, EPIC, SPEC, PROB, EVID, NOTE
 
 ### Evidence Relation Types

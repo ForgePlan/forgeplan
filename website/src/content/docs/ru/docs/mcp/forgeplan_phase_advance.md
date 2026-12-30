@@ -87,7 +87,7 @@ _next_action: Check `.forgeplan/state/` is writable; verify phase tracking is en
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Manually advance (or set) the advisory **artifact lifecycle phase** marker for an artifact (shape/validate/adi/code/test/audit/evidence/done). Appends a transition to the history. Forward and out-of-order jumps are allowed, including a direct `done` override, and so is moving BACKWARDS — this tool is the deliberate-correction path (PRD-086 FR-007). Automatic advancement triggered by other tools refuses to move a phase backwards. Full phase enforcement lands in a later PRD under EPIC-005. Use when auto-advancement missed a transition or when reclassifying workflow state. NOTE: this targets the artifact lifecycle phase machine, NOT the methodology session phase machine (idle/routing/shaping/coding/evidence/pr) — for that use `forgeplan_guard` (PROB-065).
 
@@ -152,7 +152,6 @@ Manually advance (or set) the advisory **artifact lifecycle phase** marker for a
     "id",
     "to"
   ],
-  "title": "PhaseAdvanceParams",
   "type": "object"
 }
 ```

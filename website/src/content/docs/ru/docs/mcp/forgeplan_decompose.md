@@ -67,7 +67,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::DecomposePara
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Decompose a PRD into RFC tasks using AI. Analyzes functional requirements and suggests 3-7 RFCs with titles, descriptions, scope, and dependencies. Requires LLM provider.
 
@@ -101,7 +101,6 @@ Decompose a PRD into RFC tasks using AI. Analyzes functional requirements and su
   "required": [
     "id"
   ],
-  "title": "DecomposeParams",
   "type": "object"
 }
 ```

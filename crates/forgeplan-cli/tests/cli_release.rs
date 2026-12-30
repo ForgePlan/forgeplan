@@ -46,6 +46,49 @@ fn release_by_owner_succeeds() {
 }
 
 #[test]
+fn bare_claim_then_bare_release_uses_shared_cli_identity() {
+    let tmp = TempDir::new().unwrap();
+    init_with_prd(&tmp);
+
+    forgeplan()
+        .args(["claim", "PRD-001"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+
+    let claimed = forgeplan()
+        .args(["claims", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(claimed.status.success(), "claims failed: {claimed:?}");
+    let parsed: serde_json::Value = serde_json::from_slice(&claimed.stdout).unwrap();
+    assert_eq!(
+        parsed["claims"][0]["agent_id"],
+        format!("cli-{}", env!("CARGO_PKG_VERSION"))
+    );
+
+    forgeplan()
+        .args(["release", "PRD-001"])
+        .current_dir(tmp.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Released"));
+
+    let after_release = forgeplan()
+        .args(["claims", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        after_release.status.success(),
+        "claims failed: {after_release:?}"
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&after_release.stdout).unwrap();
+    assert_eq!(parsed["claims"].as_array().unwrap().len(), 0);
+}
+
+#[test]
 fn release_by_wrong_agent_fails_without_force() {
     let tmp = TempDir::new().unwrap();
     init_with_prd(&tmp);
@@ -88,8 +131,7 @@ fn release_by_wrong_agent_fails_without_force() {
 /// owner. PRD-071 obliges an agent to run `Fix:` as written, so offering force
 /// as the primary fix told peer agents to break the coordination they had just
 /// collided with. The far likelier cause is that the caller IS the holder and
-/// merely omitted `--agent`, because `release` defaults to `cli/<version>`
-/// instead of inheriting the identity `claim` was given.
+/// merely omitted `--agent`.
 #[test]
 fn release_ownership_hint_offers_identity_first_and_force_only_as_alternative() {
     let tmp = TempDir::new().unwrap();

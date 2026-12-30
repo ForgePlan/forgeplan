@@ -85,18 +85,19 @@ It was introduced in PRD-035 Sprint 13.3-13.4 to address the onboarding gap docu
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan discover start --help`.
+Source: `forgeplan 0.39.6`, `forgeplan discover start --help`.
 
 ```text
 Start a new discovery session — prints protocol for AI agent
 
-Usage: forgeplan discover start <NAME>
+Usage: forgeplan discover start [OPTIONS] <NAME>
 
 Arguments:
   <NAME>  Project name for the discovery session
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

@@ -65,7 +65,7 @@ Create, fill, validate, implement and evidence the replacement as required, then
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Supersede an artifact (active → superseded). Creates link to replacement and notifies dependents.
 
@@ -105,7 +105,6 @@ Supersede an artifact (active → superseded). Creates link to replacement and n
     "id",
     "by"
   ],
-  "title": "SupersedeParams",
   "type": "object"
 }
 ```

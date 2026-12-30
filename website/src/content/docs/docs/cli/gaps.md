@@ -103,15 +103,17 @@ Neither substitutes for reviewing the decision or its evidence.
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan gaps --help`.
+Source: `forgeplan 0.39.6`, `forgeplan gaps --help`.
 
 ```text
 Show pipeline compliance gaps by depth
 
-Usage: forgeplan gaps
+Usage: forgeplan gaps [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON for machine consumption
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

@@ -10,7 +10,7 @@ The exact signature and options of the selected build appear below. Registration
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan constellation remove --help`.
+Source: `forgeplan 0.39.6`, `forgeplan constellation remove --help`.
 
 ```text
 Remove a source from a constellation
@@ -21,9 +21,10 @@ Arguments:
   <PATH>  Path as it was added (canonicalized before matching)
 
 Options:
-      --from <FROM>  Constellation to remove from (default: the active one)
-  -h, --help         Print help
-  -V, --version      Print version
+      --from <FROM>             Constellation to remove from (default: the active one)
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

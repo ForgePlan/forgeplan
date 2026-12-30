@@ -19,9 +19,9 @@ description: "forgeplan_constellation_search — full MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
-Lexical search over the pinned Constellation artifacts table —                        case-insensitive substring match on canonical_key, title and body                        at the *published* generation (a pinned reader, never latest).                        Each hit reports its stored `semantic_state` honestly; ANN/vector                        search is a later stage and is not claimed here.
+Search the selected rooted canonical source. Reports semantic results only when eligible vectors match the captured inputs; otherwise reports lexical results.
 
 ### Входные параметры
 
@@ -64,7 +64,6 @@ Lexical search over the pinned Constellation artifacts table —                
   "required": [
     "query"
   ],
-  "title": "ConstellationSearchParams",
   "type": "object"
 }
 ```

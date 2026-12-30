@@ -5,12 +5,12 @@ description: "Как производственный BM25-движок Forgepla
 
 Forgeplan сочетает лексический поиск с необязательными semantic-векторами.
 Разделы v0.18 ниже описывают исторический BM25 engine; числа benchmark -
-исторические наблюдения, не замеры локальной сборки Constellation.
+исторические наблюдения, не замеры текущего поведения Constellation.
 
-Для мигрированных workspace локальной `0.39.0+constellation.s1.1` (не
-опубликованной 0.38.0) см. [руководство Constellation](/ru/docs/guides/constellation/)
+Для мигрированных workspace см. [руководство Constellation](/ru/docs/guides/constellation/)
 и [справочник](/ru/docs/reference/constellation/). Обычный `search` по
-умолчанию возвращает до 20 результатов, отдельный `constellation search` - до 10.
+умолчанию возвращает до 20 результатов, отдельный `constellation search` — до 10.
+Перед использованием команды или параметра проверьте справку выбранного бинарника.
 
 ## Для кого это
 

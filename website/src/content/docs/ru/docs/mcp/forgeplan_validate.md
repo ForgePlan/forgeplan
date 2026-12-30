@@ -73,7 +73,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::ValidateParam
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Validate artifact completeness against schema rules. Checks required sections per artifact kind and depth level. Returns structured findings with severity (MUST/SHOULD/COULD).
 
@@ -108,7 +108,6 @@ Validate artifact completeness against schema rules. Checks required sections pe
       ]
     }
   },
-  "title": "ValidateParams",
   "type": "object"
 }
 ```

@@ -96,7 +96,7 @@ token counts or a billing total.
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Aggregate statistics from the activity log grouped by tool name: count, error count, p50/p95 duration, total time. Use to attribute LLM-token spend and identify slow tools. Params: since_hours (default 24, max 720).
 
@@ -104,6 +104,8 @@ Aggregate statistics from the activity log grouped by tool name: count, error co
 
 | Name | Required | Type | Description |
 |---|---|---|---|
+| `constellation` | no | string \| null | Query a named constellation journal. |
+| `server` | no | boolean | Query the server-wide journal. |
 | `since_hours` | no | integer \| null | Time window in hours. Default 24. |
 | `workspace` | no | string \| null | Optional explicit workspace directory for this call. When set, the MCP<br>server resolves the `.forgeplan/` projection from this path instead of<br>the server's startup CWD. Use this when the calling agent is running<br>in a git worktree separate from the MCP server's launch directory.<br>PRD-078 / ADR-015. Accepts an absolute or tilde-expanded path. |
 
@@ -114,6 +116,19 @@ Aggregate statistics from the activity log grouped by tool name: count, error co
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "constellation": {
+      "default": null,
+      "description": "Query a named constellation journal.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "server": {
+      "default": false,
+      "description": "Query the server-wide journal.",
+      "type": "boolean"
+    },
     "since_hours": {
       "default": null,
       "description": "Time window in hours. Default 24.",
@@ -133,7 +148,6 @@ Aggregate statistics from the activity log grouped by tool name: count, error co
       ]
     }
   },
-  "title": "ActivityStatsParams",
   "type": "object"
 }
 ```

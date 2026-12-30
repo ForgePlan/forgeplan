@@ -88,7 +88,7 @@ forgeplan_import (data=<contents of backup.json>)   ← restore if things go wro
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Export all artifacts and relations to a JSON bundle. Returns the exported data directly for programmatic use, or writes to a file path.
 
@@ -123,7 +123,6 @@ Export all artifacts and relations to a JSON bundle. Returns the exported data d
       ]
     }
   },
-  "title": "ExportParams",
   "type": "object"
 }
 ```

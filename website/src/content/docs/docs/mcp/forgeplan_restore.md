@@ -95,7 +95,7 @@ That log query does not itself restore anything.
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Restore a soft-deleted artifact from the most recent non-consumed receipt in `.forgeplan/trash/`. Works for delete (recreates row + moves projection back), supersede (resets status + drops link), and deprecate (resets status). Refuses if a different artifact with the same ID currently exists (manual resolution required). TTL default: 30 days from the destructive op.
 
@@ -138,7 +138,6 @@ Restore a soft-deleted artifact from the most recent non-consumed receipt in `.f
   "required": [
     "id"
   ],
-  "title": "RestoreParams",
   "type": "object"
 }
 ```

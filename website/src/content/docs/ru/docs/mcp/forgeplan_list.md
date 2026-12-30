@@ -65,7 +65,7 @@ MCP-фильтра `tag` нет. Nullable-поля `kind`, `status`, `workspace`
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 List artifacts with optional kind/status filters. Returns ID, kind, status, and title for each artifact.
 
@@ -109,7 +109,6 @@ List artifacts with optional kind/status filters. Returns ID, kind, status, and 
       ]
     }
   },
-  "title": "ListParams",
   "type": "object"
 }
 ```

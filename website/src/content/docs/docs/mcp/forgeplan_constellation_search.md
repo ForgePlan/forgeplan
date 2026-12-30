@@ -19,9 +19,9 @@ The default limit is 10, clamped to 1..=100. This differs from
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
-Lexical search over the pinned Constellation artifacts table —                        case-insensitive substring match on canonical_key, title and body                        at the *published* generation (a pinned reader, never latest).                        Each hit reports its stored `semantic_state` honestly; ANN/vector                        search is a later stage and is not claimed here.
+Search the selected rooted canonical source. Reports semantic results only when eligible vectors match the captured inputs; otherwise reports lexical results.
 
 ### Input parameters
 
@@ -64,7 +64,6 @@ Lexical search over the pinned Constellation artifacts table —                
   "required": [
     "query"
   ],
-  "title": "ConstellationSearchParams",
   "type": "object"
 }
 ```

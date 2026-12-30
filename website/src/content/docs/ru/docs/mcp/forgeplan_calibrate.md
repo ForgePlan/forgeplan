@@ -75,7 +75,7 @@ forgeplan calibrate PRD-042
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Suggest depth level (Tactical/Standard/Deep/Critical) for artifacts based on content analysis. Detects security sections, breaking changes, link count, body complexity.
 
@@ -110,7 +110,6 @@ Suggest depth level (Tactical/Standard/Deep/Critical) for artifacts based on con
       ]
     }
   },
-  "title": "CalibrateParams",
   "type": "object"
 }
 ```

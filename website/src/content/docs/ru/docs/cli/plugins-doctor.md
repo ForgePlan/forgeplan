@@ -10,7 +10,7 @@ description: "Health check across known plugins — reports missing, outdated, O
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan plugins doctor --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan plugins doctor --help`.
 
 ```text
 Health check across known plugins — reports missing, outdated, OK
@@ -18,9 +18,10 @@ Health check across known plugins — reports missing, outdated, OK
 Usage: forgeplan plugins doctor [OPTIONS]
 
 Options:
-      --json     Output as JSON
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

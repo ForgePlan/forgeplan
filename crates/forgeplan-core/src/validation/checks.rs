@@ -1004,17 +1004,45 @@ pub fn check_measurability_adjectives(body: &str) -> Vec<(String, usize)> {
             .collect()
     });
 
-    let fr_section = match extract_fr_section(body) {
-        Some(s) => s,
-        None => return Vec::new(),
+    let spans = crate::artifact::sections::list_section_spans(body);
+    let headings = ["Functional Requirements", "Requirements", "FR"];
+    let mut fr_index = None;
+    for heading in headings {
+        let heading = heading.to_lowercase();
+        if let Some((index, _)) = spans
+            .iter()
+            .enumerate()
+            .find(|(_, span)| span.heading.to_lowercase().starts_with(&heading))
+        {
+            fr_index = Some(index);
+            break;
+        }
+    }
+    let Some(fr_index) = fr_index else {
+        return Vec::new();
     };
 
-    // Find the line offset where the FR section starts in the body
-    let fr_start_offset = body.find(&fr_section).unwrap_or(0);
-    let line_offset = body[..fr_start_offset].lines().count();
+    let fr_span = &spans[fr_index];
+    let section_end = spans
+        .iter()
+        .skip(fr_index + 1)
+        .find(|span| span.level <= fr_span.level)
+        .map_or(body.len(), |span| span.raw_range.start);
+    let heading_end = body[fr_span.raw_range.clone()]
+        .find('\n')
+        .map_or(fr_span.raw_range.end, |offset| {
+            fr_span.raw_range.start + offset + 1
+        });
+    let section = &body[heading_end..section_end];
+
+    let prose = mask_fr_non_prose(section);
+    let line_offset = body[..heading_end]
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count();
 
     let mut results = Vec::new();
-    for (i, line) in fr_section.lines().enumerate() {
+    for (i, line) in prose.lines().enumerate() {
         for (word, re) in ADJECTIVE_REGEXES.iter() {
             if re.is_match(line) {
                 results.push((word.clone(), line_offset + i + 1));
@@ -1022,6 +1050,49 @@ pub fn check_measurability_adjectives(body: &str) -> Vec<(String, usize)> {
         }
     }
     results
+}
+
+fn mask_fr_non_prose(text: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    let mut ranges = Vec::new();
+    let mut code_block_start = None;
+    for (event, range) in Parser::new_ext(text, Options::ENABLE_TABLES).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => code_block_start = Some(range.start),
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(start) = code_block_start.take() {
+                    ranges.push(start..range.end);
+                }
+            }
+            Event::Code(_) | Event::Html(_) | Event::InlineHtml(_) => ranges.push(range),
+            _ => {}
+        }
+    }
+
+    if ranges.is_empty() {
+        return text.to_owned();
+    }
+
+    let mut masked = String::with_capacity(text.len());
+    let mut range_index = 0;
+    let mut byte_offset = 0;
+    for ch in text.chars() {
+        let char_end = byte_offset + ch.len_utf8();
+        while range_index < ranges.len() && ranges[range_index].end <= byte_offset {
+            range_index += 1;
+        }
+        let hidden = ranges
+            .get(range_index)
+            .is_some_and(|range| range.start < char_end && range.end > byte_offset);
+        if hidden && ch != '\n' && ch != '\r' {
+            masked.push(' ');
+        } else {
+            masked.push(ch);
+        }
+        byte_offset = char_end;
+    }
+    masked
 }
 
 /// Check for vague quantifiers in FR/requirements sections.
@@ -1477,6 +1548,106 @@ mod tests {
             .collect();
         assert!(found.contains(&"fast".to_string()), "got {found:?}");
         assert!(found.contains(&"robust".to_string()), "got {found:?}");
+    }
+
+    #[test]
+    fn fr_adjectives_ignore_non_prose_but_check_table_requirements() {
+        let body = "\
+## Summary
+
+System should be fast before FR.
+
+## Functional Requirements
+
+<!-- BAD: \"System should be fast and responsive\" -->
+
+```markdown
+## Not a real heading
+System should be robust.
+```
+
+The `responsive` code sample is not prose.
+
+| Requirement | Description |
+|---|---|
+| FR-001 | System should be fast and robust. |
+
+### Detail
+
+The system should be responsive.
+";
+
+        assert_eq!(
+            check_measurability_adjectives(body),
+            vec![
+                ("fast".to_string(), 18),
+                ("robust".to_string(), 18),
+                ("responsive".to_string(), 22),
+            ],
+            "table requirements and FR prose should report their original body lines"
+        );
+    }
+
+    #[test]
+    fn fr_adjective_line_numbers_handle_crlf_repeated_text_and_pipe_prose() {
+        let body = "## Summary\r\n\r\nThe system is fast.\r\n\r\n## FR\r\n\r\nThe system is fast.\r\nThe service is robust | for all users.\r\n";
+        assert_eq!(
+            check_measurability_adjectives(body),
+            vec![("fast".to_string(), 7), ("robust".to_string(), 8)]
+        );
+    }
+
+    #[test]
+    fn fr_filter_uses_markdown_code_events_for_all_fence_and_tick_lengths() {
+        let body = "\
+## Functional Requirements
+
+~~~
+System should fast and robust.
+~~~
+
+````markdown
+System should fast and responsive.
+```
+System should efficient.
+````
+
+The ``responsive `code` sample`` is not prose.
+The system is robust.
+";
+        assert_eq!(
+            check_measurability_adjectives(body),
+            vec![("robust".to_string(), 14)],
+        );
+    }
+
+    #[test]
+    fn fr_filter_does_not_let_unclosed_comment_in_code_hide_prose() {
+        let body = "\
+## Functional Requirements
+
+```html
+<!-- this comment is never closed in the code sample
+```
+
+The system is responsive.
+";
+        assert_eq!(
+            check_measurability_adjectives(body),
+            vec![("responsive".to_string(), 7)],
+        );
+    }
+
+    #[test]
+    fn fr_adjective_filter_ignores_template_bad_example() {
+        let body = "\
+## Functional Requirements
+
+<!-- BAD: \"System should be fast and responsive\" -->
+
+- FR-001: The system can export a report.
+";
+        assert!(check_measurability_adjectives(body).is_empty());
     }
 
     /// The section is optional; absence is `prd-nfr-exist`'s business, not this

@@ -78,7 +78,7 @@ forgeplan progress RFC-006
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Show checkbox progress for artifacts. Parses markdown checkboxes (- [ ] / - [x]) and computes completion percentages.
 
@@ -113,7 +113,6 @@ Show checkbox progress for artifacts. Parses markdown checkboxes (- [ ] / - [x])
       ]
     }
   },
-  "title": "ProgressParams",
   "type": "object"
 }
 ```

@@ -12,7 +12,7 @@ Pass a live `scope-…` handle from `constellation_open` in the same server proc
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `constellation-read`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `constellation-read`.
 
 Pin the scope's git sources at their current HEAD and return a                        `snap-…` handle. Non-git sources are recorded in the lockfile as                        skipped — a snapshot read reports them, it does not silently                        read them live.
 
@@ -37,7 +37,6 @@ Pin the scope's git sources at their current HEAD and return a                  
   "required": [
     "handle"
   ],
-  "title": "HandleParams",
   "type": "object"
 }
 ```

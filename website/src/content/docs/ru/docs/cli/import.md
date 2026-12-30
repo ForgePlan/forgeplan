@@ -107,7 +107,7 @@ forgeplan list
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan import --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan import --help`.
 
 ```text
 Import artifacts from JSON file
@@ -118,8 +118,9 @@ Arguments:
   <PATH>  Path to JSON export file
 
 Options:
-      --force    Overwrite existing artifacts
-  -h, --help     Print help
-  -V, --version  Print version
+      --force                   Overwrite existing artifacts
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

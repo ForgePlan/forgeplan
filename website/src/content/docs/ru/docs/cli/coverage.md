@@ -111,7 +111,7 @@ scan → coverage → spot uncovered module → forgeplan new adr → link affec
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: кандидат 0.39.5, `forgeplan coverage --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan coverage --help`.
 
 ```text
 Show decision coverage per code module

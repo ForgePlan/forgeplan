@@ -10,7 +10,7 @@ The table and JSON Schema below come from the live server. They describe the cal
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Issue #287 Phase C — surface brownfield orphans: uncovered use cases (no scenario links), unverified invariants (no scenario links), orphan glossary terms (not referenced in any UC/INV body), un-triangulated hypotheses (< 2 evidence refs).
 
@@ -36,7 +36,6 @@ Issue #287 Phase C — surface brownfield orphans: uncovered use cases (no scena
       ]
     }
   },
-  "title": "OrphansParams",
   "type": "object"
 }
 ```

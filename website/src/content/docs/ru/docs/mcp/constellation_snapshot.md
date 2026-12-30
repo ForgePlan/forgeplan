@@ -12,7 +12,7 @@ description: "constellation_snapshot — constellation-read MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `constellation-read`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `constellation-read`.
 
 Pin the scope's git sources at their current HEAD and return a                        `snap-…` handle. Non-git sources are recorded in the lockfile as                        skipped — a snapshot read reports them, it does not silently                        read them live.
 
@@ -37,7 +37,6 @@ Pin the scope's git sources at their current HEAD and return a                  
   "required": [
     "handle"
   ],
-  "title": "HandleParams",
   "type": "object"
 }
 ```

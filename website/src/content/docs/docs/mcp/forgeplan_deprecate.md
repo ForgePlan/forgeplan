@@ -68,7 +68,7 @@ List active/stale artifacts with `forgeplan_list`, read the target and confirm r
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Deprecate an artifact (active → deprecated) with a reason.
 
@@ -108,7 +108,6 @@ Deprecate an artifact (active → deprecated) with a reason.
     "id",
     "reason"
   ],
-  "title": "DeprecateParams",
   "type": "object"
 }
 ```

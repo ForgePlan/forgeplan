@@ -87,7 +87,7 @@ The agent is expected to iterate per phase - it can emit many findings per phase
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Start a brownfield discovery session. Returns a structured protocol (7 phases: detect/structure/code/git/tests/docs/synthesize) that the AI agent follows to map an existing codebase. ForgePlan provides the protocol; the agent parses code and reports findings via forgeplan_discover_finding.
 
@@ -121,7 +121,6 @@ Start a brownfield discovery session. Returns a structured protocol (7 phases: d
   "required": [
     "project_name"
   ],
-  "title": "DiscoverStartParams",
   "type": "object"
 }
 ```

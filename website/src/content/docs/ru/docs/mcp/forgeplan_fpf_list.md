@@ -70,7 +70,7 @@ forgeplan_fpf_search  { query: "…" }   ← поиск на уровне сод
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 List all available FPF (First Principles Framework) sections in the knowledge base.
 

@@ -10,12 +10,12 @@ The exact signature and options of the selected build appear below. Registration
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan playbook --help`.
+Source: `forgeplan 0.39.6`, `forgeplan playbook --help`.
 
 ```text
 Playbook runtime (PRD-065 / SPEC-003) — declarative YAML orchestration with delegations to external plugins
 
-Usage: forgeplan playbook <COMMAND>
+Usage: forgeplan playbook [OPTIONS] <COMMAND>
 
 Commands:
   list      List available playbooks (built-in + installed packs) with applicable recommendations based on project signals
@@ -25,8 +25,9 @@ Commands:
   help      Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 
 - [`forgeplan playbook list`](/docs/cli/playbook-list/)

@@ -68,7 +68,7 @@ workspace.
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Activate an artifact (draft → active). Requires all MUST validation rules to pass.
 
@@ -108,7 +108,6 @@ Activate an artifact (draft → active). Requires all MUST validation rules to p
   "required": [
     "id"
   ],
-  "title": "ActivateParams",
   "type": "object"
 }
 ```

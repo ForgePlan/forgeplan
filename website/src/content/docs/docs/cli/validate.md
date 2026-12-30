@@ -156,7 +156,7 @@ on top of it. `activate` refuses to run unless `validate` passes.
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan validate --help`.
+Source: `forgeplan 0.39.6`, `forgeplan validate --help`.
 
 ```text
 Validate artifact completeness against schema rules
@@ -167,10 +167,11 @@ Arguments:
   [ID]  Artifact ID (validates all if omitted)
 
 Options:
-      --json         Output as JSON for machine consumption
-      --adversarial  Run adversarial (devil's advocate) review
-      --ci           CI mode: exit code 1 if any MUST rules fail
-  -h, --help         Print help
-  -V, --version      Print version
+      --json                    Output as JSON for machine consumption
+      --json-version <VERSION>  Select the machine-output wire version
+      --adversarial             Run adversarial (devil's advocate) review
+      --ci                      CI mode: exit code 1 if any MUST rules fail
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

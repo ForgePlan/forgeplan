@@ -87,7 +87,7 @@ This command belongs in the [full artifact lifecycle](/docs/guides/first-artifac
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan new --help`.
+Source: `forgeplan 0.39.6`, `forgeplan new --help`.
 
 ```text
 Create a new artifact from template
@@ -99,8 +99,9 @@ Arguments:
   <TITLE>  Artifact title
 
 Options:
-      --allow-duplicate  Skip duplicate-detection prompt and create anyway [alias: --force]
-  -h, --help             Print help
-  -V, --version          Print version
+      --allow-duplicate         Skip duplicate-detection prompt and create anyway [alias: --force]
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

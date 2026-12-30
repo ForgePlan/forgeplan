@@ -873,14 +873,17 @@ pub struct PlaybookRunParams {
 /// Params for `forgeplan_ingest`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct IngestParams {
-    /// Path to mapping YAML file (SPEC-004 schema).
+    /// Path to an existing regular mapping file under an allowed root.
+    /// MCP validates its path and size but does not read or parse it.
     pub mapping: std::path::PathBuf,
-    /// Path to the source file (or directory) the mapping consumes.
+    /// Path to an existing regular source file under an allowed root.
+    /// Directories are not accepted; MCP validates the path and size only.
     pub source: std::path::PathBuf,
-    /// Plan-only — engine runs but no artifacts written. Wave 3 default.
+    /// Echoed in the planned response only; MCP does not run the ingest
+    /// engine, even when this is true. Use the CLI to execute an ingest.
     #[serde(default = "default_true")]
     pub dry_run: bool,
-    /// Allow updating existing artifacts (idempotent re-ingest).
+    /// Echoed in the planned response only; MCP does not update artifacts.
     #[serde(default)]
     pub update: bool,
 }

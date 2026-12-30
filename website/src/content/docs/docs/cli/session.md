@@ -83,7 +83,7 @@ Session phase and per-artifact lifecycle phase are distinct. Methodology actions
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan session --help`.
+Source: `forgeplan 0.39.6`, `forgeplan session --help`.
 
 ```text
 Show methodology session state (current phase, active artifact)
@@ -91,8 +91,10 @@ Show methodology session state (current phase, active artifact)
 Usage: forgeplan session [OPTIONS]
 
 Options:
-      --reset    Reset session to Idle
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --reset                   Reset session to Idle
+      --json                    Output as JSON for machine consumption (status view only)
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

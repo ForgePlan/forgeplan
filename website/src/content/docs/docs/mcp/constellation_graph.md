@@ -12,7 +12,7 @@ Although neither handle is required by the schema, a useful call needs a live `s
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `constellation-read`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `constellation-read`.
 
 The relation graph of the scope's live sources or a snapshot's                        pinned revisions: every artifact as a source-qualified node,                        every declared link as a typed edge carrying its relation and                        the source/file that declared it. Bounded — `truncated` marks                        a view cut at the limit, `partial` marks sources that did not                        answer.
 
@@ -61,7 +61,6 @@ The relation graph of the scope's live sources or a snapshot's                  
       ]
     }
   },
-  "title": "GraphParams",
   "type": "object"
 }
 ```

@@ -96,7 +96,7 @@ RUST_LOG=debug forgeplan mcp serve
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan mcp serve --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan mcp serve --help`.
 
 ```text
 Start MCP server (alias for `forgeplan serve`)
@@ -104,9 +104,10 @@ Start MCP server (alias for `forgeplan serve`)
 Usage: forgeplan mcp serve [OPTIONS]
 
 Options:
-      --auto-index        Run a Constellation maintenance pass + embedding-queue drain in the background while serving. Same meaning as `forgeplan serve --auto-index`, and on an already-migrated workspace it is implied
-      --workspace <PATH>  Workspace this process maintains, when it is not the one the server was started in. Same meaning as `forgeplan serve --workspace`
-  -h, --help              Print help
-  -V, --version           Print version
+      --auto-index              Run a Constellation maintenance pass + embedding-queue drain in the background while serving. Same meaning as `forgeplan serve --auto-index`, and on an already-migrated workspace it is implied
+      --json-version <VERSION>  Select the machine-output wire version
+      --workspace <PATH>        Workspace this process maintains, when it is not the one the server was started in. Same meaning as `forgeplan serve --workspace`
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

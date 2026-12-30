@@ -12,7 +12,7 @@ description: "forgeplan_interview_packet_draft — full MCP profile"
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 experimental: draft an interview packet to validate brownfield hypotheses. STUB — the full implementation ships with the `forgeplan-brownfield-pack` plugin (marketplace issue #79). Without the plugin installed this tool echoes a `not_implemented` envelope so agents can detect the gap and surface the install hint.
 
@@ -30,7 +30,6 @@ experimental: draft an interview packet to validate brownfield hypotheses. STUB 
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Params for `forgeplan_interview_packet_draft` (stub — full implementation\nlives in the `forgeplan-brownfield-pack` plugin, marketplace issue #79).\nWire shape is fixed up-front so agents that adopt the brownfield workflow\ndon't need to re-learn the call when the plugin ships.\n\nFields carry `#[allow(dead_code)]` because the stub doesn't read them,\nbut the wire-schema clients see (via `JsonSchema`) must include them —\ndropping the fields would break the contract the real plugin will honour.",
   "properties": {
     "domain": {
       "default": null,
@@ -57,7 +56,6 @@ experimental: draft an interview packet to validate brownfield hypotheses. STUB 
       ]
     }
   },
-  "title": "InterviewPacketDraftParams",
   "type": "object"
 }
 ```

@@ -36,7 +36,7 @@ description: Key terms used in Forgeplan methodology
 | **Projection** | Canonical Markdown file representing an artifact; not a disposable export from the index |
 | **Workspace** | `.forgeplan/` directory with config + storage |
 | **LanceDB** | Embedded database holding derived metadata and vector indexes, not canonical artifact content |
-| **Constellation** | Versioned indexing/read protocol in local `0.39.0+constellation.s1.1`; legacy and Constellation layouts are not interchangeable |
+| **Constellation** | Versioned indexing/read protocol; legacy and Constellation layouts are not interchangeable |
 | **Generation** | Published index state; a fresh canonical file read need not yet belong to the persisted generation |
 | **Model cache** | Shared model/tokenizer files; distinct from semantic build support and workspace vectors |
 | **Handle** | Process-local scope/snapshot reference in the separate `constellation-read` MCP profile |

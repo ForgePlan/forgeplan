@@ -15,10 +15,6 @@
 //!   both the bare-object and the claude-CLI-2.x event-array shape.
 //! - [`format_timeout_msg`] — uniform second/millisecond rendering for
 //!   timeout diagnostics.
-//! - [`DISPATCH_ENV_LOCK`] — `#[cfg(test)]` cross-dispatcher
-//!   serialization mutex (PR-E audit HIGH-1: now consumed by
-//!   `agent_dispatcher::tests`, `plugin_dispatcher::tests`,
-//!   `helpers::tests`).
 //!
 //! Visibility tightened in PR-E A-7: `DEFAULT_BUDGET_USD`,
 //! `DEFAULT_ALLOWED_TOOLS` are `pub(crate)`; `ClaudePrintResponse`,
@@ -58,42 +54,6 @@ use serde::Deserialize;
 use crate::playbook::types::Step;
 
 use super::{DispatchError, DispatchOutcome};
-
-/// Cross-dispatcher serialization lock for tests that mutate process-global
-/// env vars (PATH, FORGEPLAN_CLAUDE_BIN, FORGEPLAN_BIN).
-///
-/// PROB-050 A-6 closure: previously each dispatcher (`agent_dispatcher::tests`,
-/// `plugin_dispatcher::tests`, `helpers::tests`) had its own ENV_GUARD or no
-/// guard at all. `cargo test` runs tests on multiple threads in the SAME
-/// process; without a shared lock, fake-claude scripts in concurrently-running
-/// tests can see the temporarily-broken PATH set by `*_when_tool_absent`
-/// cases and lose their ability to locate `/bin/sh` for shebang exec
-/// (~1 in 5 runs flake). Round-5 audit Logic LOW-1 noted this race risk
-/// for `helpers::tests::resolve_forgeplan_binary_respects_env_override`
-/// which had no guard at all.
-///
-/// Uses `tokio::sync::Mutex` because every consumer holds the guard across
-/// `await` points (clippy::await_holding_lock would fire on `std::sync::Mutex`
-/// in `#[tokio::test]` contexts).
-///
-/// Test-only — gated behind `#[cfg(test)]` so it doesn't ship in release
-/// binaries. Visible to sibling modules (`agent_dispatcher`, `plugin_dispatcher`,
-/// `helpers`) and — since ADR-017 — to `crate::llm`'s claude-code tests
-/// via `pub(crate)`.
-///
-/// ADR-017 widening rationale: the `claude-code` LLM provider reuses
-/// `resolve_claude_binary_for_provider`, which reads `FORGEPLAN_CLAUDE_BIN`
-/// then falls through to `which_in_path("claude")` on `PATH` — exactly the
-/// two process-global vars this lock protects. `llm`'s spawn-path tests
-/// MUST acquire this SAME lock (not a private one) so they don't race the
-/// `agent_dispatcher` tests that `remove_var("FORGEPLAN_CLAUDE_BIN")` under
-/// it. Without sharing the lock, a dispatch test clearing the override
-/// mid-flight makes the provider resolve the REAL `claude` and spawn a live
-/// generation. `serial_test::serial(env_path)` alone is insufficient because
-/// the `agent_dispatcher` env tests are guarded by THIS mutex, not by the
-/// `env_path` serial key.
-#[cfg(test)]
-pub(crate) static DISPATCH_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Default per-invocation budget when `Step.budget_usd` is `None`.
 /// Matches ADR-011 §Decision point 2 ("default $1.00, configurable per step").
@@ -141,15 +101,11 @@ pub(crate) const DEFAULT_CLAUDE_BINARY: &str = "claude";
 pub(crate) fn resolve_claude_binary_for_provider(
     caller_workspace: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
-    // PROB-050 A-14 / ADR-017 AC-2 boundary: do NOT widen this
-    // `#[cfg(test)]` gate — a release-honoured `FORGEPLAN_CLAUDE_BIN`
-    // would reopen CWE-426 binary substitution on the provider path.
     #[cfg(test)]
-    if let Ok(override_path) = std::env::var("FORGEPLAN_CLAUDE_BIN") {
-        let p = std::path::PathBuf::from(override_path);
-        if !p.as_os_str().is_empty() {
-            return Some(p);
-        }
+    if let Some(override_path) = std::env::var_os("FORGEPLAN_CLAUDE_BIN")
+        && !override_path.is_empty()
+    {
+        return Some(std::path::PathBuf::from(override_path));
     }
     super::helpers::which_in_path_outside(DEFAULT_CLAUDE_BINARY, caller_workspace)
 }
@@ -679,7 +635,7 @@ pub(super) async fn invoke(
     // 2. Compose env allow-list — base PATH/HOME/USER only. We
     //    deliberately do NOT forward `ANTHROPIC_API_KEY` etc. — `claude`
     //    relies on its existing keychain session.
-    let base_env: HashMap<String, String> = std::env::vars().collect();
+    let base_env: HashMap<String, String> = super::helpers::process_base_env();
     let env = super::helpers::build_env_allowlist(&[], &base_env);
 
     // 3. Assemble prompt for stdin. produces_at hint is appended by

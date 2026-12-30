@@ -141,7 +141,7 @@ impl Dispatcher for CommandDispatcher {
         //    Critically: NO FORGEPLAN_* keys are allowed. A `command` step
         //    runs arbitrary user-supplied executables; leaking workspace
         //    config / secrets via env would defeat the security model.
-        let base_env: HashMap<String, String> = std::env::vars().collect();
+        let base_env: HashMap<String, String> = helpers::process_base_env();
         let env = helpers::build_env_allowlist(&[], &base_env);
 
         // 4. Build subprocess spec. cwd = workspace_root so relative paths in
@@ -427,7 +427,7 @@ mod tests {
         // The success path of `Dispatcher` doesn't expose stdout directly
         // (only stderr is surfaced for diagnostics). We validate stdout via
         // a direct helper call below, mirroring the actual invocation.
-        let base_env: HashMap<String, String> = std::env::vars().collect();
+        let base_env: HashMap<String, String> = helpers::process_base_env();
         let env = helpers::build_env_allowlist(&[], &base_env);
         let args = vec!["hi".to_string()];
         let spec = SubprocessSpec {
@@ -467,7 +467,7 @@ mod tests {
         assert!(outcome.output_path.is_none());
 
         // Cross-check exit code via helper to confirm it survives mapping.
-        let base_env: HashMap<String, String> = std::env::vars().collect();
+        let base_env: HashMap<String, String> = helpers::process_base_env();
         let env = helpers::build_env_allowlist(&[], &base_env);
         let args = vec!["-c".to_string(), "exit 7".to_string()];
         let spec = SubprocessSpec {
@@ -493,17 +493,12 @@ mod tests {
             return;
         }
 
-        // SAFETY: test-local env mutation. We restore at the end. Because
-        // tests in this module may run concurrently, choose a unique key.
         let key = "FORGEPLAN_LEAK_PROBE_CMD_DISPATCHER";
-        unsafe {
-            std::env::set_var(key, "MUST_NOT_APPEAR");
-        }
+        let mut base_env: HashMap<String, String> = helpers::process_base_env();
+        base_env.insert(key.to_string(), "MUST_NOT_APPEAR".to_string());
 
-        // Use the helper directly so we can observe the child's stdout.
-        // The dispatcher's public outcome does not surface stdout, so this
-        // is the cleanest way to assert the env scrubbing invariant.
-        let base_env: HashMap<String, String> = std::env::vars().collect();
+        // Use a controlled environment fixture and the real subprocess helper,
+        // so the child invocation observes the allow-list without parent writes.
         // Using the same allow-list as the dispatcher: PATH/HOME/USER only.
         let env = helpers::build_env_allowlist(&[], &base_env);
         let args = vec!["-c".to_string(), format!("printf '%s' \"${{{key}:-}}\"")];
@@ -516,11 +511,6 @@ mod tests {
             stdin_data: None,
         };
         let raw = helpers::run_subprocess(spec).await.expect("subprocess ok");
-
-        // SAFETY: cleanup before assertions so a panic still removes the var.
-        unsafe {
-            std::env::remove_var(key);
-        }
 
         assert_eq!(raw.exit_code, Some(0));
         assert!(
@@ -574,7 +564,7 @@ mod tests {
         );
 
         // Cross-check `timed_out=true` via direct helper invocation.
-        let base_env: HashMap<String, String> = std::env::vars().collect();
+        let base_env: HashMap<String, String> = helpers::process_base_env();
         let env = helpers::build_env_allowlist(&[], &base_env);
         let args = vec!["60".to_string()];
         let spec = SubprocessSpec {

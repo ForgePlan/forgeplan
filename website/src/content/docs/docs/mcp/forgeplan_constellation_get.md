@@ -10,9 +10,9 @@ The table and JSON Schema below come from the live server. They describe the cal
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
-Read ONE artifact at the pinned Constellation generation —                        exact match on `canonical_key` or the human id (`SPEC-001`).                        Returns the stored row verbatim: body, digests, semantic_state.                        A miss is `found: false`, never a substituted row.
+Read one artifact from the selected rooted canonical source. Reports published generation metadata only when it matches that source.
 
 ### Input parameters
 
@@ -44,7 +44,6 @@ Read ONE artifact at the pinned Constellation generation —                    
   "required": [
     "key"
   ],
-  "title": "ConstellationGetParams",
   "type": "object"
 }
 ```

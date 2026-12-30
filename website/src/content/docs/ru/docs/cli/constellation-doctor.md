@@ -10,16 +10,17 @@ description: "Health-check every registered source: reachable, looks like a work
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan constellation doctor --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan constellation doctor --help`.
 
 ```text
 Health-check every registered source: reachable, looks like a workspace, has a published index
 
-Usage: forgeplan constellation doctor
+Usage: forgeplan constellation doctor [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
 

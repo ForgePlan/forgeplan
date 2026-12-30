@@ -69,7 +69,7 @@ With typical agent context:
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `full`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `full`.
 
 Suggest depth level (Tactical/Standard/Deep/Critical) and artifact pipeline for a task description. Uses LLM classification (Level 1) when API key is configured, falls back to rule-based keywords (Level 0).
 
@@ -103,7 +103,6 @@ Suggest depth level (Tactical/Standard/Deep/Critical) and artifact pipeline for 
   "required": [
     "description"
   ],
-  "title": "RouteParams",
   "type": "object"
 }
 ```

@@ -92,7 +92,7 @@ _next_action: Expand the window: `forgeplan_undo_last within_hours=720`.
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Reverse the most recent destructive operation (delete, supersede, or deprecate) by reading the soft-delete trash and applying forgeplan_restore to the most recently written non-consumed receipt. Params: within_hours (default 24, max 720). If no matching receipt is found, returns an error with guidance; the tool never guesses.
 
@@ -129,7 +129,6 @@ Reverse the most recent destructive operation (delete, supersede, or deprecate) 
       ]
     }
   },
-  "title": "UndoLastParams",
   "type": "object"
 }
 ```

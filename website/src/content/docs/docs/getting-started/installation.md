@@ -32,9 +32,10 @@ is evidence that semantic coverage or the full methodology pipeline is ready.
 | FPF knowledge base | Install `fpf`, then `forgeplan fpf ingest` | FPF corpus is unavailable to its search/reasoning paths |
 | Agent harness | Install the relevant client plugins | Plugin commands and specialist agents are unavailable |
 
-The Constellation instructions here describe local
-`0.39.0+constellation.s1.1`, not the published 0.38.0. They do not assert
-S1-G/S2 readiness. See [Constellation](/docs/guides/constellation/).
+For Constellation-specific steps, check that the selected binary exposes the
+required commands and options in `forgeplan constellation --help` and
+`forgeplan serve --help`. These instructions do not assert S1-G/S2 readiness.
+See [Constellation](/docs/guides/constellation/).
 
 ### 1. Fetch the embedding model
 
@@ -209,9 +210,9 @@ Download pre-built binaries from [GitHub Releases](https://github.com/ForgePlan/
 
 ### First run: fetch the embedding model
 
-The local Constellation build uses [`tract`](https://github.com/sonos/tract),
-not the earlier fastembed runtime. Source installation must enable the
-feature explicitly:
+To use semantic search in a source build, enable the `semantic-search`
+feature. That build uses [`tract`](https://github.com/sonos/tract), not the
+earlier fastembed runtime:
 
 ```bash
 cargo install forgeplan --features semantic-search

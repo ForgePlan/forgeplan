@@ -84,7 +84,7 @@ forgeplan fpf check ADR-005 --json
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan fpf check --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan fpf check --help`.
 
 ```text
 Check which FPF rules match a given artifact
@@ -95,9 +95,10 @@ Arguments:
   <ID>  Artifact ID (e.g. PRD-041)
 
 Options:
-      --verbose  Show unmatched rule names too
-      --json     Output full RuleCheckResult as JSON
-  -h, --help     Print help
-  -V, --version  Print version
+      --json-version <VERSION>  Select the machine-output wire version
+      --verbose                 Show unmatched rule names too
+      --json                    Output full RuleCheckResult as JSON
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

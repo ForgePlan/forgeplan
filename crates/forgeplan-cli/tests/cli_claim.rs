@@ -85,6 +85,50 @@ fn claim_rejects_when_already_held_by_other_agent() {
 }
 
 #[test]
+fn bare_claim_uses_shared_cli_identity_and_blocks_a_different_owner() {
+    let tmp = TempDir::new().unwrap();
+    init_with_prd(&tmp, "Bare claim owner");
+
+    forgeplan()
+        .args(["claim", "PRD-001"])
+        .current_dir(tmp.path())
+        .assert()
+        .success();
+
+    let listed = forgeplan()
+        .args(["claims", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "claims failed: {listed:?}");
+    let parsed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(
+        parsed["claims"][0]["agent_id"],
+        format!("cli-{}", env!("CARGO_PKG_VERSION"))
+    );
+
+    forgeplan()
+        .args(["release", "PRD-001", "--agent", "different-owner"])
+        .current_dir(tmp.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cli-"))
+        .stderr(predicate::str::contains("--force"));
+
+    let still_claimed = forgeplan()
+        .args(["claims", "--json"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        still_claimed.status.success(),
+        "claims failed: {still_claimed:?}"
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&still_claimed.stdout).unwrap();
+    assert_eq!(parsed["claims"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn claim_renew_by_same_agent_succeeds() {
     let tmp = TempDir::new().unwrap();
     init_with_prd(&tmp, "Renewable");

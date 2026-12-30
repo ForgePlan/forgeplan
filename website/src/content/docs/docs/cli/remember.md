@@ -102,7 +102,7 @@ Canonical memories live in `.forgeplan/memory/` as Markdown. Whether Git tracks 
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan remember --help`.
+Source: `forgeplan 0.39.6`, `forgeplan remember --help`.
 
 ```text
 Save a memory (fact, convention, procedure) for later recall
@@ -113,10 +113,11 @@ Arguments:
   [TEXT]  Text to remember (omit for --list or --forget)
 
 Options:
-  -c, --category <CATEGORY>  Memory category: fact, convention, procedure, insight
-      --list                 List all memories
-      --forget <FORGET>      Forget (delete) a memory by ID
-  -h, --help                 Print help
-  -V, --version              Print version
+  -c, --category <CATEGORY>     Memory category: fact, convention, procedure, insight
+      --json-version <VERSION>  Select the machine-output wire version
+      --list                    List all memories
+      --forget <FORGET>         Forget (delete) a memory by ID
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

@@ -988,6 +988,13 @@ pub const AUTHOR_COL_MAX: usize = 20;
 /// not `"unknown"`, which would read as a value someone actually stored.
 pub const AUTHOR_MISSING: &str = "-";
 
+/// Default CLI agent identity for claim ownership. Keep claim and release
+/// on the same stable identity; unlike MCP identities, the CLI validator
+/// does not accept slash-delimited names.
+pub fn default_cli_agent() -> String {
+    format!("cli-{}", env!("CARGO_PKG_VERSION"))
+}
+
 /// Resolve an artifact's author for display: LanceDB column first,
 /// frontmatter second, `None` when neither answers.
 ///

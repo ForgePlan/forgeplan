@@ -68,7 +68,7 @@ _Источник схемы: `crates/forgeplan-mcp/src/server.rs::DeprecatePara
 <!-- forgeplan-runtime:start -->
 ## Снимок tools/list
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, профиль `full`.
+Источник: `forgeplan 0.39.6`, `tools/list`, профиль `full`.
 
 Deprecate an artifact (active → deprecated) with a reason.
 
@@ -108,7 +108,6 @@ Deprecate an artifact (active → deprecated) with a reason.
     "id",
     "reason"
   ],
-  "title": "DeprecateParams",
   "type": "object"
 }
 ```

@@ -114,7 +114,7 @@ workspace может пропустить этот шаг; для отдельн
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan init --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan init --help`.
 
 ```text
 Initialize a new .forgeplan/ workspace
@@ -124,6 +124,9 @@ Usage: forgeplan init [OPTIONS]
 Options:
       --force
           Reinitialize config + indices in an existing .forgeplan/. PROB-068: --force is now strictly additive — it never overwrites existing artifact .md bodies. Only `config.yaml` is rewritten and missing directories / the LanceDB index are recreated. An auto-backup is taken unless `--no-backup` is also passed
+
+      --json-version <VERSION>
+          Select the machine-output wire version
 
   -y, --yes
           Non-interactive mode (skip prompts, use defaults)

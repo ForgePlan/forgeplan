@@ -89,7 +89,7 @@ forgeplan claim PRD-057 --ttl-minutes 30
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan claim --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan claim --help`.
 
 ```text
 Claim an artifact (PRD-057 multi-agent coordination — soft signal "I'm working on this")
@@ -100,7 +100,8 @@ Arguments:
   <ID>  Artifact ID to claim (e.g. PRD-057)
 
 Options:
-      --agent <AGENT>              Agent identity ("name/version"). Defaults to `cli/<version>`
+      --agent <AGENT>              Agent identity (printable non-path name). Defaults to `cli-<version>`
+      --json-version <VERSION>     Select the machine-output wire version
       --ttl-minutes <TTL_MINUTES>  Time-to-live in minutes (default 30, max 1440 = 24h, min 1) [default: 30]
       --note <NOTE>                Optional free-form note surfaced by `forgeplan claims`
       --json                       Output as JSON for machine consumption

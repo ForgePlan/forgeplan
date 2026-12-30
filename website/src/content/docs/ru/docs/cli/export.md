@@ -110,7 +110,7 @@ forgeplan export --output snapshot.json
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan export --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan export --help`.
 
 ```text
 Export all artifacts to JSON file
@@ -118,8 +118,10 @@ Export all artifacts to JSON file
 Usage: forgeplan export [OPTIONS]
 
 Options:
-  -o, --output <OUTPUT>  Output file path (default: .forgeplan/export.json)
-  -h, --help             Print help
-  -V, --version          Print version
+      --json-version <VERSION>  Select the machine-output wire version
+  -o, --output <OUTPUT>         Output file path (default: .forgeplan/export.json)
+      --json                    Output as JSON for machine consumption — without --output prints the export bundle to stdout; with --output prints the write confirmation object
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->

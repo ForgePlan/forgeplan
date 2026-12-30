@@ -117,7 +117,7 @@ forgeplan mcp install --client cursor --use-name forgeplan
 <!-- forgeplan-runtime:start -->
 ## Снимок CLI help
 
-Источник: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan mcp install --help`.
+Источник: `forgeplan 0.39.6`, `forgeplan mcp install --help`.
 
 ```text
 Install forgeplan MCP config into a client (Claude / Cursor / Windsurf).
@@ -129,6 +129,9 @@ Usage: forgeplan mcp install [OPTIONS] --client <CLIENT>
 Options:
   -c, --client <CLIENT>
           Target client: claude, cursor, or windsurf
+
+      --json-version <VERSION>
+          Select the machine-output wire version
 
   -s, --scope <SCOPE>
           Config scope: user (global) or project (local). Default: user

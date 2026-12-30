@@ -12,7 +12,7 @@ For this operation, `handle` must be a live scope handle. The shared `HandlePara
 <!-- forgeplan-runtime:start -->
 ## Captured tools/list
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `tools/list`, profile `constellation-read`.
+Source: `forgeplan 0.39.6`, `tools/list`, profile `constellation-read`.
 
 List the sources bound to a scope handle.
 
@@ -37,7 +37,6 @@ List the sources bound to a scope handle.
   "required": [
     "handle"
   ],
-  "title": "HandleParams",
   "type": "object"
 }
 ```

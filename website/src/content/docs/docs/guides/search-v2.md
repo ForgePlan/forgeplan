@@ -5,12 +5,12 @@ description: "How Forgeplan's production BM25 engine finds artifacts - stemming,
 
 Forgeplan combines lexical retrieval with optional semantic vectors. The
 v0.18 sections below explain the historical BM25 engine; benchmark numbers
-are historical observations, not measurements of the local Constellation build.
+are historical observations, not measurements of current Constellation behavior.
 
-For migrated workspaces in local `0.39.0+constellation.s1.1` (not published
-0.38.0), see the [Constellation guide](/docs/guides/constellation/) and
-[reference](/docs/reference/constellation/). Ordinary `search` defaults to
-20 results; separate `constellation search` defaults to 10.
+For migrated workspaces, see the [Constellation guide](/docs/guides/constellation/)
+and [reference](/docs/reference/constellation/). Ordinary `search` defaults to
+20 results; separate `constellation search` defaults to 10. Check the selected
+binary's help before relying on a command or option.
 
 ## Who this is for
 

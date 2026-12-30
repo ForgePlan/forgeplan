@@ -109,15 +109,17 @@ session start → [status] → health → route → Shape → ...
 <!-- forgeplan-runtime:start -->
 ## Captured CLI help
 
-Source: `forgeplan 0.39.0+constellation.s1.1`, `forgeplan status --help`.
+Source: `forgeplan 0.39.6`, `forgeplan status --help`.
 
 ```text
 Show project status dashboard
 
-Usage: forgeplan status
+Usage: forgeplan status [OPTIONS]
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --json                    Output as JSON for machine consumption
+      --json-version <VERSION>  Select the machine-output wire version
+  -h, --help                    Print help
+  -V, --version                 Print version
 ```
 <!-- forgeplan-runtime:end -->
